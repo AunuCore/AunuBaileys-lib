@@ -127,6 +127,8 @@ export interface PairingCodeCredsHost {
     setCreds(creds: Credentials | undefined): void;
     saveCreds(creds: Credentials): Promise<void>;
     isRegistered(): boolean;
+    /** HB-1050 addendum 2: called after a rollback's restored set has been persisted, so the host can announce the set that now stands. */
+    onCredsRestored?: (creds: Credentials) => void;
 }
 export interface PairingCodeManagerOptions {
     port: PairingCodePort;

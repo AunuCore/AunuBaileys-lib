@@ -471,9 +471,23 @@ export class ContactsService {
         // stood here — 5000 numbers departed as 20 batches
         // (the favorites mirror caps its total). Refuse an
         // overlong claim before any element is read.
-        if (numbers.length > MAX_ONWHATSAPP_TOTAL * 16) {
-            throw new KernelError('service/invalid-request', `onWhatsApp accepts at most ${MAX_ONWHATSAPP_TOTAL} numbers per call, got ${numbers.length}`, {
-                count: numbers.length,
+        // HB-1004 addendum 254: the length claim itself was
+        // read outside any guard — a throwing length getter
+        // escaped raw while the walk below was guarded. The
+        // claim is read once, guarded, like the walk.
+        let numbersLength;
+        try {
+            numbersLength = numbers.length;
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'onWhatsApp numbers could not be read (an accessor threw)', {});
+        }
+        if (!Number.isSafeInteger(numbersLength) || numbersLength < 0) {
+            throw new KernelError('service/invalid-request', 'onWhatsApp numbers could not be read (an accessor threw)', {});
+        }
+        if (numbersLength > MAX_ONWHATSAPP_TOTAL * 16) {
+            throw new KernelError('service/invalid-request', `onWhatsApp accepts at most ${MAX_ONWHATSAPP_TOTAL} numbers per call, got ${numbersLength}`, {
+                count: numbersLength,
                 max: MAX_ONWHATSAPP_TOTAL
             });
         }

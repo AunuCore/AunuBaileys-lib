@@ -237,18 +237,39 @@ test('HB-636 add. 2-13 benign control: string indexInfo.used / created still loa
 test('HB-936: a garbage distributionMessage snapshot fails the sender-key load guard', async () => {
 	const store = new InMemorySignalStore()
 	const a = new EngineSignalProvider(store)
-	await a.createGroupSession(GROUP)
+	const created = await a.createGroupSession(GROUP)
 	const state = await store.loadSenderKeyState(`own:${GROUP}`)
 	assert.ok(state)
-	state.distributionMessage = new Uint8Array(32).fill(0xab)
+	const garbage = new Uint8Array(32).fill(0xab)
+	state.distributionMessage = garbage
 	// HB-625 add. 12: the save boundary now refuses this state
 	// before it can be stored, so it is planted at the load
 	// boundary instead — this test exercises the provider's load
 	// guard, which must keep refusing a state however it reached
 	// the store.
+	const genuineLoad = store.loadSenderKeyState.bind(store)
 	store.loadSenderKeyState = async () => state
-	assert.equal(await codeOf(() => a.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
+	// The non-healing path still takes the guard's verdict: the
+	// garbage snapshot is refused, never encrypted under.
 	assert.equal(await codeOf(() => a.encryptForGroup(GROUP, enc.encode('x'))), 'signal/corrupt-sender-key-state')
+	// Batch 3.0.24 item 53 (HB-695 addendum 9): creation is a
+	// healing path — it must not accept the garbage snapshot as
+	// valid or hand it to peers, so it retires the corrupt
+	// chain id and mints a fresh chain over the slot instead of
+	// throwing the wedge verdict the pre-item-53 create took.
+	const healed = await a.createGroupSession(GROUP)
+	assert.notEqual(healed.keyId, created.keyId, 'the heal mints a fresh chain, it does not revive the corrupt one')
+	assert.notDeepEqual([...healed.distributionMessage], [...garbage], 'the garbage snapshot is never handed out')
+	store.loadSenderKeyState = genuineLoad
+	const stored = await store.loadSenderKeyState(`own:${GROUP}`)
+	assert.equal(stored.keyId, healed.keyId)
+	assert.deepEqual([...stored.distributionMessage], [...healed.distributionMessage])
+	// And the healed chain is a working one: a peer processes
+	// the fresh distribution and decrypts under it.
+	const b = new EngineSignalProvider(new InMemorySignalStore())
+	await b.processGroupDistribution(GROUP, A_PEER, healed.distributionMessage)
+	const ct = await a.encryptForGroup(GROUP, enc.encode('healed group'))
+	assert.equal(dec.decode(await b.decryptFromGroup(GROUP, A_PEER, ct)), 'healed group')
 })
 
 test('HB-936 control: a genuine distribution snapshot is returned and processes cleanly', async () => {

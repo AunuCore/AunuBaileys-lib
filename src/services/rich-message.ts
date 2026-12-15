@@ -52,6 +52,17 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// HB-1004 addendum 244: instanceof runs getPrototypeOf
+// on the host value — a revoked proxy throws afresh
+// inside the shape probe.
+const isBytes = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 export const MAX_RICH_PRIMITIVES = 64
 
@@ -211,8 +222,22 @@ export interface ParsedRichEdit {
 
 // ---- input guards ---------------------------------------------------------------
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+// HB-1004 addendum 243: the record probe rides the
+// guarded isArrayValue — a bare Array.isArray throws on
+// a revoked proxy, replacing the structured refusal
+// with a raw TypeError.
+// HB-1004 addendum 243: the record probe runs Array.isArray
+// directly inside its own guard — routing through the
+// false-on-throw array probe answered TRUE for a revoked
+// proxy, and the first property read after the probe threw
+// raw.
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
 
 const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 	if (!isRecord(value)) {
@@ -274,7 +299,7 @@ const reqIndex = (value: unknown, what: string): number => {
 }
 
 const reqList = (value: unknown, what: string, max: number): unknown[] => {
-	if (!Array.isArray(value) || value.length === 0 || value.length > max) {
+	if (!isArrayValue(value) || value.length === 0 || value.length > max) {
 		fail('rich-invalid-primitive', `${what} must be an array of 1..${max} entries`, { what })
 	}
 
@@ -289,7 +314,7 @@ const validateCitations = (value: unknown, textLength: number, what: string): vo
 	// An empty list is a valid no-op (HB-581): the compiler itself
 	// treats a present-but-empty citations/entities list as absent,
 	// so the validator must not reject what compilation accepts.
-	if (Array.isArray(value) && value.length === 0) {
+	if (isArrayValue(value) && value.length === 0) {
 		return
 	}
 
@@ -317,7 +342,7 @@ const validateEntities = (value: unknown, textLength: number, what: string): voi
 	}
 
 	// Empty list: valid no-op, exactly as for citations (HB-581).
-	if (Array.isArray(value) && value.length === 0) {
+	if (isArrayValue(value) && value.length === 0) {
 		return
 	}
 
@@ -458,11 +483,11 @@ export const compileRichMessage = (primitives: readonly RichPrimitive[]): Compil
 			validateCitations(citations, text.length, `${what}.citations`)
 			validateEntities(entities, text.length, `${what}.entities`)
 			texts.push(text)
-			if (Array.isArray(citations) && citations.length > 0) {
+			if (isArrayValue(citations) && citations.length > 0) {
 				deferred.push({ index, kind: 'citation', reason: DEFERRED_REASON })
 			}
 
-			if (Array.isArray(entities) && entities.length > 0) {
+			if (isArrayValue(entities) && entities.length > 0) {
 				deferred.push({ index, kind: 'inlineEntity', reason: DEFERRED_REASON })
 			}
 
@@ -624,7 +649,7 @@ export const parseRichEdit = (bytes: Uint8Array): ParsedRichEdit => {
 	// HB-1004 addendum 92: judge the intrinsic length — an
 	// empty array claiming bytes through a shadowed length
 	// passed this gate and died as a generic protobuf failure.
-	if (!(bytes instanceof Uint8Array) || intrinsicByteLength(bytes) === 0) {
+	if (!isBytes(bytes) || intrinsicByteLength(bytes) === 0) {
 		fail('rich-edit-invalid', 'a rich edit must be a non-empty Uint8Array of protocol message bytes')
 	}
 

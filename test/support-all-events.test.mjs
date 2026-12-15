@@ -265,7 +265,7 @@ test('watchdog: NaN options fall back to the defaults (10 minute quiet threshold
 	service.dispose()
 })
 
-test('watchdog: start is idempotent, dispose stops the timer, and start after dispose works again', () => {
+test('watchdog: start is idempotent, dispose stops the timer, and dispose is terminal', () => {
 	const { service } = makeWatchdog({ checkIntervalMs: 5 })
 	assert.equal(service.getState().running, false)
 	service.start()
@@ -275,9 +275,10 @@ test('watchdog: start is idempotent, dispose stops the timer, and start after di
 	assert.equal(service.getState().running, false)
 	service.dispose()
 	assert.equal(service.getState().running, false)
+	// HB-631 addendum 5 (batch 3.0.24): dispose is terminal — a
+	// start after dispose must not resurrect a watchdog its owner
+	// already tore down.
 	service.start()
-	assert.equal(service.getState().running, true)
-	service.dispose()
 	assert.equal(service.getState().running, false)
 })
 

@@ -85,6 +85,15 @@ export interface AppStateFetchCollectionResult {
 export interface AppStateFetchResult {
     collections: AppStateFetchCollectionResult[];
     failed: string[];
+    /**
+     * HB-1035 addendum 26: key ids the fetched state names
+     * that this client does not hold. A fetch with no keys
+     * still runs — the server's answer names the keys the
+     * sync needs, and the caller asks the primary for them
+     * (appStateSyncKeyRequest) instead of never starting
+     * the syncd chain.
+     */
+    missingKeyIds: Uint8Array[];
 }
 export interface AppStatePatchSpec {
     /** Collection (patch) name, e.g. 'regular_low'. */
@@ -202,9 +211,11 @@ export declare class AppStatePatcher implements DomainService {
      * a second failure lands in `failed` with nothing adopted
      * for it. has_more_patches rounds continue from the
      * adopted version, bounded. Throws only when the fetch
-     * itself cannot run (no keys, a refused/failed iq, a
-     * dispose mid-flight); per-collection verification
-     * failures report in the result.
+     * itself cannot run (a refused/failed iq, a dispose
+     * mid-flight); per-collection verification failures
+     * report in the result, and a collection naming an
+     * unheld key reports its keyId in missingKeyIds
+     * (addendum 26) instead of failing the whole fetch.
      */
     fetchCollections(names: readonly string[]): Promise<AppStateFetchResult>;
     /**
@@ -226,6 +237,22 @@ export declare class AppStatePatcher implements DomainService {
      * live state and version remain exactly as before the
      * fetch, and the snapshot retry re-asks from that version.
      */
+    /**
+     * HB-1035 addendum 26: whether usable material is held
+     * for one keyId — a named provider answer that
+     * validates, or the latest material naming the same id.
+     */
+    private holdsKey;
+    /**
+     * HB-1035 addendum 26: the key ids one fetched entry
+     * names that this client does not hold — the snapshot's
+     * own keyId (field 4) and every record's, plus each
+     * patch's (field 6) and its mutations'. Malformed
+     * payloads name nothing here: the fold's own failure
+     * already classified them, and a key request built on
+     * unparseable bytes would ask for garbage.
+     */
+    private missingKeyIdsOf;
     private applyFetchedCollection;
     /**
      * HB-1035 addendum 14: fold a SyncdSnapshot from a fresh

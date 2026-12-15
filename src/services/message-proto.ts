@@ -232,11 +232,24 @@ const trueByteLength = (value: Uint8Array): number => {
 	}
 }
 
+// HB-1004 addendum 241: `instanceof` throws on a revoked
+// proxy — the bytes probe at the parse entry (and this
+// build-side twin) escaped raw before the intrinsic-length
+// gate addendum 159 installed could answer. An unreadable
+// value is not bytes; the structured verdict decides.
+const isBytesValue = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
 const reqBytes = (value: unknown, what: string, exactLength?: number): Uint8Array => {
 	// HB-1004 addendum 159: -1 (unmeasurable) refuses here
 	// too — a bare === 0 check would wave a Proxy-wrapped
 	// view past every non-exact-length gate.
-	if (!(value instanceof Uint8Array) || trueByteLength(value) <= 0) {
+	if (!isBytesValue(value) || trueByteLength(value) <= 0) {
 		fail('invalid-bytes', `${what} must be a non-empty Uint8Array`, { what })
 	}
 
@@ -964,6 +977,19 @@ export interface AppStateSyncKeyShareInput {
 	keys: AppStateSyncKeyInput[]
 }
 
+/**
+ * HB-1035 addendum 26: an app-state sync key request carried
+ * by a protocol message of type 7 — field 8 carries the
+ * request, whose field 1 repeats one AppStateSyncKeyId
+ * (field 1: the keyId bytes) per key the sender lacks. A
+ * companion holding no app-state keys asks its primary for
+ * the keys the server's syncd state names; the primary
+ * answers with a key share.
+ */
+export interface AppStateSyncKeyRequestInput {
+	keyIds: Uint8Array[]
+}
+
 export interface DisappearingSettingInput {
 	expirationSeconds: number
 	settingTimestamp?: number
@@ -1130,6 +1156,7 @@ export type ContentInput =
 	| { senderKeyDistribution: SenderKeyDistributionInput }
 	| { historySyncNotification: HistorySyncNotificationInput }
 	| { appStateSyncKeyShare: AppStateSyncKeyShareInput }
+	| { appStateSyncKeyRequest: AppStateSyncKeyRequestInput }
 
 export interface SenderKeyDistributionInput {
 	groupId: string
@@ -1178,7 +1205,8 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'a2ui',
 	'senderKeyDistribution',
 	'historySyncNotification',
-	'appStateSyncKeyShare'
+	'appStateSyncKeyShare',
+	'appStateSyncKeyRequest'
 ])
 
 /** The single shape key of a content value; malformed unions are rejected structurally. */
@@ -3653,6 +3681,31 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			writer.bytesField(12, inner.finish())
 			return writer.finish()
 		}
+		case 'appStateSyncKeyRequest': {
+			// HB-1035 addendum 26: protocol message type 7,
+			// field 8 carries the request; each named key is
+			// one AppStateSyncKeyId (field 1: keyId bytes).
+			const input = (content as { appStateSyncKeyRequest: AppStateSyncKeyRequestInput }).appStateSyncKeyRequest
+			const record = reqRecord(input, 'appStateSyncKeyRequest')
+			const keyIds = record['keyIds']
+			if (!isArrayValue(keyIds) || keyIds.length === 0 || keyIds.length > 16) {
+				fail('invalid-app-state-key-request', 'appStateSyncKeyRequest.keyIds must name 1..16 keys')
+			}
+
+			const request = new ProtoWriter()
+			for (const keyId of keyIds as unknown[]) {
+				const bytes = reqBytes(keyId, 'appStateSyncKeyRequest.keyIds[]')
+				if (bytes.length > 1024) {
+					fail('invalid-app-state-key-request', 'appStateSyncKeyRequest.keyIds[] must be at most 1024 bytes')
+				}
+
+				request.bytesField(1, new ProtoWriter().bytesField(1, bytes).finish())
+			}
+
+			const inner = new ProtoWriter().varintField(2, 7).bytesField(8, request.finish())
+			writer.bytesField(12, inner.finish())
+			return writer.finish()
+		}
 		case 'chatTheme': {
 			const input = (content as { chatTheme: ChatThemeInput }).chatTheme
 			const record = reqRecord(input, 'chatTheme')
@@ -4197,6 +4250,7 @@ const STUB_DROPPED_KINDS: ReadonlySet<string> = new Set([
 	'senderKeyDistribution',
 	'historySyncNotification',
 	'appStateSyncKeyShare',
+	'appStateSyncKeyRequest',
 	'secretEncryptedMessage',
 	'pollVote'
 ])
@@ -5570,7 +5624,35 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			return result
 		}
 
-		if (type === 7) {
+		if (type === 7 && fBytes(inner, 8) !== undefined) {
+			// HB-1035 addendum 26: app-state sync key request —
+			// field 8 carries the request, field 1 repeats one
+			// AppStateSyncKeyId (field 1: keyId bytes) per
+			// named key. Dispatch is field-based: the recorded
+			// share arm below also answers type 7 when field 7
+			// (not 8) carries the payload.
+			const requestBytes = fBytes(inner, 8) as Uint8Array
+			const request = readProtoFields(requestBytes)
+			const idEntries = fAllBytes(request, 1)
+			if (idEntries.length === 0 || idEntries.length > 16) {
+				fail('unknown-shape', 'protocol message type 7 (app-state key request) carried no usable key ids')
+			}
+
+			const keyIds: Uint8Array[] = []
+			for (const entryBytes of idEntries) {
+				const keyId = fBytes(readProtoFields(entryBytes), 1)
+				if (keyId === undefined || keyId.length === 0 || keyId.length > 1024) {
+					fail('unknown-shape', 'an app-state key request entry carries an unusable key id')
+				}
+
+				keyIds.push(keyId as Uint8Array)
+			}
+
+			result.content = { appStateSyncKeyRequest: { keyIds } }
+			return result
+		}
+
+		if (type === 6 || type === 7) {
 			// App-state sync key share (parse-only, HB-1035
 			// addendum 14): field 7 carries the share. A share
 			// with no usable key entry is an unknown shape,
@@ -6630,7 +6712,10 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 	// HB-1004 addendum 159: <= 0, not === 0 — an unmeasurable
 	// (Proxy-wrapped) view reports -1 and must take the same
 	// structured refusal as an empty one.
-	if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) <= 0) {
+	// HB-1004 addendum 241: the probe itself is guarded — a
+	// revoked value threw raw out of `instanceof` before
+	// the length gate could refuse it.
+	if (!isBytesValue(bytes) || trueByteLength(bytes) <= 0) {
 		fail('empty-message', 'message proto bytes must be a non-empty Uint8Array')
 	}
 

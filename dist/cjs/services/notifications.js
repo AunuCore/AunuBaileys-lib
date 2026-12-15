@@ -178,11 +178,18 @@ const hasUserpart = (jid) => jid.indexOf('@') > 0;
 // overlong ids name nobody either (shared predicate) — a stanza
 // from/to a control-byte address is neither emitted nor acked.
 const isNonBlankId = iq_js_1.isCleanIdentifier;
+// HB-1018 addendum 96: peer display text carried C0
+// controls and bidi overrides verbatim to the host (a
+// U+202E subject spoofs its rendered name). The display
+// alphabet refuses C0/DEL/C1 controls — tab/newline
+// description formatting stays legal — and the bidi
+// embedding/override and isolate controls.
+const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 const isNonBlankText = (value) => 
 // HB-1018 addenda 67/74: a lone-surrogate subject,
 // description or reaction states nothing — it is not
 // emitted as a fact.
-typeof value === 'string' && value.length <= MAX_DISPLAY_TEXT_LENGTH && value.trim().length > 0 && !(0, safe_render_js_1.hasLoneSurrogate)(value);
+typeof value === 'string' && value.length <= MAX_DISPLAY_TEXT_LENGTH && value.trim().length > 0 && !(0, safe_render_js_1.hasLoneSurrogate)(value) && !DISPLAY_TEXT_FORBIDDEN.test(value);
 /**
  * HB-609 addendum 63: the first usable (non-blank) text
  * among a node's named field children — a blank first
@@ -676,19 +683,24 @@ class NotificationsService {
             // so its rejection must be isolated like a host
             // callback's — discarding the result left it as an
             // unhandled rejection out of dispose().
+            let returned;
             try {
-                const returned = off();
-                if (returned !== null &&
-                    (typeof returned === 'object' || typeof returned === 'function') &&
-                    typeof returned.then === 'function') {
-                    (0, thenable_js_1.settleThenable)(returned);
-                }
-                this.offs.splice(this.offs.indexOf(off), 1);
+                returned = off();
             }
             catch {
                 // Teardown never surfaces an unsubscribe failure;
                 // the entry stays so a later dispose() retries it.
+                continue;
             }
+            // HB-899 addendum 16: the thenability pre-read sat
+            // inside the release try — an off() that released
+            // and returned a throwing then getter retained its
+            // entry, wedging every later start(). The release
+            // landed when off() returned; settle its result
+            // through the kernel helper (which guards the
+            // then read itself) and drop the entry.
+            (0, thenable_js_1.settleThenable)(returned);
+            this.offs.splice(this.offs.indexOf(off), 1);
         }
     }
     async handle(node) {
@@ -847,6 +859,22 @@ class NotificationsService {
         // stanza. Participant ids (and create-roster entries) share
         // one total budget for the stanza.
         let participantBudget = MAX_TOTAL_PARTICIPANTS;
+        // HB-795 addendum 51: dedupe ran inside one action
+        // child only — two identical <add> children emitted
+        // group-participants.update twice, two identical
+        // <subject> children emitted groups.update twice.
+        // Dedupe now spans the stanza's action children:
+        // participant identities per action, and one emit
+        // per distinct scalar statement (action + value).
+        const seenParticipantActions = new Map();
+        const seenGroupStatements = new Set();
+        const statementOnce = (key) => {
+            if (seenGroupStatements.has(key)) {
+                return false;
+            }
+            seenGroupStatements.add(key);
+            return true;
+        };
         // HB-982 addendum 111: one examined budget for the
         // whole stanza — the outer scan and every branch
         // scan below spend it together, junk included.
@@ -888,7 +916,8 @@ class NotificationsService {
                 // same slot, so one person named by LID and by
                 // phone number in one stanza emits once.
                 const participants = [];
-                const seenIdentities = new Set();
+                const seenIdentities = seenParticipantActions.get(childTag) ?? new Set();
+                seenParticipantActions.set(childTag, seenIdentities);
                 for (const { tag: entryTag, node: entry } of (0, iq_js_1.iterateChildren)(child)) {
                     if (!spendExamined(budget) || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
                         break;
@@ -919,7 +948,8 @@ class NotificationsService {
                 // participant-action branch above.
                 // HB-795 addendum 48: same cross-form dedupe.
                 const participants = [];
-                const seenIdentities = new Set();
+                const seenIdentities = seenParticipantActions.get('modify') ?? new Set();
+                seenParticipantActions.set('modify', seenIdentities);
                 for (const { tag: entryTag, node: entry } of (0, iq_js_1.iterateChildren)(child)) {
                     if (!spendExamined(budget) || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
                         break;
@@ -988,6 +1018,9 @@ class NotificationsService {
                         const chatId = metadata.id;
                         const chatName = metadata.subject;
                         const chatCreation = metadata.creation;
+                        if (!statementOnce(JSON.stringify(['create', chatId]))) {
+                            break;
+                        }
                         this.emitEvent('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] });
                         this.emitEvent('chats.upsert', {
                             chats: [
@@ -1008,7 +1041,7 @@ class NotificationsService {
             }
             else if (childTag === 'subject') {
                 const subject = (0, iq_js_1.attrOf)(child, 'subject');
-                if (isNonBlankText(subject)) {
+                if (isNonBlankText(subject) && statementOnce(JSON.stringify(['subject', subject]))) {
                     this.emitEvent('groups.update', { groups: [{ id: from, subject, ...actorFields }] });
                 }
             }
@@ -1063,7 +1096,7 @@ class NotificationsService {
                 // deleted id. The delete states
                 // description: null, the merge's delete
                 // form, and wins over any body beside it.
-                if ((0, iq_js_1.attrOf)(child, 'delete') === 'true') {
+                if ((0, iq_js_1.attrOf)(child, 'delete') === 'true' && statementOnce(JSON.stringify(['description-delete', isNonBlankId(descriptionId) ? descriptionId : '']))) {
                     this.emitEvent('groups.update', {
                         groups: [
                             {
@@ -1075,7 +1108,7 @@ class NotificationsService {
                         ]
                     });
                 }
-                else if (description !== undefined) {
+                else if (description !== undefined && statementOnce(JSON.stringify(['description', isNonBlankId(descriptionId) ? descriptionId : '', description]))) {
                     this.emitEvent('groups.update', {
                         groups: [
                             {
@@ -1116,7 +1149,7 @@ class NotificationsService {
                         }
                     }
                 }
-                if (participant) {
+                if (participant && statementOnce(JSON.stringify(['join-request', childTag, participant]))) {
                     this.emitEvent('group.join-request', {
                         id: from,
                         participant,
@@ -1148,17 +1181,21 @@ class NotificationsService {
                 catch {
                     codeUnreadable = true;
                 }
-                if (!codeUnreadable && (rawCode === undefined || isNonBlankId(rawCode))) {
+                if (!codeUnreadable && (rawCode === undefined || isNonBlankId(rawCode)) && statementOnce(JSON.stringify(['invite', isNonBlankId(rawCode) ? rawCode : '']))) {
                     this.emitEvent('groups.update', {
                         groups: [{ id: from, inviteCode: isNonBlankId(rawCode) ? rawCode : null, ...actorFields }]
                     });
                 }
             }
             else if (childTag === 'announcement' || childTag === 'not_announcement') {
-                this.emitEvent('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] });
+                if (statementOnce(childTag)) {
+                    this.emitEvent('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] });
+                }
             }
             else if (childTag === 'locked' || childTag === 'unlocked') {
-                this.emitEvent('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] });
+                if (statementOnce(childTag)) {
+                    this.emitEvent('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] });
+                }
             }
             else if (childTag === 'ephemeral') {
                 // Without an expiration attribute the stanza states no
@@ -1173,13 +1210,15 @@ class NotificationsService {
                     // HB-912 add. 3: above the 90-day server maximum is
                     // not a stated duration — the cache merge refuses
                     // it, so emitting it made event and cache disagree.
-                    if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS) {
+                    if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && statementOnce(JSON.stringify(['ephemeral', duration]))) {
                         this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] });
                     }
                 }
             }
             else if (childTag === 'not_ephemeral') {
-                this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] });
+                if (statementOnce('not_ephemeral')) {
+                    this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] });
+                }
             }
             else if (childTag === 'member_add_mode') {
                 // HB-914: only the two recorded texts state a mode —
@@ -1189,7 +1228,7 @@ class NotificationsService {
                 // An unrecorded text is skipped, like the ephemeral
                 // branch above.
                 const mode = (0, iq_js_1.textOf)(child);
-                if (mode === 'all_member_add' || mode === 'admin_add') {
+                if ((mode === 'all_member_add' || mode === 'admin_add') && statementOnce(JSON.stringify(['member_add_mode', mode]))) {
                     this.emitEvent('groups.update', {
                         groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin', ...actorFields }]
                     });
@@ -1219,7 +1258,7 @@ class NotificationsService {
                         break;
                     }
                 }
-                if (state === 'on' || state === 'off') {
+                if ((state === 'on' || state === 'off') && statementOnce(JSON.stringify(['joinApprovalMode', state]))) {
                     this.emitEvent('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] });
                 }
             }
@@ -1244,7 +1283,7 @@ class NotificationsService {
                     }
                 }
                 participant ??= (0, iq_js_1.participantIdOf)(child);
-                if (participant) {
+                if (participant && statementOnce(JSON.stringify(['member-tag', participant]))) {
                     this.emitEvent('group.member-tag.update', {
                         id: from,
                         participant
@@ -1455,13 +1494,14 @@ class NotificationsService {
             }
             if (childTag === 'set') {
                 lastAction = 'set';
-                if (pictureId === undefined) {
-                    // HB-1018 add. 14: a blank picture id names no picture.
-                    const candidate = (0, iq_js_1.attrOf)(child, 'id');
-                    if (isNonBlankId(candidate)) {
-                        pictureId = candidate;
-                    }
-                }
+                // HB-672 addendum 8: the first set's id used to
+                // stick — [set pic1, set pic2] reported pic1,
+                // the picture pic2 already replaced. The last
+                // set states the picture: its clean id wins,
+                // and an id-less set states a change whose id
+                // is unknown (no stale id rides along).
+                const candidate = (0, iq_js_1.attrOf)(child, 'id');
+                pictureId = isNonBlankId(candidate) ? candidate : undefined;
             }
             else if (childTag === 'delete') {
                 lastAction = 'delete';

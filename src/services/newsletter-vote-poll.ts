@@ -25,13 +25,53 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`runtime/${code}`, message, context)
 }
 
+// HB-1004 addendum 256: instanceof runs getPrototypeOf on
+// the caught value, which throws afresh on a revoked proxy
+// inside the catch that exists to produce the structured
+// verdict. A value that cannot answer its own prototype is
+// not a KernelError.
+const isKernelErrorValue = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 255: Array.isArray itself throws on a
+// revoked proxy; the shape probe is guarded so a revoked
+// host value takes the site's structured refusal.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 255 (liveness twin): a typeof verdict
+// accepts a revoked callable as a live port; a function
+// that cannot answer its own prototype is not live.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addendum 143: read one host/port-supplied field,
 // converting a throwing getter into the structured refusal.
 const hostRead = <T>(read: () => T, code: string): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelErrorValue(error)) {
 			throw error
 		}
 
@@ -141,11 +181,24 @@ export interface NewsletterVoteReceipt {
  */
 export class NewsletterVotePoll {
 	private readonly now: () => number
+	private readonly sendVote: NewsletterVotePort | undefined
 
 	constructor(
-		private readonly sendVote?: NewsletterVotePort,
+		sendVote?: NewsletterVotePort,
 		options: { now?: () => number } = {}
 	) {
+		// HB-975 addendum 66: the send port was never judged
+		// at construction — sendVote: 42 constructed cleanly
+		// and failed at vote() time as a port failure. A
+		// present port must be a live function (a revoked
+		// callable is a dead port wearing a function's
+		// typeof); null keeps the HB-830 absent treatment.
+		const sendVoteValue: unknown = sendVote
+		if (sendVoteValue !== undefined && sendVoteValue !== null && !isLiveFunction(sendVoteValue)) {
+			fail('newsletter-vote-invalid-options', 'NewsletterVotePoll sendVote must be a function when supplied')
+		}
+
+		this.sendVote = (sendVoteValue ?? undefined) as NewsletterVotePort | undefined
 		// HB-830: a null options argument is treated like an
 		// omitted one (the default only covers undefined, so null
 		// used to throw a raw TypeError reading .now).
@@ -167,7 +220,7 @@ export class NewsletterVotePoll {
 	async vote(jid: string, input: NewsletterPollVoteInput): Promise<NewsletterVoteReceipt> {
 		const channelJid = canonicalNewsletterJid(jid)
 
-		if (!input || typeof input !== 'object' || Array.isArray(input)) {
+		if (!input || typeof input !== 'object' || isArrayValue(input)) {
 			fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object')
 		}
 
@@ -187,13 +240,17 @@ export class NewsletterVotePoll {
 		}
 
 		const options = hostRead(() => record['options'], 'newsletter-vote-invalid-input')
-		if (!Array.isArray(options)) {
+		if (!isArrayValue(options)) {
 			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
 				count: -1
 			})
 		}
 
 		const optionsLength = hostRead(() => (options as unknown[]).length, 'newsletter-vote-invalid-input')
+		if (!Number.isSafeInteger(optionsLength) || optionsLength < 0) {
+			fail('newsletter-vote-invalid-input', 'newsletter poll vote options could not be read (an accessor threw)')
+		}
+
 		if (optionsLength > MAX_VOTE_OPTIONS * 64) {
 			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
 				count: optionsLength
@@ -237,7 +294,7 @@ export class NewsletterVotePoll {
 				optionsSnapshot.push(optionName)
 			}
 		} catch (error) {
-			if (error instanceof KernelError) {
+			if (isKernelErrorValue(error)) {
 				throw error
 			}
 
@@ -304,7 +361,7 @@ export class NewsletterVotePoll {
 			})
 		}
 
-		if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
+		if (raw !== undefined && (typeof raw !== 'object' || raw === null || isArrayValue(raw))) {
 			fail('newsletter-vote-invalid-response', 'the newsletter vote port answered with a malformed result')
 		}
 
@@ -313,6 +370,15 @@ export class NewsletterVotePoll {
 		// receipt. An explicit `acknowledged: false` is a failed vote,
 		// not a cast one; `true` and a void answer keep the old receipt.
 		const acknowledged = raw !== undefined ? hostRead(() => (raw as NewsletterVotePortResult).acknowledged, 'newsletter-vote-invalid-response') : undefined
+		// HB-728 addendum 1: only the boolean false refused —
+		// a non-boolean refusal value (0, 'false', '') from a
+		// JSON-ish port fabricated a success receipt. A
+		// present acknowledged must be boolean; absent stays
+		// the void-ack receipt.
+		if (acknowledged !== undefined && typeof acknowledged !== 'boolean') {
+			return fail('newsletter-vote-invalid-response', 'the newsletter vote port answered with a non-boolean acknowledged value', { jid: channelJid })
+		}
+
 		if (acknowledged === false) {
 			return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid: channelJid })
 		}

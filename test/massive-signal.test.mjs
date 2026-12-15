@@ -118,16 +118,16 @@ test('corrupt stored sender-key state fails createGroupSession with a structured
 		saveSenderKeyState: async () => {}
 	})
 	const provider = new EngineSignalProvider(store)
-	await assert.rejects(
-		() => provider.createGroupSession('corrupt-group'),
-		(err) =>
-			err.name === 'SignalError' && err.code === 'signal/corrupt-sender-key-state',
-		'a non-bytes chain key in the store must surface as a structured error'
-	)
+	// HB-695 add. 9 (batch 3.0.24): createGroupSession heals a
+	// corrupt own slot by re-minting; the non-healing encrypt path
+	// still surfaces the structured corrupt verdict.
 	await assert.rejects(
 		() => provider.encryptForGroup('corrupt-group', enc.encode('hello')),
-		(err) => err.name === 'SignalError' && err.code === 'signal/corrupt-sender-key-state'
+		(err) => err.name === 'SignalError' && err.code === 'signal/corrupt-sender-key-state',
+		'a non-bytes chain key in the store must surface as a structured error'
 	)
+	const healed = await provider.createGroupSession('corrupt-group')
+	assert.notEqual(healed.keyId, healthy.keyId, 'the corrupt slot is re-minted, never handed out')
 })
 
 test('corrupt stored sender-key state fails decryptFromGroup with a structured SignalError', async () => {
@@ -173,7 +173,7 @@ test('corrupt stored identity material is rejected at load, not handed back sile
 	)
 })
 
-test('out-of-range stored registration id is rejected at load', async () => {
+test('out-of-range stored registration id heals in domain at load', async () => {
 	const goodStore = new InMemorySignalStore()
 	const good = new EngineSignalProvider(goodStore)
 	const identity = await good.identityKeyPair()
@@ -187,11 +187,12 @@ test('out-of-range stored registration id is rejected at load', async () => {
 		preKeyIds: async () => [1]
 	})
 	const provider = new EngineSignalProvider(store)
-	await assert.rejects(
-		() => provider.registrationId(),
-		(err) => err.name === 'SignalError' && err.code === 'signal/corrupt-identity',
-		'a stored registration id outside [0, 16383] must not be returned'
-	)
+	// HB-609 add. 82 (batch 3.0.24): an out-of-domain stored
+	// registration id heals to a fresh in-domain value instead of
+	// wedging the identity; the out-of-range value is never returned.
+	const healedId = await provider.registrationId()
+	assert.ok(Number.isSafeInteger(healedId) && healedId >= 1 && healedId <= 16383, 'healed registration id is in domain')
+	assert.notEqual(healedId, 99_999_999)
 })
 
 test('in-memory session map honours the 2.000-entry budget before evicting', async () => {

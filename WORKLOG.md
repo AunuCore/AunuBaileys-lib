@@ -7100,3 +7100,19 @@ kunci di batas kredensial menolak fixture lama
 public=private) — wilayah batch 3.0.22 parent, bukan facet
 ini; HB-520 di berkas yang sama hijau sesudah perbaikan
 peluncuran housekeeping.
+
+## Batch 3.0.24 (151 item, run-2812–2837)
+
+Seluruh 151 item antrean batch 3.0.24 terfix dalam 8 kelompok area +
+adjudikasi slice HB-1004 add. 247–250 (noise/ws-transport/watchdog).
+Tes regresi fix324-*: 82 file, 414 tes. Adjudikasi suite penuh:
+regresi nyata diperbaiki di kode (groups cacheSubscriptionGeneration
+dispose→start; cacheMetadata epoch guard createGroup; updateSessionCreds
+timeout bukan verdict gagal — rollback hanya pada penolakan nyata,
+HB-924 repair tetap konvergen; version-store open O_NONBLOCK agar FIFO
+tidak menggantung), kontrak sah berubah diamendemen beranotasi item
+(fs-wrap SingleFile, koherensi WebP, jam satu-bacaan, penyembuhan
+sender-key item 53, heal registrationId, ceiling epoch payment,
+watermark evicted, Mongo list skip baris asing, dispose watchdog
+terminal, floor versi wa). Build dual rc 0; suite penuh per chunk
+hijau sesudah adjudikasi; consumer types 2/2.

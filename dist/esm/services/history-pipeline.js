@@ -63,7 +63,62 @@ const MAX_TIMER_MS = 2_147_483_647;
 const fail = (code, message, context) => {
     throw new KernelError(`service/${code}`, message, context);
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 241: Array.isArray throws on a revoked
+// proxy — the record probe itself escaped raw here while
+// its message-proto twin has been guarded since addendum
+// 175. An unreadable value is not a record; the caller's
+// structured verdict decides.
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 240: `instanceof` runs getPrototypeOf
+// on the caught value, which throws afresh on a revoked
+// proxy a host getter threw — inside hostRead's catch the
+// raw TypeError replaced the structured refusal hostRead
+// exists to produce.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 242: typeof answers 'function' for a
+// revoked callable proxy — the constructor verdicts below
+// accepted seams (bus emit, downloader, predicate) that
+// could never be called: the download route then exploded
+// raw at its call site, and the predicate/handler facets
+// died silently from construction. The liveness probe
+// runs beside the typeof verdict.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 241: the bytes probes below ran bare
+// `instanceof`, which throws on a revoked value before
+// the intrinsic-length gate could refuse it.
+const isBytesValue = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 143: read one host/document-supplied field,
 // converting a throwing getter into the structured refusal.
 const hostRead = (read, code) => {
@@ -71,7 +126,7 @@ const hostRead = (read, code) => {
         return read();
     }
     catch (error) {
-        if (error instanceof KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         return fail(code, 'history sync input could not be read (an accessor threw)');
@@ -195,27 +250,67 @@ const toHistoryChat = (conversation) => {
  */
 export const processHistoryDocument = (document) => {
     const conversationsRaw = isRecord(document) ? hostRead(() => document.conversations, 'invalid-history-sync') : undefined;
-    if (!isRecord(document) || !Array.isArray(conversationsRaw)) {
+    // HB-1004 addendum 269: the array probe is guarded too
+    // — a revoked conversations value threw raw here,
+    // before the structured refusal below could answer.
+    let conversationsIsArray = false;
+    try {
+        conversationsIsArray = Array.isArray(conversationsRaw);
+    }
+    catch {
+        conversationsIsArray = false;
+    }
+    if (!isRecord(document) || !conversationsIsArray) {
         fail('invalid-history-sync', 'processHistoryDocument requires a decoded history document');
     }
     const syncType = sanitizeCount(hostRead(() => document.syncType, 'invalid-history-sync'), 9);
+    // HB-1004 addendum 269: snapshot one document list
+    // inside the guard — the loops below used to iterate
+    // the hostRead result outside it, so a throwing
+    // iterator or element getter escaped raw from
+    // processHistoryDocument instead of taking the
+    // structured refusal. A non-iterable list is refused
+    // the same way.
+    const snapshotList = (read) => hostRead(() => {
+        const value = read();
+        if (value === undefined || value === null) {
+            return [];
+        }
+        return [...value];
+    }, 'invalid-history-sync');
     // HB-795 add. 22: a past-participant record repeated in
     // the document surfaced per copy. Records dedupe by
     // their bytes, first copy wins (the mappings below
     // already dedupe; the other collections now match).
-    const pastParticipantsRaw = hostRead(() => (Array.isArray(document.pastParticipants) ? [...document.pastParticipants] : []), 'invalid-history-sync');
-    const seenPastParticipants = new Set();
-    const pastParticipants = pastParticipantsRaw.filter((entry) => {
-        if (!(entry instanceof Uint8Array)) {
-            return true;
+    // HB-982 addendum 113: the dedupe key used to be the
+    // record's bytes joined into a string — a 2 MiB record
+    // materialised a 4M-char key per chunk — and non-bytes
+    // entries passed verbatim into the Uint8Array[] payload.
+    // Entries are now shape-validated at this boundary
+    // (unreadable or non-bytes entries drop), copied
+    // intrinsically so the payload never aliases the
+    // document's arrays, and deduped by bytewise comparison
+    // inside a same-length bucket: no per-byte string is
+    // ever built.
+    const pastParticipantsRaw = snapshotList(() => document.pastParticipants);
+    const pastParticipantsByLength = new Map();
+    const pastParticipants = [];
+    for (const entry of pastParticipantsRaw) {
+        if (!isBytesValue(entry) || intrinsicByteLength(entry) < 0) {
+            continue;
         }
-        const key = [...entry].join(',');
-        if (seenPastParticipants.has(key)) {
-            return false;
+        const copy = copyIntrinsicBytes(entry);
+        if (intrinsicByteLength(copy) !== intrinsicByteLength(entry)) {
+            continue;
         }
-        seenPastParticipants.add(key);
-        return true;
-    });
+        const bucket = pastParticipantsByLength.get(copy.length) ?? [];
+        if (bucket.some((seen) => seen.every((byte, index) => byte === copy[index]))) {
+            continue;
+        }
+        bucket.push(copy);
+        pastParticipantsByLength.set(copy.length, bucket);
+        pastParticipants.push(copy);
+    }
     const result = {
         chats: [],
         contacts: [],
@@ -242,18 +337,73 @@ export const processHistoryDocument = (document) => {
         mappingKeys.add(key);
         result.lidPnMappings.push({ lid, pn });
     };
-    for (const mapping of hostRead(() => document.phoneNumberToLidMappings ?? [], 'invalid-history-sync')) {
+    for (const mapping of snapshotList(() => document.phoneNumberToLidMappings)) {
         const lidJid = isRecord(mapping) ? hostRead(() => mapping.lidJid, 'invalid-history-sync') : undefined;
         const pnJid = isRecord(mapping) ? hostRead(() => mapping.pnJid, 'invalid-history-sync') : undefined;
         if (typeof lidJid === 'string' && typeof pnJid === 'string') {
             addMapping(lidJid, pnJid);
         }
     }
+    // HB-795 add. 22: messages dedupe by their invariant-C
+    // namespace (chat + participant + direction + id) —
+    // one dedupe set shared by conversation messages and
+    // status messages (HB-1060), so a message carried by
+    // both surfaces exactly once.
+    const seenMessageKeys = new Set();
+    const addWebMessage = (webMessage) => {
+        const historyMessage = hostRead(() => toHistoryMessage(webMessage), 'invalid-history-sync');
+        const messageKey = typeof historyMessage.key.id === 'string' && historyMessage.key.id.length > 0
+            ? JSON.stringify([
+                historyMessage.key.remoteJid,
+                historyMessage.key.participant ?? historyMessage.participant ?? '',
+                historyMessage.key.fromMe === true ? '1' : '0',
+                historyMessage.key.id
+            ])
+            : undefined;
+        if (messageKey === undefined || !seenMessageKeys.has(messageKey)) {
+            if (messageKey !== undefined) {
+                seenMessageKeys.add(messageKey);
+            }
+            result.messages.push(historyMessage);
+        }
+        // Fallback mapping source: a message whose key names one
+        // address form of a user while its participant names the
+        // other links the two forms for that user.
+        const remoteJid = hostRead(() => webMessage.key?.remoteJid, 'invalid-history-sync');
+        const participant = hostRead(() => webMessage.participant, 'invalid-history-sync') ?? hostRead(() => webMessage.key?.participant, 'invalid-history-sync');
+        if (typeof remoteJid === 'string' && typeof participant === 'string') {
+            if (isLidJid(remoteJid) && isPnJid(participant)) {
+                addMapping(remoteJid, participant);
+            }
+            else if (isPnJid(remoteJid) && isLidJid(participant)) {
+                addMapping(participant, remoteJid);
+            }
+        }
+    };
+    // HB-1060: statusV3Messages were decoded in full and
+    // then dropped — no channel in the history payload
+    // carried them, so historical status posts vanished
+    // without a trace (the INITIAL_STATUS_V3 sync exists
+    // to deliver exactly these). They surface through the
+    // same messages list and dedupe as conversation
+    // messages; their keys name the status chat, so hosts
+    // route them like any other history message.
+    const addStatusMessages = () => {
+        for (const entry of snapshotList(() => document.statusV3Messages)) {
+            if (!isRecord(entry)) {
+                continue;
+            }
+            if (!isRecord(hostRead(() => entry['key'], 'invalid-history-sync'))) {
+                continue;
+            }
+            addWebMessage(entry);
+        }
+    };
     if (syncType === SYNC_TYPE_PUSH_NAME) {
         // HB-795 add. 22: one contact listed twice surfaced
         // twice. Contacts dedupe by id, first copy wins.
         const seenContactIds = new Set();
-        for (const entry of hostRead(() => document.pushnames ?? [], 'invalid-history-sync')) {
+        for (const entry of snapshotList(() => document.pushnames)) {
             const entryId = isRecord(entry) ? hostRead(() => entry.id, 'invalid-history-sync') : undefined;
             const entryPushname = isRecord(entry) ? hostRead(() => entry.pushname, 'invalid-history-sync') : undefined;
             if (typeof entryId === 'string' && entryId.length > 0 && !seenContactIds.has(entryId)) {
@@ -265,9 +415,11 @@ export const processHistoryDocument = (document) => {
                 result.contacts.push(contact);
             }
         }
+        addStatusMessages();
         return result;
     }
     if (syncType === undefined || !CONVERSATION_SYNC_TYPES.has(syncType)) {
+        addStatusMessages();
         return result;
     }
     // HB-795 add. 22: a conversation listed twice produced
@@ -275,15 +427,14 @@ export const processHistoryDocument = (document) => {
     // message. Chats and contacts dedupe by conversation
     // id (first copy wins; a repeated conversation's
     // messages still pass through the message dedupe
-    // below), messages dedupe by their invariant-C
-    // namespace (chat + participant + direction + id).
+    // above).
     const seenChatIds = new Set();
-    const seenMessageKeys = new Set();
-    for (const conversation of conversationsRaw ?? []) {
-        const conversationId = isRecord(conversation) ? hostRead(() => conversation.id, 'invalid-history-sync') : undefined;
-        if (!isRecord(conversation) || typeof conversationId !== 'string' || conversationId.length === 0) {
+    for (const conversationEntry of snapshotList(() => conversationsRaw)) {
+        const conversationId = isRecord(conversationEntry) ? hostRead(() => conversationEntry.id, 'invalid-history-sync') : undefined;
+        if (!isRecord(conversationEntry) || typeof conversationId !== 'string' || conversationId.length === 0) {
             continue;
         }
+        const conversation = conversationEntry;
         if (!seenChatIds.has(conversationId)) {
             seenChatIds.add(conversationId);
             result.chats.push(hostRead(() => toHistoryChat(conversation), 'invalid-history-sync'));
@@ -303,7 +454,7 @@ export const processHistoryDocument = (document) => {
         if (typeof convAccountLid === 'string' && typeof convPnJid === 'string') {
             addMapping(convAccountLid, convPnJid);
         }
-        for (const entry of hostRead(() => conversation.messages ?? [], 'invalid-history-sync')) {
+        for (const entry of snapshotList(() => conversation.messages)) {
             const entryMessage = isRecord(entry) ? hostRead(() => entry.message, 'invalid-history-sync') : undefined;
             if (!isRecord(entry) || !isRecord(entryMessage)) {
                 continue;
@@ -311,42 +462,27 @@ export const processHistoryDocument = (document) => {
             if (!isRecord(hostRead(() => entryMessage['key'], 'invalid-history-sync'))) {
                 continue;
             }
-            const webMessage = entryMessage;
-            const historyMessage = hostRead(() => toHistoryMessage(webMessage), 'invalid-history-sync');
-            const messageKey = typeof historyMessage.key.id === 'string' && historyMessage.key.id.length > 0
-                ? JSON.stringify([
-                    historyMessage.key.remoteJid,
-                    historyMessage.key.participant ?? historyMessage.participant ?? '',
-                    historyMessage.key.fromMe === true ? '1' : '0',
-                    historyMessage.key.id
-                ])
-                : undefined;
-            if (messageKey === undefined || !seenMessageKeys.has(messageKey)) {
-                if (messageKey !== undefined) {
-                    seenMessageKeys.add(messageKey);
-                }
-                result.messages.push(historyMessage);
-            }
-            // Fallback mapping source: a message whose key names one
-            // address form of a user while its participant names the
-            // other links the two forms for that user.
-            const remoteJid = hostRead(() => webMessage.key?.remoteJid, 'invalid-history-sync');
-            const participant = hostRead(() => webMessage.participant, 'invalid-history-sync') ?? hostRead(() => webMessage.key?.participant, 'invalid-history-sync');
-            if (typeof remoteJid === 'string' && typeof participant === 'string') {
-                if (isLidJid(remoteJid) && isPnJid(participant)) {
-                    addMapping(remoteJid, participant);
-                }
-                else if (isPnJid(remoteJid) && isLidJid(participant)) {
-                    addMapping(participant, remoteJid);
-                }
-            }
+            addWebMessage(entryMessage);
         }
     }
+    addStatusMessages();
     return result;
 };
 export class HistorySyncService {
     name = 'history-sync-pipeline';
-    bus;
+    /**
+     * The bus emit snapshot bound once at construction
+     * (HB-1004 addendum 268): the emit sites used to read a
+     * fresh `emit` off the host bus per chunk, and a
+     * throwing/rejecting emit escaped handleNotification
+     * after the chunk was already consumed (the
+     * processedAnyChunk latch stands before the emit), so
+     * the retry read isLatest=false for a chunk the host
+     * never saw. Every emit now goes through this snapshot
+     * with throw/rejection isolation: a hostile bus loses
+     * the event, never the chunk's verdict.
+     */
+    busEmit;
     downloader;
     shouldSyncHistoryMessage;
     pausedTimeoutMs;
@@ -365,20 +501,25 @@ export class HistorySyncService {
         // threw raw at download time.
         const bus = isRecord(options) ? hostRead(() => options.bus, 'invalid-request') : undefined;
         const busEmit = isRecord(bus) ? hostRead(() => bus.emit, 'invalid-request') : undefined;
-        if (!isRecord(options) || !isRecord(bus) || typeof busEmit !== 'function') {
+        // HB-1004 addendum 242: the verdicts probe liveness
+        // too — a revoked callable emit/downloadMedia/
+        // predicate passed typeof and then exploded raw at
+        // its call site (or, for the predicate, refused
+        // every chunk silently forever).
+        if (!isRecord(options) || !isRecord(bus) || !isLiveFunction(busEmit)) {
             fail('invalid-request', 'HistorySyncService requires options with a service bus');
         }
         const downloader = hostRead(() => options.downloader, 'invalid-request');
         const downloadMedia = isRecord(downloader) ? hostRead(() => downloader.downloadMedia, 'invalid-request') : undefined;
-        if (downloader !== undefined && (!isRecord(downloader) || typeof downloadMedia !== 'function')) {
+        if (downloader !== undefined && (!isRecord(downloader) || !isLiveFunction(downloadMedia))) {
             fail('invalid-request', 'HistorySyncService downloader must implement downloadMedia() when supplied');
         }
         const shouldSync = hostRead(() => options.shouldSyncHistoryMessage, 'invalid-request');
-        if (shouldSync !== undefined && typeof shouldSync !== 'function') {
+        if (shouldSync !== undefined && !isLiveFunction(shouldSync)) {
             fail('invalid-request', 'HistorySyncService shouldSyncHistoryMessage must be a function when supplied');
         }
         const pausedTimeoutMs = hostRead(() => options.pausedTimeoutMs, 'invalid-request');
-        this.bus = bus;
+        this.busEmit = busEmit.bind(bus);
         this.downloader =
             downloader === undefined
                 ? undefined
@@ -390,6 +531,17 @@ export class HistorySyncService {
             pausedTimeoutMs !== undefined && Number.isFinite(pausedTimeoutMs) && pausedTimeoutMs > 0
                 ? Math.min(Math.round(pausedTimeoutMs), MAX_TIMER_MS)
                 : HISTORY_SYNC_PAUSED_TIMEOUT_MS;
+    }
+    /** Emit one history event through the bound snapshot, isolated (HB-1004 addendum 268). */
+    emitHistory(event, payload) {
+        try {
+            void adoptThenable(this.busEmit(event, payload)).then(undefined, () => { });
+        }
+        catch {
+            // A throwing host bus loses this event only; the
+            // chunk behind it was processed and counts as
+            // handled either way.
+        }
     }
     start() {
         // HB-918 addendum 1: a host that restarts this same
@@ -478,7 +630,7 @@ export class HistorySyncService {
         const progress = sanitizeProgress(hostRead(() => notification.progress, 'invalid-request')) ?? processed.progress;
         const peerDataRequestSessionId = hostRead(() => notification.peerDataRequestSessionId, 'invalid-request');
         const effectiveSyncType = processed.syncType ?? syncType;
-        this.bus.emit('messaging-history.set', {
+        this.emitHistory('messaging-history.set', {
             chats: processed.chats,
             contacts: processed.contacts,
             messages: processed.messages,
@@ -516,7 +668,10 @@ export class HistorySyncService {
             // the intrinsic length — a Proxy-wrapped payload
             // passed instanceof and threw a raw TypeError from
             // the plain length read.
-            if (!(inline instanceof Uint8Array) || intrinsicByteLength(inline) <= 0) {
+            // HB-1004 addendum 241: the instanceof probe is
+            // guarded — a revoked payload threw raw before
+            // the length gate could refuse it.
+            if (!isBytesValue(inline) || intrinsicByteLength(inline) <= 0) {
                 fail('invalid-history-sync', 'the inline history payload must be a non-empty Uint8Array');
             }
             return inflateHistoryBytes(copyIntrinsicBytes(inline));
@@ -541,7 +696,7 @@ export class HistorySyncService {
             if (value === undefined) {
                 return undefined;
             }
-            if (!(value instanceof Uint8Array) || intrinsicByteLength(value) !== 32) {
+            if (!isBytesValue(value) || intrinsicByteLength(value) !== 32) {
                 return fail('invalid-history-sync', `the history notification ${field} must be 32 bytes when present`, { field });
             }
             return copyIntrinsicBytes(value);
@@ -556,8 +711,24 @@ export class HistorySyncService {
             ...(fileSha256Bytes !== undefined ? { fileSha256: fileSha256Bytes } : {}),
             ...(fileEncSha256Bytes !== undefined ? { fileEncSha256: fileEncSha256Bytes } : {})
         };
-        const plaintext = await adoptThenable(downloader.downloadMedia(request));
-        if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) <= 0) {
+        // HB-1004 addendum 242: a downloader failure is a
+        // structured refusal at this boundary — a raw throw
+        // or rejection from the host seam used to escape
+        // handleNotification uncoded (the revoked-callable
+        // facet is refused at construction; this covers the
+        // live seam that throws). Structured failures from
+        // the media service pass through as themselves.
+        let plaintext;
+        try {
+            plaintext = await adoptThenable(downloader.downloadMedia(request));
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            return fail('history-sync-download-failed', 'the history media download failed');
+        }
+        if (!isBytesValue(plaintext) || intrinsicByteLength(plaintext) <= 0) {
             fail('invalid-history-sync', 'the history download returned no bytes');
         }
         return inflateHistoryBytes(copyIntrinsicBytes(plaintext));
@@ -567,7 +738,7 @@ export class HistorySyncService {
         if (syncType === SYNC_TYPE_INITIAL_BOOTSTRAP) {
             if (!this.bootstrapCompleted) {
                 this.bootstrapCompleted = true;
-                this.bus.emit('messaging-history.status', { syncType, status: 'complete', explicit: true });
+                this.emitHistory('messaging-history.status', { syncType, status: 'complete', explicit: true });
             }
             return;
         }
@@ -578,7 +749,7 @@ export class HistorySyncService {
             this.clearRecentTimer();
             if (!this.recentCompleted) {
                 this.recentCompleted = true;
-                this.bus.emit('messaging-history.status', { syncType, status: 'complete', explicit: true });
+                this.emitHistory('messaging-history.status', { syncType, status: 'complete', explicit: true });
             }
             return;
         }
@@ -610,7 +781,7 @@ export class HistorySyncService {
                 return;
             }
             this.recentPausedReported = true;
-            this.bus.emit('messaging-history.status', { syncType: SYNC_TYPE_RECENT, status: 'paused', explicit: false });
+            this.emitHistory('messaging-history.status', { syncType: SYNC_TYPE_RECENT, status: 'paused', explicit: false });
         }, this.pausedTimeoutMs);
         // HB-987: the pause report must not keep the host process
         // alive on its own for the whole horizon.

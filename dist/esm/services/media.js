@@ -446,10 +446,22 @@ const sanitizeCustomUploadHosts = (value) => {
     const seen = new Set();
     const hosts = [];
     let examined = 0;
+    let stoppedAtCap = false;
     try {
+        // HB-676 addendum 111: the list length is pinned
+        // and judged before the walk — a length trap
+        // answering a non-number made the iterator read
+        // the list as empty, so a bad entry rode past
+        // construction unjudged and the named hosts
+        // silently vanished.
+        const pinnedLength = value.length;
+        if (!Number.isSafeInteger(pinnedLength) || pinnedLength < 0) {
+            throw new KernelError('service/invalid-request', 'customUploadHosts carried an unreadable length', {});
+        }
         for (const entry of value) {
             examined += 1;
             if (examined > MAX_MEDIA_HOST_EXAMINE || hosts.length >= MAX_MEDIA_HOSTS) {
+                stoppedAtCap = true;
                 break;
             }
             if (typeof entry !== 'string') {
@@ -471,6 +483,14 @@ const sanitizeCustomUploadHosts = (value) => {
             }
             seen.add(hostname);
             hosts.push(hostname);
+        }
+        // HB-676 addendum 111: a walk that ended without
+        // reaching a cap must account for the pinned
+        // length — an iterator yielding fewer entries
+        // than the length promised dropped the rest
+        // unjudged.
+        if (!stoppedAtCap && examined !== pinnedLength) {
+            throw new KernelError('service/invalid-request', 'customUploadHosts could not be read', {});
         }
     }
     catch (error) {
@@ -498,7 +518,15 @@ const dedupHostnames = (conn) => {
         if (hostnames.length >= MAX_MEDIA_HOSTS) {
             break;
         }
-        const hostname = plainHostnameOrUndefined(entry.hostname);
+        const parsed = plainHostnameOrUndefined(entry.hostname);
+        // HB-796 addendum 1: the placeholder host folds to
+        // the default host here, where the failover host
+        // list is built — resolveDownloadUrl folded it
+        // only for its own single-attempt url, which the
+        // failover path discards, so a placeholder-only
+        // connection fetched the unresolvable placeholder
+        // verbatim and failed outright.
+        const hostname = parsed === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : parsed;
         if (hostname !== undefined && !seen.has(hostname)) {
             seen.add(hostname);
             hostnames.push(hostname);
@@ -980,6 +1008,29 @@ export class MediaService {
                 return;
             }
             controller.signal.addEventListener('abort', onAbort, { once: true });
+            // HB-676 addendum 115: the fetch call itself
+            // is started under a guard — a port that
+            // throws synchronously (instead of
+            // rejecting) is a caller-side contract
+            // breach, not a host outage, yet the raw
+            // throw rode the rejection path and burned
+            // the full retry/failover budget as one.
+            // A synchronous throw takes the malformed-
+            // response verdict at this boundary; an
+            // abort keeps its timeout translation.
+            let fetched;
+            try {
+                fetched = adoptThenable(this.fetchFn(target, { ...requestInit, signal: controller.signal }));
+            }
+            catch (error) {
+                controller.signal.removeEventListener('abort', onAbort);
+                reject(isKernelError(error) || (isErrorValue(error) && error.name === 'AbortError')
+                    ? error
+                    : new KernelError('service/invalid-response', 'media fetch port threw synchronously instead of rejecting', {
+                        reason: safeErrorMessage(error)
+                    }));
+                return;
+            }
             // HB-676 add. 15: adopt the return value with
             // Promise.resolve first — a fetch that returns a
             // plain (non-promise) response object used to throw
@@ -988,7 +1039,7 @@ export class MediaService {
             // indistinguishable from a real network failure.
             // The ViewOnceDownloader port was hardened the same
             // way (HB-823 add. 1).
-            adoptThenable(this.fetchFn(target, { ...requestInit, signal: controller.signal })).then((value) => {
+            fetched.then((value) => {
                 controller.signal.removeEventListener('abort', onAbort);
                 // HB-1010: a fetch that resolves after losing
                 // the timeout race is discarded by the race —
@@ -2091,6 +2142,24 @@ export class MediaService {
         // earn the disposed verdict from the final gate.
         this.assertNotDisposed(generation);
         try {
+            // HB-877 addendum 15: a body of impossible
+            // length is the host's misreport, not a blob
+            // verdict — a clean-EOF empty body used to
+            // earn the terminal hash-mismatch verdict,
+            // and an encrypted blob too short to carry
+            // one cipher block plus its MAC earned the
+            // terminal too-short verdict, so a healthy
+            // second host was never tried. No media blob
+            // is empty, and no encrypted blob is shorter
+            // than one padded cipher block plus the MAC.
+            if (blob.length === 0) {
+                throw new KernelError('service/download-failed', 'media download returned an empty body', {});
+            }
+            if (!isPlaintextDownload(request) && blob.length < MAC_LENGTH + 16) {
+                throw new KernelError('service/download-failed', 'media download returned a body too short to be an encrypted media blob', {
+                    received: blob.length
+                });
+            }
             if (isPlaintextDownload(request)) {
                 // HB-724: the blob is the plaintext itself — return
                 // it without media-key decryption, but only after

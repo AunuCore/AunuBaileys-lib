@@ -253,7 +253,14 @@ const reqRegistrationId = (value: unknown): number => reqId(value, 'a registrati
  * refuses it first, like the exact-length rule above.
  */
 const reqPublicKey = (value: unknown, what: string): Uint8Array => {
-	const bytes = reqBytes(value, what, 33)
+	const measured = reqBytes(value, what, 33)
+	// HB-1004 addenda 263/271: judge an intrinsic copy. The
+	// caller's subarray() could throw through a hostile
+	// species (escaping raw) or lie — answering a genuine
+	// u-coordinate for a small-order intrinsic key, which
+	// poisoned the slot with a pin the load guard refuses.
+	// The copy's bytes are the bytes the checks below read.
+	const bytes = new Uint8Array(measured)
 	if (bytes[0] !== 0x05) {
 		throw new SignalError('invalid-record', `${what} must carry the 0x05 public-key prefix`, { what })
 	}
@@ -451,6 +458,51 @@ const setBounded = <K, V>(map: Map<K, V>, cap: number, key: K, value: V): Array<
 }
 
 /**
+ * HB-695 addendum 10: sender-key slot eviction protects the
+ * CURRENT chain. Slot keys are the provider's naming —
+ * `own:`/`peer:` hold the live chain, `peer-previous:` the
+ * retained fallback — and plain insertion-order eviction
+ * dropped a quiet group's CURRENT slot while its fallback
+ * survived, leaving the live chain gone. Previous slots
+ * evict first (oldest first); a CURRENT slot is a victim
+ * only when no previous slot remains. The just-inserted
+ * entry is never its own save's victim. Keys outside the
+ * provider's naming count as CURRENT-class.
+ */
+const setBoundedSenderKeyStates = (
+	map: Map<string, SenderKeyState>,
+	cap: number,
+	key: string,
+	value: SenderKeyState
+): Array<{ key: string; value: SenderKeyState }> => {
+	map.delete(key)
+	map.set(key, value)
+	const evicted: Array<{ key: string; value: SenderKeyState }> = []
+	while (map.size > cap) {
+		let victim: string | undefined
+		for (const candidate of map.keys()) {
+			if (candidate !== key && candidate.startsWith('peer-previous:')) {
+				victim = candidate
+				break
+			}
+		}
+		if (victim === undefined) {
+			for (const candidate of map.keys()) {
+				if (candidate !== key) {
+					victim = candidate
+					break
+				}
+			}
+		}
+		if (victim === undefined) break
+		const evictedValue = map.get(victim) as SenderKeyState
+		map.delete(victim)
+		evicted.push({ key: victim, value: evictedValue })
+	}
+	return evicted
+}
+
+/**
  * HB-1046 addendum 5: the numeric collections (pre-keys,
  * signed pre-keys) evict by ascending id, not insertion
  * order. Ids are minted monotonically, so the smallest id is
@@ -496,25 +548,42 @@ const setBoundedById = <V>(map: Map<number, V>, cap: number, key: number, value:
  * past its eviction. Values here are this store's own
  * validated copies, so the walk reads plain fields only.
  */
+// HB-759 addendum 5: every node carries a type tag AND a
+// length frame. The unframed form was type-blind (boolean,
+// null and undefined all serialized as 'u:', so records
+// differing only in a boolean shared a fingerprint and a
+// fresh reuse was misjudged a rescue hop, losing its
+// eviction notice) and boundary-blind (a string holding the
+// separator text — a holder id with a comma — serialized
+// identically to the split form, with the same lost notice).
+// Length-framed fields make the serialization injective over
+// the value shapes this store fingerprints.
 const serializeForFingerprint = (value: unknown): string => {
 	if (value instanceof Uint8Array) {
-		return `b:${Buffer.from(new Uint8Array(value)).toString('base64')}`
+		const bytes = new Uint8Array(value)
+		return `b:${bytes.length}:${Buffer.from(bytes).toString('base64')}`
 	}
 	if (typeof value === 'string') {
-		return `s:${value}`
+		return `s:${value.length}:${value}`
 	}
 	if (typeof value === 'number') {
 		return `n:${value}`
 	}
+	if (typeof value === 'boolean') {
+		return `t:${value}`
+	}
+	if (value === null) {
+		return 'z:'
+	}
 	if (Array.isArray(value)) {
-		return `[${value.map((entry) => serializeForFingerprint(entry)).join(',')}]`
+		return `a:${value.length}:[${value.map((entry) => serializeForFingerprint(entry)).join(',')}]`
 	}
 	if (value !== null && typeof value === 'object') {
 		const record = value as Record<string, unknown>
 		const fields = Object.keys(record)
 			.sort()
-			.map((field) => `${field}=${serializeForFingerprint(record[field])}`)
-		return `{${fields.join(',')}}`
+			.map((field) => `${field.length}:${field}=${serializeForFingerprint(record[field])}`)
+		return `o:${fields.length}:{${fields.join(',')}}`
 	}
 
 	return 'u:'
@@ -1030,8 +1099,16 @@ export class InMemorySignalStore implements SignalStore {
 
 	async loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined> {
 		// HB-1015 addendum 14: mirror the save-boundary key guard.
-		const state = this.senderKeyStates.get(reqEntryKey(stateKey, 'a sender-key state key'))
-		return state ? copySenderKeyState(state) : undefined
+		const validStateKey = reqEntryKey(stateKey, 'a sender-key state key')
+		const state = this.senderKeyStates.get(validStateKey)
+		if (state === undefined) return undefined
+		// HB-695 addendum 10: refresh recency on a hit, like
+		// loadPeerIdentity — the CURRENT slot is read on
+		// every group decrypt, and insertion-order eviction
+		// dropped the most active groups' live chains first.
+		this.senderKeyStates.delete(validStateKey)
+		this.senderKeyStates.set(validStateKey, state)
+		return copySenderKeyState(state)
 	}
 
 	async saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void> {
@@ -1050,7 +1127,7 @@ export class InMemorySignalStore implements SignalStore {
 			'senderKey',
 			validStateKey,
 			copiedState,
-			setBounded(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState)
+			setBoundedSenderKeyStates(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState)
 		)
 	}
 
@@ -1244,7 +1321,7 @@ export class InMemorySignalStore implements SignalStore {
 		}
 
 		const copied: SessionPruneTombstone[] = []
-		const seen = new Set<string>()
+		const indexByChainId = new Map<string, number>()
 		let examined = 0
 		try {
 			for (const entry of tombstones as unknown[]) {
@@ -1274,7 +1351,19 @@ export class InMemorySignalStore implements SignalStore {
 				}
 
 				const validCounter = reqId(evictedThrough, 'session prune tombstone counter', 0, 0xffffffff)
-				if (seen.has(chainId)) {
+				// HB-627 addendum 12: a duplicate chainId merges
+				// (max watermark, OR whole-chain) exactly like
+				// the provider's own merge — first-wins dedupe
+				// discarded the wider verdict, and a pruned
+				// message classified as replayed after restart.
+				const existingIndex = indexByChainId.get(chainId)
+				if (existingIndex !== undefined) {
+					const existing = copied[existingIndex] as SessionPruneTombstone
+					copied[existingIndex] = {
+						chainId,
+						evictedThrough: Math.max(existing.evictedThrough, validCounter),
+						wholeChain: existing.wholeChain || wholeChain
+					}
 					continue
 				}
 
@@ -1285,7 +1374,7 @@ export class InMemorySignalStore implements SignalStore {
 					)
 				}
 
-				seen.add(chainId)
+				indexByChainId.set(chainId, copied.length)
 				copied.push({ chainId, evictedThrough: validCounter, wholeChain })
 			}
 		} catch (err) {

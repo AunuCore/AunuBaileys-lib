@@ -4,10 +4,19 @@ import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 export type PrivacyCategory = 'readreceipts' | 'last' | 'online' | 'profile' | 'status' | 'groupadd' | 'calladd' | 'messages';
 export declare class PrivacyService implements DomainService {
-    private readonly bus?;
     readonly name = "privacy";
     private readonly iq;
-    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    /**
+     * The bus emit snapshot bound once at construction
+     * (HB-1004 addendum 268): setPrivacy used to read a
+     * fresh `emit` off the host bus after its iq had
+     * already landed on the server, so a throwing emit
+     * reported failure for a write that had taken effect
+     * (and a rejecting one orphaned). The emit now goes
+     * through this snapshot, isolated from the verdict.
+     */
+    private readonly busEmit;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap>);
     start(): void;
     dispose(): void;
     fetchPrivacySettings(): Promise<Record<string, string>>;

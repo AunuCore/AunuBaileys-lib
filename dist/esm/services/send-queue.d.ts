@@ -43,6 +43,15 @@ export interface SendQueueOptions {
      * must-settle: an in-flight send settles on its own even
      * after dispose(), though dispose() still settles idle
      * waiters at once.
+     *
+     * A timeout verdict means MAY STILL DELIVER (HB-676
+     * addendum 117): the bound cannot cancel the port call,
+     * so the timed-out send may yet reach its recipient —
+     * the rejection carries `mayStillDeliver: true`, and
+     * retrying it blindly can duplicate the message. The
+     * next entry for the same chat starts only after the
+     * timed-out call settles, preserving per-chat serial
+     * order; entries for other chats proceed meanwhile.
      */
     portTimeoutMs?: number;
     /** Injectable clock; tests pass a scripted one. */
@@ -77,6 +86,18 @@ export declare class SendQueue {
     /** The in-flight port call's timeout timer and its rejecter, while a bounded send runs (HB-676 addendum 99). */
     private portTimer;
     private portReject;
+    /**
+     * Port calls that outlived their timeout verdict, by
+     * pacing key (HB-676 addendum 117): the timeout cannot
+     * cancel the call, so the next entry for the same chat
+     * waits for the zombie to settle instead of running
+     * concurrently with it — per-chat serial order holds,
+     * and the timeout verdict is documented as
+     * may-still-deliver rather than a certain failure.
+     * Each value settles (never rejects) when its zombie
+     * does; entries for other chats proceed meanwhile.
+     */
+    private readonly zombies;
     constructor(port: SendQueuePort, options?: SendQueueOptions);
     /** Entries waiting to be sent (the in-flight entry is not counted). */
     get pending(): number;
@@ -139,7 +160,13 @@ export declare class SendQueue {
      * the pattern content.ts already uses for its injected clock.
      */
     private safeNow;
-    /** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
+    /**
+     * Wait until the global gap, the per-chat gap and the
+     * per-minute cap all allow the next start. The per-chat
+     * lookup reads the key the pump revalidates around the
+     * wait (HB-858 addendum 15), so lookup and stamp share
+     * one stable key.
+     */
     private waitForSlot;
     /**
      * One pacing wait, interruptible by dispose() (HB-996). The

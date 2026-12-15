@@ -25,6 +25,45 @@ const thenable_js_1 = require("../kernel/thenable.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
 };
+// HB-1004 addendum 256: instanceof runs getPrototypeOf on
+// the caught value, which throws afresh on a revoked proxy
+// inside the catch that exists to produce the structured
+// verdict. A value that cannot answer its own prototype is
+// not a KernelError.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 255: Array.isArray itself throws on a
+// revoked proxy; the shape probe is guarded so a revoked
+// host value takes the site's structured refusal.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 255 (liveness twin): a typeof verdict
+// accepts a revoked callable as a live port; a function
+// that cannot answer its own prototype is not live.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 143: read one host/port-supplied field,
 // converting a throwing getter into the structured refusal.
 const hostRead = (read, code) => {
@@ -32,7 +71,7 @@ const hostRead = (read, code) => {
         return read();
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         return fail(code, 'newsletter poll vote input could not be read (an accessor threw)');
@@ -95,10 +134,20 @@ const canonicalNewsletterJid = (value) => {
  * the wire shape is not recorded in this tree.
  */
 class NewsletterVotePoll {
-    sendVote;
     now;
+    sendVote;
     constructor(sendVote, options = {}) {
-        this.sendVote = sendVote;
+        // HB-975 addendum 66: the send port was never judged
+        // at construction — sendVote: 42 constructed cleanly
+        // and failed at vote() time as a port failure. A
+        // present port must be a live function (a revoked
+        // callable is a dead port wearing a function's
+        // typeof); null keeps the HB-830 absent treatment.
+        const sendVoteValue = sendVote;
+        if (sendVoteValue !== undefined && sendVoteValue !== null && !isLiveFunction(sendVoteValue)) {
+            fail('newsletter-vote-invalid-options', 'NewsletterVotePoll sendVote must be a function when supplied');
+        }
+        this.sendVote = (sendVoteValue ?? undefined);
         // HB-830: a null options argument is treated like an
         // omitted one (the default only covers undefined, so null
         // used to throw a raw TypeError reading .now).
@@ -117,7 +166,7 @@ class NewsletterVotePoll {
     /** Validate and cast one vote on a newsletter poll message. */
     async vote(jid, input) {
         const channelJid = canonicalNewsletterJid(jid);
-        if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        if (!input || typeof input !== 'object' || isArrayValue(input)) {
             fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object');
         }
         const record = input;
@@ -133,12 +182,15 @@ class NewsletterVotePoll {
             fail('newsletter-vote-invalid-input', 'a newsletter poll vote needs the poll message identity (serverId or id)');
         }
         const options = hostRead(() => record['options'], 'newsletter-vote-invalid-input');
-        if (!Array.isArray(options)) {
+        if (!isArrayValue(options)) {
             fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
                 count: -1
             });
         }
         const optionsLength = hostRead(() => options.length, 'newsletter-vote-invalid-input');
+        if (!Number.isSafeInteger(optionsLength) || optionsLength < 0) {
+            fail('newsletter-vote-invalid-input', 'newsletter poll vote options could not be read (an accessor threw)');
+        }
         if (optionsLength > MAX_VOTE_OPTIONS * 64) {
             fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
                 count: optionsLength
@@ -179,7 +231,7 @@ class NewsletterVotePoll {
             }
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError) {
+            if (isKernelErrorValue(error)) {
                 throw error;
             }
             fail('newsletter-vote-invalid-input', 'newsletter poll vote options could not be read (an accessor threw)');
@@ -235,7 +287,7 @@ class NewsletterVotePoll {
                 reason: (0, errors_js_1.safeErrorMessage)(error)
             });
         }
-        if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
+        if (raw !== undefined && (typeof raw !== 'object' || raw === null || isArrayValue(raw))) {
             fail('newsletter-vote-invalid-response', 'the newsletter vote port answered with a malformed result');
         }
         // HB-728: the port's `acknowledged` field was never read, so a
@@ -243,6 +295,14 @@ class NewsletterVotePoll {
         // receipt. An explicit `acknowledged: false` is a failed vote,
         // not a cast one; `true` and a void answer keep the old receipt.
         const acknowledged = raw !== undefined ? hostRead(() => raw.acknowledged, 'newsletter-vote-invalid-response') : undefined;
+        // HB-728 addendum 1: only the boolean false refused —
+        // a non-boolean refusal value (0, 'false', '') from a
+        // JSON-ish port fabricated a success receipt. A
+        // present acknowledged must be boolean; absent stays
+        // the void-ack receipt.
+        if (acknowledged !== undefined && typeof acknowledged !== 'boolean') {
+            return fail('newsletter-vote-invalid-response', 'the newsletter vote port answered with a non-boolean acknowledged value', { jid: channelJid });
+        }
         if (acknowledged === false) {
             return fail('newsletter-vote-not-acknowledged', 'the newsletter vote port did not acknowledge the vote', { jid: channelJid });
         }

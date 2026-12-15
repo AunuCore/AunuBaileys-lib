@@ -316,11 +316,22 @@ test('HB-982 addendum 93 fix320-sendqueue-chatid-cap: an overlong chatId is refu
 	}, {})
 	const huge = `${'6'.repeat(100000)}@s.whatsapp.net`
 	await assert.rejects(queue.send(huge, { text: 'hi' }), hasCode('runtime/send-queue-invalid-entry'))
+	// HB-858 addendum 14: the queue gate binds the target with
+	// the send path's own digit binding (32-significant-digit
+	// segment cap included) — a 256-character chatId whose user
+	// part is a 241-digit ghost passes the length cap yet is no
+	// recorded chat address, so the gate refuses it with the
+	// same invalid-entry verdict instead of letting it send.
 	const atCap = `${'6'.repeat(241)}@s.whatsapp.net`
 	assert.equal(atCap.length, 256)
-	await queue.send(atCap, { text: 'hi' })
-	assert.deepEqual(seen, [256], 'a chatId at the cap still sends')
+	await assert.rejects(queue.send(atCap, { text: 'hi' }), hasCode('runtime/send-queue-invalid-entry'))
+	assert.deepEqual(seen, [], 'a ghost user part at the cap never reached the port')
+	const maxSegment = `${'6'.repeat(32)}@s.whatsapp.net`
+	await queue.send(maxSegment, { text: 'hi' })
+	assert.deepEqual(seen, [47], 'a recorded address at the segment cap still sends')
+	await assert.rejects(queue.send(`${'6'.repeat(33)}@s.whatsapp.net`, { text: 'hi' }), hasCode('runtime/send-queue-invalid-entry'))
+	assert.deepEqual(seen, [47], 'a user part past the segment cap never reached the port')
 	await assert.rejects(queue.send(`${atCap}6`, { text: 'hi' }), hasCode('runtime/send-queue-invalid-entry'))
-	assert.deepEqual(seen, [256], 'nothing past the cap reached the port')
+	assert.deepEqual(seen, [47], 'nothing past the cap reached the port')
 	queue.dispose()
 })

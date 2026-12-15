@@ -35,6 +35,53 @@ const MAX_WS_HEADERS = 64;
 const MAX_WS_HEADER_NAME_LENGTH = 256;
 const MAX_WS_HEADER_VALUE_LENGTH = 8192;
 const MAX_WS_HEADERS_TOTAL_LENGTH = 32_768;
+// HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
+// must survive a revoked Proxy — `Array.isArray` and `instanceof`
+// run the proxy's getPrototypeOf trap, which throws a raw
+// TypeError once the proxy is revoked, replacing the structured
+// verdict the probe exists to produce. A value that cannot answer
+// its own shape is simply not that shape.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isTransportErrorValue = (value) => {
+    try {
+        return value instanceof errors_js_1.TransportError;
+    }
+    catch {
+        return false;
+    }
+};
+const isArrayBufferValue = (value) => {
+    try {
+        return value instanceof ArrayBuffer;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 250: `typeof` alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — the
+// verdict accepted a dead handler as a live registration and
+// counted it. A function that cannot answer its own prototype
+// is not callable in any usable sense.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * Snapshot and validate caller-supplied upgrade headers
  * (HB-982 addendum 48): at most MAX_WS_HEADERS entries, bounded
@@ -46,58 +93,72 @@ const MAX_WS_HEADERS_TOTAL_LENGTH = 32_768;
  * materialising the whole record first.
  */
 const snapshotWsHeaders = (headers) => {
-    if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+    if (headers === null || typeof headers !== 'object' || isArrayValue(headers)) {
         throw new errors_js_1.TransportError('bad-options', 'WsTransport headers must be a record of header name/value strings');
     }
     const snapshot = {};
     let count = 0;
     let total = 0;
-    for (const name in headers) {
-        if (!Object.prototype.hasOwnProperty.call(headers, name)) {
-            continue;
+    // HB-1004 addendum 247: the enumeration itself runs host
+    // traps — a revoked headers Proxy (or a throwing ownKeys
+    // trap) escaped raw from the walk instead of the
+    // structured bad-options refusal. The walk's own
+    // TransportErrors pass through; any other throw is an
+    // unreadable headers record.
+    try {
+        for (const name in headers) {
+            if (!Object.prototype.hasOwnProperty.call(headers, name)) {
+                continue;
+            }
+            count += 1;
+            if (count > MAX_WS_HEADERS) {
+                throw new errors_js_1.TransportError('bad-options', `WsTransport accepts at most ${MAX_WS_HEADERS} headers`);
+            }
+            // HB-1004 addendum 149: a throwing value getter escaped
+            // raw from this snapshot instead of the structured
+            // bad-options refusal its contract promises.
+            let value;
+            try {
+                value = headers[name];
+            }
+            catch {
+                throw new errors_js_1.TransportError('bad-options', 'WsTransport headers could not be read (an accessor threw)');
+            }
+            // HB-982 addendum 71: a header name must be an HTTP
+            // token (RFC 9110 tchar) — a name carrying a space or
+            // a colon used to snapshot cleanly and fail only at
+            // connect time as a transient connect-failed, so the
+            // reconnect policy retried a configuration that can
+            // never connect. The token shape subsumes the old
+            // control-byte check on names.
+            // HB-982 addendum 78: the same permanence applies to
+            // the value charset — HTTP field values are latin1,
+            // so a value carrying a code point above U+00FF used
+            // to snapshot cleanly and throw ERR_INVALID_CHAR at
+            // connect time, classified transient, and the
+            // reconnect policy retried it forever. Refuse it
+            // here as the bad-options it is.
+            if (name.length === 0 ||
+                name.length > MAX_WS_HEADER_NAME_LENGTH ||
+                !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
+                typeof value !== 'string' ||
+                value.length > MAX_WS_HEADER_VALUE_LENGTH ||
+                /[\u0000-\u001f\u007f]/.test(value) ||
+                /[^\u0000-\u00ff]/.test(value)) {
+                throw new errors_js_1.TransportError('bad-options', 'WsTransport headers must carry bounded token names and latin1 string values without control bytes');
+            }
+            total += name.length + value.length;
+            if (total > MAX_WS_HEADERS_TOTAL_LENGTH) {
+                throw new errors_js_1.TransportError('bad-options', 'WsTransport headers exceed the total header length cap');
+            }
+            snapshot[name] = value;
         }
-        count += 1;
-        if (count > MAX_WS_HEADERS) {
-            throw new errors_js_1.TransportError('bad-options', `WsTransport accepts at most ${MAX_WS_HEADERS} headers`);
+    }
+    catch (err) {
+        if (isTransportErrorValue(err)) {
+            throw err;
         }
-        // HB-1004 addendum 149: a throwing value getter escaped
-        // raw from this snapshot instead of the structured
-        // bad-options refusal its contract promises.
-        let value;
-        try {
-            value = headers[name];
-        }
-        catch {
-            throw new errors_js_1.TransportError('bad-options', 'WsTransport headers could not be read (an accessor threw)');
-        }
-        // HB-982 addendum 71: a header name must be an HTTP
-        // token (RFC 9110 tchar) — a name carrying a space or
-        // a colon used to snapshot cleanly and fail only at
-        // connect time as a transient connect-failed, so the
-        // reconnect policy retried a configuration that can
-        // never connect. The token shape subsumes the old
-        // control-byte check on names.
-        // HB-982 addendum 78: the same permanence applies to
-        // the value charset — HTTP field values are latin1,
-        // so a value carrying a code point above U+00FF used
-        // to snapshot cleanly and throw ERR_INVALID_CHAR at
-        // connect time, classified transient, and the
-        // reconnect policy retried it forever. Refuse it
-        // here as the bad-options it is.
-        if (name.length === 0 ||
-            name.length > MAX_WS_HEADER_NAME_LENGTH ||
-            !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) ||
-            typeof value !== 'string' ||
-            value.length > MAX_WS_HEADER_VALUE_LENGTH ||
-            /[\u0000-\u001f\u007f]/.test(value) ||
-            /[^\u0000-\u00ff]/.test(value)) {
-            throw new errors_js_1.TransportError('bad-options', 'WsTransport headers must carry bounded token names and latin1 string values without control bytes');
-        }
-        total += name.length + value.length;
-        if (total > MAX_WS_HEADERS_TOTAL_LENGTH) {
-            throw new errors_js_1.TransportError('bad-options', 'WsTransport headers exceed the total header length cap');
-        }
-        snapshot[name] = value;
+        throw new errors_js_1.TransportError('bad-options', 'WsTransport headers could not be read (an accessor threw)');
     }
     return snapshot;
 };
@@ -111,11 +172,29 @@ const positiveMsOr = (value, fallback) => {
     // still compares against the fraction, killing a healthy socket.
     return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback;
 };
+// HB-1004 addendum 248: `instanceof` runs the getPrototypeOf
+// trap on host values — a revoked view threw a raw TypeError
+// out of the send gates, and out of sendTracked
+// synchronously, breaking its Promise contract. A value
+// that cannot answer its own shape is not byte data.
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 /** Every error leaving this transport is a TransportError; raw socket errors never cross the boundary. */
 const wrapSocketError = (error, code, context) => {
     // HB-1004 addendum 111: a socket error whose message getter
     // throws used to escape raw from inside the error path itself.
-    return error instanceof errors_js_1.TransportError
+    // HB-1004 addendum 249: the classification probe runs
+    // guarded — an unprobeable (revoked) error value is not
+    // a TransportError, so it takes the wrap like any other
+    // foreign error instead of throwing raw out of the
+    // error path itself.
+    return isTransportErrorValue(error)
         ? error
         : new errors_js_1.TransportError(code, `${context}: ${(0, errors_js_1.safeErrorMessage)(error)}`);
 };
@@ -127,7 +206,7 @@ const wrapSocketError = (error, code, context) => {
  * caller saw. Code, message, context, cause and stack carry over.
  */
 const copyTransportError = (error) => {
-    if (error instanceof errors_js_1.TransportError) {
+    if (isTransportErrorValue(error)) {
         const suffix = error.code.startsWith('transport/') ? error.code.slice('transport/'.length) : error.code;
         // HB-1004 addendum 111: the message/context reads are
         // guarded like wrapSocketError's — a throwing getter on a
@@ -188,6 +267,19 @@ class WsTransport {
     lastAttemptFailed = false;
     /** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
     closeNotified = false;
+    /**
+     * HB-994 addendum 1: every socket whose close has been
+     * notified, by identity. A failed attempt whose error
+     * handler reconnected synchronously installs a replacement
+     * socket before the old socket's 'close' event arrives;
+     * the identity guard then dropped that close entirely, so
+     * the failed attempt was never close-notified. The
+     * superseded branch of the close handler consults this
+     * set to emit the deferred notification exactly once —
+     * and never for a socket the force-close path already
+     * notified synthetically.
+     */
+    notifiedSockets = new WeakSet();
     /** Last moment the peer proved liveness (any inbound message or a pong). */
     lastActivityAt = 0;
     options;
@@ -202,7 +294,7 @@ class WsTransport {
     diagnosticUrl;
     constructor(options) {
         // HB-975 addendum 29: an array is not an options record.
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             // A null/undefined options object from a JS host is a
             // configuration failure, not a TypeError (HB-772).
             throw new errors_js_1.TransportError('bad-options', 'WsTransport requires an options object with a url');
@@ -275,7 +367,7 @@ class WsTransport {
                 headers = (0, exports.snapshotWsHeaders)(headersOption);
             }
             catch (err) {
-                if (err instanceof errors_js_1.TransportError) {
+                if (isTransportErrorValue(err)) {
                     throw err;
                 }
                 throw new errors_js_1.TransportError('bad-options', 'WsTransport headers could not be read');
@@ -306,7 +398,7 @@ class WsTransport {
         // reconnect setting.
         if (reconnectOption !== undefined &&
             reconnectOption !== false &&
-            (typeof reconnectOption !== 'object' || reconnectOption === null || Array.isArray(reconnectOption))) {
+            (typeof reconnectOption !== 'object' || reconnectOption === null || isArrayValue(reconnectOption))) {
             throw new errors_js_1.TransportError('bad-options', 'WsTransport reconnect must be a backoff options object or false');
         }
         let reconnect;
@@ -394,11 +486,23 @@ class WsTransport {
             }
             this.socket = socket;
             let settled = false;
+            // HB-994 addendum 1: per-attempt close bookkeeping.
+            // fail() runs before the socket's 'close' event; an
+            // error handler that reconnects synchronously
+            // supersedes this socket in between, and the close
+            // handler's identity guard then swallowed this
+            // attempt's close notification. These locals carry
+            // the attempt's own verdict into that later event,
+            // immune to the shared fields connect() resets.
+            let attemptFailed = false;
+            let attemptCloseUnexpected = false;
             const fail = (error) => {
                 if (settled) {
                     return;
                 }
                 settled = true;
+                attemptFailed = true;
+                attemptCloseUnexpected = !this.closeExpected;
                 this.lastAttemptFailed = true;
                 if (this.socket === socket) {
                     // Only the current socket may move shared state: a
@@ -407,7 +511,22 @@ class WsTransport {
                     this.clearConnectTimer();
                     this._state = 'closed';
                 }
-                this.emitError(error);
+                // HB-1058: a deliberate close() during connecting
+                // aborts the handshake, and the socket library
+                // reports that abort as an 'error' before 'close'
+                // — fail() then emitted transport/connect-failed
+                // to onError subscribers, indistinguishable from
+                // a peer failure, for a cancellation the host
+                // itself ordered. The connect() rejection still
+                // carries the verdict and onClose still reports
+                // unexpected=false; the error channel stays
+                // silent for an expected terminal close. fail()
+                // only runs before open (settled flips on open),
+                // so closeExpected here always means the host
+                // cancelled this attempt.
+                if (!this.closeExpected) {
+                    this.emitError(error);
+                }
                 reject(copyTransportError(error));
             };
             this.connectTimer = setTimeout(() => {
@@ -471,7 +590,12 @@ class WsTransport {
                 if (!settled) {
                     fail(wrapSocketError(err, 'connect-failed', `connection to ${this.diagnosticUrl} failed`));
                 }
-                else if (this.socket === socket) {
+                else if (this.socket === socket && !this.closeExpected) {
+                    // HB-1058: an error surfacing while an
+                    // expected close is in flight is part of
+                    // that terminal close, which the 'close'
+                    // event reports once — emitting it here
+                    // too double-reports a normal shutdown.
                     this.emitError(wrapSocketError(err, 'socket-error', `socket error on connection to ${this.diagnosticUrl}`));
                 }
             });
@@ -486,7 +610,25 @@ class WsTransport {
                 if (this.socket !== socket) {
                     // A superseded socket (force-timed-out close(), dispose()):
                     // its late close must never touch the current connection's
-                    // state, subscribers or keepalive (HB-571).
+                    // state or keepalive (HB-571).
+                    // HB-994 addendum 1: one exception — a FAILED
+                    // attempt superseded by a synchronous reconnect
+                    // from its own error handler was never
+                    // close-notified at all: fail() emitted the
+                    // error, the handler installed the replacement,
+                    // and this guard dropped the close, so
+                    // subscribers counted one close for two
+                    // attempts. Emit that attempt's deferred close
+                    // now, exactly once (notifiedSockets), with
+                    // the verdict fail() captured. The reconnect
+                    // policy is not engaged: a replacement attempt
+                    // already owns the connection, and scheduling
+                    // would only inflate the backoff attempt count
+                    // for a connect() the state guard refuses.
+                    if (attemptFailed && !this.disposed && !this.notifiedSockets.has(socket)) {
+                        this.notifiedSockets.add(socket);
+                        this.emitClose({ code, reason: reason.toString('utf8'), unexpected: attemptCloseUnexpected }, false);
+                    }
                     return;
                 }
                 this.stopKeepAlive();
@@ -497,6 +639,7 @@ class WsTransport {
                 this._state = 'closed';
                 this.socket = undefined;
                 this.closeNotified = true;
+                this.notifiedSockets.add(socket);
                 const info = {
                     code,
                     reason: reason.toString('utf8'),
@@ -510,7 +653,7 @@ class WsTransport {
         if (this._state !== 'open' || !this.socket) {
             throw new errors_js_1.TransportError('not-open', `cannot send while transport is ${this._state}`);
         }
-        if (!(data instanceof Uint8Array)) {
+        if (!isByteArray(data)) {
             // A JS host sending a non-byte value must meet the same
             // structured boundary as every other failure here, not a
             // raw socket TypeError or a silently coerced frame
@@ -549,7 +692,7 @@ class WsTransport {
         if (this._state !== 'open' || !this.socket) {
             return Promise.reject(new errors_js_1.TransportError('not-open', `cannot send while transport is ${this._state}`));
         }
-        if (!(data instanceof Uint8Array)) {
+        if (!isByteArray(data)) {
             return Promise.reject(new errors_js_1.TransportError('bad-data', 'sendTracked requires a Uint8Array'));
         }
         const socket = this.socket;
@@ -634,6 +777,12 @@ class WsTransport {
                     this.socket = undefined;
                     this._state = 'closed';
                     this.closeNotified = true;
+                    // HB-994 addendum 1: the synthetic close
+                    // below is this socket's one notification —
+                    // its real 'close' event, arriving after
+                    // terminate(), must not re-emit through
+                    // the superseded branch.
+                    this.notifiedSockets.add(socket);
                     this.lastAttemptFailed = false;
                 }
                 try {
@@ -716,7 +865,7 @@ class WsTransport {
     }
     /** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
     requireHandler(handler) {
-        if (typeof handler !== 'function') {
+        if (!isLiveFunction(handler)) {
             throw new errors_js_1.TransportError('bad-handler', 'a transport handler must be a function');
         }
     }
@@ -862,8 +1011,8 @@ class WsTransport {
             invokeHandler(handler, copyTransportError(error));
         }
     }
-    /** Notify close subscribers, then engage the reconnect policy for an unexpected close. */
-    emitClose(info) {
+    /** Notify close subscribers, then engage the reconnect policy for an unexpected close (unless a replacement attempt already owns the connection — HB-994 addendum 1). */
+    emitClose(info, engageReconnect = true) {
         // HB-1004 add. 5: decide unexpectedness BEFORE the handler
         // loop and hand each handler its own copy — the first handler
         // mutating the shared info object used to cancel the
@@ -875,23 +1024,27 @@ class WsTransport {
             }
             invokeHandler(handler, { ...info, unexpected });
         }
-        if (unexpected && this.reconnectTimer && !this.disposed) {
+        if (engageReconnect && unexpected && this.reconnectTimer && !this.disposed) {
             this.reconnectTimer.schedule();
         }
     }
 }
 exports.WsTransport = WsTransport;
 const toBytes = (data) => {
-    if (data instanceof Uint8Array) {
+    // HB-1004 addendum 248: the shape probes run guarded —
+    // an unprobeable inbound value is not byte data, so it
+    // takes the no-bytes verdict instead of throwing raw
+    // into the socket's message dispatch.
+    if (isByteArray(data)) {
         return data;
     }
-    if (Array.isArray(data)) {
+    if (isArrayValue(data)) {
         return Buffer.concat(data);
     }
     if (typeof data === 'string') {
         return new TextEncoder().encode(data);
     }
-    if (data instanceof ArrayBuffer) {
+    if (isArrayBufferValue(data)) {
         return new Uint8Array(data);
     }
     return undefined;

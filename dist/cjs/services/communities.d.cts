@@ -76,6 +76,9 @@ export declare class CommunitiesService implements DomainService {
      * throw replaced the original failure.
      */
     private readonly busEmit;
+    /** HB-631 addendum 4: the disposed latch — dispose() was a no-op, so every community query and emit still departed from a disposed service. */
+    private disposedFlag;
+    private assertLive;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     /**
      * HB-1004 addendum 204: forward one event through the

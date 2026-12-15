@@ -356,7 +356,7 @@ export class PairingMachine {
      * that event is illegal, a spent-budget retry instead points at
      * reset or the attempt window shifting (HB-721 addendum 5).
      */
-    dispatch(event) {
+    dispatch(event, options) {
         this.pruneWindow();
         const transition = PAIRING_TRANSITIONS.find((t) => t.from === this._state && t.event === event);
         if (!transition) {
@@ -432,12 +432,18 @@ export class PairingMachine {
         // charged unit now, whatever the reconnect's outcome; a
         // failed reconnect still charges separately via
         // attempt-failed, exactly as add. 1 prescribed.
-        if (event === 'attempt-failed' ||
-            (event === 'transport-lost' &&
-                (transition.from === 'awaiting-scan' ||
-                    transition.from === 'awaiting-code' ||
-                    transition.from === 'validating' ||
-                    transition.from === 'registered'))) {
+        // HB-1053 addendum 1: a server-requested restart
+        // (stream:error 515) is not a failed attempt — the
+        // caller passes chargeAttempt:false for that one
+        // transport-lost, so the restart cycle reconnects
+        // without spending the pairing budget.
+        if (options?.chargeAttempt !== false &&
+            (event === 'attempt-failed' ||
+                (event === 'transport-lost' &&
+                    (transition.from === 'awaiting-scan' ||
+                        transition.from === 'awaiting-code' ||
+                        transition.from === 'validating' ||
+                        transition.from === 'registered')))) {
             if (this._attempts === 0) {
                 this._windowStartedAt = this.now();
             }

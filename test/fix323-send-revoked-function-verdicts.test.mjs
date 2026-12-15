@@ -25,8 +25,10 @@ const expectInvalidPort = (fn, label) => {
 
 test('HB-1004 addendum 227: ChannelStatusReceiver refuses a revoked onNode at construction', () => {
 	expectInvalidPort(() => new ChannelStatusReceiver({ onNode: revokedFunction() }), 'revoked onNode')
-	const receiver = new ChannelStatusReceiver({ onNode: () => () => {} })
-	assert.ok(receiver !== undefined, 'control: a live onNode constructs')
+	// HB-975 addendum 66 (batch 3.0.24): sendNode is judged at
+	// construction too, so the live control carries both slots.
+	const receiver = new ChannelStatusReceiver({ onNode: () => () => {}, sendNode: () => {} })
+	assert.ok(receiver !== undefined, 'control: live onNode+sendNode construct')
 })
 
 test('HB-1004 addendum 227: ChannelStatusService refuses revoked port functions at construction', () => {

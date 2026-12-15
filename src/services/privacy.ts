@@ -17,6 +17,7 @@
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import { KernelError } from '../kernel/errors.js'
+import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, unsupportedError } from './iq.js'
@@ -52,13 +53,50 @@ const MEX_REASON =
  */
 const MAX_PRIVACY_SETTINGS_ENTRIES = 256
 
+// HB-1004 addendum 269: Array.isArray throws on a revoked
+// proxy — the constructor's shape probes escaped raw
+// instead of taking the structured refusal below.
+const isArrayValue = (value: unknown): boolean => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return true
+	}
+}
+
+// HB-1004 addendum 269: typeof answers 'function' for a
+// revoked callable proxy — the slot verdicts accepted a
+// query/emit seam that could never be called.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 export class PrivacyService implements DomainService {
 	readonly name = 'privacy'
 	private readonly iq: IqClient
+	/**
+	 * The bus emit snapshot bound once at construction
+	 * (HB-1004 addendum 268): setPrivacy used to read a
+	 * fresh `emit` off the host bus after its iq had
+	 * already landed on the server, so a throwing emit
+	 * reported failure for a write that had taken effect
+	 * (and a rejecting one orphaned). The emit now goes
+	 * through this snapshot, isolated from the verdict.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		port: SessionPort,
-		private readonly bus?: TypedBus<ServiceEventMap>
+		bus?: TypedBus<ServiceEventMap>
 	) {
 		// HB-975 addendum 56: the constructor validated nothing —
 		// a port {} constructed cleanly and the first query died
@@ -67,7 +105,7 @@ export class PrivacyService implements DomainService {
 		// saw failure for a write that had already taken effect.
 		// The slot reads are pinned under a guard (the HB-975
 		// addendum 54 shape), before the iq client is built.
-		if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+		if (typeof port !== 'object' || port === null || isArrayValue(port)) {
 			throw new KernelError('service/invalid-request', 'PrivacyService requires a session port', {})
 		}
 
@@ -78,27 +116,29 @@ export class PrivacyService implements DomainService {
 			throw new KernelError('service/invalid-request', 'PrivacyService port.query could not be read', {})
 		}
 
-		if (typeof querySlot !== 'function') {
+		if (!isLiveFunction(querySlot)) {
 			throw new KernelError('service/invalid-request', 'PrivacyService port.query must be a function', {})
 		}
 
+		let emitSlot: unknown
 		if (bus !== undefined) {
-			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+			if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
 				throw new KernelError('service/invalid-request', 'PrivacyService bus must be an event bus with an emit() method', {})
 			}
 
-			let emitSlot: unknown
 			try {
 				emitSlot = (bus as { emit?: unknown }).emit
 			} catch {
 				throw new KernelError('service/invalid-request', 'PrivacyService bus.emit could not be read', {})
 			}
 
-			if (typeof emitSlot !== 'function') {
+			if (!isLiveFunction(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'PrivacyService bus must be an event bus with an emit() method', {})
 			}
 		}
 
+		this.busEmit =
+			bus === undefined ? undefined : (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		this.iq = new IqClient(port)
 	}
 
@@ -193,7 +233,18 @@ export class PrivacyService implements DomainService {
 				content: [{ tag: 'category', attrs: { name: category, value } }]
 			}
 		})
-		this.bus?.emit('settings.update', { category, value })
+		// HB-1004 addendum 268: the iq above already landed
+		// on the server — the settings emit is isolated
+		// from the verdict, so a throwing or rejecting
+		// host bus loses the event, never reports this
+		// landed write as failed.
+		if (this.busEmit !== undefined) {
+			try {
+				settleThenable(this.busEmit('settings.update', { category, value }))
+			} catch {
+				// The write stands; only the event is lost.
+			}
+		}
 	}
 
 	async setReadReceiptsPrivacy(value: string): Promise<void> {

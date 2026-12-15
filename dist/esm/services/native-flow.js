@@ -21,20 +21,46 @@
 // KernelError whose code starts with 'content/'. No module state.
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
-import { KernelError } from '../kernel/errors.js';
+import { KernelError, safeErrorMessage } from '../kernel/errors.js';
+import { adoptThenable } from '../kernel/thenable.js';
 import { snapshotPlainValue } from './content.js';
+import { parseInteropJid } from './interop.js';
 import { buildMessageProto, contentKindOf } from './message-proto.js';
 // ---- errors, bounds -------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
 };
-/** HB-953 addendum 3: a send target in a known chat domain with a digit user part (see message-builder's reqJid). */
+/**
+ * HB-953 addendum 3: a send target in a known chat domain with a digit user part (see message-builder's reqJid).
+ * HB-858 addendum 14: the binding is the send path's own
+ * (isDigitChatAddress in messages.ts), segment cap and
+ * interop form included — a review-and-pay card to an
+ * interop peer the service delivers to used to refuse
+ * here, and a 40-digit ghost user part used to pass.
+ */
+const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 const isDigitChatTarget = (value) => {
+    const interop = parseInteropJid(value);
+    if (interop !== undefined) {
+        return isCappedDigitSegment(interop.user);
+    }
     const kind = classifyAddress(value);
     const parsed = parseJid(value);
-    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
-        parsed !== undefined &&
-        /^\d+$/.test(parsed.user));
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (kind) {
+        case 'user-pn':
+        case 'user-lid':
+        case 'newsletter':
+            return isCappedDigitSegment(parsed.user);
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+        }
+        default:
+            return false;
+    }
 };
 /** Recorded guard: one button's params JSON carries at most 64 KB (UTF-8 bytes). */
 export const MAX_NATIVE_FLOW_PARAMS_BYTES = 65536;
@@ -64,7 +90,53 @@ const WRAPPER_KEYS = [
     'viewOnceMessageV2Extension',
     'documentWithCaptionMessage'
 ];
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 243: Array.isArray itself throws on a
+// revoked proxy; the shape probes are guarded so a revoked
+// host value takes the site's structured refusal instead
+// of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 243: the record probe runs Array.isArray
+// directly inside its own guard — routing through the
+// false-on-throw array probe answered TRUE for a revoked
+// proxy, and the first property read after the probe threw
+// raw.
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 245: instanceof on a revoked thrown
+// value throws afresh inside the catch that exists to
+// produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 246: a revoked callable passes typeof;
+// the sender verdict probes liveness so a dead sender
+// takes the structured no-sender refusal at the gate.
+const isLiveFunction = (value) => {
+    try {
+        return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined;
+    }
+    catch {
+        return false;
+    }
+};
 const reqRecord = (value, code, what) => {
     if (!isRecord(value)) {
         fail(code, `${what} must be an object`, { what });
@@ -133,7 +205,7 @@ const readPaymentSettings = (value) => {
     if (isRecord(value)) {
         return [{ identifier: checkIdentifier(value['identifier'], 'payment_settings.identifier') }];
     }
-    if (Array.isArray(value) && value.length > 0) {
+    if (isArrayValue(value) && value.length > 0) {
         return boundedSnapshot(value, MAX_PAYMENT_SETTINGS, 'review-pay-invalid-payment-settings', 'payment_settings').map((entry, index) => {
             const record = reqRecord(entry, 'review-pay-invalid-payment-settings', `payment_settings[${index}]`);
             return { identifier: checkIdentifier(record['identifier'], `payment_settings[${index}].identifier`) };
@@ -159,7 +231,7 @@ export const validateReviewAndPayParams = (value) => {
     }
     const order = reqRecord(record['order'], 'review-pay-invalid-order', 'review_and_pay order');
     const itemsRaw = order['items'];
-    if (!Array.isArray(itemsRaw) || itemsRaw.length === 0) {
+    if (!isArrayValue(itemsRaw) || itemsRaw.length === 0) {
         fail('review-pay-invalid-order', 'review_and_pay order.items must be a non-empty array');
     }
     let uniformOffset;
@@ -245,7 +317,7 @@ const stringifyParams = (value, what) => {
         return json;
     }
     catch (err) {
-        if (err instanceof KernelError) {
+        if (isKernelErrorValue(err)) {
             throw err;
         }
         return fail('native-flow-invalid-button-params', `${what} is not JSON-serializable`, { what });
@@ -279,7 +351,7 @@ const parseJsonObjectParam = (value, what) => {
 };
 const validateFlow = (flow, wrappers) => {
     const buttonsRaw = flow['buttons'];
-    if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
+    if (!isArrayValue(buttonsRaw) || buttonsRaw.length === 0) {
         fail('native-flow-buttons-empty', 'a native-flow message must carry a non-empty buttons array');
     }
     let messageParamsJson = '{}';
@@ -438,7 +510,7 @@ export const buildReviewAndPayMessage = (input) => {
         fail('review-pay-invalid-currency', 'reviewAndPay currency must be a three-letter code');
     }
     const itemsRaw = record['items'];
-    if (!Array.isArray(itemsRaw) || itemsRaw.length === 0) {
+    if (!isArrayValue(itemsRaw) || itemsRaw.length === 0) {
         fail('review-pay-invalid-order', 'reviewAndPay.items must be a non-empty array');
     }
     let uniformOffset;
@@ -537,7 +609,7 @@ export const sendReviewAndPay = async (sender, chatJid, input) => {
     catch {
         return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method');
     }
-    if (typeof send !== 'function') {
+    if (!isLiveFunction(send)) {
         return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method');
     }
     // HB-1018 addendum 11: ' @s.whatsapp.net' passed the
@@ -549,7 +621,22 @@ export const sendReviewAndPay = async (sender, chatJid, input) => {
         return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a chat address in a known domain with a digit user part');
     }
     const built = buildReviewAndPayMessage(input);
-    return send.call(sender, chatJid, built.content);
+    // HB-676 addendum 108: the sender handoff is wrapped
+    // like sendViaPort wraps its own — a raw sender throw
+    // (or a rejection carrying a revoked value) used to
+    // escape this surface with no code. A structured
+    // sender failure keeps its own code.
+    try {
+        return await adoptThenable(send.call(sender, chatJid, built.content));
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        return fail('native-flow-sender-failed', 'sendReviewAndPay sender port failed', {
+            reason: safeErrorMessage(error)
+        });
+    }
 };
 // ---- legacy interactive -> native-flow conversion (FIX303-EXT F2) --------------------------
 // Classic buttons/list shapes are no longer rendered by current clients, so the
@@ -619,7 +706,12 @@ const copyLegacyContext = (source, target) => {
             // spoiler rode as the caller's live objects — a
             // post-conversion mutation rewrote the converted
             // card. Deep-snapshot every facet.
-            target[key] = key === 'mentions' && Array.isArray(value) ? [...value] : snapshotPlainValue(value);
+            // HB-1004 addendum 243: mentions take the same
+            // guarded snapshot — a bare spread walked the
+            // live array, so a throwing element getter
+            // escaped raw where the snapshot refuses
+            // structurally.
+            target[key] = snapshotPlainValue(value);
         }
     }
 };
@@ -627,7 +719,7 @@ const convertButtons = (input) => {
     const record = input;
     const contentText = reqLegacyText(record['contentText'], 'buttons.contentText');
     const buttonsRaw = record['buttons'];
-    if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
+    if (!isArrayValue(buttonsRaw) || buttonsRaw.length === 0) {
         fail('legacy-interactive-invalid', 'buttons.buttons must be a non-empty array', { what: 'buttons.buttons' });
     }
     const buttons = boundedSnapshot(buttonsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'buttons.buttons').map((entry, index) => {
@@ -649,7 +741,7 @@ const convertList = (input) => {
     const title = reqLegacyText(record['title'], 'list.title');
     const buttonText = reqLegacyText(record['buttonText'], 'list.buttonText');
     const sectionsRaw = record['sections'];
-    if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
+    if (!isArrayValue(sectionsRaw) || sectionsRaw.length === 0) {
         fail('legacy-interactive-invalid', 'list.sections must be a non-empty array', { what: 'list.sections' });
     }
     // HB-982 addendum 47: the row cap is a TOTAL across sections
@@ -659,7 +751,7 @@ const convertList = (input) => {
     const sections = boundedSnapshot(sectionsRaw, MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'list.sections').map((sectionEntry, sectionIndex) => {
         const section = reqLegacyRecord(sectionEntry, `list.sections[${sectionIndex}]`);
         const rowsRaw = section['rows'];
-        if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) {
+        if (!isArrayValue(rowsRaw) || rowsRaw.length === 0) {
             fail('legacy-interactive-invalid', `list.sections[${sectionIndex}].rows must be a non-empty array`, {
                 what: `list.sections[${sectionIndex}].rows`
             });
@@ -799,7 +891,7 @@ export const NATIVE_FLOW_BUTTON_LIMITS = Object.freeze({ ...NATIVE_FLOW_BUTTON_L
  * 'content/*' rejection.
  */
 export const checkNativeFlowButtons = (buttons) => {
-    if (!Array.isArray(buttons) || buttons.length === 0) {
+    if (!isArrayValue(buttons) || buttons.length === 0) {
         fail('native-flow-invalid-button', 'a native-flow button list must be a non-empty array', {});
     }
     // Snapshot the elements once (bounded): a getter-backed entry

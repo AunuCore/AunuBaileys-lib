@@ -114,7 +114,10 @@ test('HB-982 add. 6: sender-key skipped-key iteration and pre-key enumeration st
 	const envelope = enc.encode(
 		JSON.stringify({
 			v: 1,
-			keyId: 999,
+			// HB-695 add. 9 (batch 3.0.24): the envelope must name the
+			// loaded chain (7) for the skipped-key cap guard to run; a
+			// foreign chain id takes the no-state fallback verdict.
+			keyId: 7,
 			iteration: 0,
 			ciphertext: Buffer.alloc(16).toString('base64'),
 			signature: Buffer.alloc(64).toString('base64')

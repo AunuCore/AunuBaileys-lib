@@ -1197,6 +1197,13 @@ class CommunitiesService {
      * throw replaced the original failure.
      */
     busEmit;
+    /** HB-631 addendum 4: the disposed latch — dispose() was a no-op, so every community query and emit still departed from a disposed service. */
+    disposedFlag = false;
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the communities service was disposed', {});
+        }
+    }
     constructor(port, bus) {
         this.port = port;
         this.bus = bus;
@@ -1260,7 +1267,9 @@ class CommunitiesService {
      * original error on a failure path.
      */
     emitEvent(event, payload) {
-        if (this.busEmit === undefined) {
+        // HB-631 addendum 4: no emit leaves a disposed service,
+        // including a call still in flight when dispose() lands.
+        if (this.disposedFlag || this.busEmit === undefined) {
             return;
         }
         try {
@@ -1270,12 +1279,17 @@ class CommunitiesService {
             // A throwing host bus loses this event only.
         }
     }
-    start() { }
-    dispose() { }
+    start() {
+        this.disposedFlag = false;
+    }
+    dispose() {
+        this.disposedFlag = true;
+    }
     communityQuery(jid, type, children) {
         // Normalize at this choke point so every community method
         // addresses the wire the same way, and a non-string target
         // is refused before anything is sent.
+        this.assertLive();
         return this.iq.queryIq({ to: normalizeId(jid), xmlns: 'w:g2', type, children });
     }
     /**
@@ -1285,6 +1299,7 @@ class CommunitiesService {
      * caller-supplied community id.
      */
     communityServerQuery(type, children) {
+        this.assertLive();
         return this.iq.queryIq({ to: iq_js_1.GROUP_SERVER_JID, xmlns: 'w:g2', type, children });
     }
     /**
@@ -1327,6 +1342,7 @@ class CommunitiesService {
         }
     }
     async communityMetadata(jid) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityMetadata jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
         // HB-1007 add. 1: the response identity was never checked
@@ -1342,6 +1358,7 @@ class CommunitiesService {
         return metadata;
     }
     async communityCreate(subject, body) {
+        this.assertLive();
         assertNonEmptyString(subject, 'communityCreate subject');
         // HB-982 addendum 73: the body was lone-checked but
         // never length-capped — a 100k body departed verbatim
@@ -1403,6 +1420,7 @@ class CommunitiesService {
         return metadata;
     }
     async communityCreateGroup(subject, participants, parentCommunityJid) {
+        this.assertLive();
         assertNonEmptyString(subject, 'communityCreateGroup subject');
         const participantList = assertParticipants(participants, 'communityCreateGroup');
         assertNonBlankId(parentCommunityJid, 'communityCreateGroup parentCommunityJid');
@@ -1438,6 +1456,7 @@ class CommunitiesService {
         return metadata;
     }
     async communityLinkGroup(groupJid, communityJid) {
+        this.assertLive();
         assertNonBlankId(groupJid, 'communityLinkGroup groupJid');
         assertNonBlankId(communityJid, 'communityLinkGroup communityJid');
         const groupId = normalizeId(groupJid);
@@ -1459,6 +1478,7 @@ class CommunitiesService {
         this.emitCacheInvalidation(communityId);
     }
     async communityUnlinkGroup(groupJid, communityJid) {
+        this.assertLive();
         assertNonBlankId(groupJid, 'communityUnlinkGroup groupJid');
         assertNonBlankId(communityJid, 'communityUnlinkGroup communityJid');
         const groupId = normalizeId(groupJid);
@@ -1493,6 +1513,7 @@ class CommunitiesService {
         return parseGroupResponse(result, normalizeId(jid));
     }
     async communityFetchLinkedGroups(jid) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityFetchLinkedGroups jid');
         const groupMetadata = await this.fetchGroupMetadata(jid);
         const linkedParent = groupMetadata.linkedParent;
@@ -1606,6 +1627,7 @@ class CommunitiesService {
         return { communityJid, isCommunity: groupMetadata.isCommunity, linkedGroups };
     }
     async communityLeave(id) {
+        this.assertLive();
         assertNonBlankId(id, 'communityLeave id');
         // HB-968: the <community id> child carries the caller's id
         // too — a bare id used to ride here verbatim while the
@@ -1619,6 +1641,7 @@ class CommunitiesService {
         this.emitEvent('group-participants.update', { id: communityId, action: 'remove' });
     }
     async communityUpdateSubject(jid, subject) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityUpdateSubject jid');
         assertNonEmptyString(subject, 'communityUpdateSubject subject');
         const id = normalizeId(jid);
@@ -1626,6 +1649,7 @@ class CommunitiesService {
         this.emitCommunityUpdate({ id, subject });
     }
     async communityRequestParticipantsList(jid) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityRequestParticipantsList jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'membership_approval_requests', attrs: {} }]);
         // HB-609 addendum 63: the first
@@ -1699,6 +1723,7 @@ class CommunitiesService {
         return records;
     }
     async communityRequestParticipantsUpdate(jid, participants, action) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityRequestParticipantsUpdate jid');
         const participantList = assertParticipants(participants, 'communityRequestParticipantsUpdate');
         if (action !== 'approve' && action !== 'reject') {
@@ -1803,6 +1828,7 @@ class CommunitiesService {
         return outcomes;
     }
     async communityParticipantsUpdate(jid, participants, action) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityParticipantsUpdate jid');
         const participantList = assertParticipants(participants, 'communityParticipantsUpdate');
         if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
@@ -1885,6 +1911,7 @@ class CommunitiesService {
         return outcomes;
     }
     async communityUpdateDescription(jid, description) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityUpdateDescription jid');
         // HB-1018 addendum 79: the length cap stood alone —
         // a lone-surrogate description encoded to U+FFFD on
@@ -1954,6 +1981,7 @@ class CommunitiesService {
         return id;
     }
     async communityInviteCode(jid) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityInviteCode jid');
         const result = await this.communityQuery(jid, 'get', [{ tag: 'invite', attrs: {} }]);
         const code = inviteCodeOf(result);
@@ -1963,6 +1991,7 @@ class CommunitiesService {
         return code;
     }
     async communityRevokeInvite(jid) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityRevokeInvite jid');
         const result = await this.communityQuery(jid, 'set', [{ tag: 'invite', attrs: {} }]);
         const code = inviteCodeOf(result);
@@ -1972,6 +2001,7 @@ class CommunitiesService {
         return code;
     }
     async communityAcceptInvite(code) {
+        this.assertLive();
         assertNonBlankId(code, 'communityAcceptInvite code');
         const result = await this.communityServerQuery('set', [{ tag: 'invite', attrs: { code } }]);
         // HB-609 addendum 63: the first <community> child
@@ -2022,6 +2052,7 @@ class CommunitiesService {
         return joined;
     }
     async communityRevokeInviteV4(communityJid, invitedJid) {
+        this.assertLive();
         assertNonBlankId(communityJid, 'communityRevokeInviteV4 communityJid');
         assertNonBlankId(invitedJid, 'communityRevokeInviteV4 invitedJid');
         // HB-795 addendum 32: the invited jid departed
@@ -2034,6 +2065,7 @@ class CommunitiesService {
         return true;
     }
     async communityAcceptInviteV4(key, inviteMessage) {
+        this.assertLive();
         if (!isRecordValue(key)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message key', {});
         }
@@ -2121,11 +2153,13 @@ class CommunitiesService {
         return joinedFrom;
     }
     async communityGetInviteInfo(code) {
+        this.assertLive();
         assertNonBlankId(code, 'communityGetInviteInfo code');
         const result = await this.communityServerQuery('get', [{ tag: 'invite', attrs: { code } }]);
         return parseCommunityResponse(result);
     }
     async communityToggleEphemeral(jid, expiration) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityToggleEphemeral jid');
         // An invalid duration must not collapse to 0, which would
         // silently DISABLE disappearing messages; refuse it at the
@@ -2148,6 +2182,7 @@ class CommunitiesService {
         this.emitCommunityUpdate({ id, ephemeralDuration: expiration });
     }
     async communitySettingUpdate(jid, setting) {
+        this.assertLive();
         assertNonBlankId(jid, 'communitySettingUpdate jid');
         if (setting !== 'announcement' && setting !== 'not_announcement' && setting !== 'locked' && setting !== 'unlocked') {
             throw new errors_js_1.KernelError('service/invalid-request', "communitySettingUpdate setting must be 'announcement', 'not_announcement', 'locked' or 'unlocked'", {});
@@ -2171,6 +2206,7 @@ class CommunitiesService {
         });
     }
     async communityMemberAddMode(jid, mode) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityMemberAddMode jid');
         if (mode !== 'admin_add' && mode !== 'all_member_add') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityMemberAddMode mode must be 'admin_add' or 'all_member_add'", {});
@@ -2189,6 +2225,7 @@ class CommunitiesService {
         this.emitCommunityUpdate({ id, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' });
     }
     async communityJoinApprovalMode(jid, mode) {
+        this.assertLive();
         assertNonBlankId(jid, 'communityJoinApprovalMode jid');
         if (mode !== 'on' && mode !== 'off') {
             throw new errors_js_1.KernelError('service/invalid-request', "communityJoinApprovalMode mode must be 'on' or 'off'", {});
@@ -2215,6 +2252,7 @@ class CommunitiesService {
         this.emitCommunityUpdate({ id, joinApprovalMode: mode === 'on' });
     }
     async communityFetchAllParticipating() {
+        this.assertLive();
         const result = await this.communityServerQuery('get', [
             {
                 tag: 'participating',

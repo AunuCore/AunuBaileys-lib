@@ -22,14 +22,38 @@
 
 import { randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { open, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, rename, unlink } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
+import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js'
 import { adoptThenable } from '../kernel/thenable.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`runtime/${code}`, message, context)
+}
+
+// HB-1004 addendum 272: shape probes and error classification
+// on host-supplied values must survive a revoked Proxy —
+// `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once
+// revoked, replacing the structured verdict the probe exists
+// to produce.
+const probeIsArray = (value: unknown): boolean | undefined => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return undefined
+	}
+}
+
+const isKernelError = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
 }
 
 // HB-1004 addenda 134/141: read one host-supplied option, converting
@@ -38,7 +62,7 @@ const hostRead = <T>(read: () => T): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -110,7 +134,11 @@ const sanitizeVersion = (value: unknown, what: string): number[] => {
 		fail('version-invalid', `${what} must be an array of 1..${MAX_VERSION_COMPONENTS} version components`, { what })
 	}
 
-	if (!Array.isArray(value) || shapeLength === 0 || shapeLength > MAX_VERSION_COMPONENTS) {
+	// HB-1004 addendum 272: the second Array.isArray sat
+	// outside the guarded read above — a revoked version
+	// array threw raw here instead of taking version-invalid.
+	// The guarded shapeLength already carries the verdict.
+	if (shapeLength < 0 || shapeLength === 0 || shapeLength > MAX_VERSION_COMPONENTS) {
 		fail('version-invalid', `${what} must be an array of 1..${MAX_VERSION_COMPONENTS} version components`, { what })
 	}
 
@@ -135,7 +163,7 @@ const sanitizeVersion = (value: unknown, what: string): number[] => {
 			out.push(part as number)
 		}
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -184,19 +212,49 @@ const MAX_STORED_VERSION_TEXT_LENGTH = 4096
 
 const fileStorage = (file: string): VersionStorage => ({
 	read: async () => {
+		let handle
 		try {
 			// HB-982 addendum 51: only a regular file within the
 			// stored-text cap is read — an oversize (or non-file)
 			// memory file reads as "nothing stored" without
 			// being pulled whole into memory first.
-			const info = await stat(file)
+			// HB-982 addendum 119: the cap binds the READ, not
+			// only the stat before it — a file swapped or grown
+			// between stat and readFile was pulled whole
+			// regardless of size. Open once, stat the handle,
+			// and pull at most cap+1 bytes: an over-cap answer
+			// reads as "nothing stored" having cost cap+1
+			// bytes of memory, never the whole file.
+			// HB-982 addendum 51: O_NONBLOCK so opening a FIFO (or
+			// other non-regular node) answers immediately and the
+			// handle stat below refuses it, instead of the open
+			// itself hanging until a writer appears.
+			handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK)
+			const info = await handle.stat()
 			if (!info.isFile() || info.size > MAX_STORED_VERSION_TEXT_LENGTH) {
 				return undefined
 			}
 
-			return await readFile(file, 'utf8')
+			const buffer = Buffer.alloc(MAX_STORED_VERSION_TEXT_LENGTH + 1)
+			let offset = 0
+			while (offset <= MAX_STORED_VERSION_TEXT_LENGTH) {
+				const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+				if (bytesRead === 0) {
+					break
+				}
+
+				offset += bytesRead
+			}
+
+			if (offset > MAX_STORED_VERSION_TEXT_LENGTH) {
+				return undefined
+			}
+
+			return buffer.toString('utf8', 0, offset)
 		} catch {
 			return undefined
+		} finally {
+			await handle?.close().catch(() => undefined)
 		}
 	},
 	write: async (text: string) => {
@@ -284,6 +342,18 @@ interface SharedCommitChain {
 	// answers below it, and a late write that lands under it
 	// is repaired back up to it.
 	highestCommitted: number[] | undefined
+	// HB-1000 addendum 6: highestCommitted is not yet confirmed
+	// on disk — a repair write that would restore it failed or
+	// timed out. While pending, the file chain entry is never
+	// released (releasing dropped the floor, and the next
+	// instance over the regressed file remembered the older
+	// version), and remembered() retries the repair
+	// opportunistically. Cleared when a write of the highest
+	// version lands in bound or storage is seen at/above it.
+	floorPending: boolean
+	// HB-1000 addendum 6: one opportunistic floor-repair
+	// attempt at a time (remembered() can run concurrently).
+	floorRepairInFlight: boolean
 	// HB-1000 addendum 5: the canonical file key this chain is
 	// filed under (file-backed chains only), so the entry can
 	// be dropped once nothing is in flight on it.
@@ -310,7 +380,7 @@ const sharedChainByFile = new Map<string, SharedCommitChain>()
 const sharedChainForStorage = (storage: object): SharedCommitChain => {
 	let shared = sharedChainByStorage.get(storage)
 	if (shared === undefined) {
-		shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, fileKey: undefined }
+		shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, floorPending: false, floorRepairInFlight: false, fileKey: undefined }
 		sharedChainByStorage.set(storage, shared)
 	}
 
@@ -344,16 +414,23 @@ const sharedChainForFile = (file: string): SharedCommitChain => {
 	const fileKey = canonicalFileKey(file)
 	let shared = sharedChainByFile.get(fileKey)
 	if (shared === undefined) {
-		shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, fileKey }
+		shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, floorPending: false, floorRepairInFlight: false, fileKey }
 		sharedChainByFile.set(fileKey, shared)
 	}
 
 	return shared
 }
 
-/** Drop a file chain's map entry once nothing is in flight on it (HB-1000 addendum 2). */
+/**
+ * Drop a file chain's map entry once nothing is in flight on it
+ * (HB-1000 addendum 2). HB-1000 addendum 6: never while a floor
+ * repair is pending — the entry carries highestCommitted, and
+ * dropping it after a failed repair write lost the monotonic
+ * floor: the next instance over the regressed file remembered
+ * the older version the late write had landed.
+ */
 const releaseFileChain = (shared: SharedCommitChain): void => {
-	if (shared.fileKey !== undefined && shared.inFlight === 0 && sharedChainByFile.get(shared.fileKey) === shared) {
+	if (shared.fileKey !== undefined && shared.inFlight === 0 && !shared.floorPending && sharedChainByFile.get(shared.fileKey) === shared) {
 		sharedChainByFile.delete(shared.fileKey)
 	}
 }
@@ -373,8 +450,8 @@ const resolveStorage = (options: VersionStoreOptions): { storage: VersionStorage
 		// for the snapshot, so remembered() swallowed the raw
 		// TypeError as "nothing stored" and resolve() silently
 		// lost the remembered floor.
-		const read: unknown = hostRead(() => (storage && typeof storage === 'object' && !Array.isArray(storage) ? storage.read : undefined))
-		const write: unknown = hostRead(() => (storage && typeof storage === 'object' && !Array.isArray(storage) ? storage.write : undefined))
+		const read: unknown = hostRead(() => (storage && typeof storage === 'object' && probeIsArray(storage) === false ? storage.read : undefined))
+		const write: unknown = hostRead(() => (storage && typeof storage === 'object' && probeIsArray(storage) === false ? storage.write : undefined))
 		if (typeof read !== 'function' || typeof write !== 'function') {
 			fail('version-invalid-options', 'storage must be a port with read/write functions when present')
 		}
@@ -408,7 +485,7 @@ class VersionStoreImpl implements VersionStore {
 	private readonly file: string | undefined
 
 	constructor(options: VersionStoreOptions) {
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || probeIsArray(options) !== false) {
 			fail('version-invalid-options', 'createVersionStore requires an options object')
 		}
 
@@ -490,13 +567,25 @@ class VersionStoreImpl implements VersionStore {
 
 				const stored = await this.readStored()
 				if (stored !== undefined && compareVersions(stored, highest) >= 0) {
+					shared.floorPending = false
 					return
 				}
 
+				// HB-1000 addendum 6: storage sits below the
+				// floor and the repair has not landed yet —
+				// the floor is pending from here until a write
+				// of `highest` settles in bound. A repair write
+				// that rejects (the catch below) or times out
+				// leaves it pending, so the chain entry (and
+				// the floor it carries) survives the release in
+				// the finally, and remembered() retries.
+				shared.floorPending = true
 				try {
 					const pendingRepair = this.storage.write(JSON.stringify({ version: highest }))
 					const settled = await this.settlePort(pendingRepair)
-					if (!settled.ok) {
+					if (settled.ok) {
+						shared.floorPending = false
+					} else {
 						this.repairAfterLateWrite(shared, pendingRepair, highest)
 					}
 				} catch {
@@ -527,8 +616,37 @@ class VersionStoreImpl implements VersionStore {
 		// timed-out write can land late UNDER that version; the
 		// repair rewrites storage, and until it lands this floor
 		// keeps the answer monotonic.
-		const highest = this.peekShared().highestCommitted
+		const shared = this.peekShared()
+		const highest = shared.highestCommitted
 		if (highest !== undefined && (stored === undefined || compareVersions(highest, stored) > 0)) {
+			// HB-1000 addendum 6: a pending floor (the repair
+			// write failed or timed out) is retried here,
+			// opportunistically — storage may have recovered
+			// since the failure. One attempt at a time; the
+			// answer is the floor either way. A timed-out
+			// attempt registers its own late-write repair; a
+			// rejected one simply stays pending for the next
+			// remembered().
+			if (shared.floorPending && !shared.floorRepairInFlight) {
+				shared.floorRepairInFlight = true
+				shared.inFlight += 1
+				try {
+					const pendingRepair = this.storage.write(JSON.stringify({ version: highest }))
+					const settled = await this.settlePort(pendingRepair)
+					if (settled.ok) {
+						shared.floorPending = false
+					} else {
+						this.repairAfterLateWrite(shared, pendingRepair, highest)
+					}
+				} catch {
+					// Stays pending; the floor still answers.
+				} finally {
+					shared.floorRepairInFlight = false
+					shared.inFlight -= 1
+					releaseFileChain(shared)
+				}
+			}
+
 			return [...highest]
 		}
 
@@ -574,6 +692,17 @@ class VersionStoreImpl implements VersionStore {
 			return undefined
 		}
 
+		// HB-1015 addendum 26: a duplicate JSON key resolved
+		// last-wins through the plain parse — a file carrying
+		// two "version" members read as the second one. This
+		// store's writer emits each key once, so a duplicate
+		// (escaped spellings included) is a corrupt record,
+		// never a stored version: the same duplicate-key
+		// scanner the auth-state stores apply.
+		if (storedJsonHasDuplicateKeys(text)) {
+			return undefined
+		}
+
 		let parsed: unknown
 		try {
 			parsed = JSON.parse(text)
@@ -581,7 +710,7 @@ class VersionStoreImpl implements VersionStore {
 			return undefined
 		}
 
-		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		if (!parsed || typeof parsed !== 'object' || probeIsArray(parsed) !== false) {
 			return undefined
 		}
 
@@ -685,7 +814,7 @@ class VersionStoreImpl implements VersionStore {
 
 			fetched = sanitizeVersion(fetchedPort.value, 'fetched version')
 		} catch (error) {
-			if (error instanceof KernelError && error.code === 'runtime/version-invalid') {
+			if (isKernelError(error) && error.code === 'runtime/version-invalid') {
 				// A malformed port answer is a contract breach, not a
 				// fetch failure: surface it instead of masking it with
 				// the remembered version.
@@ -734,6 +863,10 @@ class VersionStoreImpl implements VersionStore {
 					const settled = await this.settlePort(pendingWrite)
 					if (settled.ok) {
 						this.noteCommitted(shared, fetched)
+						// HB-1000 addendum 6: this write landed
+						// the floor version in bound — storage
+						// is confirmed at the floor.
+						shared.floorPending = false
 					} else {
 						this.repairAfterLateWrite(shared, pendingWrite, fetched)
 					}

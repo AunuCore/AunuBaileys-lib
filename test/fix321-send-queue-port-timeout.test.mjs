@@ -30,10 +30,18 @@ const within = async (promise, ms) =>
 	])
 
 test('HB-676 add. 99: a never-settling port times out structurally and the queue moves on', async () => {
+	// Superseded by HB-676 addendum 117 (batch 3.0.24): the
+	// timed-out call keeps its chat's serial slot until it
+	// settles, so the same-chat next entry waits for the
+	// zombie instead of racing it; idle() waits too. Other
+	// chats still proceed (fix324-send-queue-zombie-pacing).
+	let releaseHang
 	const queue = new SendQueue(
 		async (chatId, content) => {
 			if (content.text === 'hang') {
-				return new Promise(() => {})
+				return new Promise((resolve) => {
+					releaseHang = resolve
+				})
 			}
 
 			return content.text
@@ -42,7 +50,13 @@ test('HB-676 add. 99: a never-settling port times out structurally and the queue
 	)
 	const hanging = queue.send(CHAT, { text: 'hang' })
 	const next = queue.send(CHAT, { text: 'next' })
-	await assert.rejects(hanging, (error) => error.code === 'runtime/send-queue-port-timeout')
+	await assert.rejects(
+		hanging,
+		(error) => error.code === 'runtime/send-queue-port-timeout' && error.context?.mayStillDeliver === true
+	)
+	assert.equal(await within(next, 100), 'pending', 'the same-chat entry waits for the zombie to settle')
+	assert.equal(await within(queue.idle(), 100), 'pending', 'idle waits for the zombie too')
+	releaseHang('delivered-late')
 	assert.equal(await next, 'next')
 	assert.equal(await within(queue.idle(), 500), 'settled')
 	queue.dispose()

@@ -340,13 +340,16 @@ test('HB-676 add. 8: a throwing injected clock surfaces as runtime/recent-store-
 		(err) => err instanceof KernelError && err.code === 'runtime/recent-store-clock-failed' && err.context.reason === 'clock boom'
 	)
 
-	// The get() site: the clock works for remember (storedAt +
-	// prune) and throws on the third call, inside get().
+	// The get() site: the clock works for remember and throws
+	// inside get(). Batch 3.0.24 item 101 (HB-676 addendum 119)
+	// made remember prune on its single storedAt reading, so
+	// remember now spends one call and get() is the second —
+	// the clock-failed verdict asserted below is unchanged.
 	let calls = 0
 	const lateThrowing = new RecentMessageStore({
 		now: () => {
 			calls += 1
-			if (calls >= 3) {
+			if (calls >= 2) {
 				throw new Error('clock boom')
 			}
 

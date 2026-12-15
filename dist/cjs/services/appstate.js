@@ -766,9 +766,11 @@ class AppStatePatcher {
      * a second failure lands in `failed` with nothing adopted
      * for it. has_more_patches rounds continue from the
      * adopted version, bounded. Throws only when the fetch
-     * itself cannot run (no keys, a refused/failed iq, a
-     * dispose mid-flight); per-collection verification
-     * failures report in the result.
+     * itself cannot run (a refused/failed iq, a dispose
+     * mid-flight); per-collection verification failures
+     * report in the result, and a collection naming an
+     * unheld key reports its keyId in missingKeyIds
+     * (addendum 26) instead of failing the whole fetch.
      */
     async fetchCollections(names) {
         const wanted = [];
@@ -783,10 +785,24 @@ class AppStatePatcher {
         if (wanted.length === 0 || wanted.length > MAX_COLLECTIONS) {
             throw new errors_js_1.KernelError('service/invalid-request', `a resync fetch names 1..${MAX_COLLECTIONS} collections`, {});
         }
-        // Fail before any wire traffic when no key material can
-        // verify what comes back.
-        this.requireKeys();
+        // HB-1035 addendum 26: no keys is not a pre-wire
+        // failure any more. The fetch still runs: collections
+        // whose state verifies under held keys adopt as
+        // before, and a collection naming an unheld key
+        // reports that keyId in missingKeyIds so the caller
+        // can request it from the primary.
         const generation = this.generation;
+        const missingKeyIds = [];
+        const missingSeen = new Set();
+        const noteMissing = (ids) => {
+            for (const id of ids) {
+                const mark = Buffer.from(id).toString('base64');
+                if (!missingSeen.has(mark) && missingKeyIds.length < 16) {
+                    missingSeen.add(mark);
+                    missingKeyIds.push(new Uint8Array(id));
+                }
+            }
+        };
         const results = new Map();
         const failed = [];
         // Per collection: rounds still owed (has_more_patches)
@@ -870,6 +886,20 @@ class AppStatePatcher {
                     }
                 }
                 catch (error) {
+                    // HB-1035 addendum 26: a collection naming a
+                    // key this client does not hold cannot be
+                    // repaired by a snapshot retry — the retry
+                    // would name the same key. Report the
+                    // missing ids and fail the collection; the
+                    // caller requests the keys and the next
+                    // resync adopts.
+                    const missing = this.missingKeyIdsOf(entry);
+                    if (missing.length > 0) {
+                        noteMissing(missing);
+                        pending.delete(name);
+                        failed.push(name);
+                        continue;
+                    }
                     const state = pending.get(name);
                     if (isKernelError(error) && error.code === 'service/app-state-sync-failed' && !state.snapshotRetrySpent) {
                         // One snapshot retry: a gap or a MAC
@@ -889,7 +919,7 @@ class AppStatePatcher {
         for (const name of pending.keys()) {
             failed.push(name);
         }
-        return { collections: wanted.map((name) => results.get(name)), failed };
+        return { collections: wanted.map((name) => results.get(name)), failed, missingKeyIds };
     }
     /**
      * HB-1035 addendum 14: apply one fetched collection entry —
@@ -910,6 +940,71 @@ class AppStatePatcher {
      * live state and version remain exactly as before the
      * fetch, and the snapshot retry re-asks from that version.
      */
+    /**
+     * HB-1035 addendum 26: whether usable material is held
+     * for one keyId — a named provider answer that
+     * validates, or the latest material naming the same id.
+     */
+    holdsKey(keyId) {
+        try {
+            this.resolveKeys(keyId, 'regular_low');
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * HB-1035 addendum 26: the key ids one fetched entry
+     * names that this client does not hold — the snapshot's
+     * own keyId (field 4) and every record's, plus each
+     * patch's (field 6) and its mutations'. Malformed
+     * payloads name nothing here: the fold's own failure
+     * already classified them, and a key request built on
+     * unparseable bytes would ask for garbage.
+     */
+    missingKeyIdsOf(entry) {
+        const missing = [];
+        const seen = new Set();
+        const note = (keyId) => {
+            const mark = Buffer.from(keyId).toString('base64');
+            if (!seen.has(mark) && !this.holdsKey(keyId)) {
+                seen.add(mark);
+                missing.push(new Uint8Array(keyId));
+            }
+        };
+        try {
+            const snapshotNode = (0, iq_js_1.childOf)(entry, 'snapshot');
+            if (snapshotNode !== undefined && isByteArray(snapshotNode.content)) {
+                const fields = readSyncFields(snapshotNode.content, 'regular_low', 'sync snapshot');
+                note(keyIdOfMessage(fieldBytesOne(fields, 4), 'regular_low', 'sync snapshot'));
+                for (const recordBytes of fieldsBytes(fields, 2)) {
+                    note(parseSyncdRecord(recordBytes, 'regular_low').keyId);
+                }
+            }
+            const patchesNode = (0, iq_js_1.childOf)(entry, 'patches');
+            if (patchesNode !== undefined) {
+                for (const patchNode of (0, iq_js_1.childrenNamed)(patchesNode, 'patch', MAX_PATCHES_PER_FETCH + 1)) {
+                    if (!isByteArray(patchNode.content)) {
+                        continue;
+                    }
+                    const fields = readSyncFields(patchNode.content, 'regular_low', 'sync patch');
+                    note(keyIdOfMessage(fieldBytesOne(fields, 6), 'regular_low', 'sync patch'));
+                    for (const mutationBytes of fieldsBytes(fields, 2)) {
+                        const mutationFields = readSyncFields(mutationBytes, 'regular_low', 'sync mutation');
+                        const recordBytes = fieldBytesOne(mutationFields, 2);
+                        if (recordBytes !== undefined) {
+                            note(parseSyncdRecord(recordBytes, 'regular_low').keyId);
+                        }
+                    }
+                }
+            }
+        }
+        catch {
+            return missing;
+        }
+        return missing;
+    }
     applyFetchedCollection(collection, entry) {
         if ((0, iq_js_1.childOf)(entry, 'error') !== undefined) {
             throw syncFailed(collection, 'the server answered the collection with an error');

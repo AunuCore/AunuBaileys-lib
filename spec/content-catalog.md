@@ -3234,6 +3234,30 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
 }
 ```
 
+### HB-1035 addendum 26 — Permintaan kunci sinkronisasi app-state (`appStateSyncKeyRequest`)
+
+- Bentuk: pesan protokol (field pesan 12) tipe 7, payload di
+  field protokol 8: `keyIds` (field 1, berulang, 1–16);
+  tiap entri adalah pesan `AppStateSyncKeyId` (byte key id
+  di field 1, 1–1024 byte). Perangkat tertaut yang tidak
+  memegang kunci yang dinamai state syncd server meminta
+  kunci itu ke perangkat utama; utama menjawab dengan
+  `appStateSyncKeyShare`. Dispatch parse berbasis field:
+  field 8 → request; field 7 → share (tipe 6 maupun 7).
+- Pengiriman: resync inti yang fetch-nya melaporkan
+  `missingKeyIds` meneruskan id itu sekali per sesi ke
+  layanan pesan, yang mengirim request ke JID utama akun
+  sendiri lewat jalur kirim biasa.
+
+```json
+{
+  "name": "appstate-key-request-basic",
+  "shape": "appStateSyncKeyRequest",
+  "bytes": "6216100742120a100a0e61707073746174652d6b65792d31",
+  "notes": "Satu keyId 'appstate-key-1': protokol tipe 7, field 8 membawa request."
+}
+```
+
 ### D-1710-B / D-1767-D (+ addendum 1) — Kosakata tombol native-flow
 
 - Bukan bentuk konten baru: nama tombol pada bentuk interaktif yang

@@ -33,8 +33,17 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`payment/${code}`, message, context)
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+// HB-1004 addendum 243: Array.isArray itself throws on a
+// revoked proxy; the shape probe is guarded so a revoked
+// host value takes the site's structured refusal instead
+// of a raw TypeError.
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
 
 const reqRecord = (value: unknown, code: string, what: string): Record<string, unknown> => {
 	if (!isRecord(value)) {
@@ -65,14 +74,25 @@ const optString = (value: unknown, code: string, what: string): string | undefin
 	return reqString(value, code, what)
 }
 
-/** Timestamps and expiries: finite, non-negative, exactly representable integers. */
+/**
+ * The epoch-second ceiling the wire domain enforces on the
+ * receive side (MAX_WIRE_TIMESTAMP_SECONDS in messages.ts,
+ * 2100-01-01T00:00:00Z). HB-974 addendum 46: the payment
+ * builders enforce the same ceiling — a millisecond-epoch
+ * value (~1.7e12) or MAX_SAFE_INTEGER used to ride into
+ * the payload verbatim as an absurd expiry a peer would
+ * clamp or reinterpret in silence.
+ */
+const MAX_EPOCH_SECONDS = 4_102_444_800
+
+/** Timestamps and expiries: finite, non-negative, exactly representable integers inside the epoch domain. */
 const optTimestamp = (value: unknown, code: string, what: string): number | undefined => {
 	if (value === undefined) {
 		return undefined
 	}
 
-	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-		fail(code, `${what} must be a finite non-negative integer when present`, { what })
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > MAX_EPOCH_SECONDS) {
+		fail(code, `${what} must be a finite non-negative integer within the epoch domain when present`, { what })
 	}
 
 	return value as number

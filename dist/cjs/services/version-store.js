@@ -24,12 +24,36 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.createVersionStore = exports.newerVersion = exports.compareVersions = exports.VERSION_PORT_TIMEOUT_MS = void 0;
 const node_crypto_1 = require("node:crypto");
 const node_fs_1 = require("node:fs");
+const node_fs_2 = require("node:fs");
 const promises_1 = require("node:fs/promises");
 const node_path_1 = require("node:path");
 const errors_js_1 = require("../kernel/errors.js");
+const stored_json_js_1 = require("../kernel/stored-json.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
+};
+// HB-1004 addendum 272: shape probes and error classification
+// on host-supplied values must survive a revoked Proxy —
+// `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once
+// revoked, replacing the structured verdict the probe exists
+// to produce.
+const probeIsArray = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return undefined;
+    }
+};
+const isKernelError = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
 };
 // HB-1004 addenda 134/141: read one host-supplied option, converting
 // a throwing getter into the structured invalid-options refusal.
@@ -38,7 +62,7 @@ const hostRead = (read) => {
         return read();
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         return fail('version-invalid-options', 'version store options could not be read (an accessor threw)');
@@ -75,7 +99,11 @@ const sanitizeVersion = (value, what) => {
     catch {
         fail('version-invalid', `${what} must be an array of 1..${MAX_VERSION_COMPONENTS} version components`, { what });
     }
-    if (!Array.isArray(value) || shapeLength === 0 || shapeLength > MAX_VERSION_COMPONENTS) {
+    // HB-1004 addendum 272: the second Array.isArray sat
+    // outside the guarded read above — a revoked version
+    // array threw raw here instead of taking version-invalid.
+    // The guarded shapeLength already carries the verdict.
+    if (shapeLength < 0 || shapeLength === 0 || shapeLength > MAX_VERSION_COMPONENTS) {
         fail('version-invalid', `${what} must be an array of 1..${MAX_VERSION_COMPONENTS} version components`, { what });
     }
     const out = [];
@@ -98,7 +126,7 @@ const sanitizeVersion = (value, what) => {
         }
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelError(error)) {
             throw error;
         }
         fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
@@ -142,19 +170,47 @@ exports.newerVersion = newerVersion;
 const MAX_STORED_VERSION_TEXT_LENGTH = 4096;
 const fileStorage = (file) => ({
     read: async () => {
+        let handle;
         try {
             // HB-982 addendum 51: only a regular file within the
             // stored-text cap is read — an oversize (or non-file)
             // memory file reads as "nothing stored" without
             // being pulled whole into memory first.
-            const info = await (0, promises_1.stat)(file);
+            // HB-982 addendum 119: the cap binds the READ, not
+            // only the stat before it — a file swapped or grown
+            // between stat and readFile was pulled whole
+            // regardless of size. Open once, stat the handle,
+            // and pull at most cap+1 bytes: an over-cap answer
+            // reads as "nothing stored" having cost cap+1
+            // bytes of memory, never the whole file.
+            // HB-982 addendum 51: O_NONBLOCK so opening a FIFO (or
+            // other non-regular node) answers immediately and the
+            // handle stat below refuses it, instead of the open
+            // itself hanging until a writer appears.
+            handle = await (0, promises_1.open)(file, node_fs_2.constants.O_RDONLY | node_fs_2.constants.O_NONBLOCK);
+            const info = await handle.stat();
             if (!info.isFile() || info.size > MAX_STORED_VERSION_TEXT_LENGTH) {
                 return undefined;
             }
-            return await (0, promises_1.readFile)(file, 'utf8');
+            const buffer = Buffer.alloc(MAX_STORED_VERSION_TEXT_LENGTH + 1);
+            let offset = 0;
+            while (offset <= MAX_STORED_VERSION_TEXT_LENGTH) {
+                const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+                if (bytesRead === 0) {
+                    break;
+                }
+                offset += bytesRead;
+            }
+            if (offset > MAX_STORED_VERSION_TEXT_LENGTH) {
+                return undefined;
+            }
+            return buffer.toString('utf8', 0, offset);
         }
         catch {
             return undefined;
+        }
+        finally {
+            await handle?.close().catch(() => undefined);
         }
     },
     write: async (text) => {
@@ -227,7 +283,7 @@ const sharedChainByFile = new Map();
 const sharedChainForStorage = (storage) => {
     let shared = sharedChainByStorage.get(storage);
     if (shared === undefined) {
-        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, fileKey: undefined };
+        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, floorPending: false, floorRepairInFlight: false, fileKey: undefined };
         sharedChainByStorage.set(storage, shared);
     }
     return shared;
@@ -260,14 +316,21 @@ const sharedChainForFile = (file) => {
     const fileKey = canonicalFileKey(file);
     let shared = sharedChainByFile.get(fileKey);
     if (shared === undefined) {
-        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, fileKey };
+        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, floorPending: false, floorRepairInFlight: false, fileKey };
         sharedChainByFile.set(fileKey, shared);
     }
     return shared;
 };
-/** Drop a file chain's map entry once nothing is in flight on it (HB-1000 addendum 2). */
+/**
+ * Drop a file chain's map entry once nothing is in flight on it
+ * (HB-1000 addendum 2). HB-1000 addendum 6: never while a floor
+ * repair is pending — the entry carries highestCommitted, and
+ * dropping it after a failed repair write lost the monotonic
+ * floor: the next instance over the regressed file remembered
+ * the older version the late write had landed.
+ */
 const releaseFileChain = (shared) => {
-    if (shared.fileKey !== undefined && shared.inFlight === 0 && sharedChainByFile.get(shared.fileKey) === shared) {
+    if (shared.fileKey !== undefined && shared.inFlight === 0 && !shared.floorPending && sharedChainByFile.get(shared.fileKey) === shared) {
         sharedChainByFile.delete(shared.fileKey);
     }
 };
@@ -286,8 +349,8 @@ const resolveStorage = (options) => {
         // for the snapshot, so remembered() swallowed the raw
         // TypeError as "nothing stored" and resolve() silently
         // lost the remembered floor.
-        const read = hostRead(() => (storage && typeof storage === 'object' && !Array.isArray(storage) ? storage.read : undefined));
-        const write = hostRead(() => (storage && typeof storage === 'object' && !Array.isArray(storage) ? storage.write : undefined));
+        const read = hostRead(() => (storage && typeof storage === 'object' && probeIsArray(storage) === false ? storage.read : undefined));
+        const write = hostRead(() => (storage && typeof storage === 'object' && probeIsArray(storage) === false ? storage.write : undefined));
         if (typeof read !== 'function' || typeof write !== 'function') {
             fail('version-invalid-options', 'storage must be a port with read/write functions when present');
         }
@@ -316,7 +379,7 @@ class VersionStoreImpl {
     shared;
     file;
     constructor(options) {
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || probeIsArray(options) !== false) {
             fail('version-invalid-options', 'createVersionStore requires an options object');
         }
         const resolved = resolveStorage(options);
@@ -391,12 +454,25 @@ class VersionStoreImpl {
                 }
                 const stored = await this.readStored();
                 if (stored !== undefined && (0, exports.compareVersions)(stored, highest) >= 0) {
+                    shared.floorPending = false;
                     return;
                 }
+                // HB-1000 addendum 6: storage sits below the
+                // floor and the repair has not landed yet —
+                // the floor is pending from here until a write
+                // of `highest` settles in bound. A repair write
+                // that rejects (the catch below) or times out
+                // leaves it pending, so the chain entry (and
+                // the floor it carries) survives the release in
+                // the finally, and remembered() retries.
+                shared.floorPending = true;
                 try {
                     const pendingRepair = this.storage.write(JSON.stringify({ version: highest }));
                     const settled = await this.settlePort(pendingRepair);
-                    if (!settled.ok) {
+                    if (settled.ok) {
+                        shared.floorPending = false;
+                    }
+                    else {
                         this.repairAfterLateWrite(shared, pendingRepair, highest);
                     }
                 }
@@ -424,8 +500,39 @@ class VersionStoreImpl {
         // timed-out write can land late UNDER that version; the
         // repair rewrites storage, and until it lands this floor
         // keeps the answer monotonic.
-        const highest = this.peekShared().highestCommitted;
+        const shared = this.peekShared();
+        const highest = shared.highestCommitted;
         if (highest !== undefined && (stored === undefined || (0, exports.compareVersions)(highest, stored) > 0)) {
+            // HB-1000 addendum 6: a pending floor (the repair
+            // write failed or timed out) is retried here,
+            // opportunistically — storage may have recovered
+            // since the failure. One attempt at a time; the
+            // answer is the floor either way. A timed-out
+            // attempt registers its own late-write repair; a
+            // rejected one simply stays pending for the next
+            // remembered().
+            if (shared.floorPending && !shared.floorRepairInFlight) {
+                shared.floorRepairInFlight = true;
+                shared.inFlight += 1;
+                try {
+                    const pendingRepair = this.storage.write(JSON.stringify({ version: highest }));
+                    const settled = await this.settlePort(pendingRepair);
+                    if (settled.ok) {
+                        shared.floorPending = false;
+                    }
+                    else {
+                        this.repairAfterLateWrite(shared, pendingRepair, highest);
+                    }
+                }
+                catch {
+                    // Stays pending; the floor still answers.
+                }
+                finally {
+                    shared.floorRepairInFlight = false;
+                    shared.inFlight -= 1;
+                    releaseFileChain(shared);
+                }
+            }
             return [...highest];
         }
         return stored;
@@ -465,6 +572,16 @@ class VersionStoreImpl {
         if (typeof text !== 'string' || text.length > MAX_STORED_VERSION_TEXT_LENGTH) {
             return undefined;
         }
+        // HB-1015 addendum 26: a duplicate JSON key resolved
+        // last-wins through the plain parse — a file carrying
+        // two "version" members read as the second one. This
+        // store's writer emits each key once, so a duplicate
+        // (escaped spellings included) is a corrupt record,
+        // never a stored version: the same duplicate-key
+        // scanner the auth-state stores apply.
+        if ((0, stored_json_js_1.storedJsonHasDuplicateKeys)(text)) {
+            return undefined;
+        }
         let parsed;
         try {
             parsed = JSON.parse(text);
@@ -472,7 +589,7 @@ class VersionStoreImpl {
         catch {
             return undefined;
         }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        if (!parsed || typeof parsed !== 'object' || probeIsArray(parsed) !== false) {
             return undefined;
         }
         return trySanitizeVersion(parsed['version']);
@@ -566,7 +683,7 @@ class VersionStoreImpl {
             fetched = sanitizeVersion(fetchedPort.value, 'fetched version');
         }
         catch (error) {
-            if (error instanceof errors_js_1.KernelError && error.code === 'runtime/version-invalid') {
+            if (isKernelError(error) && error.code === 'runtime/version-invalid') {
                 // A malformed port answer is a contract breach, not a
                 // fetch failure: surface it instead of masking it with
                 // the remembered version.
@@ -612,6 +729,10 @@ class VersionStoreImpl {
                     const settled = await this.settlePort(pendingWrite);
                     if (settled.ok) {
                         this.noteCommitted(shared, fetched);
+                        // HB-1000 addendum 6: this write landed
+                        // the floor version in bound — storage
+                        // is confirmed at the floor.
+                        shared.floorPending = false;
                     }
                     else {
                         this.repairAfterLateWrite(shared, pendingWrite, fetched);

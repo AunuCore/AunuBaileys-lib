@@ -9,7 +9,7 @@
 // in one process, and a pending pairing must belong to exactly one
 // client.
 import { randomBytes } from 'node:crypto';
-import { safeErrorMessage, SessionError } from '../errors.js';
+import { KernelError, safeErrorMessage, SessionError } from '../errors.js';
 import { hasLoneSurrogate, sliceWellFormed } from '../safe-render.js';
 import { adoptThenable } from '../thenable.js';
 import { sameCredentialsSnapshot, snapshotCredentials } from './creds.js';
@@ -68,6 +68,31 @@ const isErrorValue = (value) => {
 const isSessionError = (value) => {
     try {
         return value instanceof SessionError;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 250: `typeof` alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — a dead
+// port/host method was accepted at construction and died
+// silently at first use. A function that cannot answer its own
+// prototype is not callable in any usable sense.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
     }
     catch {
         return false;
@@ -370,12 +395,47 @@ const snapshotNode = (node, snapshots) => {
 // match — materializing (and tag-reading) every child up front made
 // a ref/error search pay for the whole sibling list even when the
 // wanted child sat first.
+// HB-1004 addendum 253: the entries themselves are copied once,
+// index by index under a guard — returning the live content
+// array left every walk reading host indices raw, so a Proxy
+// array whose get trap threw on '0' escaped classifyNodeError
+// and extractPairingReference as a bare Error, breaking the
+// classifier's unreadable-shape-means-undefined contract. An
+// unreadable index is skipped (the snapshotNode verdict of
+// addendum 149, one level down); the copy is capped at the
+// decoder's own node ceiling so a lying length cannot make
+// the copy itself the denial of service. Tag reads stay lazy:
+// the copy moves references, it never inspects them.
+const MAX_CHILD_ENTRIES = 100_000;
 const childEntriesOf = (node, snapshots) => {
     if (!node || typeof node !== 'object') {
         return [];
     }
     const content = snapshotNode(node, snapshots).content;
-    return isArrayValue(content) ? content : [];
+    if (!isArrayValue(content)) {
+        return [];
+    }
+    let length;
+    try {
+        length = content.length;
+    }
+    catch {
+        return [];
+    }
+    if (!Number.isSafeInteger(length) || length < 0) {
+        return [];
+    }
+    const bounded = Math.min(length, MAX_CHILD_ENTRIES);
+    const entries = [];
+    for (let index = 0; index < bounded; index += 1) {
+        try {
+            entries.push(content[index]);
+        }
+        catch {
+            // Unreadable entry: skipped, never thrown.
+        }
+    }
+    return entries;
 };
 const isChildNode = (entry, snapshots) => typeof entry === 'object' && entry !== null && typeof snapshotNode(entry, snapshots).tag === 'string';
 const findChildOfTag = (node, tag, snapshots) => {
@@ -764,7 +824,7 @@ export class PairingCodeManager {
             ['setTimer', setTimerOption],
             ['clearTimer', clearTimerOption]
         ]) {
-            if (value !== undefined && typeof value !== 'function') {
+            if (value !== undefined && !isLiveFunction(value)) {
                 throw new SessionError('bad-pairing-code-options', `PairingCodeManager option "${name}" must be a function when supplied`, {
                     received: typeof value
                 });
@@ -773,7 +833,7 @@ export class PairingCodeManager {
         const port = hostRead(() => options.port, 'bad-pairing-code-options', optFail);
         const portQuery = hostRead(() => (port && typeof port === 'object' ? port.query : undefined), 'bad-pairing-code-options', optFail);
         const portSendNode = hostRead(() => (port && typeof port === 'object' ? port.sendNode : undefined), 'bad-pairing-code-options', optFail);
-        if (!port || typeof port !== 'object' || isArrayValue(port) || typeof portQuery !== 'function' || typeof portSendNode !== 'function') {
+        if (!port || typeof port !== 'object' || isArrayValue(port) || typeof portQuery !== 'function' || !isLiveFunction(portQuery) || typeof portSendNode !== 'function' || !isLiveFunction(portSendNode)) {
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a port with query/sendNode functions');
         }
         const host = hostRead(() => options.host, 'bad-pairing-code-options', optFail);
@@ -781,13 +841,18 @@ export class PairingCodeManager {
         const hostSetCreds = hostRead(() => (host && typeof host === 'object' ? host.setCreds : undefined), 'bad-pairing-code-options', optFail);
         const hostSaveCreds = hostRead(() => (host && typeof host === 'object' ? host.saveCreds : undefined), 'bad-pairing-code-options', optFail);
         const hostIsRegistered = hostRead(() => (host && typeof host === 'object' ? host.isRegistered : undefined), 'bad-pairing-code-options', optFail);
+        const hostOnCredsRestored = hostRead(() => (host && typeof host === 'object' ? host.onCredsRestored : undefined), 'bad-pairing-code-options', optFail);
         if (!host ||
             typeof host !== 'object' ||
             isArrayValue(host) ||
             typeof hostGetCreds !== 'function' ||
+            !isLiveFunction(hostGetCreds) ||
             typeof hostSetCreds !== 'function' ||
+            !isLiveFunction(hostSetCreds) ||
             typeof hostSaveCreds !== 'function' ||
-            typeof hostIsRegistered !== 'function') {
+            !isLiveFunction(hostSaveCreds) ||
+            typeof hostIsRegistered !== 'function' ||
+            !isLiveFunction(hostIsRegistered)) {
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a creds host with getCreds/setCreds/saveCreds/isRegistered functions');
         }
         this.port = {
@@ -798,7 +863,8 @@ export class PairingCodeManager {
             getCreds: () => hostGetCreds.call(host),
             setCreds: (creds) => hostSetCreds.call(host, creds),
             saveCreds: (creds) => hostSaveCreds.call(host, creds),
-            isRegistered: () => hostIsRegistered.call(host)
+            isRegistered: () => hostIsRegistered.call(host),
+            ...(isLiveFunction(hostOnCredsRestored) ? { onCredsRestored: (creds) => hostOnCredsRestored.call(host, creds) } : {})
         };
         this.timeoutMs = sanitizePairingCodeTimeoutMs(timeoutMsOption);
         this.saveTimeoutMs =
@@ -1006,7 +1072,16 @@ export class PairingCodeManager {
             if (classified) {
                 throw classified;
             }
-            throw err;
+            // HB-676 addendum 109: the port query was the one
+            // handoff on this path forwarded verbatim — a raw
+            // host Error (or a revoked throw) reached the
+            // caller with no code. A structured error keeps
+            // its identity; anything else becomes this
+            // boundary's verdict.
+            if (isKernelError(err)) {
+                throw err;
+            }
+            throw new SessionError('pairing-query-failed', `the pairing companion-hello query failed: ${safeErrorMessage(err)}`);
         }
         if (await this.registrationIntervenedOrRollback(snapshot, code)) {
             // A QR pairing completed while the companion-hello query
@@ -1717,6 +1792,16 @@ export class PairingCodeManager {
         if (snapshot) {
             try {
                 await this.saveCredsBounded(snapshotCredentials(snapshot));
+                // HB-1050 addendum 2: the restored set is
+                // persisted — announce it so no earlier
+                // creds event keeps naming the replaced set.
+                try {
+                    this.host.onCredsRestored?.(snapshotCredentials(snapshot));
+                }
+                catch {
+                    // The announcement is observational; the
+                    // rollback itself already landed.
+                }
             }
             catch {
                 // See the note above: in-memory state is already restored.

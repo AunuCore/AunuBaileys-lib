@@ -42,6 +42,17 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// HB-1004 addendum 244: instanceof runs getPrototypeOf
+// on the host value — a revoked proxy throws afresh
+// inside the shape probe.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 export const MAX_RICH_PRIMITIVES = 64;
 const MAX_RICH_TEXT_LENGTH = 65536;
@@ -56,7 +67,23 @@ const MAX_ENTITIES = 64;
 export const RICH_EDIT_PROTOCOL_TYPE = 14;
 const DEFERRED_REASON = 'no sub-message shape for this primitive is recorded in spec/content-catalog.md; encoding it would require inventing wire fields';
 // ---- input guards ---------------------------------------------------------------
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 243: the record probe rides the
+// guarded isArrayValue — a bare Array.isArray throws on
+// a revoked proxy, replacing the structured refusal
+// with a raw TypeError.
+// HB-1004 addendum 243: the record probe runs Array.isArray
+// directly inside its own guard — routing through the
+// false-on-throw array probe answered TRUE for a revoked
+// proxy, and the first property read after the probe threw
+// raw.
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('rich-invalid-primitive', `${what} must be an object`, { what });
@@ -105,7 +132,7 @@ const reqIndex = (value, what) => {
     return value;
 };
 const reqList = (value, what, max) => {
-    if (!Array.isArray(value) || value.length === 0 || value.length > max) {
+    if (!isArrayValue(value) || value.length === 0 || value.length > max) {
         fail('rich-invalid-primitive', `${what} must be an array of 1..${max} entries`, { what });
     }
     return value;
@@ -117,7 +144,7 @@ const validateCitations = (value, textLength, what) => {
     // An empty list is a valid no-op (HB-581): the compiler itself
     // treats a present-but-empty citations/entities list as absent,
     // so the validator must not reject what compilation accepts.
-    if (Array.isArray(value) && value.length === 0) {
+    if (isArrayValue(value) && value.length === 0) {
         return;
     }
     for (const entry of reqList(value, what, MAX_CITATIONS)) {
@@ -141,7 +168,7 @@ const validateEntities = (value, textLength, what) => {
         return;
     }
     // Empty list: valid no-op, exactly as for citations (HB-581).
-    if (Array.isArray(value) && value.length === 0) {
+    if (isArrayValue(value) && value.length === 0) {
         return;
     }
     for (const entry of reqList(value, what, MAX_ENTITIES)) {
@@ -270,10 +297,10 @@ export const compileRichMessage = (primitives) => {
             validateCitations(citations, text.length, `${what}.citations`);
             validateEntities(entities, text.length, `${what}.entities`);
             texts.push(text);
-            if (Array.isArray(citations) && citations.length > 0) {
+            if (isArrayValue(citations) && citations.length > 0) {
                 deferred.push({ index, kind: 'citation', reason: DEFERRED_REASON });
             }
-            if (Array.isArray(entities) && entities.length > 0) {
+            if (isArrayValue(entities) && entities.length > 0) {
                 deferred.push({ index, kind: 'inlineEntity', reason: DEFERRED_REASON });
             }
             continue;
@@ -403,7 +430,7 @@ export const parseRichEdit = (bytes) => {
     // HB-1004 addendum 92: judge the intrinsic length — an
     // empty array claiming bytes through a shadowed length
     // passed this gate and died as a generic protobuf failure.
-    if (!(bytes instanceof Uint8Array) || intrinsicByteLength(bytes) === 0) {
+    if (!isBytes(bytes) || intrinsicByteLength(bytes) === 0) {
         fail('rich-edit-invalid', 'a rich edit must be a non-empty Uint8Array of protocol message bytes');
     }
     const outer = readProtoFields(copyIntrinsicBytes(bytes));

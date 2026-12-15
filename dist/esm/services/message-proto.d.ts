@@ -355,6 +355,18 @@ export interface AppStateSyncKeyInput {
 export interface AppStateSyncKeyShareInput {
     keys: AppStateSyncKeyInput[];
 }
+/**
+ * HB-1035 addendum 26: an app-state sync key request carried
+ * by a protocol message of type 7 — field 8 carries the
+ * request, whose field 1 repeats one AppStateSyncKeyId
+ * (field 1: the keyId bytes) per key the sender lacks. A
+ * companion holding no app-state keys asks its primary for
+ * the keys the server's syncd state names; the primary
+ * answers with a key share.
+ */
+export interface AppStateSyncKeyRequestInput {
+    keyIds: Uint8Array[];
+}
 export interface DisappearingSettingInput {
     expirationSeconds: number;
     settingTimestamp?: number;
@@ -564,6 +576,8 @@ export type ContentInput = {
     historySyncNotification: HistorySyncNotificationInput;
 } | {
     appStateSyncKeyShare: AppStateSyncKeyShareInput;
+} | {
+    appStateSyncKeyRequest: AppStateSyncKeyRequestInput;
 };
 export interface SenderKeyDistributionInput {
     groupId: string;

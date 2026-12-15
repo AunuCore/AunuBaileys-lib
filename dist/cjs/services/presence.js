@@ -301,6 +301,18 @@ class PresenceService {
     presenceUnsubscribe;
     chatstateUnsubscribe;
     /**
+     * HB-899 addendum 14: the subscription generation and
+     * the started latch. dispose() cleared each handle
+     * before calling it, so a throwing unsubscribe was lost
+     * forever — the orphaned handler passed the
+     * handle-presence guard again after restart and emitted
+     * twice. Handles now survive a failed release for the
+     * next dispose/start retry, and the generation keeps a
+     * handler whose release never landed inert.
+     */
+    subscriptionGeneration = 0;
+    started = false;
+    /**
      * HB-1004 addendum 187: the bus emit slot, snapshotted and
      * bound at construction. emitPresence read `this.bus?.emit`
      * live on every call — a bus whose emit getter turned
@@ -418,9 +430,22 @@ class PresenceService {
         }
     }
     start() {
-        if (this.presenceUnsubscribe !== undefined) {
+        if (this.started) {
             return;
         }
+        // HB-899 addendum 14: handles retained by a failed
+        // dispose are released before subscribing again —
+        // stacking a fresh pair over an unreleased one is
+        // what doubled every emit. A release that still
+        // fails refuses the start (the notifications shape).
+        if (this.presenceUnsubscribe !== undefined || this.chatstateUnsubscribe !== undefined) {
+            this.releaseRetained();
+            if (this.presenceUnsubscribe !== undefined || this.chatstateUnsubscribe !== undefined) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'PresenceService previous subscription could not be released', {});
+            }
+        }
+        const generation = this.subscriptionGeneration + 1;
+        this.subscriptionGeneration = generation;
         // HB-889: subscribe into locals and commit only when BOTH
         // subscriptions exist — when the chatstate subscription
         // threw, the presence handle used to stay assigned, so the
@@ -434,7 +459,11 @@ class PresenceService {
             // dispose) stays registered at a port that handed
             // back a dead handle — it must stay inert, never
             // emit for a service that is not started.
-            if (this.presenceUnsubscribe === undefined) {
+            // HB-899 addendum 14: the generation is the guard —
+            // a retained handle keeps the field set while the
+            // service is stopped, so handle presence alone
+            // no longer proves this handler is the live one.
+            if (!this.started || generation !== this.subscriptionGeneration) {
                 return;
             }
             try {
@@ -448,7 +477,7 @@ class PresenceService {
         let chatstateUnsubscribe;
         try {
             chatstateUnsubscribe = this.subscribePresence('chatstate', (node) => {
-                if (this.chatstateUnsubscribe === undefined) {
+                if (!this.started || generation !== this.subscriptionGeneration) {
                     return;
                 }
                 try {
@@ -460,29 +489,37 @@ class PresenceService {
             });
         }
         catch (error) {
+            this.subscriptionGeneration += 1;
             try {
-                presenceUnsubscribe();
+                (0, thenable_js_1.settleThenable)(presenceUnsubscribe());
             }
             catch {
-                // Rollback failure must not mask the start verdict.
+                // HB-899 addendum 14: a rollback release that
+                // throws retains the handle for the next
+                // start/dispose retry instead of losing it.
+                this.presenceUnsubscribe = presenceUnsubscribe;
             }
             throw error;
         }
         this.presenceUnsubscribe = presenceUnsubscribe;
         this.chatstateUnsubscribe = chatstateUnsubscribe;
+        this.started = true;
     }
-    dispose() {
-        // HB-899 addendum 4: clear each handle BEFORE calling it and
-        // isolate a synchronous throw / non-function handle per
-        // subscription — one bad unsubscribe used to abort the
-        // teardown, leak the second subscription, and re-throw at
-        // the same point on every retry.
-        const presenceUnsubscribe = this.presenceUnsubscribe;
-        this.presenceUnsubscribe = undefined;
-        const chatstateUnsubscribe = this.chatstateUnsubscribe;
-        this.chatstateUnsubscribe = undefined;
-        for (const unsubscribe of [presenceUnsubscribe, chatstateUnsubscribe]) {
+    /**
+     * HB-899 addendum 14: attempt both retained handles; a
+     * handle clears only when its release lands (no sync
+     * throw), so a failed release is retried by the next
+     * dispose()/start() instead of being lost. Every handle
+     * is attempted in this pass regardless.
+     */
+    releaseRetained() {
+        const attempts = [
+            [this.presenceUnsubscribe, () => { this.presenceUnsubscribe = undefined; }],
+            [this.chatstateUnsubscribe, () => { this.chatstateUnsubscribe = undefined; }]
+        ];
+        for (const [unsubscribe, clear] of attempts) {
             if (typeof unsubscribe !== 'function') {
+                clear();
                 continue;
             }
             try {
@@ -491,11 +528,23 @@ class PresenceService {
                 // multi-level thenable's deepest rejection. The
                 // kernel settle recurses to the end.
                 (0, thenable_js_1.settleThenable)(unsubscribe());
+                clear();
             }
             catch {
-                // Teardown never surfaces an unsubscribe failure.
+                // The entry stays so a later dispose/start
+                // retries it; the generation guard keeps its
+                // handler inert meanwhile.
             }
         }
+    }
+    dispose() {
+        // HB-899 addendum 14: stop first — the generation
+        // move silences both handlers before any release
+        // runs, so a release that cannot land never leaves
+        // a disposed service emitting.
+        this.started = false;
+        this.subscriptionGeneration += 1;
+        this.releaseRetained();
     }
     handlePresence(node) {
         const from = peerId(node);

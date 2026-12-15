@@ -60,7 +60,42 @@ const isArrayValue = (value) => {
         return false;
     }
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !isArrayValue(value);
+// HB-1004 addendum 243: the record probe runs Array.isArray
+// directly inside its own guard — routing through the
+// false-on-throw array probe answered TRUE for a revoked
+// proxy, and the first property read after the probe threw
+// raw.
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 244: instanceof runs getPrototypeOf on
+// the host value — a revoked proxy throws afresh inside
+// the shape probe, replacing the structured refusal the
+// probe exists to produce.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 245: instanceof on a revoked thrown
+// value throws afresh inside the catch that exists to
+// produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('invalid-input', `${what} must be an object`, { what });
@@ -96,9 +131,9 @@ const requireRevealKey = (value) => {
     // HB-1004 addendum 89: judge the intrinsic length — a 16-byte
     // key claiming 32 through a shadowed length passed this gate
     // and died as a raw crypto RangeError at cipher construction.
-    if (!(value instanceof Uint8Array) || intrinsicByteLength(value) !== REVEAL_KEY_LENGTH) {
+    if (!isBytes(value) || intrinsicByteLength(value) !== REVEAL_KEY_LENGTH) {
         fail('reveal-key-invalid', `a reveal key must be exactly ${REVEAL_KEY_LENGTH} bytes`, {
-            length: value instanceof Uint8Array ? intrinsicByteLength(value) : -1
+            length: isBytes(value) ? intrinsicByteLength(value) : -1
         });
     }
     return copyIntrinsicBytes(value);
@@ -255,7 +290,7 @@ export const encryptWithRevealKey = (plaintext, revealKey, options = {}) => {
     // HB-1004 addendum 89: an empty plaintext claiming bytes
     // through a shadowed length encrypted to a payload this
     // module's own decrypt then refused.
-    if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) === 0) {
+    if (!isBytes(plaintext) || intrinsicByteLength(plaintext) === 0) {
         fail('invalid-input', 'encryptWithRevealKey requires a non-empty Uint8Array plaintext');
     }
     // HB-1004 addendum 28: read the IV exactly once and copy
@@ -268,9 +303,9 @@ export const encryptWithRevealKey = (plaintext, revealKey, options = {}) => {
         // HB-1004 addendum 89: a short IV claiming 12 bytes
         // through a shadowed length encrypted under the short
         // IV and produced a payload decrypt could not read back.
-        if (!(suppliedIv instanceof Uint8Array) || intrinsicByteLength(suppliedIv) !== GCM_IV_LENGTH) {
+        if (!isBytes(suppliedIv) || intrinsicByteLength(suppliedIv) !== GCM_IV_LENGTH) {
             fail('reveal-iv-invalid', `a supplied reveal IV must be exactly ${GCM_IV_LENGTH} bytes`, {
-                length: suppliedIv instanceof Uint8Array ? intrinsicByteLength(suppliedIv) : -1
+                length: isBytes(suppliedIv) ? intrinsicByteLength(suppliedIv) : -1
             });
         }
         iv = copyIntrinsicBytes(suppliedIv);
@@ -296,9 +331,9 @@ export const decryptWithRevealKey = (payload, revealKey) => {
     const key = requireRevealKey(revealKey);
     // HB-1004 addendum 89: measure and slice by the intrinsic
     // length — a shadowed claim mis-sliced the IV/tag boundary.
-    if (!(payload instanceof Uint8Array) || intrinsicByteLength(payload) <= GCM_IV_LENGTH + GCM_TAG_LENGTH) {
+    if (!isBytes(payload) || intrinsicByteLength(payload) <= GCM_IV_LENGTH + GCM_TAG_LENGTH) {
         fail('reveal-decrypt-failed', 'a reveal payload must carry an IV, a ciphertext and a GCM tag', {
-            length: payload instanceof Uint8Array ? intrinsicByteLength(payload) : -1
+            length: isBytes(payload) ? intrinsicByteLength(payload) : -1
         });
     }
     const bytes = copyIntrinsicBytes(payload);
@@ -368,7 +403,7 @@ export const encodeScheduledMessage = (input, revealKey) => {
  * errors; nothing is returned half-decoded.
  */
 export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
-    if (!(envelopeBytes instanceof Uint8Array) || envelopeBytes.length === 0) {
+    if (!isBytes(envelopeBytes) || envelopeBytes.length === 0) {
         fail('invalid-envelope', 'a scheduled envelope must be a non-empty Uint8Array');
     }
     let fields;
@@ -429,7 +464,7 @@ export const decodeScheduledMessage = (envelopeBytes, revealKey) => {
             // HB-1004 addendum 186: guarded code read — an
             // unreadable code degrades to 'unknown' instead
             // of escaping this capture raw.
-            cause: err instanceof KernelError ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
+            cause: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
         });
     }
     return {
@@ -520,7 +555,7 @@ export const scheduledErrorFromNack = (node) => {
     });
 };
 /** True when an error is the structured form of the recorded 419 NACK. An unreadable code answers false (HB-1004 addendum 186). */
-export const isScheduledNack419 = (err) => err instanceof KernelError && safeErrorCode(err) === 'scheduled/nack-419';
+export const isScheduledNack419 = (err) => isKernelErrorValue(err) && safeErrorCode(err) === 'scheduled/nack-419';
 /**
  * Per-instance registry of scheduled entries. It enforces the
  * recorded per-chat cap of 30: the 31st entry for one chat is a

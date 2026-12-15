@@ -1910,11 +1910,19 @@ test('HB-631 add. 1: a createGroup resolving after dispose() does not resurrect 
 	const run = svc.createGroup('T', ['628111@s.whatsapp.net'])
 	await flushMicro()
 	svc.dispose()
+	// Batch 3.0.24 item 55 (HB-631 addendum 4): a disposed
+	// service refuses getGroupMetadata with service/disposed,
+	// so the cache is probed after a restart — and the restart
+	// lands BEFORE the parked create resolves, so the probe
+	// also proves the generation guard: the pre-dispose write
+	// must not resurrect the entry into the new lifecycle.
+	svc.start()
 	port.resolve(iqResult([g631GroupNode()]))
 	await run
 	const before = port.queries.length
 	await svc.getGroupMetadata(G631_ID)
 	assert.equal(port.queries.length - before, 1, 'the post-dispose get re-queries instead of hitting a resurrected cache entry')
+	svc.dispose()
 })
 
 test('HB-631 add. 1: a fetchAllParticipating resolving after dispose() does not resurrect the metadata cache', async () => {
@@ -1924,6 +1932,13 @@ test('HB-631 add. 1: a fetchAllParticipating resolving after dispose() does not 
 	const run = svc.fetchAllParticipating()
 	await flushMicro()
 	svc.dispose()
+	// Batch 3.0.24 item 55 (HB-631 addendum 4): a disposed
+	// service refuses getGroupMetadata with service/disposed,
+	// so the cache is probed after a restart — and the restart
+	// lands BEFORE the parked bulk resolves, so the epoch
+	// guard (not the disposed flag) is what must stale the
+	// pre-dispose bulk record.
+	svc.start()
 	port.resolve(reply)
 	await run
 	const before = port.queries.length
@@ -1931,6 +1946,7 @@ test('HB-631 add. 1: a fetchAllParticipating resolving after dispose() does not 
 	// response, which the single-fetch parser refuses — swallowed.
 	await svc.getGroupMetadata(G631_ID).catch(() => {})
 	assert.equal(port.queries.length - before, 1)
+	svc.dispose()
 })
 
 test('HB-631 add. 1: controls — without dispose the createGroup result is cached; the single-fetch path stays guarded after dispose', async () => {
@@ -1948,9 +1964,16 @@ test('HB-631 add. 1: controls — without dispose the createGroup result is cach
 	const runB = svcB.getGroupMetadata(G631_ID)
 	await flushMicro()
 	svcB.dispose()
+	// Batch 3.0.24 item 55 (HB-631 addendum 4): the disposed
+	// latch refuses the probe get, so restart first — the
+	// restart lands before the parked fetch resolves, and the
+	// retired ticket (not the flag) must keep its write out.
+	svcB.start()
 	portB.resolve(iqResult([g631GroupNode()]))
 	await runB
 	const beforeB = portB.queries.length
 	await svcB.getGroupMetadata(G631_ID)
 	assert.equal(portB.queries.length - beforeB, 1, 'the single-fetch path re-queries after dispose (HB-795 add. 3 guard intact)')
+	svcA.dispose()
+	svcB.dispose()
 })

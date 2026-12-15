@@ -64,8 +64,13 @@ const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
 export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
 	try {
 		if (intrinsicByteLength(uCoordinate) !== 32) return true
+		// HB-1004 addenda 263/271: judge an intrinsic copy.
+		// Buffer.from on a caller view is safe, but the copy
+		// makes the measured bytes the judged bytes even for
+		// a view whose accessors lie about its contents.
+		const u = new Uint8Array(uCoordinate)
 		const publicKey = createPublicKey({
-			key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(uCoordinate)]),
+			key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(u)]),
 			format: 'der',
 			type: 'spki'
 		})
@@ -311,10 +316,21 @@ export const assertSenderKeyStateConsistent = (
 	state: SenderKeyState,
 	fail: (reason: string) => never
 ): void => {
+	// HB-627 addendum 11: the list is oldest-first by
+	// contract (SenderKeyState documents it, every eviction
+	// takes the front). An unsorted list made shift()
+	// evict the newest key while the watermark claimed the
+	// older retained keys were gone — refuse the disorder
+	// here, at the save boundary the load guard mirrors.
+	let previousSkippedIteration = -1
 	for (const entry of state.skippedMessageKeys) {
 		if (entry.iteration >= state.iteration) {
 			fail('a skipped message key entry is not behind the chain iteration')
 		}
+		if (entry.iteration <= previousSkippedIteration) {
+			fail('skippedMessageKeys entries are not in ascending iteration order')
+		}
+		previousSkippedIteration = entry.iteration
 	}
 
 	// HB-627 addendum 8: the eviction watermark only ever names
@@ -586,13 +602,24 @@ export const assertSerializedSessionConsistent = (
 			return -1
 		}
 	}
+	// HB-636 addendum 35: this predicate mirrors the load
+	// guard's, low-order refusal included — shape alone let
+	// a small-order record save cleanly and then fail every
+	// load as corrupt-session. The intrinsic copy keeps the
+	// judged bytes the measured bytes (HB-1004 add. 271).
 	const isPublicKey = (value: unknown): value is Uint8Array => {
-		if (measure(value) !== 33 || (value as Uint8Array)[0] !== 0x05) return false
-		const bytes = value as Uint8Array
+		if (measure(value) !== 33) return false
+		const bytes = new Uint8Array(value as Uint8Array)
+		if (bytes[0] !== 0x05) return false
+		let nonZero = false
 		for (let index = 1; index < 33; index += 1) {
-			if (bytes[index] !== 0) return true
+			if (bytes[index] !== 0) {
+				nonZero = true
+				break
+			}
 		}
-		return false
+		if (!nonZero) return false
+		return !isLowOrderCurvePoint(bytes.subarray(1, 33))
 	}
 	const isIntegerInRange = (value: unknown, min: number, max: number): value is number =>
 		typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
@@ -684,6 +711,19 @@ export const assertSerializedSessionConsistent = (
 		let hasSendingChain = false
 		let hasAnySendingChain = false
 		let sendingChainKeyedByEphemeral = false
+		// HB-636 addenda 38/39: the current receiving chain
+		// (keyed by lastRemoteEphemeralKey) must exist and
+		// hold key material — the load guard's verdict,
+		// mirrored here so a record this save accepts is a
+		// record a load accepts. The one honest absence is
+		// an outgoing session awaiting its first reply,
+		// which names the peer's signed pre-key as
+		// lastRemoteEphemeralKey and always carries
+		// pendingPreKey (validated above). Open entries
+		// only, like the load guard: archived entries
+		// legitimately hold key-deleted chains.
+		let hasCurrentReceivingChain = false
+		let currentReceivingChainHasMaterial = false
 		for (const [chainKeyText, chainRaw] of Object.entries(chains)) {
 			const chain = rec(chainRaw, 'a chain entry is not an object')
 			const chainType = chain['chainType']
@@ -701,7 +741,20 @@ export const assertSerializedSessionConsistent = (
 			}
 			const chainKey = rec(chain['chainKey'], 'a chain key record is missing')
 			if (!isWireCounter(chainKey['counter'])) fail('a chain counter is out of range')
+			// HB-636 addendum 37: a sending counter parked at
+			// the wire ceiling can never advance — the next
+			// encrypt would persist 2^32 and die as
+			// invalid-record with no recovery verdict. The
+			// load guard calls it corrupt-session; refuse it
+			// here too, on the open entry that encrypts.
+			if (chainType === 1 && closed === -1 && (chainKey['counter'] as number) >= 0xffffffff) {
+				fail('a sending chain counter is at the wire ceiling')
+			}
 			const keyMaterial = chainKey['key']
+			if (measure(lastRemote) === 33 && chainKeyBytes.equals(Buffer.from(lastRemote as Uint8Array))) {
+				hasCurrentReceivingChain = true
+				currentReceivingChainHasMaterial = measure(keyMaterial) === 32
+			}
 			if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
 				if (measure(keyMaterial) !== 32) {
 					fail('a chain key is not 32 bytes')
@@ -741,6 +794,17 @@ export const assertSerializedSessionConsistent = (
 		}
 		if (hasAnySendingChain && !sendingChainKeyedByEphemeral) {
 			fail('a session entry sending chain is not keyed by its ephemeral key')
+		}
+		if (lastRemote !== undefined && lastRemote !== null) {
+			if (!isPublicKey(lastRemote)) {
+				fail('a session entry lastRemoteEphemeralKey is not a 33-byte prefixed public key')
+			}
+			if (closed === -1 && !hasCurrentReceivingChain && pendingPreKey === undefined) {
+				fail('a session entry holds no receiving chain for its last remote ephemeral key')
+			}
+			if (closed === -1 && hasCurrentReceivingChain && !currentReceivingChainHasMaterial) {
+				fail('the current receiving chain holds no key material')
+			}
 		}
 		if (closed === -1) {
 			openEntries += 1

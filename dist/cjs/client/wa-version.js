@@ -75,7 +75,34 @@ const MAX_VERSION_BODY_BYTES = 4 * 1024 * 1024;
 // TextDecoder decoded the real bytes, so an over-cap body was
 // accepted whole. The intrinsic getter cannot be shadowed.
 const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
-const intrinsicByteLength = (bytes) => typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+const intrinsicByteLength = (bytes) => {
+    try {
+        return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
+// HB-1004 addendum 247: `Array.isArray` on a revoked Proxy
+// throws a raw TypeError — a value that cannot answer its own
+// shape is not an array, so the structured options verdict
+// speaks instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * HB-1012 addendum 1: race one body-phase promise against the fetch
  * timeout. The AbortSignal only reaches fetchImpl; a body that stalls
@@ -153,7 +180,7 @@ const readBodyCapped = async (response, timeoutMs) => {
                         break;
                     }
                     const value = chunk.value;
-                    if (!(value instanceof Uint8Array)) {
+                    if (!isByteArray(value) || intrinsicByteLength(value) < 0) {
                         return undefined;
                     }
                     // HB-1012 addendum 5: both the empty-chunk
@@ -420,7 +447,7 @@ const fallbackLatest = () => ({ version: [...exports.BUNDLED_WA_VERSION], isLate
 // refuses to build. The candidate gate takes the same cap.
 const isSaneVersionComponent = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff;
 /** True when a candidate version is an array whose every component passes the sanity gate. */
-const isSaneVersion = (value) => Array.isArray(value) &&
+const isSaneVersion = (value) => isArrayValue(value) &&
     value.length >= 1 &&
     value.length <= 8 &&
     value.every((part) => typeof part === 'number' && isSaneVersionComponent(part));
@@ -428,7 +455,7 @@ const resolveFetchOptions = (options) => {
     // HB-975 addendum 29: only an omitted options value defaults —
     // a present null/array/non-object silently fetched with the
     // default implementation and timeout.
-    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+    if (options !== undefined && (options === null || typeof options !== 'object' || isArrayValue(options))) {
         throw new errors_js_1.SessionError('bad-version-options', 'version fetch options must be an object when supplied');
     }
     const opts = options ?? {};
@@ -633,7 +660,7 @@ exports.fetchLatestWaVersion = fetchLatestWaVersion;
  * least the bundled version, even fully offline on first run.
  */
 const createConnectVersionResolver = (options = {}) => {
-    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+    if (options !== undefined && (options === null || typeof options !== 'object' || isArrayValue(options))) {
         throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver options must be an object when supplied');
     }
     const opts = options ?? {};
@@ -662,17 +689,47 @@ const createConnectVersionResolver = (options = {}) => {
             return latest.version;
         });
     const store = (0, version_store_js_1.createVersionStore)({ storage, fetchLatest });
+    // HB-872 addendum 1: the remembered floor. A store failure
+    // (a malformed fetch verdict throwing inside resolve, a
+    // storage read failing) used to degrade straight to the
+    // bundled floor — below a newer version this client had
+    // already remembered, so the next handshake advertised a
+    // version the server had moved past. Degrade to the newer
+    // of bundled and remembered; bundled only when nothing
+    // sane is remembered.
+    let standing = [...exports.BUNDLED_WA_VERSION];
+    const rememberedFloor = async () => {
+        try {
+            const text = await storage.read();
+            if (typeof text === 'string') {
+                const parsed = JSON.parse(text);
+                const version = parsed?.version;
+                if (isSaneVersion(version) && (0, version_store_js_1.compareVersions)(version, standing) > 0) {
+                    standing = [...version];
+                }
+            }
+        }
+        catch {
+            // An unreadable memory degrades to the standing floor.
+        }
+        return [...standing];
+    };
     return {
         resolve: async () => {
             try {
-                return await store.resolve();
+                const resolved = await store.resolve();
+                if (isSaneVersion(resolved) && (0, version_store_js_1.compareVersions)(resolved, standing) > 0) {
+                    standing = [...resolved];
+                }
+                return (0, version_store_js_1.compareVersions)(resolved, standing) >= 0 ? resolved : [...standing];
             }
             catch {
                 // The connect path must not die on version bookkeeping:
-                // any store failure degrades to the bundled floor.
-                return [...exports.BUNDLED_WA_VERSION];
+                // any store failure degrades to the remembered floor.
+                return rememberedFloor();
             }
-        }
+        },
+        lastKnown: () => [...standing]
     };
 };
 exports.createConnectVersionResolver = createConnectVersionResolver;

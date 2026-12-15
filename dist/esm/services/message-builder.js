@@ -19,7 +19,7 @@
 // a structured error while `build()` keeps working offline.
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
-import { KernelError } from '../kernel/errors.js';
+import { KernelError, safeErrorMessage } from '../kernel/errors.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { buildOutgoing, snapshotPlainValue } from './content.js';
 import { parseInteropJid } from './interop.js';
@@ -101,6 +101,17 @@ const isRecord = (value) => {
 const isKernelErrorValue = (error) => {
     try {
         return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 246: a revoked callable passes typeof;
+// the sender verdict probes liveness so a dead sender
+// takes the structured invalid-sender refusal at the gate.
+const isLiveFunction = (value) => {
+    try {
+        return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined;
     }
     catch {
         return false;
@@ -223,7 +234,7 @@ const sendVia = async (sender, jidInput, built) => {
     catch {
         return fail('builder-invalid-sender', 'this builder was created with a sender port whose send() could not be read');
     }
-    if (typeof send !== 'function') {
+    if (!isLiveFunction(send)) {
         return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method');
     }
     // Parity options (HB-743 / HB-745): build() built this content
@@ -242,11 +253,26 @@ const sendVia = async (sender, jidInput, built) => {
     // send reported whatever the callbacks said. Adoption settles
     // the returned value too, the tree's standing isolation rule
     // at host boundaries.
-    return adoptThenable(send.call(sender, jid, built.content, {
-        legacyInteractive: true,
-        mentionFormat: 'keep',
-        ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
-    }));
+    // HB-676 addendum 108: the sender handoff is wrapped
+    // like sendViaPort wraps its own — adoption closed the
+    // orphan facet (addendum 84) but a raw sender throw
+    // still escaped with no code. A structured sender
+    // failure keeps its own code.
+    try {
+        return await adoptThenable(send.call(sender, jid, built.content, {
+            legacyInteractive: true,
+            mentionFormat: 'keep',
+            ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+        }));
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        return fail('builder-sender-failed', 'this builder sender port failed', {
+            reason: safeErrorMessage(error)
+        });
+    }
 };
 /**
  * Fluent rich-response builder. Text primitives compile through the

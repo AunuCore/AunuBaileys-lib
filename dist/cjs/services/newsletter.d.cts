@@ -123,9 +123,17 @@ export declare class NewsletterService implements DomainService {
     private readonly bus?;
     readonly name = "newsletter";
     private readonly iq;
+    /**
+     * HB-975 addendum 66 (service side): the bus emit slot,
+     * snapshotted and bound at construction — every emit site
+     * read `this.bus?.emit` live, so a revoked or flipping
+     * emit slot threw raw after the write had landed.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
+    private emitEvent;
     getNewsletterMetadata(jid: string): Promise<NewsletterMetadata>;
     /**
      * Fetch channel insight metrics (D-0671-D1, wire shape per the

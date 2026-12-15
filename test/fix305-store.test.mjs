@@ -90,7 +90,12 @@ test('HB-730: a transient non-content read failure does not wedge the store', as
 	// a non-content failure that says nothing about the store data.
 	await fs.mkdir(file)
 	const store = new SingleFileKeyValueStore(file)
-	await assert.rejects(store.get('k'), (err) => err.code === 'EISDIR')
+	// Batch 3.0.24 item 39/68 (HB-676 addendum 113): a direct-use
+	// fs read failure no longer escapes as the raw EISDIR errno —
+	// the store's own contract is the structured backend-failed
+	// verdict on every surface. The HB-730 wedge assertion below
+	// (the same instance recovers) is unchanged.
+	await assert.rejects(store.get('k'), (err) => err.code === 'auth-state/backend-failed')
 
 	// The path becomes a valid store file: the SAME instance must
 	// retry the read instead of re-awaiting the rejected promise.

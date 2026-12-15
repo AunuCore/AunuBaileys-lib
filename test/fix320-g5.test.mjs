@@ -819,13 +819,20 @@ test('HB-1018 add. 73: lone-surrogate store-returned signal values echo well-for
 	backing.preKeyIds = async () => [1]
 	backing.loadRegistrationId = async () => `r${LONE}`
 	const provider = new EngineSignalProvider(backing)
-	for (const call of [() => provider.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: '628222' }), () => provider.registrationId()]) {
-		await assert.rejects(call, (error) => error && wf(error.message) && wf(JSON.stringify(error.context ?? {})))
-	}
+	// HB-967 add. 5/6 + HB-609 add. 82 (batch 3.0.24): malformed
+	// store-returned identity material now heals (fresh mint / domain
+	// re-mint) instead of rejecting; the healed values are numeric
+	// and well-formed, so no lone surrogate is ever echoed.
+	const bundle = await provider.ownPreKeyBundle({ oneTimeCount: 1, reuseUnconsumedOneTimeKey: true, reusePeerId: '628222' })
+	assert.ok(Number.isSafeInteger(bundle.signedPreKey.keyId) && wf(JSON.stringify(bundle)))
+	const healedRegId = await provider.registrationId()
+	assert.ok(Number.isSafeInteger(healedRegId) && healedRegId >= 1 && healedRegId <= 16383)
 
 	// A valid emoji pair straddling the 128-char identifier cap must
-	// truncate pair-safely in the echoed context.
-	const longId = `${'g'.repeat(127)}${EMOJI}${'x'.repeat(20)}`
+	// truncate pair-safely in the echoed context. HB-609 add. 82
+	// (batch 3.0.24): the poisoned store above now heals, so the
+	// refusal is driven by the id itself (lone surrogate tail).
+	const longId = `${'g'.repeat(127)}${EMOJI}${'x'.repeat(20)}\uD800`
 	await assert.rejects(
 		() => provider.createGroupSession(longId),
 		(error) => error && wf(error.message) && wf(JSON.stringify(error.context ?? {}))

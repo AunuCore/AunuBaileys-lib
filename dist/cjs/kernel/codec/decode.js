@@ -25,6 +25,32 @@ exports.MAX_TOTAL_NODES = 100_000;
 /** Largest accepted decompressed stanza size (128 MiB). */
 exports.MAX_DECOMPRESSED_SIZE = 128 * 1024 * 1024;
 const COMPRESSION_FLAG = 0x02;
+// HB-1004 addendum 248: `instanceof` runs the getPrototypeOf
+// trap on host values — a revoked Proxy frame threw a raw
+// TypeError out of decodeNode's shape gate, and a
+// Proxy-wrapped genuine view passed the gate only for its
+// subarray/length reads to answer through traps. The gate
+// is guarded, the length is measured intrinsically, and
+// the frame is copied once through the intrinsic view;
+// everything downstream reads the plain copy.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicByteLength = (bytes) => {
+    try {
+        return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
+const typedArraySubarray = Uint8Array.prototype.subarray;
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 class ByteReader {
     buffer;
     cursor = 0;
@@ -287,16 +313,25 @@ const readNode = (reader, depth, state) => {
  * when its compression bit is set the remainder is zlib-inflated first.
  */
 const decodeNode = (frame) => {
-    if (!(frame instanceof Uint8Array)) {
+    if (!isByteArray(frame)) {
         throw new errors_js_1.CodecError('invalid-frame', 'a frame must be a Uint8Array of wire bytes', {
             received: frame === null ? 'null' : typeof frame
         });
     }
-    if (frame.length < 1) {
+    const frameLength = intrinsicByteLength(frame);
+    if (frameLength < 0) {
+        throw new errors_js_1.CodecError('invalid-frame', 'a frame could not be measured (not a genuine byte view)');
+    }
+    if (frameLength < 1) {
         throw new errors_js_1.CodecError('empty-frame', 'cannot decode an empty frame');
     }
-    let payload = frame.subarray(1);
-    if ((frame[0] & COMPRESSION_FLAG) !== 0) {
+    // The copy preserves the frame's byte shape (Buffer in,
+    // Buffer content out) so decoded byte content keeps the
+    // type downstream consumers already observe.
+    const frameView = typedArraySubarray.call(frame, 0, frameLength);
+    const frameBytes = Buffer.isBuffer(frame) ? Buffer.from(frameView) : Uint8Array.from(frameView);
+    let payload = frameBytes.subarray(1);
+    if ((frameBytes[0] & COMPRESSION_FLAG) !== 0) {
         try {
             payload = (0, node_zlib_1.inflateSync)(payload, { maxOutputLength: exports.MAX_DECOMPRESSED_SIZE });
         }

@@ -60,6 +60,14 @@ export interface BroadcastRelayFailure {
     jid: string;
     code: string;
     message: string;
+    /**
+     * True when the failure is a send timeout (HB-676
+     * addendum 117): the bound cannot cancel the sender
+     * call, so the message may yet be delivered to this
+     * recipient — retrying the entry blindly can
+     * duplicate it. Absent for certain failures.
+     */
+    mayStillDeliver?: boolean;
 }
 export interface BroadcastRelayResult {
     /** The deduplicated broadcast JIDs the relay was attempted against, in caller order. */

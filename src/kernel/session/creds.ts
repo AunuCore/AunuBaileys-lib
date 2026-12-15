@@ -9,6 +9,7 @@
 
 import { parseJid } from '../codec/jid.js'
 import { safeStringify, SessionError } from '../errors.js'
+import { sliceWellFormed } from '../safe-render.js'
 import { deriveX25519PublicKey, type KeyPairBytes } from './crypto.js'
 
 /** Key material as a host may supply it: raw bytes, or a base64 string. */
@@ -165,17 +166,24 @@ const intrinsicByteLength = (bytes: Uint8Array): number => {
 	}
 }
 
-// HB-1004 addendum 153: the subarray is taken through the
-// intrinsic TypedArray method captured here, never through a
-// member access on the host view — an own-property subarray
-// getter on a genuine view threw raw out of every copy.
-const typedArraySubarray = Uint8Array.prototype.subarray as (
-	this: Uint8Array,
-	begin?: number,
-	end?: number
-) => Uint8Array
+// HB-1004 addendum 274: the intrinsic subarray still builds
+// its result through Symbol.species — a subclass whose species
+// fabricates another buffer silently substituted foreign bytes
+// for the measured view (a 100-byte account-details blob
+// snapshot as 3 bytes of 9s), and the blob sites carry no
+// length recheck to catch it. Allocate and copy per index
+// instead: no species, no subarray member, no shadowed length
+// is ever consulted — only the intrinsic byte length and the
+// view's own elements.
+const copyBytes = (bytes: Uint8Array): Buffer => {
+	const length = intrinsicByteLength(bytes)
+	const out = Buffer.alloc(length)
+	for (let index = 0; index < length; index += 1) {
+		out[index] = bytes[index] as number
+	}
 
-const copyBytes = (bytes: Uint8Array): Buffer => Buffer.from(typedArraySubarray.call(bytes, 0, intrinsicByteLength(bytes)))
+	return out
+}
 
 // HB-1004 addendum 219: shape probes must survive a revoked
 // Proxy — `Array.isArray` and `instanceof` run the proxy's
@@ -294,13 +302,25 @@ const requireCanonicalBase64 = (value: unknown, label: string, minBytes: number,
 
 /** HB-1035 addendum 14: validate and copy the app-state sync key records. */
 const normalizeAppStateSyncKeys = (raw: unknown): AppStateSyncKeyRecord[] => {
-	if (!isArrayValue(raw) || raw.length > MAX_APP_STATE_SYNC_KEYS) {
+	if (!isArrayValue(raw)) {
+		throw new SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${MAX_APP_STATE_SYNC_KEYS} key records`)
+	}
+
+	// HB-1004 addendum 265: the length claim is snapshotted
+	// once and judged as a count. Reading `raw.length` again
+	// in the loop condition let a length getter answer 16 to
+	// the cap check and 20 to the loop — the normalized creds
+	// then violated their own cap and were refused at save,
+	// breaking normalize→save round-trips; a non-number
+	// length silently normalized to an empty list.
+	const count: unknown = hostRead(() => raw.length)
+	if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > MAX_APP_STATE_SYNC_KEYS) {
 		throw new SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${MAX_APP_STATE_SYNC_KEYS} key records`)
 	}
 
 	const seenKeyIds = new Set<string>()
 	const keys: AppStateSyncKeyRecord[] = []
-	for (let index = 0; index < raw.length; index += 1) {
+	for (let index = 0; index < count; index += 1) {
 		const entry = hostRead(() => raw[index])
 		if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
 			throw new SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}] must be a key record`)
@@ -404,7 +424,11 @@ export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: nu
 	// literals below — a Symbol label from a JS host threw a raw
 	// TypeError there instead of this function's structured
 	// verdict. Render it defensively once.
-	const safeLabel = typeof label === 'string' ? label : safeStringify(label)
+	// HB-982 addendum 112: a rejected value echoed into an
+	// error message or context is capped at 512 characters —
+	// an oversize label or id rode whole into every log line
+	// printing the refusal.
+	const safeLabel = typeof label === 'string' ? sliceWellFormed(label, 512) : sliceWellFormed(safeStringify(label), 512)
 	label = safeLabel
 	// HB-1004 addendum 183: expectedLength rides into Math.ceil
 	// and the same templates — a Symbol length from a JS host
@@ -414,7 +438,7 @@ export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: nu
 	if (!Number.isSafeInteger(expectedLength) || expectedLength <= 0) {
 		throw new SessionError('bad-key-material', `${label} has an invalid expected length — key material lengths are positive integers`, {
 			label,
-			expected: safeStringify(expectedLength)
+			expected: sliceWellFormed(safeStringify(expectedLength), 512)
 		})
 	}
 	let bytes: Buffer
@@ -591,7 +615,7 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 		throw new SessionError('bad-credentials', 'identityKey and noiseKey must be different key pairs')
 	}
 	if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`)
+		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${sliceWellFormed(safeStringify(registrationId), 512)}`)
 	}
 
 	const creds: Credentials = { identityKey, noiseKey, registrationId }
@@ -754,8 +778,15 @@ const requirePairShape = (pair: KeyPairBytes, label: string): KeyPairBytes => {
 	// a snapshot is the pairing rollback source and the stores'
 	// save path, so a mismatched pair must not enter through
 	// it either. Judged on copies, never the host views.
-	assertPairConsistent({ publicKey: copyBytes(publicKey), privateKey: copyBytes(privateKey) }, label)
-	return { publicKey, privateKey }
+	// HB-1004 addendum 273: the copies the assert judged are
+	// the values handed back. Returning the host views let a
+	// later field getter (me, read after the pairs) mutate the
+	// host bytes between the assert and the snapshot's own
+	// copy — the snapshot then carried a pair no assert had
+	// ever judged, and re-snapshotting it refused.
+	const pairCopy = { publicKey: copyBytes(publicKey), privateKey: copyBytes(privateKey) }
+	assertPairConsistent(pairCopy, label)
+	return pairCopy
 }
 
 /** Deep-copies validated credentials so snapshots cannot be mutated through the original. */
@@ -804,7 +835,7 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	// with a string registrationId or numeric me.id snapshotted
 	// cleanly and poisoned every later consumer.
 	if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`)
+		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${sliceWellFormed(safeStringify(registrationId), 512)}`)
 	}
 
 	if (advSecretKeyRaw !== undefined && (!isByteArray(advSecretKeyRaw) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {
@@ -1200,6 +1231,16 @@ const assertPairingWindowShape = (window: PairingAttemptWindow): PairingAttemptW
 		attempts < 0 ||
 		attempts > MAX_PAIRING_ATTEMPTS ||
 		!isEpochMs(windowStartedAt) ||
+		// HB-732 addenda 3/4: the fields cohere or the shape
+		// refuses — attempts without a window start and a
+		// window start without attempts both exempted
+		// themselves from the monotonic guard below (its stale
+		// check keys on a non-zero start and a lower count),
+		// overwrote a live spent window, and refunded the
+		// pairing budget. The cleared state {0, 0} is the one
+		// zero-start shape that stays legal.
+		(attempts > 0 && windowStartedAt === 0) ||
+		(attempts === 0 && windowStartedAt > 0) ||
 		isFarFuturePairingWindowStart(windowStartedAt)
 	) {
 		throw new SessionError(

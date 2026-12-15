@@ -18,6 +18,35 @@ const sanitizePositiveMs = (value, fallback) => {
     // (HB-547 add. 4): floor every accepted value at 1 ms.
     return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback;
 };
+// HB-1004 addendum 247: `Array.isArray` on a revoked Proxy
+// throws a raw TypeError — a value that cannot answer its own
+// shape is not an array, so the structured bad-options verdict
+// speaks instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 250: `typeof` alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — the
+// verdict accepted a dead reconnect callback as live, counted
+// attempts, and never reconnected. A function that cannot
+// answer its own prototype is not callable in any usable sense.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const requireBackoffOptions = (options) => {
     // HB-975 addendum 29: only an omitted options value defaults —
     // a present null/array/string silently became the default
@@ -25,7 +54,7 @@ const requireBackoffOptions = (options) => {
     if (options === undefined) {
         return {};
     }
-    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    if (options === null || typeof options !== 'object' || isArrayValue(options)) {
         throw new TransportError('bad-options', 'backoff options must be an object when supplied');
     }
     return options;
@@ -70,8 +99,8 @@ export const backoffDelay = (attempt, options = {}) => {
  * Owns the single reconnect timer for a transport. `stop()` clears the
  * pending timer and disarms the timer: after `stop()` the callback can
  * never fire and `schedule()` is a no-op until `reset()` re-arms it.
- * `reset()` also zeroes the attempt count; it does not cancel a timer
- * that is already pending.
+ * `reset()` also zeroes the attempt count and cancels a pending
+ * timer, so the next schedule recomputes its delay (HB-930 add. 1).
  */
 export class ReconnectTimer {
     callback;
@@ -85,7 +114,7 @@ export class ReconnectTimer {
         // HB-975 addendum 23: a non-function callback used to
         // schedule, count an attempt, and die silently inside the
         // timer's catch — the reconnect simply never happened.
-        if (typeof callback !== 'function') {
+        if (!isLiveFunction(callback)) {
             throw new TransportError('bad-options', 'ReconnectTimer requires a callback function');
         }
         // HB-1004 add. 5: snapshot the backoff fields at construction;
@@ -158,6 +187,18 @@ export class ReconnectTimer {
     reset() {
         this.attempt = 0;
         this.stopped = false;
+        // HB-930 addendum 1: a timer armed under the old
+        // schedule keeps its stale delay — reset() zeroed the
+        // attempt count but left the pending timer armed for
+        // the old attempt's backoff, and schedule() then
+        // reported that stale delay instead of the fresh
+        // base delay. Cancel the pending timer so the next
+        // schedule() recomputes the delay at arm time.
+        if (this.timer !== undefined) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+            this.pendingDelay = 0;
+        }
     }
     /**
      * Re-arm after `stop()` without touching the attempt count

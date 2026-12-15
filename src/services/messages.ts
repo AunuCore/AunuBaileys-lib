@@ -1273,7 +1273,16 @@ const DECRYPT_ORDER_DEPENDENT_CODES: ReadonlySet<string> = new Set(['signal/no-s
 const DECRYPT_CORRUPT_KEY_CODES: ReadonlySet<string> = new Set([
 	'signal/corrupt-pre-key',
 	'signal/corrupt-signed-pre-key',
-	'signal/corrupt-session'
+	'signal/corrupt-session',
+	// HB-636 addendum 34: a corrupt stored identity pin is the
+	// same deterministic family — every pre-key message from
+	// that peer fails the pin-bind load guard identically, so
+	// waiting out the three-strike threshold only burned two
+	// more genuine messages before the reset that clears the
+	// corrupt pin. The bundle-first recovery order keeps the
+	// first-failure escalation safe, exactly as for the
+	// corrupt-session record above.
+	'signal/corrupt-peer-identity'
 ])
 /**
  * Abandon bound for a per-chat lock whose holder never settles
@@ -1753,6 +1762,16 @@ const isCallerInputPreFrameError = (err: unknown): boolean => {
 		code.startsWith('content/') ||
 		code.startsWith('identity/') ||
 		code === 'messages/group-members-required' ||
+		// HB-809 addendum 5: the fan-out binding refusals
+		// raise 'messages/invalid-input' inside sendOnce
+		// when a head check was deferred (credentials
+		// unreadable at the head, recovered by sendOnce) —
+		// every invalid-input this path raises is a
+		// pre-frame caller refusal (bindings, audience and
+		// member shapes are all judged before any frame is
+		// built), so it takes the same no-dead-letter
+		// treatment as the head refusals.
+		code === 'messages/invalid-input' ||
 		code === 'signal/invalid-bundle' ||
 		// The protobuf builder's deterministic refusal
 		// (HB-960 + addendum 1): the frame was never built
@@ -2939,6 +2958,38 @@ const settleThenable = (
 }
 
 /**
+ * Read a host result's `then` exactly once and pin it
+ * (HB-676 addendum 114): the receipt handoff sites used to
+ * pre-check `typeof result.then === 'function'` and then let
+ * adoption read `then` a second time — a flipping getter
+ * answered a function first and a non-function second, so
+ * adoption resolved the plain value, the handoff was
+ * confirmed, and the receipt/hist_sync dedup marks locked
+ * in for a send that never settled. The pinned wrapper
+ * carries the single read into adoption (the kernel's own
+ * single-read discipline, HB-676 addendum 81) while the
+ * delegate keeps the original receiver. A throwing getter
+ * still throws here, inside the caller's own try.
+ */
+const pinnedThenableOf = (result: unknown): PromiseLike<unknown> | undefined => {
+	if (result === null || (typeof result !== 'object' && typeof result !== 'function')) {
+		return undefined
+	}
+
+	const then = (result as { then?: unknown }).then
+	if (typeof then !== 'function') {
+		return undefined
+	}
+
+	const pinned = then as (onFulfilled: (value: unknown) => void, onRejected: (err: unknown) => void) => unknown
+	const wrapper = {
+		then: (onFulfilled: (value: unknown) => void, onRejected: (err: unknown) => void): unknown =>
+			pinned.call(result, onFulfilled, onRejected)
+	}
+	return wrapper as PromiseLike<unknown>
+}
+
+/**
  * Settle one host bus emit result (HB-676 addendum 80): emit
  * is typed void, so an async host bus is type-legal — its
  * rejected promise used to orphan at every busEmit site.
@@ -2997,6 +3048,8 @@ export class MessagesService implements DomainService {
 	/** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
 	private readonly portNoteAppStateSyncKeyShare: SessionPort['noteAppStateSyncKeyShare']
 	private readonly portNoteHistorySyncCommitted: SessionPort['noteHistorySyncCommitted']
+	/** HB-1035 addendum 26: the core's app-state key-request subscription, snapshotted like the other app-state ports. */
+	private readonly portOnAppStateKeyRequest: SessionPort['onAppStateKeyRequest']
 	private readonly portIdentity: SessionPort['identity']
 	private readonly busOn: TypedBus<MessagesEventMap>['on']
 	private readonly busEmit: TypedBus<MessagesEventMap>['emit']
@@ -3468,6 +3521,8 @@ export class MessagesService implements DomainService {
 	private receiptUnsubscribe: (() => void) | undefined
 	private ackUnsubscribe: (() => void) | undefined
 	private settingsUnsubscribe: (() => void) | undefined
+	/** HB-1035 addendum 26: the app-state key-request subscription's unsubscribe. */
+	private appStateKeyRequestUnsubscribe: (() => void) | undefined
 	private disposed = false
 	private started = false
 	/**
@@ -3625,6 +3680,7 @@ export class MessagesService implements DomainService {
 		const portQuery: unknown = hostRead(() => port.query)
 		const portNoteAppStateSyncKeyShare: unknown = hostRead(() => port.noteAppStateSyncKeyShare)
 		const portNoteHistorySyncCommitted: unknown = hostRead(() => port.noteHistorySyncCommitted)
+		const portOnAppStateKeyRequest: unknown = hostRead(() => port.onAppStateKeyRequest)
 		const portIdentity: unknown = hostRead(() => port.identity)
 		// HB-1004 addendum 88: the identity methods join the
 		// same snapshot — pnFor/lidFor/linkAltClaim were read
@@ -3694,6 +3750,10 @@ export class MessagesService implements DomainService {
 
 		if (portNoteHistorySyncCommitted !== undefined && !isLiveFunction(portNoteHistorySyncCommitted)) {
 			throw new KernelError('messages/invalid-input', 'MessagesService port noteHistorySyncCommitted must be a function when supplied')
+		}
+
+		if (portOnAppStateKeyRequest !== undefined && !isLiveFunction(portOnAppStateKeyRequest)) {
+			throw new KernelError('messages/invalid-input', 'MessagesService port onAppStateKeyRequest must be a function when supplied')
 		}
 
 		// The port's signal provider joins the same check
@@ -3911,6 +3971,10 @@ export class MessagesService implements DomainService {
 		this.portNoteHistorySyncCommitted =
 			isLiveFunction(portNoteHistorySyncCommitted)
 				? () => (portNoteHistorySyncCommitted as NonNullable<SessionPort['noteHistorySyncCommitted']>).call(port)
+				: undefined
+		this.portOnAppStateKeyRequest =
+			isLiveFunction(portOnAppStateKeyRequest)
+				? (handler) => (portOnAppStateKeyRequest as NonNullable<SessionPort['onAppStateKeyRequest']>).call(port, handler)
 				: undefined
 		this.portIdentity = {
 			pnFor: (identityMethods.pnFor as SessionPort['identity']['pnFor']).bind(portIdentity),
@@ -4149,11 +4213,12 @@ export class MessagesService implements DomainService {
 
 		try {
 			const result: unknown = hook(info)
-			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-				const then = (result as { then?: unknown }).then
-				if (typeof then === 'function') {
-					settleThenable(result as PromiseLike<unknown>, undefined, () => {})
-				}
+			// HB-676 addendum 114: one pinned `then` read — the
+			// verdict read and the adoption read were two, and
+			// a flipping getter settled nothing at all.
+			const pinned = pinnedThenableOf(result)
+			if (pinned !== undefined) {
+				settleThenable(pinned, undefined, () => {})
 			}
 		} catch {
 			// Hook failures are isolated from the pipeline by design.
@@ -4170,12 +4235,13 @@ export class MessagesService implements DomainService {
 			// HB-676 addendum 46: an async unsubscribe's rejection
 			// must not orphan — settle whatever it returns.
 			const result: unknown = unsubscribe()
-			if (
-				result !== null &&
-				(typeof result === 'object' || typeof result === 'function') &&
-				typeof (result as { then?: unknown }).then === 'function'
-			) {
-				settleThenable(result as PromiseLike<unknown>, undefined, () => {})
+			// HB-676 addendum 114: the single pinned read, as
+			// at the receipt handoff — a flipping `then`
+			// getter left the unsubscribe's rejection
+			// unsettled between the verdict and the adoption.
+			const pinned = pinnedThenableOf(result)
+			if (pinned !== undefined) {
+				settleThenable(pinned, undefined, () => {})
 			}
 		} catch {
 			// Teardown continues: the remaining subscriptions and the
@@ -4289,6 +4355,25 @@ export class MessagesService implements DomainService {
 					}
 				})
 			)
+			// HB-1035 addendum 26: the core reports app-state
+			// keys its syncd fetch named but does not hold;
+			// the request to the primary is an ordinary
+			// encrypted protocol message, so it leaves through
+			// this service's send path. Absent on ports without
+			// the subscription — the core then simply never
+			// asks, exactly as before.
+			if (this.portOnAppStateKeyRequest !== undefined) {
+				install(
+					this.portOnAppStateKeyRequest((keyIds) => {
+						void this.sendAppStateKeyRequest(keyIds).catch(() => {
+							// Best-effort sync duty: a failed request
+							// send is re-reported by the next resync
+							// fetch only for ids not yet requested;
+							// the session itself never breaks on it.
+						})
+					})
+				)
+			}
 		} catch (err) {
 			for (const unsubscribe of installed) {
 				this.callUnsubscribe(unsubscribe)
@@ -4303,6 +4388,7 @@ export class MessagesService implements DomainService {
 		this.receiptUnsubscribe = installed[2]
 		this.ackUnsubscribe = installed[3]
 		this.settingsUnsubscribe = installed[4]
+		this.appStateKeyRequestUnsubscribe = installed[5]
 	}
 
 	dispose(): void {
@@ -4326,12 +4412,13 @@ export class MessagesService implements DomainService {
 		// before the other subscriptions and the cleanup below, and
 		// left `unsubscribe` set so start() returned at its guard
 		// with the old handlers still installed.
-		const unsubscribes = [this.unsubscribe, this.notificationUnsubscribe, this.receiptUnsubscribe, this.ackUnsubscribe, this.settingsUnsubscribe]
+		const unsubscribes = [this.unsubscribe, this.notificationUnsubscribe, this.receiptUnsubscribe, this.ackUnsubscribe, this.settingsUnsubscribe, this.appStateKeyRequestUnsubscribe]
 		this.unsubscribe = undefined
 		this.notificationUnsubscribe = undefined
 		this.receiptUnsubscribe = undefined
 		this.ackUnsubscribe = undefined
 		this.settingsUnsubscribe = undefined
+		this.appStateKeyRequestUnsubscribe = undefined
 		try {
 			for (const unsubscribe of unsubscribes) {
 				this.callUnsubscribe(unsubscribe)
@@ -4355,6 +4442,40 @@ export class MessagesService implements DomainService {
 	}
 
 	// ---- send ---------------------------------------------------------------
+
+	/**
+	 * HB-1035 addendum 26: ask the primary for the app-state
+	 * keys the core's syncd fetch named. The request is a
+	 * protocol message to the account's own primary JID
+	 * (the companion's me id without its device part); the
+	 * primary answers with a key share, which the receive
+	 * path hands to the core. Fire-and-forget sync duty: a
+	 * send failure is contained by the caller.
+	 */
+	private async sendAppStateKeyRequest(keyIds: readonly Uint8Array[]): Promise<void> {
+		if (this.disposed || keyIds.length === 0) {
+			return
+		}
+
+		const meId = this.portCreds()?.me?.id
+		if (typeof meId !== 'string' || meId.length === 0) {
+			return
+		}
+
+		const at = meId.indexOf('@')
+		if (at <= 0) {
+			return
+		}
+
+		const user = meId.slice(0, at).split(':')[0]
+		if (user === undefined || user.length === 0) {
+			return
+		}
+
+		await this.send(`${user}@s.whatsapp.net`, {
+			appStateSyncKeyRequest: { keyIds: keyIds.slice(0, 16).map((keyId) => new Uint8Array(keyId)) }
+		})
+	}
 
 	async send(chatJid: string, content: ContentInput, opts: SendOptions = {}): Promise<StoredMessage> {
 		// The generation this send belongs to (HB-698 addendum 18):
@@ -4561,7 +4682,11 @@ export class MessagesService implements DomainService {
 				}
 			}
 		} catch (err) {
-			if (err instanceof KernelError) throw err
+			// HB-1004 addendum 245: the instanceof question
+			// itself throws on a revoked thrown value,
+			// replacing this structured verdict with a raw
+			// TypeError from inside the catch.
+			if (isKernelErrorValue(err)) throw err
 			throw new KernelError('messages/invalid-input', 'send options could not be read')
 		}
 
@@ -4579,7 +4704,7 @@ export class MessagesService implements DomainService {
 			// snapshot cap itself, its node-bound verdict, and
 			// every other caller's 'content/invalid-shape' stand.
 			if (
-				err instanceof KernelError &&
+				isKernelErrorValue(err) &&
 				safeErrorCode(err) === 'content/invalid-shape' &&
 				safeErrorContext(err)['snapshotBound'] === 'bytes'
 			) {
@@ -4761,6 +4886,21 @@ export class MessagesService implements DomainService {
 			})
 		}
 
+		// HB-1057 addendum 2: an audience entry naming our own
+		// address is refused here, before the lock — the status
+		// branch used to encrypt for our own slot, fail
+		// no-session, and dead-letter the post as a delivery
+		// failure for what is a caller input error (the
+		// HB-746 pattern). The comparison is over address
+		// form sets, so a linked alternate spelling of
+		// ourselves is refused identically; sendOnce repeats
+		// the refusal for credentials that recover mid-send.
+		if (opts.statusAudience !== undefined && opts.statusAudience.some((entry) => this.isSelfAddress(entry))) {
+			throw new KernelError('messages/invalid-input', 'send option statusAudience must not name our own address', {
+				chatId: chatJid
+			})
+		}
+
 		// A group send without members is refused up front
 		// (HB-809 addendum 2): the distribution path inside
 		// sendOnce throws 'messages/group-members-required' before
@@ -4844,7 +4984,16 @@ export class MessagesService implements DomainService {
 			// converts a no-session verdict under unreadable
 			// credentials into the credentials verdict, with
 			// no dead letter.
-			if (this.isSelfAddress(selfTarget)) {
+			// HB-1035 addendum 26: the one self-addressed send
+			// this path must carry is the app-state key
+			// request to the primary device. The primary is a
+			// distinct signal address from this companion, and
+			// the bundle fetch (HB-1056) establishes its
+			// session, so the no-session premise above does
+			// not hold for it. Every other self-send keeps the
+			// refusal.
+			const isKeyRequest = 'appStateSyncKeyRequest' in content && content.appStateSyncKeyRequest !== undefined
+			if (!isKeyRequest && this.isSelfAddress(selfTarget)) {
 				throw new KernelError(
 					'messages/self-send-unsupported',
 					'sending to our own address is not supported: no signal session with ourselves can ever be established on this send path',
@@ -5347,13 +5496,14 @@ export class MessagesService implements DomainService {
 			// port return's `then` — a throwing getter there used
 			// to escape raw past the port-call try and swallow the
 			// pipeline's emit after a landed commit.
-			if (
-				result !== null &&
-				(typeof result === 'object' || typeof result === 'function') &&
-				typeof (result as { then?: unknown }).then === 'function'
-			) {
+			// HB-676 addendum 114: that read is the ONLY read —
+			// the pinned wrapper carries it into adoption, so a
+			// flipping getter can no longer confirm a handoff
+			// whose thenable was never actually invoked.
+			const pinned = pinnedThenableOf(result)
+			if (pinned !== undefined) {
 				settleThenable(
-					result as PromiseLike<unknown>,
+					pinned,
 					() => onConfirmed?.(),
 					(err: unknown) => {
 						// HB-698 addendum 19: the port promise can
@@ -5668,6 +5818,19 @@ export class MessagesService implements DomainService {
 		lockForms?: ReadonlySet<string>,
 		callerSuppliedMessageId?: boolean
 	): Promise<StoredMessage> {
+		// HB-698 addendum 38: a send that reaches its first
+		// attempt already disposed (or in a stale generation)
+		// refuses before anything is built, resolved or
+		// encrypted — sendWithRetry's attempt-boundary check
+		// only covers attempts after the first, so the first
+		// attempt used to run roster and encrypt work for a
+		// dead generation and refuse only at the frame.
+		if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+			throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+				chatId: chatJid
+			})
+		}
+
 		const kind = contentKindOf(content)
 		// The target is the address send() resolved and locked on
 		// (HB-556 addendum 1), when that resolution succeeded; only a
@@ -5826,7 +5989,30 @@ export class MessagesService implements DomainService {
 					})
 				}
 
-				for (const device of await this.resolvePeerDevices(member, undefined)) {
+				// HB-1057 addendum 2, second line: an audience
+				// entry naming ourselves is a caller input
+				// error, refused here exactly as at send()'s
+				// head — encrypting for our own slot can only
+				// fail no-session and dead-letter a post whose
+				// real condition is the caller's audience.
+				// The head check cannot see it when the
+				// credentials were unreadable there.
+				if (this.isSelfAddress(member)) {
+					throw new KernelError('messages/invalid-input', 'send option statusAudience must not name our own address', {
+						chatId: chatJid
+					})
+				}
+
+				const memberDevices = await this.resolvePeerDevices(member, undefined)
+				// HB-698 addendum 38: disposal during the roster
+				// await stops the fan-out before any encrypt.
+				if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+					throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+						chatId: chatJid
+					})
+				}
+
+				for (const device of memberDevices) {
 					const slot = sessionPeerIdFromJid(device)
 					if (seenSlots.has(slot)) {
 						continue
@@ -5875,6 +6061,26 @@ export class MessagesService implements DomainService {
 			// one entry overall the stanza keeps the recorded
 			// single-<enc> shape.
 			const devices = await this.resolvePeerDevices(target, opts.peerDevices)
+			// HB-809 addendum 5: the own-device binding is
+			// judged BEFORE the peer encrypt loop — it used to
+			// resolve after the loop, so an ownDevices list
+			// naming another account (reachable when the
+			// credentials were unreadable at send()'s head
+			// check and recovered mid-send) threw its
+			// caller-input refusal only after the peer
+			// ratchet had already advanced for a send that
+			// never framed. Resolving here keeps the refusal
+			// pre-encrypt; the copies themselves still encrypt
+			// after the peer entries below.
+			const ownDevices = await this.resolveOwnDevices(opts.ownDevices)
+			// HB-698 addendum 38: disposal during either roster
+			// await stops the fan-out before any encrypt.
+			if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+				throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+					chatId: chatJid
+				})
+			}
+
 			const entries: BinaryNode[] = []
 			let primaryFailure: unknown
 			for (const [index, device] of devices.entries()) {
@@ -5917,8 +6123,8 @@ export class MessagesService implements DomainService {
 			// encrypted under each own device's session. A
 			// copy that cannot be built or encrypted is
 			// announced and skipped — the peer copy already
-			// stands on its own.
-			const ownDevices = await this.resolveOwnDevices(opts.ownDevices)
+			// stands on its own. The device list was resolved
+			// before the peer loop (HB-809 addendum 5).
 			for (const ownDevice of ownDevices) {
 				try {
 					const copyBytes = wrapDeviceSentMessageBytes(built.protoBytes, target)
@@ -6192,7 +6398,20 @@ export class MessagesService implements DomainService {
 				// HB-1015 addendum 18: the store binds a record
 				// to the chat it is filed under, so the mirror
 				// carries the bare form as its chatId.
-				await this.storeUpsert(bareTarget, { ...stored, chatId: bareTarget })
+				// HB-1004 addendum 262: the mirror carries its
+				// own content/secret/list copies — a shallow
+				// spread aliased the primary record's content
+				// across both store keys, so one mutation
+				// rewrote the record under both spellings.
+				await this.storeUpsert(bareTarget, {
+					...stored,
+					chatId: bareTarget,
+					content: snapshotPlainValue(stored.content) as ContentInput,
+					...(stored.messageSecret !== undefined ? { messageSecret: new Uint8Array(stored.messageSecret) } : {}),
+					...(stored.peerDevices !== undefined ? { peerDevices: [...stored.peerDevices] } : {}),
+					...(stored.ownDevices !== undefined ? { ownDevices: [...stored.ownDevices] } : {}),
+					...(stored.statusAudience !== undefined ? { statusAudience: [...stored.statusAudience] } : {})
+				})
 				// The mirror stands, so any fallback an earlier
 				// failed mirror left for this chat+id retires.
 				this.mirrorFallbacks.delete(this.ackRejectionKey(bareTarget, id))
@@ -6251,7 +6470,21 @@ export class MessagesService implements DomainService {
 			}
 		}
 
-		return stored
+		// HB-1004 addendum 262: the caller receives a copy,
+		// never the object handed to the store — a
+		// reference-keeping host store aliased the returned
+		// record, so a caller mutating result.content
+		// rewrote the committed record and a later retry
+		// re-send shipped the mutated text under the
+		// original id.
+		return {
+			...stored,
+			content: snapshotPlainValue(stored.content) as ContentInput,
+			...(stored.messageSecret !== undefined ? { messageSecret: new Uint8Array(stored.messageSecret) } : {}),
+			...(stored.peerDevices !== undefined ? { peerDevices: [...stored.peerDevices] } : {}),
+			...(stored.ownDevices !== undefined ? { ownDevices: [...stored.ownDevices] } : {}),
+			...(stored.statusAudience !== undefined ? { statusAudience: [...stored.statusAudience] } : {})
+		}
 	}
 
 	/**
@@ -6495,15 +6728,22 @@ export class MessagesService implements DomainService {
 			}
 
 			userCandidates.push(...nodeChildrenByTag(reply, new Set(['user']), 64, MAX_BUNDLE_CHILDREN_EXAMINED))
+			// HB-1056 addendum 1: the jid binding LIMITS the
+			// candidates, it does not merely order them — the
+			// full candidate list used to ride behind the
+			// bound matches, so a reply naming only another
+			// account (or a bound match whose key material did
+			// not parse) fell through to a foreign bundle and
+			// the session stood on a stranger's identity key.
+			// Only bound candidates may answer for the slot;
+			// the bare reply shape applies when the reply
+			// carries no `<user>` entry at all.
 			const ordered =
 				userCandidates.length > 0
-					? [
-							...userCandidates.filter((candidate) => {
-								const jid = cleanAttrString(candidate, 'jid')
-								return jid !== undefined && this.sameAccount(jid, deviceJid) && deviceIndexOf(jid) === deviceIndexOf(deviceJid)
-							}),
-							...userCandidates
-						]
+					? userCandidates.filter((candidate) => {
+							const jid = cleanAttrString(candidate, 'jid')
+							return jid !== undefined && this.sameAccount(jid, deviceJid) && deviceIndexOf(jid) === deviceIndexOf(deviceJid)
+						})
 					: [reply]
 			for (const candidate of ordered) {
 				const bundle = this.parseBundleCandidate(candidate)
@@ -6555,7 +6795,11 @@ export class MessagesService implements DomainService {
 	 * and announcing it on 'messages.bundle-fetch-failed'.
 	 */
 	private async fetchBundleForDevice(deviceJid: string, chatId: string): Promise<PeerPreKeyBundle | undefined> {
-		if (this.portQuery === undefined) {
+		// HB-698 addendum 38: a disposed service issues no
+		// bundle query — the caller checks generation after
+		// the fetch, but the iq itself is work a dead
+		// generation must not start.
+		if (this.portQuery === undefined || this.disposed) {
 			return undefined
 		}
 
@@ -6665,6 +6909,15 @@ export class MessagesService implements DomainService {
 			}
 		}
 
+		// HB-698 addendum 38: disposal landing during the
+		// roster await that precedes this call must stop the
+		// fan-out BEFORE the first encrypt — the candidate
+		// loop and the bundle paths checked, but the first
+		// encrypt ran for a dead (or restarted) generation
+		// and only the post-encrypt refusal kept its frame
+		// off the wire, after the ratchet had advanced.
+		disposedCheck()
+
 		const tryEncrypt = async (): Promise<{ kind: CiphertextKind; body: Uint8Array }> => {
 			try {
 				return await encryptOnce(peerId)
@@ -6712,12 +6965,41 @@ export class MessagesService implements DomainService {
 			}
 		}
 
+		// HB-636 addendum 36: one supplied-bundle attempt,
+		// shared by the no-session and corrupt branches —
+		// after a corrupt reset the slot stands in exactly
+		// the no-session state the supplied bundle exists
+		// to cure, yet the corrupt branch used to skip the
+		// caller's bundle and depend on a fetch alone.
+		const trySuppliedBundle = async (): Promise<{ kind: CiphertextKind; body: Uint8Array } | undefined> => {
+			if (suppliedBundle === undefined) {
+				return undefined
+			}
+
+			await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
+			disposedCheck()
+			try {
+				return await encryptOnce(peerId)
+			} catch (secondErr) {
+				if (!isNoSessionSignalError(secondErr)) {
+					throw secondErr
+				}
+
+				return undefined
+			}
+		}
+
 		try {
 			return await tryEncrypt()
 		} catch (err) {
 			if (isCorruptSessionSignalError(err)) {
 				await this.resetCorruptPeer(peerId)
 				disposedCheck()
+				const supplied = await trySuppliedBundle()
+				if (supplied !== undefined) {
+					return supplied
+				}
+
 				const established = await this.establishFromFetchedBundle(deviceJid, peerId, generations, chatId)
 				if (established === 'established') {
 					try {
@@ -6740,18 +7022,10 @@ export class MessagesService implements DomainService {
 				throw err
 			}
 
-			let suppliedTried = false
-			if (suppliedBundle !== undefined) {
-				suppliedTried = true
-				await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
-				disposedCheck()
-				try {
-					return await encryptOnce(peerId)
-				} catch (secondErr) {
-					if (!isNoSessionSignalError(secondErr)) {
-						throw secondErr
-					}
-				}
+			const suppliedTried = suppliedBundle !== undefined
+			const supplied = await trySuppliedBundle()
+			if (supplied !== undefined) {
+				return supplied
 			}
 
 			const established = await this.establishFromFetchedBundle(deviceJid, peerId, generations, chatId)
@@ -7050,9 +7324,21 @@ export class MessagesService implements DomainService {
 					// the fresher record instead of replacing it.
 					for (const member of delivered) {
 						current.members.add(member)
+						// HB-541 addendum 2: a holder promoted to
+						// the current chain leaves the previous
+						// set — the two sets name disjoint
+						// answerability, and a stale previous
+						// entry would keep answering for a
+						// holder the current record already
+						// covers.
+						current.previousMembers?.delete(member)
 					}
 
 					pruneDistributionMembers(current.members)
+					if (current.previousMembers !== undefined) {
+						pruneDistributionMembers(current.previousMembers)
+					}
+
 					scheduleHoldersPersist()
 					return true
 				}
@@ -7073,7 +7359,28 @@ export class MessagesService implements DomainService {
 			}
 
 			pruneDistributionMembers(delivered)
-			this.distributionDelivered.set(groupId, { keyId, members: delivered })
+			// HB-541 addendum 2: the write carries the previous
+			// chain's holders forward — a previous holder whose
+			// distribution just failed is in neither set
+			// otherwise, so the retry receipt that exists to
+			// recover exactly that member is refused as
+			// distribution-record-missing. Promoted holders
+			// (now in `delivered`) leave the previous set;
+			// departed holders were already pruned from it by
+			// the departure pass above.
+			const previousMembers = new Set<string>()
+			for (const holder of record?.previousMembers ?? []) {
+				if (!delivered.has(holder)) {
+					previousMembers.add(holder)
+				}
+			}
+
+			pruneDistributionMembers(previousMembers)
+			this.distributionDelivered.set(groupId, {
+				keyId,
+				members: delivered,
+				...(previousMembers.size > 0 ? { previousMembers } : {})
+			})
 			scheduleHoldersPersist()
 			return true
 		}
@@ -7176,6 +7483,48 @@ export class MessagesService implements DomainService {
 		// under the addressed device's session, not the primary's.
 		const peerId = this.canonicalSessionPeerId(member)
 		const protoBytes = buildSenderKeyDistributionProto(groupId, distributionMessage)
+		// The supplied-bundle lookup, shared by the
+		// no-session and corrupt branches (HB-636 addendum
+		// 36): it consults BOTH address forms (HB-549
+		// addendum 8) — the option is documented as keyed
+		// by the member's RAW peer id, so a host that keys
+		// it by the LID form they hold must find it even
+		// though the session lookup above is canonical —
+		// and the member's linked alternate forms (HB-549
+		// addendum 11): when the member is named by the
+		// canonical form, the canonical and raw keys are
+		// the SAME key, so a host that keyed the bundle by
+		// the member's other (LID) form was never consulted
+		// and the group send dead-lettered as no-session
+		// over a valid supplied bundle. HB-1045: the keys
+		// are the session peer ids (canonical, raw,
+		// alternate forms carrying the member's device),
+		// and the bare peer names a host keyed bundles by
+		// before the per-device derivation stay honoured.
+		const lookupSuppliedBundle = (): PeerPreKeyBundle | undefined => {
+			if (bundles === undefined) {
+				return undefined
+			}
+
+			const memberDevice = deviceIndexOf(member)
+			const bundleKeys = [
+				peerId,
+				sessionPeerIdFromJid(member),
+				...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName(peerIdFromJid(form), memberDevice)),
+				this.canonicalPeerId(member),
+				peerIdFromJid(member),
+				...this.alternateFormsOf(member).map((form) => peerIdFromJid(form))
+			]
+			for (const key of bundleKeys) {
+				const bundle = bundles[key]
+				if (bundle !== undefined) {
+					return bundle
+				}
+			}
+
+			return undefined
+		}
+
 		let attempts = 0
 		for (;;) {
 			// A distribution in flight when the service is disposed
@@ -7249,6 +7598,19 @@ export class MessagesService implements DomainService {
 								encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(legacy, protoBytes))
 								break
 							} catch (legacyErr) {
+								// HB-636 addendum 36: a corrupt legacy
+								// slot is deterministic like a corrupt
+								// canonical slot — reset it and fall
+								// through to the supplied-bundle /
+								// fetch establishment below instead of
+								// rethrowing it as a transient failure
+								// the budgets re-encrypt against
+								// forever without ever resetting.
+								if (isCorruptSessionSignalError(legacyErr)) {
+									await this.resetCorruptPeer(legacy)
+									break
+								}
+
 								if (!isNoSessionSignalError(legacyErr)) {
 									throw legacyErr
 								}
@@ -7260,45 +7622,7 @@ export class MessagesService implements DomainService {
 							// fall through to the shared validation
 							// and send below.
 						} else {
-						// The bundle lookup consults BOTH address forms
-						// (HB-549 addendum 8): the option is documented
-						// as keyed by the member's RAW peer id, so a
-						// host that keys it by the LID form they hold
-						// must find it even though the session lookup
-						// above is canonical — consulting only the
-						// canonical key missed the supplied bundle and
-						// dead-lettered the group send as no-session.
-						// The lookup ALSO consults the member's linked
-						// alternate forms (HB-549 addendum 11): when
-						// the member is named by the canonical form,
-						// the canonical and raw keys above are the
-						// SAME key, so a host that keyed the bundle by
-						// the member's other (LID) form was never
-						// consulted and the group send dead-lettered
-						// as no-session over a valid supplied bundle.
-						// HB-1045: the keys are the session peer ids
-						// (canonical, raw, alternate forms carrying
-						// the member's device), and the bare peer
-						// names a host keyed bundles by before the
-						// per-device derivation stay honoured.
-						const memberDevice = deviceIndexOf(member)
-						const bundleKeys = [
-							peerId,
-							sessionPeerIdFromJid(member),
-							...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName(peerIdFromJid(form), memberDevice)),
-							this.canonicalPeerId(member),
-							peerIdFromJid(member),
-							...this.alternateFormsOf(member).map((form) => peerIdFromJid(form))
-						]
-						let bundle: PeerPreKeyBundle | undefined
-						if (bundles !== undefined) {
-							for (const key of bundleKeys) {
-								bundle = bundles[key]
-								if (bundle !== undefined) {
-									break
-								}
-							}
-						}
+						const bundle = lookupSuppliedBundle()
 
 						if (bundle !== undefined) {
 							// HB-698 addendum 28: a dispose+restart
@@ -7381,12 +7705,43 @@ export class MessagesService implements DomainService {
 						// send) budgets re-encrypting against the
 						// same broken record.
 						await this.resetCorruptPeer(peerId)
+						// HB-636 addendum 36: after the reset the
+						// slot stands in the no-session state, so
+						// the caller's supplied bundle is tried
+						// first — the same order the no-session
+						// branch uses — instead of depending on
+						// a fetch alone while a valid supplied
+						// bundle sat unconsulted.
+						const suppliedBundle = lookupSuppliedBundle()
+						if (suppliedBundle !== undefined) {
+							if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+								throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+									chatId: groupId
+								})
+							}
+
+							await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
+							if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+								throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+									chatId: groupId
+								})
+							}
+
+							try {
+								encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(peerId, protoBytes))
+							} catch (secondErr) {
+								if (!isNoSessionSignalError(secondErr)) {
+									throw secondErr
+								}
+							}
+						}
+
 						// HB-1056: the reset cleared the way for a
 						// fresh establishment — fetch the member's
 						// bundle and distribute under the rebuilt
 						// session when one can be had.
-						const established = await this.establishFromFetchedBundle(member, peerId, generations, groupId)
-						if (established === 'established') {
+						const established = encrypted === undefined ? await this.establishFromFetchedBundle(member, peerId, generations, groupId) : 'established'
+						if (encrypted === undefined && established === 'established') {
 							try {
 								encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(peerId, protoBytes))
 							} catch (secondErr) {
@@ -7915,7 +8270,14 @@ export class MessagesService implements DomainService {
 						})
 					}
 
-					return
+					// HB-1035 addendum 25: the post never
+					// committed — decline the ack so the
+					// server redelivers it; completing
+					// normally acked a transient store
+					// failure into a permanent loss (a
+					// channel draws no delivery receipt, so
+					// the ack is the only redelivery lever).
+					return ACK_DECLINED
 				}
 
 				for (const key of dedupKeys) {
@@ -8289,7 +8651,12 @@ export class MessagesService implements DomainService {
 							})
 						}
 
-						return
+						// HB-1035 addendum 25: the marker never
+						// landed, so the payload is uncommitted
+						// — decline the ack; the redelivery
+						// re-offers the payload exactly as a
+						// failed decrypt above already does.
+						return ACK_DECLINED
 					}
 
 					for (const key of dedupKeys) {
@@ -8392,7 +8759,16 @@ export class MessagesService implements DomainService {
 			// HB-1038: a pending bot payload retries on this
 			// redelivery (and governs the receipt) instead of
 			// being swallowed here.
-			if (await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, earlyDedupKeys)) {
+			const botRetry = await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, earlyDedupKeys)
+			if (botRetry === 'pending') {
+				// HB-1035 addendum 25: the payload is still
+				// unopened — decline the ack so the server
+				// redelivers again; the withheld receipt
+				// alone never provoked that redelivery.
+				return ACK_DECLINED
+			}
+
+			if (botRetry === 'landed') {
 				return
 			}
 			// An own-device echo gets no delivery receipt (HB-684):
@@ -8494,7 +8870,14 @@ export class MessagesService implements DomainService {
 				// HB-1038: same pending-bot retry as the
 				// in-memory dedup branch (the durable flag is
 				// what survives the restart this branch serves).
-				if (await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, earlyDedupKeys)) {
+				const botRetry = await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, earlyDedupKeys)
+				if (botRetry === 'pending') {
+					// HB-1035 addendum 25: still unopened —
+					// decline the ack for the next redelivery.
+					return ACK_DECLINED
+				}
+
+				if (botRetry === 'landed') {
 					return
 				}
 
@@ -9060,7 +9443,14 @@ export class MessagesService implements DomainService {
 			// before the receipt-only swallow.
 			const owedDischarged = await this.dischargeAnnounceOwed(dedupKeys, botNode, chatId)
 			// HB-1038: a pending bot payload retries here too.
-			if (await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, dedupKeys)) {
+			const botRetry = await this.retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, isGroup || isBroadcast, dedupKeys)
+			if (botRetry === 'pending') {
+				// HB-1035 addendum 25: still unopened —
+				// decline the ack for the next redelivery.
+				return ACK_DECLINED
+			}
+
+			if (botRetry === 'landed') {
 				return
 			}
 			// Already committed once: no reprocessing. But a committed
@@ -9123,7 +9513,14 @@ export class MessagesService implements DomainService {
 					this.busEmit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) })
 				}
 
-				return
+				// HB-1035 addendum 25: the comment above
+				// assumed the missing receipt provokes the
+				// redelivery — under the core ack contract
+				// only a declined ack does. Decline it, or
+				// the distribution (and every group message
+				// behind its sender key) is lost to a
+				// transient provider failure.
+				return ACK_DECLINED
 			}
 
 			// Disposal during the distribution await (HB-698
@@ -9172,7 +9569,12 @@ export class MessagesService implements DomainService {
 					})
 				}
 
-				return
+				// HB-1035 addendum 25: the keys never
+				// landed — decline the ack so the
+				// redelivery re-offers them (the merge is
+				// idempotent); an acked stanza is never
+				// redelivered.
+				return ACK_DECLINED
 			}
 
 			if (this.disposed || handlerGeneration !== this.generation) {
@@ -9204,7 +9606,11 @@ export class MessagesService implements DomainService {
 					})
 				}
 
-				return
+				// HB-1035 addendum 25: the marker commit
+				// failed after the keys landed — decline
+				// the ack; the redelivery re-offers the
+				// share and the marker together.
+				return ACK_DECLINED
 			}
 
 			for (const key of dedupKeys) {
@@ -9244,7 +9650,12 @@ export class MessagesService implements DomainService {
 					this.busEmit('messages.decrypt-failure', { chatId, id, code: errorCodeOf(err) })
 				}
 
-				return
+				// HB-1035 addendum 25: the chunk was
+				// neither processed nor committed —
+				// decline the ack so the redelivery
+				// retries the download/process instead of
+				// the ack retiring the chunk for good.
+				return ACK_DECLINED
 			}
 
 			if (handled) {
@@ -9281,7 +9692,12 @@ export class MessagesService implements DomainService {
 						})
 					}
 
-					return
+					// HB-1035 addendum 25: the handled
+					// chunk's marker never landed — decline
+					// the ack; without the marker a restart
+					// would meet the redelivery as a decrypt
+					// failure on the consumed key.
+					return ACK_DECLINED
 				}
 
 				for (const key of dedupKeys) {
@@ -9301,6 +9717,14 @@ export class MessagesService implements DomainService {
 				}
 			} else {
 				this.commitFailedSet(this.uncommittedRecordKeyOf(commitChatId, canonicalSenderJid, id))
+				// HB-1035 addendum 25: a refused chunk is
+				// uncommitted for a reason the redelivery
+				// can outlive (a gate that refused on
+				// transient state, a processor not yet
+				// ready) — decline the ack so the server
+				// offers it again instead of the ack
+				// retiring it unprocessed.
+				return ACK_DECLINED
 			}
 
 			return
@@ -9388,7 +9812,17 @@ export class MessagesService implements DomainService {
 				})
 			}
 
-			return
+			// HB-1035 addendum 25: the record above exists
+			// for a redelivery this return used to make
+			// impossible — completing normally acked the
+			// stanza, and an acked stanza is never
+			// redelivered, so the recovery receipt the
+			// record arms (HB-609 addendum 43) never
+			// fired and a transient store failure lost
+			// the decrypted message for good. Decline
+			// the ack; the redelivery meets the record
+			// and the peer re-encrypts.
+			return ACK_DECLINED
 		}
 
 		// Mirror the commit under the chat's device-stripped form
@@ -9638,6 +10072,18 @@ export class MessagesService implements DomainService {
 		}
 
 		this.invokeOnContent({ message: stored, parsed })
+
+		// HB-1035 addendum 25: the signal half committed and
+		// announced, but the bot payload is still pending —
+		// its receipt is withheld for the redelivery that
+		// retries the payload (HB-1038), and only a declined
+		// ack makes the server send that redelivery. The
+		// bot-only branch already declines for its failed
+		// payload (HB-1038 addendum 4); the signal+bot arm
+		// completed normally and was acked away.
+		if (botPending) {
+			return ACK_DECLINED
+		}
 	}
 
 	/**
@@ -10249,6 +10695,54 @@ export class MessagesService implements DomainService {
 			const recordAppStateSyncKeyShare = record['appStateSyncKeyShare']
 			const recordRemoteUsername = record['remoteJidUsername']
 			const recordParticipantUsername = record['participantUsername']
+			// HB-1057 addendum 1: the fan-out decisions ride the
+			// snapshot like every other field the retry re-send
+			// reads — the snapshot used to drop all three lists,
+			// so a retry-receipt re-send read them as absent and
+			// encrypted only the requesting device's slot while
+			// the committed record named the full fan-out. A
+			// stated list is a bounded array of digit user
+			// addresses, copied entry by entry; any other shape
+			// is no record, answered before any charge.
+			const fanoutSnapshot = (value: unknown, cap: number): string[] | undefined => {
+				if (value === undefined) {
+					return undefined
+				}
+
+				if (!isArrayValue(value)) {
+					return undefined
+				}
+
+				const entries: string[] = []
+				let examined = 0
+				for (const entry of value) {
+					examined += 1
+					if (examined > cap * 64 || typeof entry !== 'string' || !isDigitUserAddress(entry)) {
+						return undefined
+					}
+
+					entries.push(entry)
+					if (entries.length > cap) {
+						return undefined
+					}
+				}
+
+				return entries
+			}
+
+			const recordPeerDevices = record['peerDevices']
+			const recordOwnDevices = record['ownDevices']
+			const recordStatusAudience = record['statusAudience']
+			const peerDevicesSnapshot = fanoutSnapshot(recordPeerDevices, MAX_FANOUT_DEVICES)
+			const ownDevicesSnapshot = fanoutSnapshot(recordOwnDevices, MAX_FANOUT_DEVICES)
+			const statusAudienceSnapshot = fanoutSnapshot(recordStatusAudience, MAX_STATUS_AUDIENCE)
+			if (
+				(recordPeerDevices !== undefined && peerDevicesSnapshot === undefined) ||
+				(recordOwnDevices !== undefined && ownDevicesSnapshot === undefined) ||
+				(recordStatusAudience !== undefined && statusAudienceSnapshot === undefined)
+			) {
+				return undefined
+			}
 			// HB-1004 addendum 169: content is snapshotted, not
 			// aliased — the live host object escaped validation,
 			// so a content getter throwing downstream (the
@@ -10327,7 +10821,10 @@ export class MessagesService implements DomainService {
 				...(recordHistorySync !== undefined ? { historySync: recordHistorySync as boolean } : {}),
 				...(recordAppStateSyncKeyShare !== undefined ? { appStateSyncKeyShare: recordAppStateSyncKeyShare as boolean } : {}),
 				...(recordRemoteUsername !== undefined ? { remoteJidUsername: recordRemoteUsername as string } : {}),
-				...(recordParticipantUsername !== undefined ? { participantUsername: recordParticipantUsername as string } : {})
+				...(recordParticipantUsername !== undefined ? { participantUsername: recordParticipantUsername as string } : {}),
+				...(peerDevicesSnapshot !== undefined ? { peerDevices: peerDevicesSnapshot } : {}),
+				...(ownDevicesSnapshot !== undefined ? { ownDevices: ownDevicesSnapshot } : {}),
+				...(statusAudienceSnapshot !== undefined ? { statusAudience: statusAudienceSnapshot } : {})
 			}
 			return snapshot
 		} catch {
@@ -10338,6 +10835,53 @@ export class MessagesService implements DomainService {
 	private async storeGet(chatId: string, id: string): Promise<StoredMessage | undefined> {
 		const stored: unknown = await adoptThenable(this.storeGetFn(chatId, id))
 		return this.validatedStoredRecord(stored, chatId, id)
+	}
+
+	/**
+	 * One store lookup under the service's time bound
+	 * (HB-885 addendum 5 / HB-1043 addendum 7): a store get
+	 * that never settles used to wedge the retry-receipt
+	 * chain behind it forever and accumulate ack handlers
+	 * without bound — neither caller had any other way to
+	 * make progress, because the lookup IS their progress.
+	 * The bound is the lock bound the rest of the service
+	 * already runs on; expiry rejects with the structured
+	 * store-lookup-timeout verdict, which both callers
+	 * already route through their store-failure paths (the
+	 * retry cap stays uncharged, the ack rejection parks).
+	 * The underlying store promise is adopted through the
+	 * race, so a late settlement or rejection is consumed,
+	 * never orphaned.
+	 */
+	private async storeGetBounded(chatId: string, id: string): Promise<StoredMessage | undefined> {
+		return this.withServiceTimeout(
+			this.storeGet(chatId, id),
+			() =>
+				new KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
+					chatId,
+					id,
+					timeoutMs: this.lockTimeoutMs
+				})
+		)
+	}
+
+	/** Race one await against the service time bound; expiry rejects with the caller's structured verdict. */
+	private async withServiceTimeout<T>(work: Promise<T>, timeoutError: () => KernelError): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			return await Promise.race([
+				work,
+				new Promise<never>((_resolve, reject) => {
+					timer = this.setServiceTimer(() => {
+						reject(timeoutError())
+					}, this.lockTimeoutMs)
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				this.clearServiceTimer(timer)
+			}
+		}
 	}
 
 	/** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
@@ -10783,13 +11327,15 @@ export class MessagesService implements DomainService {
 	/**
 	 * HB-1038: a redelivery of a committed stanza whose bot
 	 * payload is still pending retries the payload instead of
-	 * being swallowed by dedup. Returns true when a pending
-	 * payload governed this delivery (the caller returns
-	 * either way): on success the pending flag clears, the
-	 * withheld receipt leaves, and the payload is announced;
-	 * on failure the receipt stays withheld so the server
-	 * redelivers again. False when no pending payload stands
-	 * — the ordinary dedup behaviour applies.
+	 * being swallowed by dedup. Returns 'landed' when the
+	 * payload opened (the pending flag clears, the withheld
+	 * receipt leaves, and the payload is announced),
+	 * 'pending' when a pending payload governed this
+	 * delivery but is still unopened — the caller declines
+	 * the ack (HB-1035 addendum 25), because the withheld
+	 * receipt alone never provoked the next redelivery —
+	 * and false when no pending payload stands, so the
+	 * ordinary dedup behaviour applies.
 	 */
 	/** The sender-namespaced pending-bot key for one stanza (HB-1038 addendum 1). */
 	private botPendingKeyOf(commitChatId: string, canonicalSender: string, id: string): string {
@@ -10810,7 +11356,7 @@ export class MessagesService implements DomainService {
 		fromSelf: boolean,
 		groupLike: boolean,
 		dedupKeys: string[]
-	): Promise<boolean> {
+	): Promise<'landed' | 'pending' | false> {
 		if (botNode === undefined || !(botNode.content instanceof Uint8Array) || this.botMessageSecret === undefined) {
 			return false
 		}
@@ -10870,7 +11416,7 @@ export class MessagesService implements DomainService {
 		await readFlaggedSlots()
 
 		if (stale()) {
-			return true
+			return 'pending'
 		}
 
 		// The sender-namespaced map is the second witness: it
@@ -10882,11 +11428,11 @@ export class MessagesService implements DomainService {
 
 		const outcome = await this.decryptBotMsmsg(botNode, chatId, id, sender, generation)
 		if (stale()) {
-			return true
+			return 'pending'
 		}
 
 		if (outcome === undefined || outcome === 'failed') {
-			return true
+			return 'pending'
 		}
 
 		// HB-1038 addendum 5: re-check staleness BEFORE consuming
@@ -10896,7 +11442,7 @@ export class MessagesService implements DomainService {
 		// re-armed; a process restart then lost both witnesses
 		// and the redelivery receipted the payload away.
 		if (stale()) {
-			return true
+			return 'pending'
 		}
 
 		this.botPendingSenders.delete(pendingKey)
@@ -10958,7 +11504,7 @@ export class MessagesService implements DomainService {
 				}
 			}
 
-			return true
+			return 'pending'
 		}
 
 		if (!fromSelf) {
@@ -10970,7 +11516,7 @@ export class MessagesService implements DomainService {
 			this.announceBotMsmsg(outcome, commitChatId, id, sender)
 		}
 
-		return true
+		return 'landed'
 	}
 
 	/** Whether a payload key's chat names this stanza's chat, in any linked/device form (HB-1034 addendum 1). */
@@ -12262,7 +12808,42 @@ export class MessagesService implements DomainService {
 					return ACK_DECLINED
 				}
 
-				await this.handleRetryReceipt(node)
+				// HB-885 addendum 5: one hop of the chain is
+				// time-bounded — a handler awaiting a store
+				// lookup (or a provider call) that never
+				// settles wedged every later receipt from
+				// this peer behind it forever. On expiry the
+				// hop reports receipt-failed and declines
+				// the ack, so the server redelivers the
+				// receipt and the chain moves on; the
+				// bounded store lookup inside the handler
+				// unwinds the abandoned frame at the same
+				// horizon, and its generation checks keep
+				// a late settlement from acting twice.
+				try {
+					await this.withServiceTimeout(
+						this.handleRetryReceipt(node),
+						() =>
+							new KernelError('messages/retry-receipt-timeout', `the retry receipt handler did not settle within ${this.lockTimeoutMs}ms`, {
+								timeoutMs: this.lockTimeoutMs
+							})
+					)
+				} catch (err) {
+					if (isKernelErrorValue(err) && safeErrorCode(err) === 'messages/retry-receipt-timeout') {
+						if (!this.disposed && chainEntry.generation === this.generation) {
+							this.busEmit('messages.receipt-failed', {
+								chatId: this.pinnedCleanAttr(node, 'from') ?? '',
+								id: this.pinnedCleanAttr(node, 'id') ?? '',
+								code: 'messages/retry-receipt-timeout'
+							})
+						}
+
+						return ACK_DECLINED
+					}
+
+					throw err
+				}
+
 				return this.disposed || chainEntry.generation !== this.generation ? ACK_DECLINED : undefined
 			})
 			.catch(() => undefined)
@@ -12472,7 +13053,11 @@ export class MessagesService implements DomainService {
 			}
 
 			for (const lookupChat of lookupChats) {
-				const found = await this.storeGet(lookupChat, messageId)
+				// HB-885 addendum 5: bounded — one lookup that
+				// never settles wedged this peer's whole
+				// retry-receipt chain; the timeout takes the
+				// store-failure path below (cap uncharged).
+				const found = await this.storeGetBounded(lookupChat, messageId)
 				if (found === undefined) {
 					continue
 				}
@@ -12909,6 +13494,24 @@ export class MessagesService implements DomainService {
 			this.sendReceipt(stored.chatId, stored.id, entry.sender, entry.groupOrBroadcast, entry.keys)
 		}
 
+		// HB-698 addendum 37: a history chunk committed in the
+		// dispose window draws its hist_sync receipt and the
+		// core resync trigger here, exactly as the original
+		// delivery would have after its commit — the discharge
+		// used to send only the delivery receipt and upsert,
+		// and because it reported the announce discharged, the
+		// dedup branch's hist_sync retry (gated on the history
+		// commit marks this discharge never recorded) stayed
+		// shut forever: the chunk sat committed with no sync
+		// progress ack and no resync trigger. Own-device
+		// history draws hist_sync too (HB-1035 addendum 14);
+		// a bot-pending chunk waits for its payload, like its
+		// delivery receipt above.
+		if ('historySyncNotification' in parsed.content && !botPending) {
+			this.sendHistSyncReceipt(stored.chatId, stored.id, entry.sender, entry.groupOrBroadcast, entry.keys)
+			this.noteHistoryCommitted(entry.keys)
+		}
+
 		this.busEmit('messages.upsert', { message: stored })
 		this.announceInteropMessages([stored])
 		// HB-684 addendum 4: the signal-kind discharge takes
@@ -13170,7 +13773,10 @@ export class MessagesService implements DomainService {
 				// so it takes the same code and the send
 				// budget retries it; structured errors pass
 				// through as themselves.
-				if (err instanceof KernelError) {
+				// HB-1004 addendum 245: guarded — instanceof on
+				// a revoked thrown value throws afresh inside
+				// this catch.
+				if (isKernelErrorValue(err)) {
 					throw err
 				}
 
@@ -14303,7 +14909,10 @@ export class MessagesService implements DomainService {
 			// HB-1004 addendum 132: a throwing element/iterator
 			// getter on the caller's id list takes the same
 			// structured refusal as a malformed id.
-			if (error instanceof KernelError) {
+			// HB-1004 addendum 245: guarded — instanceof on a
+			// revoked thrown value throws afresh inside this
+			// catch.
+			if (isKernelErrorValue(error)) {
 				throw error
 			}
 
@@ -14349,12 +14958,13 @@ export class MessagesService implements DomainService {
 				// HB-1004 addendum 51: the thenable check sits inside
 				// the same try — a throwing `then` getter on the port
 				// return used to escape readMessages raw.
-				if (
-					result !== null &&
-					(typeof result === 'object' || typeof result === 'function') &&
-					typeof (result as { then?: unknown }).then === 'function'
-				) {
-					settleThenable(result as PromiseLike<unknown>, undefined, (err: unknown) => {
+				// HB-676 addendum 114: the check is the single
+				// pinned read adoption consumes — a flipping
+				// getter confirmed the read receipt while its
+				// thenable never ran.
+				const pinned = pinnedThenableOf(result)
+				if (pinned !== undefined) {
+					settleThenable(pinned, undefined, (err: unknown) => {
 						this.busEmit('messages.receipt-failed', { chatId: boundChatId, id, code: errorCodeOf(err) })
 					})
 				}
@@ -14366,18 +14976,19 @@ export class MessagesService implements DomainService {
 			return true
 		}
 
-		const isThenable = (value: unknown): value is PromiseLike<unknown> => {
-			// HB-1004 addendum 51: a store return whose `then`
-			// getter throws is a store failure, not a raw throw
-			// out of readMessages.
+		// HB-676 addendum 114: the store verdict pins its one
+		// `then` read — the verdict read and the adoption read
+		// below were two, and a flipping getter resolved the
+		// thenable object itself as the "record", silently
+		// skipping the read receipt. HB-1004 addendum 51: a
+		// store return whose `then` getter throws is a store
+		// failure — reported on the store-failed event, not a
+		// raw throw out of readMessages and not a silent skip.
+		const pinnedStoreThenable = (value: unknown): PromiseLike<unknown> | { failedCode: string } | undefined => {
 			try {
-				return (
-					value !== null &&
-					(typeof value === 'object' || typeof value === 'function') &&
-					typeof (value as { then?: unknown }).then === 'function'
-				)
-			} catch {
-				return false
+				return pinnedThenableOf(value)
+			} catch (err) {
+				return { failedCode: errorCodeOf(err) }
 			}
 		}
 		// HB-696 addendum 3: read receipts answer for INBOUND
@@ -14406,10 +15017,16 @@ export class MessagesService implements DomainService {
 				continue
 			}
 
-			if (isThenable(stored)) {
+			const pinnedStored = pinnedStoreThenable(stored)
+			if (pinnedStored !== undefined && 'failedCode' in pinnedStored) {
+				this.busEmit('messages.read-store-failed', { chatId: boundChatId, id, code: pinnedStored.failedCode })
+				continue
+			}
+
+			if (pinnedStored !== undefined) {
 				// Async store (HB-676 addendum 28): finish this id and
 				// the rest of the batch on the settled reads.
-				const firstPending = stored
+				const firstPending = pinnedStored
 				const firstIndex = index
 				const sentSoFar = sent
 				return (async (): Promise<number> => {
@@ -14786,7 +15403,21 @@ export class MessagesService implements DomainService {
 				// in step with the removal; a persistence failure
 				// here is healed by the next group send's persist,
 				// which rewrites the snapshot from the record.
-				await this.persistHoldersSnapshot(distribution.groupId).catch(() => undefined)
+				// HB-1043 addendum 7: the await is bounded like
+				// the store lookup below — a provider save that
+				// never settles must not hold the ack handler
+				// (and its distribution-failed announce) hostage;
+				// the persist chain itself keeps running and
+				// the next send's persist heals the baseline.
+				await this.withServiceTimeout(
+					this.persistHoldersSnapshot(distribution.groupId),
+					() =>
+						new KernelError('messages/store-lookup-timeout', `the holders persist for ${distribution.groupId} did not settle within ${this.lockTimeoutMs}ms`, {
+							chatId: distribution.groupId,
+							id,
+							timeoutMs: this.lockTimeoutMs
+						})
+				).catch(() => undefined)
 			}
 
 			// HB-698 addendum 36: the persist await is a
@@ -14809,7 +15440,13 @@ export class MessagesService implements DomainService {
 		let stored: StoredMessage | undefined
 		try {
 			for (const chat of lookupChats) {
-				const found = await this.storeGet(chat, id)
+				// HB-1043 addendum 7: bounded — a store get
+				// that never settles left the server's
+				// rejection unsurfaced and ack handlers
+				// accumulating; the timeout takes the
+				// store-failure path below, which parks
+				// the rejection for the commit point.
+				const found = await this.storeGetBounded(chat, id)
 				if (found !== undefined && found.fromMe) {
 					stored = found
 					break

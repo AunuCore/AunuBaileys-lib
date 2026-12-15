@@ -32,6 +32,7 @@ export declare class SessionWatchdogService implements DomainService {
     private readonly nowFn;
     private readonly shared;
     private timer;
+    private disposed;
     constructor(options: SessionWatchdogOptions);
     start(): void;
     dispose(): void;

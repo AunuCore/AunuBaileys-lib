@@ -167,6 +167,19 @@ export interface SessionPort {
      */
     noteAppStateSyncKeyShare?(keys: readonly AppStateSyncKeyShareKey[]): Promise<void>;
     /**
+     * HB-1035 addendum 26: subscribe to app-state key
+     * requests the core needs sent. A resync fetch whose
+     * server state names keys this client does not hold
+     * reports those keyIds here (deduped per session,
+     * capped); the subscriber sends an
+     * appStateSyncKeyRequest protocol message to the
+     * primary, whose key share then lands through
+     * noteAppStateSyncKeyShare and re-fires the resync.
+     * Optional on the port: without a subscriber the
+     * request simply never leaves, as before.
+     */
+    onAppStateKeyRequest?(handler: (keyIds: readonly Uint8Array[]) => void): () => void;
+    /**
      * HB-1035 addendum 14: a history-sync message committed —
      * one of the recorded app-state resync triggers. Optional
      * on the port, fire-and-forget.

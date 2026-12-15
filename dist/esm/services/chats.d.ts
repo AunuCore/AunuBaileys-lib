@@ -31,6 +31,17 @@ export declare class ChatsService implements DomainService {
      * raw after the patch had already landed.
      */
     private readonly busEmit;
+    /**
+     * HB-631 addendum 4: the disposed latch. dispose() was a
+     * no-op — patches still departed and emits still published
+     * from a disposed service, and the patcher this service
+     * owns was never disposed, so its queued patches sent
+     * after teardown. Only an owned patcher is disposed here;
+     * a host-injected patcher stays the host's lifecycle.
+     */
+    private disposedFlag;
+    private readonly ownsPatcher;
+    private assertLive;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
     start(): void;
     dispose(): void;

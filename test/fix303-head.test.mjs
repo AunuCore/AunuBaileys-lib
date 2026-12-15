@@ -334,7 +334,9 @@ test('auto-catch: the connect resolver takes the fetched version when it is newe
 })
 
 test('auto-catch: a failed fetch resolves to the remembered version, never a downgrade', async () => {
-	let memory = JSON.stringify({ version: [2, 3000, 1045000000] })
+	// HB-872 add. 1 (batch 3.0.24): the remembered version must sit above
+	// the bundled floor for the no-downgrade verdict to be observable.
+	let memory = JSON.stringify({ version: [2, 3000, 1057000000] })
 	const storage = {
 		read: async () => memory,
 		write: async (text) => {
@@ -347,9 +349,9 @@ test('auto-catch: a failed fetch resolves to the remembered version, never a dow
 			throw new Error('offline')
 		}
 	})
-	assert.deepEqual(await failing.resolve(), [2, 3000, 1045000000])
+	assert.deepEqual(await failing.resolve(), [2, 3000, 1057000000])
 	const olderFetch = createConnectVersionResolver({ storage, fetchLatest: async () => [2, 3000, 1043857760] })
-	assert.deepEqual(await olderFetch.resolve(), [2, 3000, 1045000000], 'a stale fetch must not downgrade the remembered version')
+	assert.deepEqual(await olderFetch.resolve(), [2, 3000, 1057000000], 'a stale fetch must not downgrade the remembered version')
 })
 
 test('auto-catch: a failed fetch with no memory resolves to the bundled floor instead of throwing', async () => {

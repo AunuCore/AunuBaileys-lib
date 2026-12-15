@@ -405,6 +405,22 @@ export class ChatsService implements DomainService {
 	 * raw after the patch had already landed.
 	 */
 	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
+	/**
+	 * HB-631 addendum 4: the disposed latch. dispose() was a
+	 * no-op — patches still departed and emits still published
+	 * from a disposed service, and the patcher this service
+	 * owns was never disposed, so its queued patches sent
+	 * after teardown. Only an owned patcher is disposed here;
+	 * a host-injected patcher stays the host's lifecycle.
+	 */
+	private disposedFlag = false
+	private readonly ownsPatcher: boolean
+
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the chats service was disposed', {})
+		}
+	}
 
 	constructor(
 		port: SessionPort,
@@ -459,13 +475,28 @@ export class ChatsService implements DomainService {
 			}
 		}
 
+		this.ownsPatcher = patcher === undefined
 		this.patcher = patcher ?? new AppStatePatcher(port)
 	}
 
-	start(): void {}
-	dispose(): void {}
+	start(): void {
+		this.disposedFlag = false
+	}
+
+	dispose(): void {
+		this.disposedFlag = true
+		if (this.ownsPatcher) {
+			try {
+				this.patcher.dispose()
+			} catch {
+				// Teardown never surfaces a patcher failure;
+				// the latch above already refuses new work.
+			}
+		}
+	}
 
 	private async apply(spec: AppStatePatchSpec): Promise<void> {
+		this.assertLive()
 		// HB-1004 addendum 200: the patcher is a host
 		// injection — a synchronous throw (or a hostile
 		// applyPatch slot) escaped raw before adoptThenable
@@ -496,7 +527,7 @@ export class ChatsService implements DomainService {
 	 * group-service shape).
 	 */
 	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
-		if (this.busEmit === undefined) {
+		if (this.disposedFlag || this.busEmit === undefined) {
 			return
 		}
 
@@ -509,6 +540,7 @@ export class ChatsService implements DomainService {
 
 	/** Apply one chat modification: every key present is applied, in the order below. */
 	async chatModify(jid: string, mod: ChatModification): Promise<void> {
+		this.assertLive()
 		// HB-858: the chat JID is validated at the head — an empty
 		// (or non-string) JID used to flow raw into every patch
 		// index, so an empty-id patch was sent and reported as a
@@ -895,6 +927,7 @@ export class ChatsService implements DomainService {
 	}
 
 	private async favoritesPatch(jids: string[], operation: 'SET' | 'REMOVE'): Promise<void> {
+		this.assertLive()
 		// HB-982 addendum 66: a total cap binds the whole call —
 		// the per-patch batching below had no total bound, so a
 		// 25.600-entry list departed as 100 patches in one call.
@@ -1054,6 +1087,47 @@ export class ChatsService implements DomainService {
 
 	/** Exposed for tests and hosts that need the encoded index bytes. */
 	static encodeIndex(index: string[]): Uint8Array {
-		return textEncoder.encode(JSON.stringify(index))
+		// HB-1004 addendum 257: the index was stringified
+		// verbatim — a non-array (42, null) encoded as a
+		// fabricated index, a non-string element rode into
+		// the bytes, and a circular/toJSON-throwing/revoked
+		// value escaped raw. The index is an array of strings
+		// or it is refused; the snapshot walk and the
+		// stringify both run guarded.
+		if (!isArrayValue(index)) {
+			throw new KernelError('service/invalid-request', 'encodeIndex requires an array of strings', {})
+		}
+
+		const snapshot: string[] = []
+		try {
+			let examined = 0
+			for (const entry of index as unknown[]) {
+				examined += 1
+				if (examined > 8192) {
+					throw new KernelError('service/invalid-request', 'encodeIndex accepts at most 8192 index entries', { count: examined })
+				}
+
+				if (typeof entry !== 'string') {
+					throw new KernelError('service/invalid-request', 'encodeIndex entries must be strings', { index: examined - 1 })
+				}
+
+				snapshot.push(entry)
+			}
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/invalid-request', 'encodeIndex index could not be read (an accessor threw)', {})
+		}
+
+		let encoded: string
+		try {
+			encoded = JSON.stringify(snapshot)
+		} catch {
+			throw new KernelError('service/invalid-request', 'encodeIndex index is not JSON-serialisable', {})
+		}
+
+		return textEncoder.encode(encoded)
 	}
 }

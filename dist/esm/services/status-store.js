@@ -10,10 +10,40 @@
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
-import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js';
 export const STATUS_BROADCAST_JID = 'status@broadcast';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
+};
+// HB-1004 addendum 272: shape probes and error classification
+// on host-supplied values must survive a revoked Proxy —
+// `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once
+// revoked, breaking extractStatusEntry's total contract and
+// replacing structured verdicts with raw throws.
+const probeIsArray = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return undefined;
+    }
+};
+const isByteArrayValue = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
 };
 /** HB-982 addendum 44: longest status id/author accepted — 100.000-char identifiers were stored and extracted verbatim, and ride in every store key. */
 const MAX_STATUS_IDENTIFIER_LENGTH = 256;
@@ -41,7 +71,7 @@ const copyContentValue = (value, seen = new Map(), depth = 0, budget = { nodes: 
     if (budget.nodes > MAX_CONTENT_NODES) {
         fail('status-invalid-entry', 'status content holds more nodes than the copy breadth cap');
     }
-    if (value instanceof Uint8Array) {
+    if (isByteArrayValue(value)) {
         // HB-1004 addendum 146: measure intrinsically — a
         // Proxy-wrapped view throws on the byteLength accessor
         // and a shadowed length lies to the byte budget.
@@ -84,7 +114,7 @@ const copyContentValue = (value, seen = new Map(), depth = 0, budget = { nodes: 
     if (existing !== undefined) {
         return existing;
     }
-    if (Array.isArray(value)) {
+    if (probeIsArray(value) === true) {
         // HB-1004 addendum 153: the length read is guarded
         // like the element walk below — a throwing length
         // getter on a Proxy array escaped raw.
@@ -106,7 +136,7 @@ const copyContentValue = (value, seen = new Map(), depth = 0, budget = { nodes: 
             }
         }
         catch (error) {
-            if (error instanceof KernelError) {
+            if (isKernelError(error)) {
                 throw error;
             }
             fail('status-invalid-entry', 'status content could not be read (an accessor threw)');
@@ -159,7 +189,7 @@ const copyContentValue = (value, seen = new Map(), depth = 0, budget = { nodes: 
 // throwing ownKeys trap reads as "not a content object"
 // instead of escaping raw past every caller's judgement.
 const isContentObject = (content) => {
-    if (typeof content !== 'object' || content === null || Array.isArray(content)) {
+    if (typeof content !== 'object' || content === null || probeIsArray(content) !== false) {
         return false;
     }
     try {
@@ -212,7 +242,7 @@ const canonicalStatusAuthor = (value) => {
  * anything else extracts to undefined.
  */
 export const extractStatusEntry = (message) => {
-    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    if (!message || typeof message !== 'object' || probeIsArray(message) !== false) {
         return undefined;
     }
     // HB-1004 addendum 46: snapshot every field exactly once and
@@ -328,7 +358,7 @@ const measureContentBytes = (value) => {
             total += current.length;
             return;
         }
-        if (current instanceof Uint8Array) {
+        if (isByteArrayValue(current)) {
             try {
                 total += typedArrayByteLengthGetter === undefined ? current.byteLength : typedArrayByteLengthGetter.call(current);
             }
@@ -341,15 +371,24 @@ const measureContentBytes = (value) => {
             return;
         }
         seen.add(current);
-        if (Array.isArray(current)) {
-            for (const entry of current) {
-                walk(entry, depth + 1);
+        // HB-1004 addendum 272: the walk reads are guarded —
+        // measurement runs over copies, but an unprobeable
+        // node must still measure as its counted node cost,
+        // never throw raw out of a listing.
+        try {
+            if (probeIsArray(current) === true) {
+                for (const entry of current) {
+                    walk(entry, depth + 1);
+                }
+                return;
             }
-            return;
+            for (const key of Object.keys(current)) {
+                total += key.length;
+                walk(current[key], depth + 1);
+            }
         }
-        for (const key of Object.keys(current)) {
-            total += key.length;
-            walk(current[key], depth + 1);
+        catch {
+            // Counted at its node cost above.
         }
     };
     walk(value, 0);
@@ -368,7 +407,7 @@ export const makeStatusStore = (options) => {
     // used to fall back to the default bound silently, so the
     // store the host believed was capped at 2 held 1000. Only an
     // absent option defaults.
-    if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    if (options !== undefined && (typeof options !== 'object' || options === null || probeIsArray(options) !== false)) {
         throw new KernelError('runtime/status-invalid-options', 'makeStatusStore options must be an object when supplied', {
             received: options === null ? 'null' : typeof options
         });
@@ -385,7 +424,7 @@ export const makeStatusStore = (options) => {
     if (maxEntriesOption !== undefined &&
         (!Number.isSafeInteger(maxEntriesOption) || maxEntriesOption <= 0 || maxEntriesOption > MAX_STATUS_ENTRIES_CEILING)) {
         throw new KernelError('runtime/status-invalid-options', `makeStatusStore maxEntries must be a positive safe integer up to ${MAX_STATUS_ENTRIES_CEILING} when supplied`, {
-            maxEntries: safeStringify(maxEntriesOption)
+            maxEntries: sliceWellFormed(safeStringify(maxEntriesOption), 512)
         });
     }
     const maxEntries = maxEntriesOption === undefined ? MAX_STATUS_ENTRIES : maxEntriesOption;
@@ -406,7 +445,7 @@ export const makeStatusStore = (options) => {
         // direct-entry reads below already give.
         let isDirectEntry = false;
         try {
-            isDirectEntry = input !== null && typeof input === 'object' && !Array.isArray(input) && 'content' in input && 'author' in input;
+            isDirectEntry = input !== null && typeof input === 'object' && probeIsArray(input) === false && 'content' in input && 'author' in input;
         }
         catch {
             fail('status-invalid-entry', 'a status entry could not be read (an accessor threw)');
@@ -481,16 +520,38 @@ export const makeStatusStore = (options) => {
     };
     return {
         saveStatus,
-        getStatuses: (author) => [...entries.values()]
-            // HB-849 addendum 15: the lookup canonicalises
-            // like the save paths, so any spelling of the
-            // author finds the post.
-            .filter((entry) => author === undefined || entry.author === (typeof author === 'string' ? canonicalStatusAuthor(author) : author))
-            .sort((a, b) => b.timestamp - a.timestamp)
-            // HB-1004 addendum 46: copies, not the stored entries
-            // themselves — a caller mutating a listed entry must
-            // not rewrite the store (see copyContentValue).
-            .map((entry) => ({ ...entry, content: copyContentValue(entry.content) })),
+        getStatuses: (author) => {
+            const listed = [...entries.values()]
+                // HB-849 addendum 15: the lookup canonicalises
+                // like the save paths, so any spelling of the
+                // author finds the post.
+                .filter((entry) => author === undefined || entry.author === (typeof author === 'string' ? canonicalStatusAuthor(author) : author))
+                .sort((a, b) => b.timestamp - a.timestamp);
+            // HB-982 addendum 118: the listing carries the same
+            // aggregate byte budget fetchStatuses enforces
+            // (MAX_STATUS_FETCH_RESULT_BYTES). Copying the whole
+            // store unbounded made one listing call materialise
+            // the store's full retention (~1 GiB at the entry
+            // ceiling) in fresh copies. Newest first: entries
+            // are included while the cumulative measured bytes
+            // fit the budget, and older entries past it are
+            // left for a narrower (per-author) listing — the
+            // newest entry is always included.
+            const out = [];
+            let totalBytes = 0;
+            for (const entry of listed) {
+                const bytes = measureContentBytes(entry.content) + entry.id.length + entry.author.length + 64;
+                if (out.length > 0 && totalBytes + bytes > MAX_STATUS_FETCH_RESULT_BYTES) {
+                    break;
+                }
+                totalBytes += bytes;
+                // HB-1004 addendum 46: copies, not the stored entries
+                // themselves — a caller mutating a listed entry must
+                // not rewrite the store (see copyContentValue).
+                out.push({ ...entry, content: copyContentValue(entry.content) });
+            }
+            return out;
+        },
         fetchStatuses: (messages) => {
             // HB-818: a non-iterable batch reads as an empty batch
             // instead of throwing a raw TypeError out of the

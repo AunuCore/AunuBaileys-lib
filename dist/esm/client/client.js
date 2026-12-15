@@ -42,6 +42,77 @@ import { BUNDLED_WA_VERSION, createConnectVersionResolver } from './wa-version.j
  */
 const DEFAULT_WS_ORIGIN = 'https://web.whatsapp.com';
 /** Local bound on the connect url (HB-982 addendum 34). */
+// HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
+// must survive a revoked Proxy — `Array.isArray` and `instanceof`
+// run the proxy's getPrototypeOf trap, which throws a raw
+// TypeError once the proxy is revoked, replacing the structured
+// verdict the probe exists to produce. A value that cannot answer
+// its own shape is simply not that shape.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isConfigError = (value) => {
+    try {
+        return value instanceof ConfigError;
+    }
+    catch {
+        return false;
+    }
+};
+const isSessionErrorValue = (value) => {
+    try {
+        return value instanceof SessionError;
+    }
+    catch {
+        return false;
+    }
+};
+const isErrorValue = (value) => {
+    try {
+        return value instanceof Error;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 250 / HB-1050 family: `typeof` alone answers
+// 'function' for a revoked callable Proxy, yet every call on it
+// throws — the verdict accepted a dead handler as live. A
+// function that cannot answer its own prototype is not callable
+// in any usable sense (the bus liveness pattern, addendum 215).
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addenda 134/141: read one host-supplied option, converting
 // a throwing getter into the structured config refusal.
 const hostRead = (read, code = 'bad-client-options') => {
@@ -49,7 +120,7 @@ const hostRead = (read, code = 'bad-client-options') => {
         return read();
     }
     catch (error) {
-        if (error instanceof ConfigError) {
+        if (isConfigError(error)) {
             throw error;
         }
         throw new ConfigError(code, 'client options could not be read (an accessor threw)');
@@ -63,7 +134,7 @@ const MAX_CLIENT_URL_LENGTH = 8192;
 // and cap the text.
 const safeErrorMessage = (error) => {
     try {
-        const text = error instanceof Error ? error.message : String(error);
+        const text = isErrorValue(error) ? error.message : String(error);
         return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
     }
     catch {
@@ -88,7 +159,7 @@ const credsRead = (read) => {
         return read();
     }
     catch (error) {
-        if (error instanceof SessionError) {
+        if (isSessionErrorValue(error)) {
             throw error;
         }
         throw new SessionError('bad-credentials', 'credentials loaded from the store could not be read (an accessor threw)');
@@ -449,8 +520,26 @@ const sanitizePositiveMs = (value) => {
 };
 const STORE_SAVE_STATE_KEY = Symbol.for('aunucore.creds-save-state.v1');
 const STORE_WINDOW_STATE_KEY = Symbol.for('aunucore.pairing-window-state.v1');
-const storeSaveStateFallback = new WeakMap();
-const storeWindowStateFallback = new WeakMap();
+// HB-948 addendum 7: the fallback for a store that refuses the
+// property (frozen/sealed host object) must be shared across the
+// dual ESM+CJS module copies exactly like the symbol-keyed
+// property is — a per-copy WeakMap gave each copy its own save
+// chain over one frozen store, so a stale save landed over its
+// successor with no repair. The fallback maps live on globalThis
+// under global-registry symbols, keyed by store identity.
+const globalFallbackMap = (name) => {
+    const key = Symbol.for(name);
+    const holder = globalThis;
+    const existing = holder[key];
+    if (existing instanceof WeakMap) {
+        return existing;
+    }
+    const created = new WeakMap();
+    holder[key] = created;
+    return created;
+};
+const storeSaveStateFallback = globalFallbackMap('aunucore.creds-save-state-fallback.v1');
+const storeWindowStateFallback = globalFallbackMap('aunucore.pairing-window-state-fallback.v1');
 const attachStoreState = (store, key, fallback, create, isValid) => {
     try {
         const existing = store[key];
@@ -529,15 +618,44 @@ const hasTransportShape = (value) => {
 // for a shorter view passed this gate the same way it passed the
 // payload composer.
 const bundleTypedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
-const bundleByteLength = (bytes) => bundleTypedArrayByteLength ? bundleTypedArrayByteLength.call(bytes) : bytes.byteLength;
+// HB-1004 addendum 248: the intrinsic getter throws a raw
+// TypeError on a Proxy-wrapped view (incompatible receiver). An
+// unmeasurable view reports -1 — a length no exact-length gate
+// accepts — so the bundle verdict refuses it structured.
+const bundleByteLength = (bytes) => {
+    try {
+        return bundleTypedArrayByteLength ? bundleTypedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
+const bundleTypedArraySubarray = Uint8Array.prototype.subarray;
+const bundleIntrinsicSubarray = (bytes, begin, end) => bundleTypedArraySubarray.call(bytes, begin, end);
 /**
  * HB-945 addendum 1: a bundle public key is exactly 32 raw
  * bytes or 33 bytes carrying the 0x05 type prefix — a 33-byte
  * key with any other leading byte passed the length gate and
  * was uploaded whole (rawKey only strips 0x05).
  */
-const isBundlePublicKey = (value) => value instanceof Uint8Array &&
-    (bundleByteLength(value) === 32 || (bundleByteLength(value) === 33 && value[0] === 0x05));
+const isBundlePublicKey = (value) => {
+    if (!isByteArray(value)) {
+        return false;
+    }
+    const length = bundleByteLength(value);
+    if (length === 32) {
+        return true;
+    }
+    if (length !== 33) {
+        return false;
+    }
+    try {
+        return bundleIntrinsicSubarray(value, 0, 1)[0] === 0x05;
+    }
+    catch {
+        return false;
+    }
+};
 function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
     const fail = (what) => {
         throw new SessionError('prekey-bundle-failed', `the signal provider resolved "ownPreKeyBundle" with a malformed bundle: ${what}`);
@@ -581,15 +699,15 @@ function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
         fail('signedPreKey.keyPair.publicKey is not a 32-byte key or a 33-byte 0x05-prefixed key');
     }
     const spkPrivateKey = read(() => spkPair.privateKey, 'signedPreKey.keyPair.privateKey could not be read');
-    if (!(spkPrivateKey instanceof Uint8Array) || bundleByteLength(spkPrivateKey) === 0) {
+    if (!isByteArray(spkPrivateKey) || bundleByteLength(spkPrivateKey) <= 0) {
         fail('signedPreKey.keyPair.privateKey is not key material');
     }
     const signature = read(() => spk.signature, 'signedPreKey.signature could not be read');
-    if (!(signature instanceof Uint8Array) || bundleByteLength(signature) !== 64) {
+    if (!isByteArray(signature) || bundleByteLength(signature) !== 64) {
         fail('signedPreKey.signature is not a 64-byte signature');
     }
     const preKeysRaw = read(() => candidate.preKeys, 'preKeys could not be read');
-    if (!Array.isArray(preKeysRaw)) {
+    if (!isArrayValue(preKeysRaw)) {
         fail('preKeys is not an array');
     }
     // HB-895 addendum 8: the entries themselves were never inspected,
@@ -600,7 +718,11 @@ function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
     // An empty list is only a failure when the caller asked the
     // provider to mint one-time keys (requirePreKeys): the
     // zero-count passes legitimately carry none.
-    const preKeysList = preKeysRaw;
+    // HB-1004 addendum 248: snapshot the entry list through the
+    // guarded read — a Proxy-wrapped array whose length or
+    // iterator throws takes the structured bundle verdict
+    // instead of escaping raw past the shape gate.
+    const preKeysList = read(() => [...preKeysRaw], 'preKeys could not be read');
     if (requirePreKeys && preKeysList.length === 0) {
         fail('preKeys is empty but one-time keys were requested');
     }
@@ -627,14 +749,14 @@ function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
             fail('a preKeys entry publicKey is not a 32-byte key or a 33-byte 0x05-prefixed key');
         }
         const entryPrivateKey = read(() => entryPair.privateKey, 'a preKeys entry privateKey could not be read');
-        if (!(entryPrivateKey instanceof Uint8Array) || bundleByteLength(entryPrivateKey) === 0) {
+        if (!isByteArray(entryPrivateKey) || bundleByteLength(entryPrivateKey) <= 0) {
             fail('a preKeys entry privateKey is not key material');
         }
         preKeys.push({
             keyId: entryKeyId,
             keyPair: {
-                publicKey: new Uint8Array(entryPublicKey),
-                privateKey: new Uint8Array(entryPrivateKey)
+                publicKey: read(() => new Uint8Array(bundleIntrinsicSubarray(entryPublicKey, 0, bundleByteLength(entryPublicKey))), 'a preKeys entry publicKey could not be copied'),
+                privateKey: read(() => new Uint8Array(bundleIntrinsicSubarray(entryPrivateKey, 0, bundleByteLength(entryPrivateKey))), 'a preKeys entry privateKey could not be copied')
             }
         });
     }
@@ -643,10 +765,10 @@ function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
         signedPreKey: {
             keyId: spkKeyId,
             keyPair: {
-                publicKey: new Uint8Array(publicKey),
-                privateKey: new Uint8Array(spkPrivateKey)
+                publicKey: read(() => new Uint8Array(bundleIntrinsicSubarray(publicKey, 0, bundleByteLength(publicKey))), 'signedPreKey.keyPair.publicKey could not be copied'),
+                privateKey: read(() => new Uint8Array(bundleIntrinsicSubarray(spkPrivateKey, 0, bundleByteLength(spkPrivateKey))), 'signedPreKey.keyPair.privateKey could not be copied')
             },
-            signature: new Uint8Array(signature)
+            signature: read(() => new Uint8Array(bundleIntrinsicSubarray(signature, 0, bundleByteLength(signature))), 'signedPreKey.signature could not be copied')
         },
         preKeys,
         signedPreKeyChanged: changed === true
@@ -664,7 +786,7 @@ const snapshotRawCredentials = (raw) => {
     if (!raw || typeof raw !== 'object') {
         return raw;
     }
-    const copyMaterial = (value) => hostRead(() => (value instanceof Uint8Array ? Buffer.from(value) : value));
+    const copyMaterial = (value) => hostRead(() => (isByteArray(value) && bundleByteLength(value) >= 0 ? Buffer.from(bundleIntrinsicSubarray(value, 0, bundleByteLength(value))) : value));
     const copyPair = (pair) => {
         if (!pair || typeof pair !== 'object') {
             return pair;
@@ -695,7 +817,7 @@ const snapshotRawCredentials = (raw) => {
     // credentials this client already accepted. Shapes stay
     // unvalidated here; normalization judges them on load.
     const copyAppStateSyncKeys = (value) => {
-        if (!Array.isArray(value)) {
+        if (!isArrayValue(value)) {
             return value;
         }
         return value.map((entry) => {
@@ -716,13 +838,13 @@ const snapshotRawCredentials = (raw) => {
         });
     };
     const copyAppStateCollections = (value) => {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        if (!value || typeof value !== 'object' || isArrayValue(value)) {
             return value;
         }
         const entries = [];
         for (const name of hostRead(() => Object.keys(value))) {
             const entry = hostRead(() => value[name]);
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
                 entries.push([name, entry]);
                 continue;
             }
@@ -731,7 +853,7 @@ const snapshotRawCredentials = (raw) => {
             const hash = hostRead(() => record.hash);
             const indexValueMap = hostRead(() => record.indexValueMap);
             let mapSnapshot = indexValueMap;
-            if (indexValueMap && typeof indexValueMap === 'object' && !Array.isArray(indexValueMap)) {
+            if (indexValueMap && typeof indexValueMap === 'object' && !isArrayValue(indexValueMap)) {
                 const mapEntries = [];
                 for (const key of hostRead(() => Object.keys(indexValueMap))) {
                     mapEntries.push([key, hostRead(() => indexValueMap[key])]);
@@ -844,6 +966,21 @@ class ClientFacade {
     credsLoaded = false;
     isOpen = false;
     ended = false;
+    /**
+     * HB-1035 addendum 23: the session generation ack timers are
+     * bound to. Every teardown (transport close, failed attempt,
+     * end) advances it, so an ack timer armed by a dead session
+     * can never fire its ack into the successor session.
+     */
+    sessionGeneration = 0;
+    /** HB-1026 addendum 3: a pair-device iq result owed to the server once the session opens (the stanza arrived in the early-frame window). */
+    pendingPairDeviceIqId;
+    /** HB-609 addendum 81: a pair-device stanza was seen on this attempt — switch-back to the scan channel with an empty ref queue is exhaustion, not a wedge. */
+    pairDeviceSeen = false;
+    /** HB-1053 addendum 1: the server asked for a restart (stream:error 515) — that close spends no attempt budget. */
+    serverRestartRequired = false;
+    /** HB-891 addendum 6: the query whose sendNode call is on the stack — its send failure settles it before the poison close can answer transport-closed. */
+    sendingQueryId;
     /** Reject callbacks of tracked sends still awaiting their socket write (HB-526); settled entries remove themselves, close/end reject the rest. */
     pendingSends = new Set();
     /** In-flight pre-key replenishment pass; concurrent triggers share it (HB-528). */
@@ -987,6 +1124,10 @@ class ClientFacade {
     /** HB-1035 addendum 14: the single-flight resync run; triggers arriving mid-run queue one more pass. */
     appStateResyncInFlight;
     appStateResyncQueued = false;
+    /** HB-1035 addendum 26: subscribers for app-state key requests (SessionPort.onAppStateKeyRequest). */
+    appStateKeyRequestHandlers = new Set();
+    /** HB-1035 addendum 26: keyIds (base64) already requested this session — one request per id until its share lands. */
+    appStateKeyRequested = new Set();
     /** HB-1035 addendum 14: bumped on close/end so a resync settling after its connection died persists and emits nothing. */
     appStateResyncGeneration = 0;
     /** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
@@ -1052,7 +1193,7 @@ class ClientFacade {
         // HB-975 addendum 29: an array is not an options record,
         // and present-but-invalid fields below are refused rather
         // than silently defaulted.
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new ConfigError('bad-client-options', 'createClient requires a non-empty url');
         }
         // HB-1004 add. 5/14: read every option once into a local,
@@ -1109,13 +1250,18 @@ class ClientFacade {
             const loadPairingWindow = hostRead(() => (store && typeof store === 'object' ? store.loadPairingWindow : undefined), 'invalid-creds-store');
             const savePairingWindow = hostRead(() => (store && typeof store === 'object' ? store.savePairingWindow : undefined), 'invalid-creds-store');
             const clearPairingWindow = hostRead(() => (store && typeof store === 'object' ? store.clearPairingWindow : undefined), 'invalid-creds-store');
-            if (Array.isArray(store) ||
+            // HB-1004 addendum 250: the method verdicts probe
+            // liveness — a revoked callable Proxy is a dead
+            // method wearing a function's typeof.
+            if (isArrayValue(store) ||
                 typeof load !== 'function' ||
+                !isLiveFunction(load) ||
                 typeof save !== 'function' ||
-                (clear !== undefined && typeof clear !== 'function') ||
-                (loadPairingWindow !== undefined && typeof loadPairingWindow !== 'function') ||
-                (savePairingWindow !== undefined && typeof savePairingWindow !== 'function') ||
-                (clearPairingWindow !== undefined && typeof clearPairingWindow !== 'function')) {
+                !isLiveFunction(save) ||
+                (clear !== undefined && !isLiveFunction(clear)) ||
+                (loadPairingWindow !== undefined && !isLiveFunction(loadPairingWindow)) ||
+                (savePairingWindow !== undefined && !isLiveFunction(savePairingWindow)) ||
+                (clearPairingWindow !== undefined && !isLiveFunction(clearPairingWindow))) {
                 throw new ConfigError('invalid-creds-store', 'createClient credsStore must be a CredsStore with load/save functions');
             }
             this.credsStoreIdentity = store;
@@ -1146,7 +1292,7 @@ class ClientFacade {
         // consume the attempt budget, not throw at construction.
         this.initialCreds = initialCredsOption === undefined ? undefined : snapshotRawCredentials(initialCredsOption);
         if (signalProviderOption !== undefined) {
-            if (typeof signalProviderOption !== 'object' || signalProviderOption === null || Array.isArray(signalProviderOption)) {
+            if (typeof signalProviderOption !== 'object' || signalProviderOption === null || isArrayValue(signalProviderOption)) {
                 throw new ConfigError('bad-client-options', 'createClient signalProvider must be a signal provider object when supplied');
             }
             this.signal = signalProviderOption;
@@ -1161,7 +1307,7 @@ class ClientFacade {
         // construction (the WsTransport budgets) — an unbounded
         // header record constructed cleanly and rode into every
         // reconnect's upgrade request whole.
-        if (headersOption !== undefined && (typeof headersOption !== 'object' || headersOption === null || Array.isArray(headersOption))) {
+        if (headersOption !== undefined && (typeof headersOption !== 'object' || headersOption === null || isArrayValue(headersOption))) {
             throw new ConfigError('bad-client-options', 'createClient headers must be a record of header name/value strings when supplied');
         }
         let headersSnapshot;
@@ -1177,7 +1323,7 @@ class ClientFacade {
         catch {
             throw new ConfigError('bad-client-options', 'createClient headers must carry bounded name/value strings within the header caps');
         }
-        if (transportFactoryOption !== undefined && typeof transportFactoryOption !== 'function') {
+        if (transportFactoryOption !== undefined && !isLiveFunction(transportFactoryOption)) {
             throw new ConfigError('bad-client-options', 'createClient transportFactory must be a function when supplied');
         }
         this.transportFactory =
@@ -1189,10 +1335,14 @@ class ClientFacade {
                     ...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {}),
                     ...(this.partialFrameTimeoutMs !== undefined ? { partialFrameTimeoutMs: this.partialFrameTimeoutMs } : {})
                 }));
-        if (routingInfoOption !== undefined && !(routingInfoOption instanceof Uint8Array)) {
+        // HB-1004 addendum 248: a revoked or Proxy-wrapped view
+        // takes the same structured refusal as a non-view — the
+        // raw instanceof/Buffer.from pair escaped TypeError.
+        if (routingInfoOption !== undefined && (!isByteArray(routingInfoOption) || bundleByteLength(routingInfoOption) < 0)) {
             throw new ConfigError('bad-client-options', 'createClient routingInfo must be a Uint8Array when supplied');
         }
-        this.routingInfo = routingInfoOption instanceof Uint8Array ? Buffer.from(routingInfoOption) : routingInfoOption;
+        this.routingInfo =
+            routingInfoOption !== undefined ? Buffer.from(bundleIntrinsicSubarray(routingInfoOption, 0, bundleByteLength(routingInfoOption))) : routingInfoOption;
         this.payloadOptions = snapshotClientPayloadOptions(payloadOptionsOption === undefined ? {} : payloadOptionsOption);
         this.versionResolver = createConnectVersionResolver(fetchLatestVersionOption !== undefined ? { fetchLatest: fetchLatestVersionOption } : {});
         if (pairingModeOption !== undefined && pairingModeOption !== 'scan' && pairingModeOption !== 'code') {
@@ -1213,13 +1363,13 @@ class ClientFacade {
         // enabled=undefined and the ?? true below re-enabled
         // reconnect the host meant to switch off. Only an
         // options object or absence is a reconnect setting.
-        if (reconnectOption !== undefined && (typeof reconnectOption !== 'object' || reconnectOption === null || Array.isArray(reconnectOption))) {
+        if (reconnectOption !== undefined && (typeof reconnectOption !== 'object' || reconnectOption === null || isArrayValue(reconnectOption))) {
             throw new ConfigError('bad-client-options', `reconnect must be an options object, got ${typeof reconnectOption}`);
         }
         const reconnectEnabledOption = hostRead(() => (reconnectOption && typeof reconnectOption === 'object' ? reconnectOption.enabled : undefined));
         const reconnectBackoffOption = hostRead(() => (reconnectOption && typeof reconnectOption === 'object' ? reconnectOption.backoff : undefined));
         if (reconnectBackoffOption !== undefined &&
-            (typeof reconnectBackoffOption !== 'object' || reconnectBackoffOption === null || Array.isArray(reconnectBackoffOption))) {
+            (typeof reconnectBackoffOption !== 'object' || reconnectBackoffOption === null || isArrayValue(reconnectBackoffOption))) {
             throw new ConfigError('bad-client-options', 'reconnect.backoff must be a backoff options object when supplied');
         }
         const reconnectBaseMs = hostRead(() => (reconnectBackoffOption && typeof reconnectBackoffOption === 'object' ? reconnectBackoffOption.baseMs : undefined));
@@ -1234,7 +1384,7 @@ class ClientFacade {
             throw new ConfigError('bad-client-options', `reconnect.enabled must be a boolean, got ${typeof reconnectEnabledOption}`);
         }
         this.reconnectEnabled = reconnectEnabledOption ?? true;
-        if (certRootPublicKeyOption !== undefined && !(certRootPublicKeyOption instanceof Uint8Array)) {
+        if (certRootPublicKeyOption !== undefined && (!isByteArray(certRootPublicKeyOption) || bundleByteLength(certRootPublicKeyOption) < 0)) {
             throw new ConfigError('bad-client-options', 'createClient certRootPublicKey must be a Uint8Array when supplied');
         }
         if (certRootSerialOption !== undefined && (!Number.isSafeInteger(certRootSerialOption) || certRootSerialOption < 0)) {
@@ -1244,7 +1394,9 @@ class ClientFacade {
             throw new ConfigError('bad-client-options', 'createClient certNowSeconds must be a finite non-negative number when supplied');
         }
         this.certRootPublicKey =
-            certRootPublicKeyOption instanceof Uint8Array ? Buffer.from(certRootPublicKeyOption) : certRootPublicKeyOption;
+            certRootPublicKeyOption !== undefined
+                ? Buffer.from(bundleIntrinsicSubarray(certRootPublicKeyOption, 0, bundleByteLength(certRootPublicKeyOption)))
+                : certRootPublicKeyOption;
         this.certRootSerial = certRootSerialOption;
         this.certNowSeconds = certNowSecondsOption;
         this.pairingCodeTimeoutMs = sanitizePairingCodeTimeoutMs(pairingCodeTimeoutMsOption);
@@ -1265,6 +1417,15 @@ class ClientFacade {
                 // regress the store past a newer client save
                 // (or the reverse).
                 saveCreds: (creds) => this.issueStoreSave(snapshotCredentials(creds)),
+                // HB-1050 addendum 2: a rollback that persisted
+                // announces the restored set — without it the
+                // host's last creds event could name a set the
+                // rollback already replaced.
+                onCredsRestored: (creds) => {
+                    if (!this.ended && this.currentCreds !== undefined && sameCredentialsSnapshot(this.currentCreds, creds)) {
+                        this.events.emit('creds', { creds: publicCredsView(this.currentCreds) });
+                    }
+                },
                 // Registered means the machine reached `registered`, or
                 // loaded credentials already carry an acknowledged `me`.
                 // A `me` carrying provisional pairing-code markers is a
@@ -1364,14 +1525,16 @@ class ClientFacade {
             // this cipher. Poison the session so the close path
             // re-handshakes instead of letting later sends appear
             // to succeed into a dead stream.
-            this.poisonAfterFailedSend(transport);
             // HB-895 add. 4: a host transport's raw throw leaves
             // here as a structured SessionError, like the handshake
             // send path (add. 2) — never the raw host error.
-            if (err instanceof KernelError) {
-                throw err;
-            }
-            throw new SessionError('send-failed', safeErrorMessage(err));
+            // HB-891 addendum 6: the verdict is built first and
+            // handed to the poison, so a query riding this send
+            // settles send-failed before the poison's synchronous
+            // close can answer it transport-closed.
+            const failure = isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err));
+            this.poisonAfterFailedSend(transport, failure);
+            throw failure;
         }
     }
     async sendNodeTracked(node) {
@@ -1441,7 +1604,7 @@ class ClientFacade {
             // A dispatch that throws outside its guarded paths
             // (encoding, encryption) still settles the send —
             // the caller must never hang on a leaked dispatch.
-            controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'));
+            controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
         }));
         this.trackedSendChain = run.then(() => undefined, () => undefined);
         return promise;
@@ -1479,7 +1642,7 @@ class ClientFacade {
             bytes = frameMessage(cipherText);
         }
         catch (err) {
-            controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'));
+            controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
             if (encrypted) {
                 this.poisonAfterFailedSend(transport);
             }
@@ -1502,7 +1665,7 @@ class ClientFacade {
             sendTracked = transport.sendTracked;
         }
         catch (err) {
-            controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'));
+            controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
             this.poisonAfterFailedSend(transport);
             return;
         }
@@ -1520,7 +1683,7 @@ class ClientFacade {
                 // whose close event lands synchronously would
                 // otherwise settle this send as 'transport-closed'
                 // and mask the actual send failure (HB-891).
-                controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'));
+                controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
                 this.poisonAfterFailedSend(transport);
                 return;
             }
@@ -1536,7 +1699,7 @@ class ClientFacade {
             // rejecting still settles the send here (HB-526) —
             // with the real failure, before the poison's close
             // can settle it as 'transport-closed' (HB-891).
-            controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'));
+            controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
             this.poisonAfterFailedSend(transport);
             return;
         }
@@ -1612,7 +1775,7 @@ class ClientFacade {
             trackedFailed = true;
             trackedError = err;
             if (!controls.isSettled()) {
-                controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? err.message : 'the tracked send failed'));
+                controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
             }
         };
         // HB-891 addendum 3: the write verdict is the pinned
@@ -1675,7 +1838,7 @@ class ClientFacade {
             // under the following nonce to fail AEAD at the peer
             // while this client reported success.
             if (!controls.isSettled()) {
-                controls.reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'the tracked send failed'));
+                controls.reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
             }
             this.poisonAfterFailedSend(transport);
             return;
@@ -1694,7 +1857,7 @@ class ClientFacade {
         // the poison entirely and left the spent nonce to
         // desynchronize the stream.
         if (trackedFailed) {
-            controls.reject(trackedError instanceof KernelError ? trackedError : new SessionError('send-failed', trackedError instanceof Error ? trackedError.message : 'the tracked send failed'));
+            controls.reject(isKernelError(trackedError) ? trackedError : new SessionError('send-failed', safeErrorMessage(trackedError)));
             this.poisonAfterFailedSend(transport);
             return;
         }
@@ -1793,9 +1956,23 @@ class ClientFacade {
      * a transport that is no longer current (its close path already
      * ran, or a fresh attempt replaced it) poisons nothing.
      */
-    poisonAfterFailedSend(transport) {
+    poisonAfterFailedSend(transport, failure) {
         if (this.transport !== transport) {
             return;
+        }
+        // HB-891 addendum 6: settle the query whose send is on
+        // the stack with its real send failure BEFORE the
+        // failure close below — a transport whose close event
+        // lands synchronously would otherwise reject every
+        // pending query transport-closed and mask the
+        // send-failed verdict this query is owed (the tracked
+        // path settles before poisoning the same way).
+        if (failure !== undefined && this.sendingQueryId !== undefined) {
+            const entry = this.pending.get(this.sendingQueryId);
+            if (entry) {
+                this.dropPending(this.sendingQueryId);
+                entry.reject(failure);
+            }
         }
         this.sendPoisoned = true;
         // HB-891: tracked sends still queued behind the failed
@@ -1856,7 +2033,7 @@ class ClientFacade {
             }
             if (proto !== Object.prototype && proto !== null) {
                 return Promise.reject(new CodecError('invalid-attrs', `node "${safeStringify(nodeTag)}" attributes must be a plain string record`, {
-                    received: Array.isArray(rawAttrs) ? 'array' : typeof rawAttrs
+                    received: isArrayValue(rawAttrs) ? 'array' : typeof rawAttrs
                 }));
             }
         }
@@ -1944,13 +2121,19 @@ class ClientFacade {
                 ...(typeof queryType === 'string' && queryType.trim().length > 0 && !hasLoneSurrogate(queryType) ? { queryType } : {})
             });
             this.pendingIds.add(id);
+            this.sendingQueryId = id;
             try {
                 this.sendNode(outgoing);
             }
             catch (err) {
                 this.dropPending(id);
                 clearTimeout(timer);
-                reject(err instanceof KernelError ? err : new SessionError('send-failed', err instanceof Error ? safeErrorMessage(err) : 'query send failed'));
+                reject(isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err)));
+            }
+            finally {
+                if (this.sendingQueryId === id) {
+                    this.sendingQueryId = undefined;
+                }
             }
         });
     }
@@ -1963,7 +2146,11 @@ class ClientFacade {
             throw new SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' });
         }
         // HB-1018 addendum 7: a whitespace tag names no stanza either.
-        if (typeof tag !== 'string' || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || typeof handler !== 'function') {
+        // HB-1004 addendum 267: the handler verdict probes
+        // liveness like the bus (addendum 215) — a revoked
+        // callable Proxy registered as a handler that threw
+        // on every matching stanza forever.
+        if (typeof tag !== 'string' || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || !isLiveFunction(handler)) {
             throw new SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function');
         }
         let set = this.nodeHandlers.get(tag);
@@ -2058,7 +2245,7 @@ class ClientFacade {
         }, (err) => {
             this.settlePrewarmJob(job, {
                 status: 'failed',
-                code: err instanceof KernelError ? err.code : 'unknown'
+                code: isKernelError(err) ? err.code : 'unknown'
             });
         });
     }
@@ -2174,6 +2361,7 @@ class ClientFacade {
     }
     async performEnd() {
         this.ended = true;
+        this.sessionGeneration += 1;
         // HB-690 addendum 3: the session stops accepting sends
         // the moment teardown begins, not when it finishes.
         // isOpen used to stay true through the whole teardown
@@ -2196,6 +2384,8 @@ class ClientFacade {
         this.appStateResyncGeneration += 1;
         this.appStatePatcher?.dispose();
         this.appStatePatcher = undefined;
+        this.appStateKeyRequestHandlers.clear();
+        this.appStateKeyRequested.clear();
         // HB-734: parked pre-handshake frames are released at end(),
         // not retained on a client the host may hold indefinitely.
         this.earlyFrames = [];
@@ -2380,9 +2570,9 @@ class ClientFacade {
         let value;
         let expiresAt;
         try {
-            kind = challenge && typeof challenge === 'object' && !Array.isArray(challenge) ? challenge.kind : undefined;
-            value = challenge && typeof challenge === 'object' && !Array.isArray(challenge) ? challenge.value : undefined;
-            expiresAt = challenge && typeof challenge === 'object' && !Array.isArray(challenge) ? challenge.expiresAt : undefined;
+            kind = challenge && typeof challenge === 'object' && !isArrayValue(challenge) ? challenge.kind : undefined;
+            value = challenge && typeof challenge === 'object' && !isArrayValue(challenge) ? challenge.value : undefined;
+            expiresAt = challenge && typeof challenge === 'object' && !isArrayValue(challenge) ? challenge.expiresAt : undefined;
         }
         catch {
             throw new SessionError('bad-challenge', 'a pairing challenge could not be read (an accessor threw)');
@@ -2569,16 +2759,33 @@ class ClientFacade {
         // publishing bundles signed by the load-time identity while
         // the handshake advertises the new one. The re-seed is a
         // no-op when the identity already matches.
-        if (this.ownedSignalProvider) {
-            await this.ownedSignalProvider.reseedIdentity(signalSeedOf(normalized));
-        }
-        // The pending pairing-code state ends BEFORE the save starts
-        // (HB-750 add. 2): its expiry timer must never fire mid-save
-        // and roll the just-issued credentials back to the pre-request
-        // snapshot while this completion is still in flight. A failed
-        // save keeps the retry path below — the machine stays in
-        // validating and completePairing may be called again.
+        // The pending pairing-code state ends BEFORE the
+        // persistence unit below starts (HB-750 add. 2): its
+        // expiry timer must never fire mid-reseed or mid-save
+        // and roll the just-issued credentials back to the
+        // pre-request snapshot while this completion is still
+        // in flight.
         this.pairingCodeManager.markPairingCompleted();
+        if (this.ownedSignalProvider) {
+            try {
+                await this.ownedSignalProvider.reseedIdentity(signalSeedOf(normalized));
+            }
+            catch (err) {
+                // HB-750 addendum 4: reseed and save are one
+                // persistence unit. A reseed failure used to
+                // throw before unpersistedRegistration was
+                // set, so a reconnect promoted the in-memory
+                // registration with the provider still seeded
+                // from the old identity and nothing persisted
+                // — a restart then lost the registration.
+                // Mark it unpersisted exactly like a save
+                // failure: the reconnect path retries the
+                // reseed and the save before it may promote.
+                this.currentCreds = normalized;
+                this.unpersistedRegistration = true;
+                throw new SessionError('creds-save-failed', `credentials could not be persisted: the signal identity reseed failed: ${safeErrorMessage(err)}`);
+            }
+        }
         try {
             // Snapshot through the store boundary: the store contract is
             // atomic persistence; the 'creds' event below may only fire
@@ -2740,7 +2947,7 @@ class ClientFacade {
                 // replenishment pass uploads it instead of taking the
                 // 'sufficient' early return past it.
                 this.unpublishedSignedRotation = true;
-                this.events.emit('prekeys.upload', { status: 'failed', code: err instanceof KernelError ? err.code : 'unknown' });
+                this.events.emit('prekeys.upload', { status: 'failed', code: isKernelError(err) ? err.code : 'unknown' });
             }
         });
     }
@@ -2771,7 +2978,21 @@ class ClientFacade {
      * structured code.
      */
     async boundPreKeyCall(call, operation) {
-        return this.raceWithBound(this.hostCall(call, 'prekey-bundle-failed', `the signal provider call "${operation}" failed`), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-call-timeout', `the signal provider did not answer "${operation}" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`, { operation }));
+        try {
+            return await this.raceWithBound(this.hostCall(call, 'prekey-bundle-failed', `the signal provider call "${operation}" failed`), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-call-timeout', `the signal provider did not answer "${operation}" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`, { operation }));
+        }
+        catch (err) {
+            // HB-895 addendum 10: hostCall wraps only the
+            // synchronous throw — an ASYNC rejection from the
+            // provider crossed the race raw, with no code.
+            // Normalize it like the synchronous leg: a
+            // structured error keeps its identity, anything
+            // else becomes this boundary's verdict.
+            if (isKernelError(err)) {
+                throw err;
+            }
+            throw new SessionError('prekey-bundle-failed', `the signal provider call "${operation}" failed: ${safeErrorMessage(err)}`, { operation });
+        }
     }
     /** The upload half of a pre-key pass, bounded the same way (HB-846): its provider reads ride the same chain. */
     async boundPreKeyUpload(promise) {
@@ -2935,12 +3156,59 @@ class ClientFacade {
         if (!this.currentCreds || this.ended) {
             return;
         }
-        const next = snapshotCredentials({ ...this.currentCreds, ...patch });
+        const previous = this.currentCreds;
+        const next = snapshotCredentials({ ...previous, ...patch });
         this.currentCreds = next;
-        await this.saveCredsBounded(next);
-        if (!this.ended) {
-            this.events.emit('creds', { creds: publicCredsView(next) });
+        try {
+            await this.saveCredsBounded(next, {
+                // HB-924 vs HB-1050 addendum 2: a save TIMEOUT is an
+                // unknown outcome, not a failure verdict — the write
+                // may still land, and rolling memory back on the
+                // timeout let the HB-924 repair overwrite the late
+                // landing with the rolled-back set, losing the
+                // update. Keep `next` live on timeout; roll back
+                // only if the write later rejects for real, and emit
+                // when it lands.
+                onLateSuccess: () => {
+                    if (!this.ended && this.currentCreds === next) {
+                        this.events.emit('creds', { creds: publicCredsView(next) });
+                        this.maybeResendPresence();
+                    }
+                },
+                onLateFailure: () => {
+                    if (this.currentCreds === next) {
+                        this.currentCreds = previous;
+                    }
+                }
+            });
         }
+        catch (err) {
+            if (isSessionErrorValue(err) && err.code === 'session/creds-save-timeout') {
+                throw err;
+            }
+            // HB-1050 addendum 2: memory must not run ahead of
+            // the persist verdict. A failed save used to leave
+            // `next` live in memory, so the next decision read
+            // it as the persisted state — the account-sync
+            // mark was never re-saved, and a minted ADV secret
+            // rode the next QR unpersisted (addendum 1). Roll
+            // memory back to the last persisted set (unless a
+            // newer write already superseded this one), then
+            // surface the failure to the caller as before.
+            if (this.currentCreds === next) {
+                this.currentCreds = previous;
+            }
+            throw err;
+        }
+        // HB-1050 addendum 2: emit only the set that is still
+        // live. A pairing-code rollback landing during the
+        // save replaced currentCreds, and emitting `next`
+        // afterwards announced a provisional set the store
+        // no longer holds as the final creds event.
+        if (this.ended || this.currentCreds !== next) {
+            return;
+        }
+        this.events.emit('creds', { creds: publicCredsView(next) });
         // HB-1035 addendum 14 (facet 4): a creds change is the
         // one choke point a post-open name arrival/change can
         // pass through — re-announce presence when it moved.
@@ -3034,7 +3302,7 @@ class ClientFacade {
             await this.ensurePreKeyUpload();
             throw err;
         }
-        const children = Array.isArray(reply.content) ? reply.content : [];
+        const children = isArrayValue(reply.content) ? reply.content : [];
         const digest = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'digest');
         if (!digest) {
             await this.ensurePreKeyUpload();
@@ -3052,7 +3320,7 @@ class ClientFacade {
         if (this.ended || !isServerStanza(node)) {
             return;
         }
-        const children = Array.isArray(node.content) ? node.content : [];
+        const children = isArrayValue(node.content) ? node.content : [];
         // HB-609 addendum 48: the first pair-device CARRYING a
         // usable ref wins — an empty leading pair-device used
         // to shadow a ref-bearing one behind it in the same
@@ -3094,7 +3362,7 @@ class ClientFacade {
      */
     decodePairDeviceRef(entry) {
         let ref;
-        if (entry.content instanceof Uint8Array) {
+        if (isByteArray(entry.content)) {
             try {
                 ref = new TextDecoder('utf-8', { fatal: true }).decode(entry.content);
             }
@@ -3125,7 +3393,7 @@ class ClientFacade {
      * fresh ref.
      */
     pairDeviceHasUsableRef(pairDevice) {
-        const refNodes = Array.isArray(pairDevice.content) ? pairDevice.content : [];
+        const refNodes = isArrayValue(pairDevice.content) ? pairDevice.content : [];
         for (const entry of refNodes) {
             if (typeof entry !== 'object' || entry === null || entry.tag !== 'ref') {
                 continue;
@@ -3138,19 +3406,17 @@ class ClientFacade {
         return false;
     }
     handlePairDevice(stanza, pairDevice) {
-        // Answer first: an unanswered pair-device iq is what made
-        // the server drop the pairing session on its timer.
-        const id = stanza.attrs?.id;
-        if (typeof id === 'string' && id.length > 0) {
-            try {
-                this.sendNode({ tag: 'iq', attrs: { to: SERVER_JID, type: 'result', id } });
-            }
-            catch {
-                // The send-poison close path owns a failed handoff.
-                return;
-            }
-        }
-        const refNodes = Array.isArray(pairDevice.content) ? pairDevice.content : [];
+        this.pairDeviceSeen = true;
+        // HB-1026 addendum 3: queue the refs BEFORE answering
+        // the iq. The answer used to go first, and in the
+        // early-frame window (cipher up, session not yet open)
+        // its sendNode threw not-open and the catch returned
+        // before any ref was queued — no QR ever issued, the
+        // iq unanswered, the attempt wedged in awaiting-scan.
+        // The refs queue first (the pre-open ib pattern); the
+        // iq result is owed and flushed once the session
+        // opens.
+        const refNodes = isArrayValue(pairDevice.content) ? pairDevice.content : [];
         for (const entry of refNodes) {
             if (typeof entry !== 'object' || entry === null || entry.tag !== 'ref') {
                 continue;
@@ -3172,6 +3438,25 @@ class ClientFacade {
                 this.qrRefs.push(ref);
             }
         }
+        // Answer the iq: an unanswered pair-device iq is what
+        // made the server drop the pairing session on its
+        // timer. Pre-open the answer is owed, not dropped —
+        // flushPendingPairDeviceIq sends it at open.
+        const id = stanza.attrs?.id;
+        if (typeof id === 'string' && id.length > 0) {
+            if (this.isOpen) {
+                try {
+                    this.sendNode({ tag: 'iq', attrs: { to: SERVER_JID, type: 'result', id } });
+                }
+                catch {
+                    // The send-poison close path owns a failed handoff.
+                    return;
+                }
+            }
+            else {
+                this.pendingPairDeviceIqId = id;
+            }
+        }
         this.maybeStartQrChain();
         // HB-609 addendum 66: a pair-device whose refs all
         // failed decode (or were already emitted) acked above
@@ -3180,9 +3465,23 @@ class ClientFacade {
         // never issue. With no usable ref queued and no
         // chain running, the attempt is exhausted exactly
         // as a drained ref queue is: end it observably.
-        if (this.machine.state === 'awaiting-scan' && !this.qrChainActive && this.qrRefs.length === 0) {
+        if (this.machine.state === 'awaiting-scan' && !this.qrChainActive && this.qrRefs.length === 0 && this.pairDeviceSeen) {
             this.stopQrChain();
             this.closeForServer(408, 'qr-refs-exhausted');
+        }
+    }
+    /** HB-1026 addendum 3: send the pair-device iq result owed from the early-frame window. */
+    flushPendingPairDeviceIq() {
+        const id = this.pendingPairDeviceIqId;
+        this.pendingPairDeviceIqId = undefined;
+        if (id === undefined || !this.isOpen || this.ended) {
+            return;
+        }
+        try {
+            this.sendNode({ tag: 'iq', attrs: { to: SERVER_JID, type: 'result', id } });
+        }
+        catch {
+            // The send-poison close path owns a failed handoff.
         }
     }
     /**
@@ -3193,12 +3492,34 @@ class ClientFacade {
      * duplicate pair-device stanzas only appended their refs.
      */
     maybeStartQrChain() {
-        if (this.qrChainActive || this.ended || this.machine.state !== 'awaiting-scan' || this.qrRefs.length === 0) {
+        if (this.qrChainActive || this.ended || this.machine.state !== 'awaiting-scan') {
+            return;
+        }
+        if (this.qrRefs.length === 0) {
+            // HB-609 addendum 81: the switch-back wedge — the
+            // chain was paused for the code channel with its
+            // last ref already emitted and only the rotation
+            // timer outstanding; the pause cleared that timer,
+            // and switching back found an empty queue and
+            // started nothing: no chain, no deadline, a
+            // permanent awaiting-scan wedge. A pair-device
+            // already seen with nothing left to emit is
+            // exhaustion, ended observably like a drained
+            // queue (addendum 66).
+            if (this.pairDeviceSeen) {
+                this.stopQrChain();
+                this.closeForServer(408, 'qr-refs-exhausted');
+            }
             return;
         }
         this.qrChainActive = true;
         this.qrChainGeneration += 1;
-        this.emitNextQr(true, this.qrChainGeneration);
+        // HB-1026 addendum 4: the first-QR lifetime belongs to
+        // the attempt's first emission, not to every chain
+        // (re)start — a resume after a channel switch-back
+        // re-armed the 60 s first lifetime for a ref the
+        // server expires on the ordinary rotation cadence.
+        this.emitNextQr(this.qrEmittedRefs.size === 0, this.qrChainGeneration);
     }
     emitNextQr(first, generation) {
         // HB-1033 addendum 1: a superseded frame (its chain was
@@ -3329,6 +3650,7 @@ class ClientFacade {
         // attempt that just ended — a new attempt starts
         // with no ref history, like the queue.
         this.qrEmittedRefs.clear();
+        this.pairDeviceSeen = false;
     }
     /** HB-1033: halt QR rotation for a channel switch, keeping queued refs for the switch back. */
     pauseQrChain() {
@@ -3422,7 +3744,7 @@ class ClientFacade {
         if (this.ended || !isServerStanza(node)) {
             return;
         }
-        const children = Array.isArray(node.content) ? node.content : [];
+        const children = isArrayValue(node.content) ? node.content : [];
         const reasonNode = children.find((entry) => typeof entry === 'object' && entry !== null && typeof entry.tag === 'string');
         // HB-1032: the reason tag lands in the host-visible close
         // reason; control bytes (a newline above all) would inject
@@ -3481,7 +3803,7 @@ class ClientFacade {
             }
             return;
         }
-        const children = Array.isArray(node.content) ? node.content : [];
+        const children = isArrayValue(node.content) ? node.content : [];
         const hasChild = (tag) => children.some((entry) => typeof entry === 'object' && entry !== null && entry.tag === tag);
         if (hasChild('offline')) {
             // Drain complete: the next preview is a new drain window.
@@ -3675,12 +3997,13 @@ class ClientFacade {
             // persists no mark (the server re-marks, and the
             // retry syncs then). Without keys there is nothing
             // to sync with, so the bookkeeping clean of addendum
-            // 6 stands as recorded.
-            if (this.appStateKeysAvailable()) {
-                const synced = await this.runAppStateResync();
-                if (!synced) {
-                    return;
-                }
+            // 6 stands as recorded. Addendum 26: the resync
+            // runs either way — keyless, its fetch names the
+            // missing keys and the key request leaves; only
+            // the clean verdict stays keys-gated.
+            const synced = await this.runAppStateResync();
+            if (this.appStateKeysAvailable() && !synced) {
+                return;
             }
             const previous = this.currentCreds?.lastAccountSyncTimestamp;
             if (previous !== undefined) {
@@ -3761,6 +4084,56 @@ class ClientFacade {
      * recorded triggers, including when ib/offline already
      * passed with no keys stored.
      */
+    /** HB-1035 addendum 26: SessionPort subscription for app-state key requests. */
+    onAppStateKeyRequest(handler) {
+        this.appStateKeyRequestHandlers.add(handler);
+        // A subscriber arriving after the registration resync
+        // already reported missing keys (the messages service
+        // starts after connect) must not wait for the next
+        // natural trigger: re-fire the resync so the fetch
+        // re-reports the gap to a live handler.
+        this.triggerAppStateResync();
+        return () => {
+            this.appStateKeyRequestHandlers.delete(handler);
+        };
+    }
+    /**
+     * HB-1035 addendum 26: hand the missing keyIds a fetch
+     * reported to the subscribers, once per id per session.
+     * A landed share clears its id (noteAppStateSyncKeyShare)
+     * so a later loss can request again. Handler failures
+     * are contained: a broken subscriber must not break the
+     * resync pass that discovered the gap.
+     */
+    emitAppStateKeyRequest(missingKeyIds) {
+        // No subscriber yet (the messages service starts
+        // after connect): leave the ids unmarked so the next
+        // resync pass re-reports them to a live handler.
+        if (this.appStateKeyRequestHandlers.size === 0) {
+            return;
+        }
+        const fresh = [];
+        for (const keyId of missingKeyIds) {
+            const mark = Buffer.from(keyId).toString('base64');
+            if (!this.appStateKeyRequested.has(mark) && fresh.length < 16) {
+                this.appStateKeyRequested.add(mark);
+                fresh.push(new Uint8Array(keyId));
+            }
+        }
+        if (fresh.length === 0) {
+            return;
+        }
+        for (const handler of this.appStateKeyRequestHandlers) {
+            try {
+                handler(fresh);
+            }
+            catch {
+                // Contained: the next resync pass re-reports the
+                // gap only for ids not yet requested; a throwing
+                // subscriber loses this batch, never the session.
+            }
+        }
+    }
     async noteAppStateSyncKeyShare(keys) {
         if (this.ended) {
             throw new SessionError('client-closed', 'the client was closed before the app-state key share could be stored');
@@ -3770,13 +4143,15 @@ class ClientFacade {
         }
         const incoming = [];
         for (const key of keys) {
-            if (!(key?.keyId instanceof Uint8Array) || !(key?.keyData instanceof Uint8Array)) {
+            if (!isByteArray(key?.keyId) || bundleByteLength(key.keyId) < 0 || !isByteArray(key?.keyData) || bundleByteLength(key.keyData) < 0) {
                 throw new SessionError('bad-credentials', 'an app-state key share entry must carry byte keyId and keyData');
             }
             incoming.push({
-                keyId: Buffer.from(key.keyId).toString('base64'),
-                keyData: Buffer.from(key.keyData).toString('base64'),
-                ...(key.fingerprint instanceof Uint8Array ? { fingerprint: Buffer.from(key.fingerprint).toString('base64') } : {}),
+                keyId: Buffer.from(bundleIntrinsicSubarray(key.keyId, 0, bundleByteLength(key.keyId))).toString('base64'),
+                keyData: Buffer.from(bundleIntrinsicSubarray(key.keyData, 0, bundleByteLength(key.keyData))).toString('base64'),
+                ...(isByteArray(key.fingerprint) && bundleByteLength(key.fingerprint) >= 0
+                    ? { fingerprint: Buffer.from(bundleIntrinsicSubarray(key.fingerprint, 0, bundleByteLength(key.fingerprint))).toString('base64') }
+                    : {}),
                 ...(typeof key.timestamp === 'number' ? { timestamp: key.timestamp } : {})
             });
         }
@@ -3797,6 +4172,12 @@ class ClientFacade {
         // structured, and the receive path leaves the message
         // uncommitted for redelivery.
         await this.updateSessionCreds({ appStateSyncKeys: merged });
+        // HB-1035 addendum 26: a landed share answers its
+        // request — clear the dedupe marks so a later loss
+        // of the same key can request it again.
+        for (const record of merged) {
+            this.appStateKeyRequested.delete(record.keyId);
+        }
         this.triggerAppStateResync();
     }
     /** HB-1035 addendum 14 (facet 3): a committed history-sync message is a resync trigger. */
@@ -3812,7 +4193,7 @@ class ClientFacade {
      * the run is single-flight and never rejects.
      */
     triggerAppStateResync() {
-        if (this.ended || !this.isOpen || !this.appStateKeysAvailable()) {
+        if (this.ended || !this.isOpen) {
             return;
         }
         void this.runAppStateResync();
@@ -3857,7 +4238,7 @@ class ClientFacade {
      * connection re-fetches from the persisted versions.
      */
     async executeAppStateResync() {
-        if (this.ended || !this.isOpen || !this.appStateKeysAvailable()) {
+        if (this.ended || !this.isOpen) {
             return false;
         }
         const generation = this.appStateResyncGeneration;
@@ -3871,13 +4252,19 @@ class ClientFacade {
                     status: 'failed',
                     collections: [],
                     failed: [...APP_STATE_COLLECTIONS],
-                    code: err instanceof KernelError ? err.code : 'unknown'
+                    code: isKernelError(err) ? err.code : 'unknown'
                 });
             }
             return false;
         }
         if (generation !== this.appStateResyncGeneration || this.ended || !this.isOpen) {
             return false;
+        }
+        // HB-1035 addendum 26: state naming keys we do not
+        // hold asks the primary for them; the share landing
+        // re-fires this resync, which then adopts.
+        if (result.missingKeyIds.length > 0) {
+            this.emitAppStateKeyRequest(result.missingKeyIds);
         }
         // Persist the adopted states beside whatever collections
         // earlier passes stored; the creds boundary re-validates
@@ -3920,7 +4307,7 @@ class ClientFacade {
                     status: 'failed',
                     collections: [],
                     failed: [...APP_STATE_COLLECTIONS],
-                    code: err instanceof KernelError ? err.code : 'unknown'
+                    code: isKernelError(err) ? err.code : 'unknown'
                 });
             }
             return false;
@@ -4053,6 +4440,13 @@ class ClientFacade {
      * 'close' event shows why instead of a bare transport drop.
      */
     closeForServer(code, reason) {
+        // HB-1053 addendum 1: 515 is the server asking for an
+        // immediate restart on a fresh connection — record it
+        // so neither the close path nor the attempt-failure
+        // path charges the pairing budget for it.
+        if (code === 515) {
+            this.serverRestartRequired = true;
+        }
         this.stopQrChain();
         const transport = this.transport;
         if (!transport || this.ended) {
@@ -4174,7 +4568,7 @@ class ClientFacade {
             });
         }
         catch (err) {
-            this.events.emit('prekeys.upload', { status: 'failed', code: err instanceof KernelError ? err.code : 'unknown' });
+            this.events.emit('prekeys.upload', { status: 'failed', code: isKernelError(err) ? err.code : 'unknown' });
         }
     }
     /** Server-side one-time pre-key count; undefined when the query or its parse fails — the caller then uploads anyway. */
@@ -4190,7 +4584,7 @@ class ClientFacade {
             // sufficient and skipped replenishment. The throw lands in
             // the catch below: undefined, and the caller uploads.
             requireIqResult(reply, 'prekey-count');
-            const children = Array.isArray(reply.content) ? reply.content : [];
+            const children = isArrayValue(reply.content) ? reply.content : [];
             const countNode = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'count');
             const raw = countNode?.attrs?.value;
             // HB-874 addendum 2: strict decimal parse — Number(raw)
@@ -4225,7 +4619,7 @@ class ClientFacade {
             identity = await this.boundPreKeyCall(() => this.signal.identityKeyPair(), 'identityKeyPair');
         }
         catch (err) {
-            if (err instanceof KernelError) {
+            if (isKernelError(err)) {
                 throw err;
             }
             throw new SessionError('prekey-bundle-failed', `the signal provider call failed during pre-key upload: ${safeErrorMessage(err)}`);
@@ -4323,9 +4717,9 @@ class ClientFacade {
      * Callers that schedule reconnects read the result — or the
      * resulting `failed` state — before scheduling anything.
      */
-    transition(event) {
+    transition(event, chargeAttempt = true) {
         const from = this.machine.state;
-        const result = this.machine.dispatch(event);
+        const result = this.machine.dispatch(event, { chargeAttempt });
         this.events.emit('pairingState', { from, to: this.machine.state, event });
         if (result.attemptsExhausted && this.machine.can('attempts-exhausted')) {
             const exhaustedFrom = this.machine.state;
@@ -4405,7 +4799,7 @@ class ClientFacade {
             transport = this.transportFactory(this.url);
         }
         catch (err) {
-            if (err instanceof KernelError) {
+            if (isKernelError(err)) {
                 throw err;
             }
             throw new SessionError('invalid-transport', 'the transport factory threw instead of returning a transport', {
@@ -4446,6 +4840,7 @@ class ClientFacade {
             this.reconnectTimer.rearm();
             const transport = this.buildTransport();
             this.transport = transport;
+            this.serverRestartRequired = false;
             this.failureClose = false;
             this.sendPoisoned = false;
             // HB-726: the old reassembler owns a deadline timer that
@@ -4482,7 +4877,7 @@ class ClientFacade {
                 // into a stream the peer can no longer read.
                 if (this.transport === transport &&
                     this.isOpen &&
-                    error instanceof KernelError &&
+                    isKernelError(error) &&
                     error.code === 'transport/send-failed') {
                     this.poisonAfterFailedSend(transport);
                 }
@@ -4500,7 +4895,7 @@ class ClientFacade {
             // one port whose failures the caller branches on by
             // code. Structured errors keep their identity.
             const connectAttempt = this.hostCall(() => transport.connect(), 'connect-failed', 'the transport failed to connect').catch((err) => {
-                if (err instanceof KernelError) {
+                if (isKernelError(err)) {
                     throw err;
                 }
                 throw new SessionError('connect-failed', `the transport failed to connect: ${safeErrorMessage(err)}`);
@@ -4537,8 +4932,13 @@ class ClientFacade {
                 // of the post-transport check above.
                 throw new SessionError('client-closed', 'the client was closed while the handshake was running');
             }
-            this.isOpen = true;
-            this.reconnectTimer.reset();
+            // HB-898 addendum 3: the session gate opens only
+            // AFTER the handshake validation below completes
+            // (the validation-ok / handshake-done transition).
+            // isOpen used to rise first, so the awaited
+            // recovered-registration save ran with a half-live
+            // session that already accepted sends and queries
+            // the machine had not validated yet.
             if (this.machine.state === 'handshake') {
                 if (this.currentCreds?.me && !hasProvisionalPairingMarkers(this.currentCreds)) {
                     if (this.unpersistedRegistration) {
@@ -4550,6 +4950,19 @@ class ClientFacade {
                         // save fails this attempt (and charges it)
                         // instead of registering an identity the next
                         // restart would lose.
+                        // HB-750 addendum 4: the reseed is part of
+                        // the same persistence unit — a reseed that
+                        // failed in finishPairing is retried here,
+                        // before the save, so the provider and the
+                        // persisted identity cannot diverge (HB-820).
+                        if (this.ownedSignalProvider) {
+                            try {
+                                await this.ownedSignalProvider.reseedIdentity(signalSeedOf(this.currentCreds));
+                            }
+                            catch (err) {
+                                throw new SessionError('creds-save-failed', `the recovered registration could not be persisted: the signal identity reseed failed: ${safeErrorMessage(err)}`);
+                            }
+                        }
                         await this.saveCredsBounded(snapshotCredentials(this.currentCreds));
                         // HB-827 (+ add. 1): the save above is an
                         // await — the transport may have dropped, or
@@ -4592,6 +5005,13 @@ class ClientFacade {
                     this.transition('handshake-done');
                 }
             }
+            this.isOpen = true;
+            this.reconnectTimer.reset();
+            // HB-1026 addendum 3: a pair-device iq that arrived
+            // in the early-frame window is answered now that
+            // sends are legal — before the QR chain starts, so
+            // the server sees the result ahead of any challenge.
+            this.flushPendingPairDeviceIq();
             this.events.emit('connection', { state: 'open' });
             // HB-1023: the session is open — start holding it with
             // the iq ping keepalive (registered and pairing states
@@ -4627,9 +5047,20 @@ class ClientFacade {
                 // budget, so its loop can reach `failed` (and the
                 // resetPairing() escape) instead of retrying forever.
                 try {
-                    // transition() drives the machine on to failed itself
-                    // when this failure spends the attempt budget.
-                    exhausted = this.transition('attempt-failed').attemptsExhausted;
+                    // HB-1053 addendum 1: a 515 that landed
+                    // before the session opened is a restart
+                    // request, not a failed attempt — move to
+                    // recovering along the transport-lost edge
+                    // (which never charges from connecting or
+                    // handshake) instead of attempt-failed.
+                    if (this.serverRestartRequired && this.machine.can('transport-lost')) {
+                        exhausted = this.transition('transport-lost', false).attemptsExhausted;
+                    }
+                    else {
+                        // transition() drives the machine on to failed itself
+                        // when this failure spends the attempt budget.
+                        exhausted = this.transition('attempt-failed').attemptsExhausted;
+                    }
                 }
                 catch {
                     // The machine may already have been moved by the close
@@ -4655,7 +5086,7 @@ class ClientFacade {
                 // restored window): nothing may be scheduled from here.
                 exhausted = true;
             }
-            else if (err instanceof SessionError && err.code === 'session/attempts-exhausted') {
+            else if (isSessionErrorValue(err) && err.code === 'session/attempts-exhausted') {
                 // The retry itself was refused: the budget was already
                 // spent before this attempt started.
                 exhausted = true;
@@ -4785,7 +5216,13 @@ class ClientFacade {
         state.latestSeq += 1;
         const seq = state.latestSeq;
         state.latestSnapshot = snapshot;
-        const underlying = state.chain.then(() => this.hostCall(() => this.credsStore.save(snapshot), 'creds-save-failed', 'the credential store failed to save'));
+        // HB-948 addendum 6: the store receives its own copy —
+        // the canonical latestSnapshot never leaves this
+        // client, so a host store retaining (and later
+        // mutating) its save argument cannot rewrite the
+        // snapshot the regression repair re-persists.
+        const stored = snapshotCredentials(snapshot);
+        const underlying = state.chain.then(() => this.hostCall(() => this.credsStore.save(stored), 'creds-save-failed', 'the credential store failed to save'));
         this.advanceStoreSaveChain(state, underlying);
         underlying.then(() => {
             this.noteStoreSaveLanded(state, seq, snapshot);
@@ -4828,7 +5265,7 @@ class ClientFacade {
             return;
         }
         const repairSeq = state.latestSeq;
-        const repair = state.chain.then(() => this.hostCall(() => this.credsStore.save(latest), 'creds-save-failed', 'the credential store failed to save'));
+        const repair = state.chain.then(() => this.hostCall(() => this.credsStore.save(snapshotCredentials(latest)), 'creds-save-failed', 'the credential store failed to save'));
         this.advanceStoreSaveChain(state, repair);
         this.credsSavesInFlight.add(repair);
         repair.then(() => {
@@ -4855,7 +5292,7 @@ class ClientFacade {
      * handlers, so a late settlement can never surface as an orphan
      * rejection.
      */
-    async saveCredsBounded(creds) {
+    async saveCredsBounded(creds, lateHooks) {
         // HB-924: a save that loses the timeout race keeps writing
         // in the background — when it finally lands, the store can
         // hold credentials this client has already moved past (a
@@ -4886,11 +5323,18 @@ class ClientFacade {
             this.credsSavesInFlight.delete(underlying);
             if (timedOut) {
                 this.repairStoreAfterLateSave(snapshot);
+                lateHooks?.onLateSuccess?.();
             }
         }, () => {
             this.credsSavesInFlight.delete(underlying);
             // A rejected save lands nothing; the race below
-            // surfaces the failure to this save's caller.
+            // surfaces the failure to this save's caller. When
+            // the race already timed out, the caller kept the
+            // update live on an unknown outcome — the late
+            // rejection is the real failure verdict.
+            if (timedOut) {
+                lateHooks?.onLateFailure?.();
+            }
         });
         let timer;
         try {
@@ -4963,7 +5407,7 @@ class ClientFacade {
             return subscribe();
         }
         catch (err) {
-            if (err instanceof KernelError) {
+            if (isKernelError(err)) {
                 throw err;
             }
             throw new SessionError('subscribe-failed', `the transport threw while subscribing to its events: ${safeErrorMessage(err)}`);
@@ -4975,7 +5419,7 @@ class ClientFacade {
             pending = call();
         }
         catch (err) {
-            if (err instanceof KernelError) {
+            if (isKernelError(err)) {
                 throw err;
             }
             throw new SessionError(code, `${what}: ${safeErrorMessage(err)}`);
@@ -5181,7 +5625,7 @@ class ClientFacade {
             this.moveToConnecting();
         }
         catch (err) {
-            if (err instanceof SessionError && err.code === 'session/attempts-exhausted') {
+            if (isSessionErrorValue(err) && err.code === 'session/attempts-exhausted') {
                 if (this.machine.can('attempts-exhausted')) {
                     try {
                         this.transition('attempts-exhausted');
@@ -5274,12 +5718,18 @@ class ClientFacade {
             if (this.versionResolution === memo) {
                 this.versionResolution = undefined;
             }
+            // HB-872 addendum 1: a timed-out resolution degrades
+            // to the resolver's remembered floor, not the
+            // bundled one — advertising below a version this
+            // client already resolved is a self-inflicted
+            // downgrade the server may refuse as too old.
+            const floor = this.versionResolver.lastKnown();
             return {
                 ...this.payloadOptions,
                 appVersion: {
-                    primary: BUNDLED_WA_VERSION[0] ?? 0,
-                    secondary: BUNDLED_WA_VERSION[1] ?? 0,
-                    tertiary: BUNDLED_WA_VERSION[2] ?? 0
+                    primary: floor[0] ?? BUNDLED_WA_VERSION[0] ?? 0,
+                    secondary: floor[1] ?? BUNDLED_WA_VERSION[1] ?? 0,
+                    tertiary: floor[2] ?? BUNDLED_WA_VERSION[2] ?? 0
                 }
             };
         }
@@ -5310,7 +5760,20 @@ class ClientFacade {
             // goes through hostCall (HB-895 add. 1): evaluated as a
             // bare race argument, a provider that throws SYNCHRONOUSLY
             // escaped before the race was even constructed.
-            const bundle = await this.raceWithBound(this.hostCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'prekey-bundle-failed', 'the signal provider failed to answer "ownPreKeyBundle"'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+            // HB-895 addendum 10: an async rejection from the
+            // provider is normalized to prekey-bundle-failed
+            // exactly like its synchronous throw (hostCall) —
+            // the race alone forwarded it raw out of connect().
+            let bundle;
+            try {
+                bundle = await this.raceWithBound(this.hostCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'prekey-bundle-failed', 'the signal provider failed to answer "ownPreKeyBundle"'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+            }
+            catch (err) {
+                if (isKernelError(err)) {
+                    throw err;
+                }
+                throw new SessionError('prekey-bundle-failed', `the signal provider failed to answer "ownPreKeyBundle": ${safeErrorMessage(err)}`);
+            }
             // HB-895 add. 5: hostCall + the race only guard how the
             // provider call ENDS (sync throw / timeout) — a provider
             // that RESOLVES with a malformed bundle passed both and
@@ -5411,7 +5874,7 @@ class ClientFacade {
             transport.send(frame);
         }
         catch (err) {
-            if (err instanceof KernelError) {
+            if (isKernelError(err)) {
                 throw err;
             }
             throw new SessionError('handshake-send-failed', `the transport threw while sending a handshake frame: ${safeErrorMessage(err)}`);
@@ -5529,7 +5992,7 @@ class ClientFacade {
             frames = this.reassembler.push(data);
         }
         catch (err) {
-            this.rejectFrameWaiter(err instanceof Error ? err : new SessionError('frame-error', 'incoming framing failed'));
+            this.rejectFrameWaiter(isErrorValue(err) ? err : new SessionError('frame-error', 'incoming framing failed'));
             // A framing failure is fatal, exactly like a decrypt failure
             // below: the reassembler holds a wedged header, so drop it
             // and close the transport. The close is a failure close, not
@@ -5619,7 +6082,7 @@ class ClientFacade {
     reportHandlerFailure(tag, err) {
         this.events.emit('stanza-handler-error', {
             tag,
-            code: err instanceof KernelError ? err.code : 'session/handler-failed'
+            code: isKernelError(err) ? err.code : 'session/handler-failed'
         });
     }
     routeNode(node) {
@@ -5761,12 +6224,67 @@ class ClientFacade {
             }
             else {
                 let acked = false;
+                // HB-1035 addendum 24: a decline already known —
+                // a synchronous throw or ACK_DECLINED from a
+                // sibling handler, or an async settlement that
+                // landed before the bound — cancels the bound
+                // ack. ackOnce used to ignore handlerDeclined,
+                // so the settle bound acked a stanza a handler
+                // had already refused, and the server never
+                // redelivered it.
+                let declineKnown = handlerDeclined;
+                // HB-1035 addendum 23: the ack is bound to the
+                // session generation that received the stanza —
+                // a timer surviving into a successor session
+                // (teardown paths clear the registries, and
+                // this is the belt behind them) must not ack
+                // the dead session's stanza on the new cipher.
+                const generation = this.sessionGeneration;
+                let bound;
+                let overflowEntry;
                 const ackOnce = () => {
-                    if (!acked) {
-                        acked = true;
-                        this.sendStanzaAck(node);
+                    if (acked) {
+                        return;
+                    }
+                    acked = true;
+                    if (declineKnown || generation !== this.sessionGeneration) {
+                        return;
+                    }
+                    this.sendStanzaAck(node);
+                };
+                const cancelBound = () => {
+                    if (bound !== undefined) {
+                        clearTimeout(bound);
+                        this.ackBoundTimers.delete(bound);
+                        bound = undefined;
+                    }
+                    if (overflowEntry !== undefined) {
+                        this.ackOverflowEntries.delete(overflowEntry);
+                        overflowEntry = undefined;
+                        if (this.ackOverflowEntries.size === 0 && this.ackOverflowTimer !== undefined) {
+                            clearTimeout(this.ackOverflowTimer);
+                            this.ackOverflowTimer = undefined;
+                        }
                     }
                 };
+                // Each settlement is observed as it lands: a
+                // decline known before the bound cancels the
+                // bound at once instead of waiting for every
+                // sibling to settle.
+                for (const settlement of handlerSettlements) {
+                    void settlement.then((value) => {
+                        if (value === ACK_DECLINED) {
+                            declineKnown = true;
+                            acked = true;
+                            cancelBound();
+                        }
+                    }, (err) => {
+                        declineKnown = true;
+                        acked = true;
+                        cancelBound();
+                        this.reportHandlerFailure(node.tag, err);
+                    });
+                }
                 // HB-1035 addendum 12: the bound timer is
                 // registered with its owner and removed on
                 // settle, so end()/transport close clear every
@@ -5777,8 +6295,6 @@ class ClientFacade {
                 // its bound — a handler that never settles
                 // still acks at ACK_SETTLE_BOUND_MS, served by
                 // the one shared overflow timer.
-                let bound;
-                let overflowEntry;
                 // HB-1035 addendum 19: teardown may have begun
                 // while the handlers above ran (a handler that
                 // called end() itself) — performEnd already
@@ -5818,32 +6334,18 @@ class ClientFacade {
                     }
                 }
                 void Promise.allSettled(handlerSettlements).then((results) => {
-                    if (bound !== undefined) {
-                        clearTimeout(bound);
-                        this.ackBoundTimers.delete(bound);
-                    }
-                    if (overflowEntry !== undefined) {
-                        this.ackOverflowEntries.delete(overflowEntry);
-                        if (this.ackOverflowEntries.size === 0 && this.ackOverflowTimer !== undefined) {
-                            clearTimeout(this.ackOverflowTimer);
-                            this.ackOverflowTimer = undefined;
-                        }
-                    }
+                    cancelBound();
                     // HB-1035 addendum 17: a rejected handler
                     // settlement declines the ack exactly
                     // like an ACK_DECLINED resolution — the
-                    // stanza was not committed — and every
-                    // failure is reported, including one
-                    // that settles after the bound already
-                    // acked (the ack stands, the failure is
+                    // stanza was not committed. Failures are
+                    // reported per settlement above (including
+                    // one that settles after the bound already
+                    // acked: the ack stands, the failure is
                     // still observable).
-                    let declined = handlerDeclined;
+                    let declined = declineKnown;
                     for (const result of results) {
-                        if (result.status === 'rejected') {
-                            declined = true;
-                            this.reportHandlerFailure(node.tag, result.reason);
-                        }
-                        else if (result.value === ACK_DECLINED) {
+                        if (result.status === 'rejected' || result.value === ACK_DECLINED) {
                             declined = true;
                         }
                     }
@@ -5900,6 +6402,8 @@ class ClientFacade {
         if (transport !== this.transport) {
             return;
         }
+        this.sessionGeneration += 1;
+        this.pendingPairDeviceIqId = undefined;
         const wasOpen = this.isOpen;
         // HB-721 add. 1 + add. 2: ANY transport drop clears the
         // version memo. A registered session's reconnect must
@@ -6050,7 +6554,9 @@ class ClientFacade {
                 this.machine.state === 'validating' ||
                 this.machine.state === 'registered') {
                 try {
-                    this.transition('transport-lost');
+                    // HB-1053 addendum 1: a 515 restart-required
+                    // close reconnects without spending budget.
+                    this.transition('transport-lost', serverClose?.code !== 515);
                 }
                 catch {
                     // state already moved; recovery scheduling below stands
@@ -6087,6 +6593,15 @@ class ClientFacade {
     }
     cleanupFailedAttempt() {
         this.isOpen = false;
+        this.sessionGeneration += 1;
+        this.pendingPairDeviceIqId = undefined;
+        // HB-1035 addendum 23: ack bound timers belong to the
+        // failed attempt's session — this cleanup detaches the
+        // transport before closing it, so onTransportClosed
+        // never runs for it and its timer clear never happens.
+        // Left armed, a timer fired its ack into the NEXT
+        // session. Clear them here, like the close path does.
+        this.clearAckBoundTimers();
         this.stopKeepAlive();
         this.stopQrChain();
         this.pendingServerClose = undefined;
@@ -6109,6 +6624,12 @@ class ClientFacade {
         // attempt, defeating the runtime auto-catch.
         this.versionResolution = undefined;
         this.rejectFrameWaiter(new SessionError('connect-failed', 'the connection attempt failed'));
+        // HB-525 addendum 3: pending queries settle here too —
+        // cleanup used to reject only sends, so a query
+        // registered in the recovery save window hung until
+        // its own timeout and settled query-timeout after the
+        // next attempt had already registered.
+        this.rejectAllPending(new SessionError('transport-closed', 'the connection attempt failed with queries still pending'));
         this.rejectAllPendingSends(new SessionError('transport-closed', 'the connection attempt failed with tracked sends still pending'));
         const transport = this.transport;
         this.detachTransport();

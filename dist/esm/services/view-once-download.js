@@ -355,7 +355,17 @@ export class ViewOnceDownloader {
             const seenRecovered = new Set();
             let examinedRecovered = 0;
             try {
-                if (recovered.length > MAX_PLACEHOLDER_RESEND_BATCH * 64) {
+                // HB-676 addendum 111: the batch length is
+                // pinned and judged before the walk — a
+                // length trap answering a non-number read
+                // as an empty batch and resolved with
+                // nothing remembered, instead of this
+                // surface's structured refusal.
+                const batchLength = recovered.length;
+                if (!Number.isSafeInteger(batchLength) || batchLength < 0) {
+                    fail('view-once-invalid-input', 'onPlaceholderResend batch carries an unreadable length');
+                }
+                if (batchLength > MAX_PLACEHOLDER_RESEND_BATCH * 64) {
                     fail('view-once-invalid-input', `onPlaceholderResend accepts at most ${MAX_PLACEHOLDER_RESEND_BATCH} recovered messages per batch`);
                 }
                 for (const entry of recovered) {
@@ -494,7 +504,21 @@ export class ViewOnceDownloader {
         // HB-853 add. 3: same guard as onPlaceholderResend — a raw
         // copy without usable credentials must not evict the good
         // copy of the same message already in the recent store.
-        this.rememberIfUseful(recovered);
+        // HB-909 addendum 5: the raw remember is non-fatal like
+        // the entry remember in downloadViewOnce — a store
+        // refusal here used to kill a healthy raw download
+        // before it was attempted, although the recovered
+        // message's own credentials were fully usable. The
+        // download below re-attempts the remember and records
+        // any refusal for its own verdict.
+        try {
+            this.rememberIfUseful(recovered);
+        }
+        catch (error) {
+            if (!isKernelError(error)) {
+                throw error;
+            }
+        }
         return this.downloadViewOnce(recovered);
     }
     /**
@@ -618,6 +642,15 @@ export class ViewOnceDownloader {
             catch (error) {
                 if (!(isKernelError(error))) {
                     throw error;
+                }
+                // HB-909 addendum 4: the quoted store refusal
+                // is recorded like the entry remember's —
+                // discarding it lost the store failure and
+                // the final verdict blamed the media
+                // (view-once-no-media / not-view-once)
+                // instead of the store that actually failed.
+                if (refetchFailure === undefined) {
+                    refetchFailure = error;
                 }
             }
             resolvedQuoted = await resolveBranch(quoted, quotedPin);
@@ -971,6 +1004,13 @@ export class ViewOnceDownloader {
         if (!isBytes(data)) {
             fail('view-once-invalid-response', 'the download port did not return bytes');
         }
+        // HB-676 addendum 120: zero bytes is not a download —
+        // an empty answer used to resolve as a successful
+        // view-once download carrying no media at all, with
+        // no verdict naming the port's empty response.
+        if (trueByteLength(data) <= 0) {
+            fail('view-once-invalid-response', 'the download port returned no bytes');
+        }
         const result = { type: found.kind, data };
         // HB-1018 addendum 62: a lone-surrogate caption is not
         // a caption — it is omitted like an absent one instead
@@ -1194,6 +1234,14 @@ const MAX_COPY_DEPTH = 64;
 const MAX_COPY_NODES = 16_384;
 const MAX_COPY_BYTES = 16 * 1024 * 1024;
 const chargeCopy = (budget, nodes, bytes) => {
+    // HB-676 addendum 111: a non-finite or negative charge
+    // poisons the budget itself — NaN made every later cap
+    // comparison false, and a negative charge minted credit
+    // against the bound. The charge is refused at the
+    // budget, whatever pin produced it.
+    if (!Number.isFinite(nodes) || nodes < 0 || !Number.isFinite(bytes) || bytes < 0) {
+        fail('recent-store-invalid-message', 'the stored message carries an unreadable copy size');
+    }
     budget.nodes += nodes;
     budget.bytes += bytes;
     if (budget.nodes > MAX_COPY_NODES || budget.bytes > MAX_COPY_BYTES) {
@@ -1248,6 +1296,15 @@ const copyMessageData = (value, seen = new WeakMap(), depth = 0, budget = { node
         }
         catch {
             return fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)');
+        }
+        // HB-676 addendum 111: the pinned length is judged
+        // before it is charged — a length trap answering a
+        // non-number or a negative count slipped past the
+        // cap comparison and poisoned the budget for the
+        // rest of the copy, letting an unbounded structure
+        // in behind it.
+        if (!Number.isSafeInteger(pinnedLength) || pinnedLength < 0) {
+            return fail('recent-store-invalid-message', 'the stored message carries an unreadable array length');
         }
         chargeCopy(budget, pinnedLength, 0);
         const copy = [];
@@ -1434,7 +1491,11 @@ export class RecentMessageStore {
         const key = RecentMessageStore.keyOf(chatId, id);
         this.entries.delete(key);
         this.entries.set(key, { message: copy, storedAt });
-        this.prune();
+        // HB-676 addendum 119: the prune runs on the same
+        // clock reading that stamped the entry — a second
+        // reading that threw left the entry installed past
+        // capacity behind a clock-failed verdict.
+        this.prune(storedAt);
     }
     /** The remembered copy of a message, or undefined when absent or past its TTL. A hit refreshes recency. */
     get(chatId, id) {
@@ -1470,8 +1531,7 @@ export class RecentMessageStore {
     dispose() {
         this.clear();
     }
-    prune() {
-        const now = this.clockNow();
+    prune(now) {
         for (const [key, entry] of this.entries) {
             if (now - entry.storedAt > this.ttlMs) {
                 this.entries.delete(key);

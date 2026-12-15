@@ -27,6 +27,36 @@ import { BoundedMap } from '../store/bounded-map.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
 };
+// HB-1004 addendum 241: read one host-supplied field under
+// a guard — the options/onContent reads below ran bare, so
+// a throwing getter (or a revoked options object that
+// passed the typeof probe) escaped raw instead of taking
+// the structured invalid-options refusal.
+const hostRead = (read) => {
+    try {
+        return read();
+    }
+    catch {
+        return fail('anti-delete-invalid-options', 'AntiDeleteWatcher input could not be read (an accessor threw)');
+    }
+};
+// HB-1004 addendum 242: typeof answers 'function' for a
+// revoked callable proxy — the handler verdict accepted a
+// handler that could never be called, and every real
+// deletion then counted a handler error with no delivery.
+// The liveness probe runs beside the typeof verdict.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 /** Recorded default retention: 2,000 messages. */
 export const ANTI_DELETE_DEFAULT_MAX_MESSAGES = 2_000;
 /** Recorded default retention: 6 hours. */
@@ -111,7 +141,11 @@ export class AntiDeleteWatcher {
         if (!messages || typeof messages !== 'object') {
             fail('anti-delete-invalid-options', 'AntiDeleteWatcher requires a MessagesService');
         }
-        if (typeof handler !== 'function') {
+        // HB-1004 addendum 242: a revoked callable is a dead
+        // handler wearing a function's typeof — refuse it
+        // here, where the refusal is structured, instead of
+        // accepting a watcher that can never deliver.
+        if (!isLiveFunction(handler)) {
             fail('anti-delete-invalid-options', 'AntiDeleteWatcher requires a handler function');
         }
         // HB-833: the options argument is validated like the
@@ -121,15 +155,22 @@ export class AntiDeleteWatcher {
         if (!options || typeof options !== 'object') {
             fail('anti-delete-invalid-options', 'AntiDeleteWatcher options must be an object when present');
         }
+        // HB-1004 addendum 241: every host read is pinned
+        // once under the guard — the bare reads below used
+        // to let a throwing maxMessages/ttlMs/now/onContent
+        // getter escape raw from construction.
+        const maxMessages = hostRead(() => options.maxMessages);
+        const ttlMs = hostRead(() => options.ttlMs);
+        const now = hostRead(() => options.now);
+        const previous = hostRead(() => messages.onContent);
         this.messages = messages;
         this.handler = handler;
         this.store = new BoundedMap({
-            maxEntries: sanitizePositive(options.maxMessages, ANTI_DELETE_DEFAULT_MAX_MESSAGES, 'maxMessages'),
-            ttlMs: sanitizePositive(options.ttlMs, ANTI_DELETE_DEFAULT_TTL_MS, 'ttlMs'),
-            ...(options.now !== undefined ? { now: options.now } : {})
+            maxEntries: sanitizePositive(maxMessages, ANTI_DELETE_DEFAULT_MAX_MESSAGES, 'maxMessages'),
+            ttlMs: sanitizePositive(ttlMs, ANTI_DELETE_DEFAULT_TTL_MS, 'ttlMs'),
+            ...(now !== undefined ? { now } : {})
         });
-        this.previous = messages.onContent;
-        const previous = this.previous;
+        this.previous = previous;
         const hook = (info) => {
             // Isolated chain (HB-1016 / HB-676 addendum 23): a previous
             // hook that throws synchronously or rejects asynchronously
@@ -150,7 +191,17 @@ export class AntiDeleteWatcher {
         };
         hook[HOOK_OWNER] = this;
         this.hook = hook;
-        messages.onContent = this.hook;
+        // HB-1004 addendum 241: installing the hook is a host
+        // write — a messages object that refuses it (a
+        // revoked proxy passed the typeof probe) takes the
+        // structured refusal instead of a raw throw after
+        // the store was already built.
+        try {
+            messages.onContent = this.hook;
+        }
+        catch {
+            fail('anti-delete-invalid-options', 'AntiDeleteWatcher could not install its content hook on the messages service');
+        }
     }
     /** Number of messages currently retained. */
     get size() {

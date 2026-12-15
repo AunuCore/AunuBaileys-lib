@@ -356,7 +356,7 @@ test('HB-1018 add. 41: blank/control residues in ad, menu, status, payment and l
 		amount: { currencyCode: 'IDR', amount1000: 150000 },
 		frequency: 'weekly',
 		recipient: '628111@s.whatsapp.net',
-		dueAt: 1735689600000
+		dueAt: 1735689600 // epoch seconds; HB-974 add. 46 ceiling domain (batch 3.0.24)
 	}
 	throwsCode(() => buildPaymentReminder({ ...reminder, referenceId: ' ' }), 'payment/invalid-reminder')
 	throwsCode(() => buildPaymentReminder({ ...reminder, note: `pay${BIDI}now` }), 'payment/invalid-reminder')

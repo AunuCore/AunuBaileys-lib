@@ -76,6 +76,8 @@ export declare const fetchLatestWaVersion: (options?: FetchLatestWaVersionOption
 export interface ConnectVersionResolver {
     /** Resolve the version to send on the next connect: newer of fetched and remembered; never below the bundled floor; never throws for fetch failures. */
     resolve(): Promise<number[]>;
+    /** HB-872 addendum 1: the newest version this resolver has standing (remembered or resolved) — the floor a timed-out resolution degrades to, never below it. */
+    lastKnown(): number[];
 }
 export interface ConnectVersionResolverOptions {
     /** Fetch port override, in the VersionStore port shape (tests inject stubs here). */

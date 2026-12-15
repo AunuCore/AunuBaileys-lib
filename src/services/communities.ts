@@ -1412,6 +1412,14 @@ export class CommunitiesService implements DomainService {
 	 * throw replaced the original failure.
 	 */
 	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
+	/** HB-631 addendum 4: the disposed latch — dispose() was a no-op, so every community query and emit still departed from a disposed service. */
+	private disposedFlag = false
+
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the communities service was disposed', {})
+		}
+	}
 
 	constructor(
 		private readonly port: SessionPort,
@@ -1482,7 +1490,9 @@ export class CommunitiesService implements DomainService {
 	 * original error on a failure path.
 	 */
 	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
-		if (this.busEmit === undefined) {
+		// HB-631 addendum 4: no emit leaves a disposed service,
+		// including a call still in flight when dispose() lands.
+		if (this.disposedFlag || this.busEmit === undefined) {
 			return
 		}
 
@@ -1493,14 +1503,19 @@ export class CommunitiesService implements DomainService {
 		}
 	}
 
-	start(): void {}
+	start(): void {
+		this.disposedFlag = false
+	}
 
-	dispose(): void {}
+	dispose(): void {
+		this.disposedFlag = true
+	}
 
 	private communityQuery(jid: string, type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {
 		// Normalize at this choke point so every community method
 		// addresses the wire the same way, and a non-string target
 		// is refused before anything is sent.
+		this.assertLive()
 		return this.iq.queryIq({ to: normalizeId(jid), xmlns: 'w:g2', type, children })
 	}
 
@@ -1511,6 +1526,7 @@ export class CommunitiesService implements DomainService {
 	 * caller-supplied community id.
 	 */
 	private communityServerQuery(type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {
+		this.assertLive()
 		return this.iq.queryIq({ to: GROUP_SERVER_JID, xmlns: 'w:g2', type, children })
 	}
 
@@ -1556,6 +1572,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityMetadata(jid: string): Promise<CommunityMetadata> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityMetadata jid')
 		const result = await this.communityQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }])
 		// HB-1007 add. 1: the response identity was never checked
@@ -1573,6 +1590,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityCreate(subject: string, body?: string): Promise<GroupMetadata> {
+		this.assertLive()
 		assertNonEmptyString(subject, 'communityCreate subject')
 		// HB-982 addendum 73: the body was lone-checked but
 		// never length-capped — a 100k body departed verbatim
@@ -1642,6 +1660,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata> {
+		this.assertLive()
 		assertNonEmptyString(subject, 'communityCreateGroup subject')
 		const participantList = assertParticipants(participants, 'communityCreateGroup')
 		assertNonBlankId(parentCommunityJid, 'communityCreateGroup parentCommunityJid')
@@ -1682,6 +1701,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityLinkGroup(groupJid: string, communityJid: string): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(groupJid, 'communityLinkGroup groupJid')
 		assertNonBlankId(communityJid, 'communityLinkGroup communityJid')
 		const groupId = normalizeId(groupJid)
@@ -1704,6 +1724,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityUnlinkGroup(groupJid: string, communityJid: string): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(groupJid, 'communityUnlinkGroup groupJid')
 		assertNonBlankId(communityJid, 'communityUnlinkGroup communityJid')
 		const groupId = normalizeId(groupJid)
@@ -1740,6 +1761,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityFetchLinkedGroups(jid: string): Promise<CommunityLinkedGroupsResult> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityFetchLinkedGroups jid')
 		const groupMetadata = await this.fetchGroupMetadata(jid)
 		const linkedParent = groupMetadata.linkedParent
@@ -1865,6 +1887,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityLeave(id: string): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(id, 'communityLeave id')
 		// HB-968: the <community id> child carries the caller's id
 		// too — a bare id used to ride here verbatim while the
@@ -1881,6 +1904,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityUpdateSubject(jid: string, subject: string): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityUpdateSubject jid')
 		assertNonEmptyString(subject, 'communityUpdateSubject subject')
 		const id = normalizeId(jid)
@@ -1891,6 +1915,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityRequestParticipantsList(jid: string): Promise<Record<string, string>[]> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityRequestParticipantsList jid')
 		const result = await this.communityQuery(jid, 'get', [{ tag: 'membership_approval_requests', attrs: {} }])
 		// HB-609 addendum 63: the first
@@ -1978,6 +2003,7 @@ export class CommunitiesService implements DomainService {
 		participants: string[],
 		action: CommunityRequestAction
 	): Promise<ParticipantOutcome[]> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityRequestParticipantsUpdate jid')
 		const participantList = assertParticipants(participants, 'communityRequestParticipantsUpdate')
 		if (action !== 'approve' && action !== 'reject') {
@@ -2093,6 +2119,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityParticipantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityParticipantsUpdate jid')
 		const participantList = assertParticipants(participants, 'communityParticipantsUpdate')
 		if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
@@ -2187,6 +2214,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityUpdateDescription(jid: string, description?: string): Promise<string> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityUpdateDescription jid')
 		// HB-1018 addendum 79: the length cap stood alone —
 		// a lone-surrogate description encoded to U+FFFD on
@@ -2258,6 +2286,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityInviteCode(jid: string): Promise<string> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityInviteCode jid')
 		const result = await this.communityQuery(jid, 'get', [{ tag: 'invite', attrs: {} }])
 		const code = inviteCodeOf(result)
@@ -2269,6 +2298,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityRevokeInvite(jid: string): Promise<string> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityRevokeInvite jid')
 		const result = await this.communityQuery(jid, 'set', [{ tag: 'invite', attrs: {} }])
 		const code = inviteCodeOf(result)
@@ -2280,6 +2310,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityAcceptInvite(code: string): Promise<string> {
+		this.assertLive()
 		assertNonBlankId(code, 'communityAcceptInvite code')
 		const result = await this.communityServerQuery('set', [{ tag: 'invite', attrs: { code } }])
 		// HB-609 addendum 63: the first <community> child
@@ -2339,6 +2370,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityRevokeInviteV4(communityJid: string, invitedJid: string): Promise<true> {
+		this.assertLive()
 		assertNonBlankId(communityJid, 'communityRevokeInviteV4 communityJid')
 		assertNonBlankId(invitedJid, 'communityRevokeInviteV4 invitedJid')
 		// HB-795 addendum 32: the invited jid departed
@@ -2352,6 +2384,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityAcceptInviteV4(key: CommunityInviteKeyInput, inviteMessage: CommunityInviteMessageInput): Promise<string> {
+		this.assertLive()
 		if (!isRecordValue(key)) {
 			throw new KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message key', {})
 		}
@@ -2454,12 +2487,14 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityGetInviteInfo(code: string): Promise<CommunityMetadata> {
+		this.assertLive()
 		assertNonBlankId(code, 'communityGetInviteInfo code')
 		const result = await this.communityServerQuery('get', [{ tag: 'invite', attrs: { code } }])
 		return parseCommunityResponse(result)
 	}
 
 	async communityToggleEphemeral(jid: string, expiration: number): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityToggleEphemeral jid')
 		// An invalid duration must not collapse to 0, which would
 		// silently DISABLE disappearing messages; refuse it at the
@@ -2488,6 +2523,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communitySettingUpdate(jid: string, setting: CommunitySetting): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communitySettingUpdate jid')
 		if (setting !== 'announcement' && setting !== 'not_announcement' && setting !== 'locked' && setting !== 'unlocked') {
 			throw new KernelError(
@@ -2516,6 +2552,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityMemberAddMode(jid: string, mode: CommunityMemberAddMode): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityMemberAddMode jid')
 		if (mode !== 'admin_add' && mode !== 'all_member_add') {
 			throw new KernelError('service/invalid-request', "communityMemberAddMode mode must be 'admin_add' or 'all_member_add'", {})
@@ -2535,6 +2572,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityJoinApprovalMode(jid: string, mode: CommunityJoinApprovalState): Promise<void> {
+		this.assertLive()
 		assertNonBlankId(jid, 'communityJoinApprovalMode jid')
 		if (mode !== 'on' && mode !== 'off') {
 			throw new KernelError('service/invalid-request', "communityJoinApprovalMode mode must be 'on' or 'off'", {})
@@ -2562,6 +2600,7 @@ export class CommunitiesService implements DomainService {
 	}
 
 	async communityFetchAllParticipating(): Promise<Record<string, CommunityMetadata>> {
+		this.assertLive()
 		const result = await this.communityServerQuery('get', [
 			{
 				tag: 'participating',

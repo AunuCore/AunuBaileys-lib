@@ -287,7 +287,11 @@ test('HB-936 add. 1: a distribution snapshot from another chain is refused at lo
 	// plant it at the load boundary to keep testing the load guard.
 	const corrupt = { ...state, distributionMessage: other.distributionMessage }
 	store.loadSenderKeyState = async () => corrupt
-	assert.equal(await codeOf(() => provider.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
+	// Batch 3.0.24 item 53 (HB-695 addendum 9): creation heals a
+	// corrupt own slot by minting over it, so the load guard is
+	// probed through the non-healing encrypt path, which still
+	// takes the corrupt verdict.
+	assert.equal(await codeOf(() => provider.encryptForGroup(GROUP, enc.encode('halo'))), 'signal/corrupt-sender-key-state')
 })
 
 test('HB-936 add. 1: a signing private key that is not the pair of the public key is refused at load', async () => {
@@ -312,7 +316,11 @@ test('HB-936 add. 1: duplicated skipped message keys are refused at load', async
 	// HB-625 add. 10: save refuses duplicates now; seed load-side.
 	const corrupt = { ...advanced, skippedMessageKeys: [entry, { ...entry }] }
 	store.loadSenderKeyState = async () => corrupt
-	assert.equal(await codeOf(() => provider.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
+	// Batch 3.0.24 item 53 (HB-695 addendum 9): creation heals a
+	// corrupt own slot by minting over it, so the load guard is
+	// probed through the non-healing encrypt path, which still
+	// takes the corrupt verdict.
+	assert.equal(await codeOf(() => provider.encryptForGroup(GROUP, enc.encode('halo'))), 'signal/corrupt-sender-key-state')
 	assert.ok(state.keyId !== undefined)
 })
 
@@ -329,7 +337,11 @@ test('HB-936 add. 2: a skipped key at the chain iteration is refused at load (no
 		skippedMessageKeys: [{ iteration: 0, messageKey: new Uint8Array(32).fill(9) }]
 	}
 	store.loadSenderKeyState = async () => corrupt
-	assert.equal(await codeOf(() => provider.createGroupSession(GROUP)), 'signal/corrupt-sender-key-state')
+	// Batch 3.0.24 item 53 (HB-695 addendum 9): creation heals a
+	// corrupt own slot by minting over it, so the load guard is
+	// probed through the non-healing encrypt path, which still
+	// takes the corrupt verdict.
+	assert.equal(await codeOf(() => provider.encryptForGroup(GROUP, enc.encode('halo'))), 'signal/corrupt-sender-key-state')
 })
 
 // ---- HB-676 addendum 26 ---------------------------------------------------------

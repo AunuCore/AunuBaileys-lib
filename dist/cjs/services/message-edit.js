@@ -36,7 +36,26 @@ const GCM_IV_LENGTH = 12;
 const MESSAGE_SECRET_LENGTH = 32;
 /** Secret-type tag of an edit add-on: the string form, or its numeric wire value. */
 const isEditSecretType = (value) => value === 'MESSAGE_EDIT' || value === 2;
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
+// HB-1004 addenda 243/244: Array.isArray and instanceof
+// both throw on a revoked proxy; the shape probes are
+// guarded so a revoked host value takes the site's
+// structured refusal instead of a raw TypeError.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value) && !isBytes(value);
+    }
+    catch {
+        return false;
+    }
+};
 const utf8 = (text) => new TextEncoder().encode(text);
 const hmacSha256 = (key, data) => new Uint8Array((0, node_crypto_1.createHmac)('sha256', key).update(data).digest());
 const joinChunks = (chunks) => {
@@ -71,9 +90,9 @@ const requireSecret = (secret) => {
     // 16-byte secret claiming 32 through a shadowed length
     // derived a key from the wrong material instead of
     // refusing as message-edit-secret-invalid.
-    if (!(secret instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(secret) !== MESSAGE_SECRET_LENGTH) {
+    if (!isBytes(secret) || (0, safe_render_js_1.intrinsicByteLength)(secret) !== MESSAGE_SECRET_LENGTH) {
         throw new errors_js_1.KernelError('messages/message-edit-secret-invalid', 'decrypting a message edit requires the original message secret as exactly 32 bytes', {
-            length: secret instanceof Uint8Array ? (0, safe_render_js_1.intrinsicByteLength)(secret) : -1
+            length: isBytes(secret) ? (0, safe_render_js_1.intrinsicByteLength)(secret) : -1
         });
     }
     return (0, safe_render_js_1.copyIntrinsicBytes)(secret);
@@ -140,7 +159,7 @@ const decryptMessageEdit = (input) => {
         });
     }
     const payloadRaw = node['encPayload'];
-    if (!(payloadRaw instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(payloadRaw) === 0) {
+    if (!isBytes(payloadRaw) || (0, safe_render_js_1.intrinsicByteLength)(payloadRaw) === 0) {
         throw new errors_js_1.KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload');
     }
     // HB-1004 addendum 91: copy the intrinsic bytes once — the
@@ -148,9 +167,9 @@ const decryptMessageEdit = (input) => {
     // payload a shadowed length claim cannot mis-slice.
     const payload = (0, safe_render_js_1.copyIntrinsicBytes)(payloadRaw);
     const ivRaw = node['encIv'];
-    if (!(ivRaw instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(ivRaw) !== GCM_IV_LENGTH) {
+    if (!isBytes(ivRaw) || (0, safe_render_js_1.intrinsicByteLength)(ivRaw) !== GCM_IV_LENGTH) {
         throw new errors_js_1.KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
-            length: ivRaw instanceof Uint8Array ? (0, safe_render_js_1.intrinsicByteLength)(ivRaw) : -1
+            length: isBytes(ivRaw) ? (0, safe_render_js_1.intrinsicByteLength)(ivRaw) : -1
         });
     }
     const iv = (0, safe_render_js_1.copyIntrinsicBytes)(ivRaw);
@@ -166,7 +185,7 @@ const decryptMessageEdit = (input) => {
         plaintext = Buffer.concat([decipher.update(Buffer.from(payload.subarray(0, payload.length - GCM_TAG_LENGTH))), decipher.final()]);
     }
     catch (err) {
-        throw new errors_js_1.KernelError('messages/message-edit-decrypt-failed', `message edit decryption failed: ${err instanceof Error ? err.message : String(err)}`, {
+        throw new errors_js_1.KernelError('messages/message-edit-decrypt-failed', `message edit decryption failed: ${(0, errors_js_1.safeErrorMessage)(err)}`, {
             originalMsgId
         });
     }
@@ -175,7 +194,7 @@ const decryptMessageEdit = (input) => {
         message = (0, message_proto_js_1.parseMessageProto)(new Uint8Array(plaintext));
     }
     catch (err) {
-        throw new errors_js_1.KernelError('messages/message-edit-decode-failed', `the decrypted edit did not decode as a message: ${err instanceof Error ? err.message : String(err)}`, {
+        throw new errors_js_1.KernelError('messages/message-edit-decode-failed', `the decrypted edit did not decode as a message: ${(0, errors_js_1.safeErrorMessage)(err)}`, {
             originalMsgId
         });
     }

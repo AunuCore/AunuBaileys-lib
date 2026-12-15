@@ -98,6 +98,13 @@ const trueByteLength = (value) => {
     }
 };
 const chargeSnapshot = (budget, nodes, bytes) => {
+    // HB-676 addendum 111 (item 33 budget site): a
+    // non-finite or negative charge poisons the budget —
+    // NaN made every later bound comparison false and a
+    // negative charge minted credit against the bound.
+    if (!Number.isFinite(nodes) || nodes < 0 || !Number.isFinite(bytes) || bytes < 0) {
+        throw new KernelError('content/invalid-shape', 'content carries an unreadable snapshot size', {});
+    }
     budget.nodes += nodes;
     budget.bytes += bytes;
     if (budget.nodes > MAX_SNAPSHOT_NODES || budget.bytes > MAX_SNAPSHOT_BYTES) {
@@ -138,6 +145,21 @@ export const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = 
     if (isArrayValue(value)) {
         const copy = [];
         seen.set(value, copy);
+        // HB-676 addendum 111 (item 33 budget site): the
+        // array length is pinned and judged before the
+        // walk — the iterator reads a non-number length
+        // as zero, so a lying list snapshot as empty
+        // instead of taking this refusal.
+        let pinnedLength;
+        try {
+            pinnedLength = value.length;
+        }
+        catch {
+            throw new KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {});
+        }
+        if (!Number.isSafeInteger(pinnedLength) || pinnedLength < 0) {
+            throw new KernelError('content/invalid-shape', 'content carries an unreadable array length', {});
+        }
         // HB-1004 addendum 148: a throwing element/iterator
         // getter takes the snapshot's structured refusal.
         try {
@@ -150,6 +172,9 @@ export const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = 
                 throw error;
             }
             throw new KernelError('content/invalid-shape', 'content could not be read (an accessor threw)', {});
+        }
+        if (copy.length !== pinnedLength) {
+            throw new KernelError('content/invalid-shape', 'content array changed length while it was read', {});
         }
         return copy;
     }
@@ -223,9 +248,13 @@ export const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = 
  */
 export const kindStampsMessageSecret = (kind, secureMetaServiceLabel) => BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard';
 const validateSecret = (secret) => {
-    if (!(secret instanceof Uint8Array) || trueByteLength(secret) !== 32) {
+    // HB-1004 addendum 244: the shape probe is the guarded
+    // isBytes — a bare instanceof throws afresh on a
+    // revoked proxy, replacing this structured refusal
+    // with a raw TypeError.
+    if (!isBytes(secret) || trueByteLength(secret) !== 32) {
         throw new KernelError('content/invalid-message-secret', 'a message secret must be a 32-byte Uint8Array', {
-            length: secret instanceof Uint8Array ? trueByteLength(secret) : -1
+            length: isBytes(secret) ? trueByteLength(secret) : -1
         });
     }
     // A copy, so a shadowed length cannot ride into the proto

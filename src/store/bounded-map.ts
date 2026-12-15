@@ -3,7 +3,17 @@
 // class here, not an accident waiting to happen.
 
 import { ConfigError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
+
+// HB-982 addendum 112: a rejected option echoed into an error
+// message or context is capped at 512 characters — a
+// 100.000-character rejected cap rode whole into the message
+// (and every log line printing it). A numeric rejection keeps
+// its number in the context; anything else rides as the
+// capped echo.
+const echoRejectedValue = (value: unknown): string => sliceWellFormed(safeStringify(value), 512)
+const contextRejectedValue = (value: unknown): unknown => (typeof value === 'number' ? value : echoRejectedValue(value))
 
 export interface BoundedMapOptions<K, V> {
 	/** Maximum live entries; inserting beyond this evicts least-recently-used entries. */
@@ -121,8 +131,8 @@ export class BoundedMap<K, V> {
 		if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_BOUNDED_ENTRIES) {
 			throw new ConfigError(
 				'invalid-max-entries',
-				`BoundedMap maxEntries must be a positive integer up to ${MAX_BOUNDED_ENTRIES}, got ${safeStringify(maxEntries)}`,
-				{ maxEntries }
+				`BoundedMap maxEntries must be a positive integer up to ${MAX_BOUNDED_ENTRIES}, got ${echoRejectedValue(maxEntries)}`,
+				{ maxEntries: contextRejectedValue(maxEntries) }
 			)
 		}
 
@@ -139,9 +149,9 @@ export class BoundedMap<K, V> {
 		) {
 			throw new ConfigError(
 				'invalid-ttl',
-				`BoundedMap ttlMs must be a non-negative integer up to ${MAX_BOUNDED_TTL_MS}, got ${safeStringify(ttlMs)}`,
+				`BoundedMap ttlMs must be a non-negative integer up to ${MAX_BOUNDED_TTL_MS}, got ${echoRejectedValue(ttlMs)}`,
 				{
-					ttlMs
+					ttlMs: contextRejectedValue(ttlMs)
 				}
 			)
 		}

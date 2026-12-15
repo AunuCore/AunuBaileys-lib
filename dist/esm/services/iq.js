@@ -542,25 +542,115 @@ export class IqClient {
     }
     /** Build one iq stanza, send it through the port, and validate the reply. */
     async queryIq(request) {
-        const content = [];
-        if (request.children) {
-            content.push(...request.children);
+        // HB-1004 addendum 257: the request was dereferenced
+        // verbatim — a null request, a non-array children, a
+        // revoked children list or a throwing extraAttrs
+        // getter escaped raw, and wrong-typed fields were
+        // dropped by the encoder into a stanza nobody asked
+        // for. The request shape is judged and snapshotted
+        // here, before any stanza is built.
+        const invalid = (message) => {
+            throw new KernelError('service/invalid-request', message, {});
+        };
+        if (typeof request !== 'object' || request === null || isArrayValue(request) || !isLiveValue(request)) {
+            invalid('queryIq requires a request object');
         }
-        else if (request.child) {
-            content.push(request.child);
+        const readField = (read) => {
+            try {
+                return read();
+            }
+            catch (error) {
+                if (isKernelErrorValue(error)) {
+                    throw error;
+                }
+                return invalid('queryIq request could not be read (an accessor threw)');
+            }
+        };
+        const to = readField(() => request.to);
+        const type = readField(() => request.type);
+        const xmlns = readField(() => request.xmlns);
+        const timeoutMs = readField(() => request.timeoutMs);
+        if (typeof to !== 'string' || to.length === 0) {
+            invalid('queryIq requires a non-empty string target');
+        }
+        if (type !== 'get' && type !== 'set') {
+            invalid('queryIq type must be get or set');
+        }
+        if (typeof xmlns !== 'string' || xmlns.length === 0) {
+            invalid('queryIq requires a non-empty string xmlns');
+        }
+        if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+            invalid('queryIq timeoutMs must be a finite non-negative number when present');
+        }
+        const snapshotChild = (child) => {
+            if (typeof child !== 'object' || child === null || isArrayValue(child) || !isLiveValue(child)) {
+                invalid('queryIq children must be stanza nodes');
+            }
+            const tag = readField(() => child.tag);
+            if (typeof tag !== 'string' || tag.length === 0) {
+                invalid('queryIq children must carry a non-empty string tag');
+            }
+            return child;
+        };
+        const content = [];
+        const children = readField(() => request.children);
+        const child = readField(() => request.child);
+        if (children !== undefined) {
+            if (!isArrayValue(children)) {
+                invalid('queryIq children must be an array when present');
+            }
+            try {
+                let examined = 0;
+                for (const entry of children) {
+                    examined += 1;
+                    if (examined > 8192) {
+                        invalid('queryIq accepts at most 8192 children');
+                    }
+                    content.push(snapshotChild(entry));
+                }
+            }
+            catch (error) {
+                if (isKernelErrorValue(error)) {
+                    throw error;
+                }
+                invalid('queryIq children could not be read (an accessor threw)');
+            }
+        }
+        else if (child !== undefined) {
+            content.push(snapshotChild(child));
+        }
+        const extraAttrsRaw = readField(() => request.extraAttrs);
+        const extraAttrs = {};
+        if (extraAttrsRaw !== undefined) {
+            if (typeof extraAttrsRaw !== 'object' || extraAttrsRaw === null || isArrayValue(extraAttrsRaw) || !isLiveValue(extraAttrsRaw)) {
+                invalid('queryIq extraAttrs must be an object when present');
+            }
+            let entries = [];
+            try {
+                entries = Object.entries(extraAttrsRaw);
+            }
+            catch {
+                invalid('queryIq extraAttrs could not be read (an accessor threw)');
+            }
+            for (const [key, value] of entries) {
+                if (typeof value !== 'string') {
+                    invalid('queryIq extraAttrs values must be strings');
+                }
+                extraAttrs[key] = value;
+            }
         }
         const node = {
             tag: 'iq',
             attrs: {
-                to: request.to,
-                type: request.type,
-                xmlns: request.xmlns,
-                ...(request.extraAttrs ?? {})
+                to: to,
+                type: type,
+                xmlns: xmlns,
+                ...extraAttrs
             },
             ...(content.length > 0 ? { content } : {})
         };
-        const result = await this.runQuery(node, request.timeoutMs);
-        return requireIqResult(result, `${request.xmlns}:${request.type}`);
+        const result = await this.runQuery(node, timeoutMs);
+        return requireIqResult(result, `${xmlns}:${type}`);
     }
     /**
      * Mex-style query: an iq to the server in the 'w:mex' namespace whose

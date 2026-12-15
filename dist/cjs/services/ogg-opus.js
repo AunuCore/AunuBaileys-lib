@@ -93,6 +93,13 @@ const decodeOpusFrameLength = (packet, offset) => {
     return { length: first + 4 * packet[offset + 1], next: offset + 2 };
 };
 /**
+ * Largest frame-data length one Opus frame may carry: the
+ * two-byte length form tops out at 255 + 4 * 255, and a
+ * frame past it is not decodable however its length was
+ * spelled (HB-1041 addendum 8).
+ */
+const MAX_OPUS_FRAME_BYTES = 1275;
+/**
  * The 48 kHz sample count of one audio packet, judged by its
  * frame structure (HB-1041 addendum 3) — undefined when the
  * packet's own bytes do not carry the frames its TOC claims:
@@ -103,7 +110,10 @@ const decodeOpusFrameLength = (packet, offset) => {
  * fitting, no zero-length frame, and a packet duration
  * within the 120 ms Opus packet bound. A code-0 packet is
  * one frame whose data is the rest of the packet (a bare
- * TOC is the recorded silence shape).
+ * TOC is the recorded silence shape). HB-1041 addendum 8:
+ * every frame, however its length is derived, must also fit
+ * the 1275-byte frame bound — an over-long frame used to
+ * probe as a duration no decoder could play.
  */
 const opusPacketSamples = (packet) => {
     if (packet.length < 1) {
@@ -113,19 +123,21 @@ const opusPacketSamples = (packet) => {
     const code = toc & 0x03;
     const frameSamples = opusFrameSamples48k(toc >> 3);
     if (code === 0) {
-        return frameSamples;
+        return packet.length - 1 <= MAX_OPUS_FRAME_BYTES ? frameSamples : undefined;
     }
     if (code === 1) {
         const payload = packet.length - 1;
-        return payload >= 2 && payload % 2 === 0 ? 2 * frameSamples : undefined;
+        return payload >= 2 && payload % 2 === 0 && payload / 2 <= MAX_OPUS_FRAME_BYTES ? 2 * frameSamples : undefined;
     }
     if (code === 2) {
         const decoded = decodeOpusFrameLength(packet, 1);
         if (decoded === undefined) {
             return undefined;
         }
-        const remaining = packet.length - decoded.next;
-        return decoded.length >= 1 && decoded.length < remaining ? 2 * frameSamples : undefined;
+        const second = packet.length - decoded.next - decoded.length;
+        return decoded.length >= 1 && decoded.length <= MAX_OPUS_FRAME_BYTES && second >= 1 && second <= MAX_OPUS_FRAME_BYTES
+            ? 2 * frameSamples
+            : undefined;
     }
     if (packet.length < 2) {
         return undefined;
@@ -158,16 +170,134 @@ const opusPacketSamples = (packet) => {
         let lengthsSum = 0;
         for (let i = 0; i < frames - 1; i++) {
             const decoded = decodeOpusFrameLength(packet, offset);
-            if (decoded === undefined || decoded.length < 1 || decoded.next > dataEnd) {
+            if (decoded === undefined || decoded.length < 1 || decoded.length > MAX_OPUS_FRAME_BYTES || decoded.next > dataEnd) {
                 return undefined;
             }
             lengthsSum += decoded.length;
             offset = decoded.next;
         }
-        return lengthsSum < dataEnd - offset ? frames * frameSamples : undefined;
+        const lastFrame = dataEnd - offset - lengthsSum;
+        return lastFrame >= 1 && lastFrame <= MAX_OPUS_FRAME_BYTES ? frames * frameSamples : undefined;
     }
     const frameData = dataEnd - offset;
-    return frameData >= frames && frameData % frames === 0 ? frames * frameSamples : undefined;
+    return frameData >= frames && frameData % frames === 0 && frameData / frames <= MAX_OPUS_FRAME_BYTES ? frames * frameSamples : undefined;
+};
+/**
+ * One self-delimiting Opus packet at `start` (the framing a
+ * multistream packet uses for every stream but the last):
+ * the last frame's length is written out too, so the next
+ * stream's packet can be found — code 0 and 1 gain one
+ * length field after the TOC byte, code 2 gains the second
+ * frame's length, code 3 writes every frame length (VBR)
+ * or one shared length (CBR) after the padding count.
+ * Returns the packet's samples and the offset just past it,
+ * or undefined when the bytes at `start` do not carry that
+ * shape within the 1275-byte frame bound.
+ */
+const opusSelfDelimitingPacket = (packet, start) => {
+    if (start >= packet.length) {
+        return undefined;
+    }
+    const toc = packet[start];
+    const code = toc & 0x03;
+    const frameSamples = opusFrameSamples48k(toc >> 3);
+    if (code === 0) {
+        const decoded = decodeOpusFrameLength(packet, start + 1);
+        if (decoded === undefined || decoded.length > MAX_OPUS_FRAME_BYTES) {
+            return undefined;
+        }
+        const next = decoded.next + decoded.length;
+        return next <= packet.length ? { samples: frameSamples, next } : undefined;
+    }
+    if (code === 1) {
+        const decoded = decodeOpusFrameLength(packet, start + 1);
+        if (decoded === undefined || decoded.length < 1 || decoded.length > MAX_OPUS_FRAME_BYTES) {
+            return undefined;
+        }
+        const next = decoded.next + 2 * decoded.length;
+        return next <= packet.length ? { samples: 2 * frameSamples, next } : undefined;
+    }
+    if (code === 2) {
+        const first = decodeOpusFrameLength(packet, start + 1);
+        if (first === undefined || first.length < 1 || first.length > MAX_OPUS_FRAME_BYTES) {
+            return undefined;
+        }
+        const second = decodeOpusFrameLength(packet, first.next);
+        if (second === undefined || second.length < 1 || second.length > MAX_OPUS_FRAME_BYTES) {
+            return undefined;
+        }
+        const next = second.next + first.length + second.length;
+        return next <= packet.length ? { samples: 2 * frameSamples, next } : undefined;
+    }
+    if (start + 1 >= packet.length) {
+        return undefined;
+    }
+    const countByte = packet[start + 1];
+    const frames = countByte & 0x3f;
+    if (frames < 1 || frames > 48 || frames * frameSamples > 5760) {
+        return undefined;
+    }
+    let offset = start + 2;
+    let paddingBytes = 0;
+    if ((countByte & 0x40) !== 0) {
+        for (;;) {
+            if (offset >= packet.length) {
+                return undefined;
+            }
+            const byte = packet[offset];
+            offset += 1;
+            paddingBytes += byte === 255 ? 254 : byte;
+            if (byte < 255) {
+                break;
+            }
+        }
+    }
+    if ((countByte & 0x80) !== 0) {
+        let lengthsSum = 0;
+        for (let i = 0; i < frames; i++) {
+            const decoded = decodeOpusFrameLength(packet, offset);
+            if (decoded === undefined || decoded.length < 1 || decoded.length > MAX_OPUS_FRAME_BYTES) {
+                return undefined;
+            }
+            lengthsSum += decoded.length;
+            offset = decoded.next;
+        }
+        const next = offset + lengthsSum + paddingBytes;
+        return next <= packet.length ? { samples: frames * frameSamples, next } : undefined;
+    }
+    const decoded = decodeOpusFrameLength(packet, offset);
+    if (decoded === undefined || decoded.length < 1 || decoded.length > MAX_OPUS_FRAME_BYTES) {
+        return undefined;
+    }
+    const next = decoded.next + frames * decoded.length + paddingBytes;
+    return next <= packet.length ? { samples: frames * frameSamples, next } : undefined;
+};
+/**
+ * The sample count of one Ogg packet under a stream count
+ * of `streams` (HB-801 addendum 8): a family-1 multistream
+ * packet holds one Opus packet per stream, every stream
+ * but the last self-delimiting, and every stream of the
+ * packet lasts the same time — so the packet's duration
+ * is the shared per-stream duration, and a packet whose
+ * sub-packets do not split cleanly, disagree on duration,
+ * or carry an over-long frame proves no duration at all.
+ */
+const opusMultistreamPacketSamples = (packet, streams) => {
+    if (streams <= 1) {
+        return opusPacketSamples(packet);
+    }
+    let offset = 0;
+    let samples;
+    for (let s = 0; s < streams - 1; s++) {
+        const parsed = opusSelfDelimitingPacket(packet, offset);
+        if (parsed === undefined || (samples !== undefined && parsed.samples !== samples)) {
+            return undefined;
+        }
+        samples = parsed.samples;
+        offset = parsed.next;
+    }
+    const last = opusPacketSamples(packet.subarray(offset));
+    return last !== undefined && last === samples ? samples : undefined;
 };
 const concatBytes = (parts) => {
     let total = 0;
@@ -196,7 +326,8 @@ const parseOggOpusInternal = (input) => {
     // boundary — null/undefined used to throw a raw TypeError
     // reading .length (mirrors the instanceof guard in
     // repacketizeOggOpusToCode3 below).
-    if (!isBytes(input) || (0, safe_render_js_1.intrinsicByteLength)(input) < 0) {
+    const inputLength = isBytes(input) ? (0, safe_render_js_1.intrinsicByteLength)(input) : -1;
+    if (!isBytes(input) || inputLength < 0) {
         fail('invalid-input', 'parseOggOpusPackets requires the OGG stream as bytes', {});
     }
     // HB-1004 addendum 93: walk one intrinsic copy — a valid
@@ -214,7 +345,11 @@ const parseOggOpusInternal = (input) => {
     // packets), and emit an unterminated tail packet as if it
     // were whole. Any of those shapes marks the parse
     // incomplete and stops the walk at the last whole page.
-    let complete = true;
+    // HB-1004 addendum 270: a copy whose length disagrees
+    // with the input's intrinsic length is not the input —
+    // the walk may still read what landed, but the stream
+    // is never complete on fabricated bytes.
+    let complete = bytes.length === inputLength;
     let firstPage = true;
     // HB-801 addendum 4: shape state for the page walk — the
     // sequence the next page must carry, how many pages were
@@ -237,15 +372,16 @@ const parseOggOpusInternal = (input) => {
     // and the walk stops instead of allocating on.
     const maxPackets = 4096 + Math.floor(bytes.length / 8);
     // HB-1041 addendum 3: duration accounting for the granule
-    // agreement — the cumulative TOC samples of the audio
-    // packets completed so far, whether every audio packet's
-    // frame structure carried its claimed frames, and one
-    // record per audio-completing page (its granule, the
-    // cumulative samples at that page, and the last packet's
-    // samples for the end-trim bound).
-    let audioSamplesTotal = 0;
-    let audioStructureOk = true;
-    const audioGranuleChecks = [];
+    // agreement — one record per audio-completing page (its
+    // granule and the audio packet indices it completed).
+    // The samples themselves are judged after the walk
+    // (HB-801 addendum 8): a multistream packet's duration
+    // depends on the OpusHead stream count, which the head
+    // judgement below reads.
+    const pageAudioRecords = [];
+    // HB-801 addendum 9: the page each packet completed on,
+    // for the header-organization judgement after the walk.
+    const packetPages = [];
     while (offset + 27 <= bytes.length) {
         if (!startsWithAscii(bytes, offset, 'OggS')) {
             complete = false;
@@ -366,6 +502,7 @@ const parseOggOpusInternal = (input) => {
                     break;
                 }
                 packets.push(concatBytes(current));
+                packetPages.push(pageCount - 1);
                 current = [];
             }
         }
@@ -373,29 +510,18 @@ const parseOggOpusInternal = (input) => {
             complete = false;
             break;
         }
-        // HB-1041 addendum 3: account the audio packets this
-        // page completed — each one's frame structure is
-        // judged as it lands, and the page's granule is
-        // recorded against the cumulative TOC samples for
-        // the agreement check after the walk.
-        let audioCompletedThisPage = false;
-        let lastPacketSamples = 0;
+        // HB-1041 addendum 3: record the audio packets this
+        // page completed against its granule — the samples
+        // are judged after the walk, once the OpusHead
+        // stream count is known (HB-801 addendum 8).
+        const audioIndices = [];
         for (let p = packetsBeforePage; p < packets.length; p++) {
-            if (p < 2) {
-                continue;
+            if (p >= 2) {
+                audioIndices.push(p);
             }
-            const samples = opusPacketSamples(packets[p]);
-            if (samples === undefined) {
-                audioStructureOk = false;
-            }
-            else {
-                audioSamplesTotal += samples;
-                lastPacketSamples = samples;
-            }
-            audioCompletedThisPage = true;
         }
-        if (audioCompletedThisPage) {
-            audioGranuleChecks.push({ granule, cumulative: audioSamplesTotal, lastPacketSamples });
+        if (audioIndices.length > 0) {
+            pageAudioRecords.push({ granule, indices: audioIndices });
         }
         offset = dataOffset;
     }
@@ -410,7 +536,24 @@ const parseOggOpusInternal = (input) => {
     if (pageCount > 0 && !lastPageEos) {
         complete = false;
     }
+    // HB-801 addendum 9: the header organization is judged,
+    // not only the header contents — a stream whose first
+    // packet is not an OpusHead is not an Opus stream at
+    // all, the OpusHead sits alone on the first page, and
+    // the OpusTags packet ends its page. A non-Opus stream
+    // and misplaced headers used to parse complete with a
+    // proven duration.
+    if (packets.length > 0 && (packetPages[0] !== 0 || (packets.length > 1 && packetPages[1] === 0))) {
+        complete = false;
+    }
+    if (packets.length > 2 && packetPages[2] === packetPages[1]) {
+        complete = false;
+    }
+    let streamCount = 1;
     const head = packets[0];
+    if (head !== undefined && !startsWithAscii(head, 0, 'OpusHead')) {
+        complete = false;
+    }
     if (head !== undefined && startsWithAscii(head, 0, 'OpusHead')) {
         // HB-801 addendum 4: an OpusHead is at least 19 bytes —
         // a shorter packet wearing the magic is a truncated
@@ -450,16 +593,23 @@ const parseOggOpusInternal = (input) => {
                     }
                 }
                 else if (family === 1) {
-                    if (head.length < 19 + 2 + channels) {
+                    // HB-801 addendum 10: family 1 binds the
+                    // channel count to 1-8 and the decoded
+                    // channel count (streams + coupled) to
+                    // at most 255 — headers past those
+                    // bounds name a layout no decoder can
+                    // open, however whole their pages look.
+                    if (channels > 8 || head.length < 19 + 2 + channels) {
                         complete = false;
                     }
                     else {
                         const streams = head[19];
                         const coupled = head[20];
-                        if (streams < 1 || coupled > streams) {
+                        if (streams < 1 || coupled > streams || streams + coupled > 255) {
                             complete = false;
                         }
                         else {
+                            streamCount = streams;
                             const decodedChannels = streams + coupled;
                             for (let c = 0; c < channels; c++) {
                                 const mapped = head[21 + c];
@@ -482,6 +632,13 @@ const parseOggOpusInternal = (input) => {
     // packet (or a comment count/length doing the same)
     // is a truncated header wearing the magic.
     const tags = packets[1];
+    if (packets.length > 0 && (tags === undefined || !startsWithAscii(tags, 0, 'OpusTags'))) {
+        // HB-801 addendum 9: the second packet of an Opus
+        // stream is its comment header — a stream missing
+        // it, or wearing other bytes there, has no complete
+        // header organization.
+        complete = false;
+    }
     if (tags !== undefined && startsWithAscii(tags, 0, 'OpusTags')) {
         if (!opusTagsShapeFits(tags)) {
             complete = false;
@@ -499,6 +656,27 @@ const parseOggOpusInternal = (input) => {
     // Intermediate granules keep the page walk's own
     // monotonic judgement above; they cannot raise the
     // duration past the final granule this check binds.
+    // HB-801 addendum 8: judge each audio packet under the
+    // head's stream count — a multistream packet proves the
+    // shared per-stream duration only when its sub-packets
+    // split cleanly and agree.
+    let audioSamplesTotal = 0;
+    let audioStructureOk = true;
+    const audioGranuleChecks = [];
+    for (const record of pageAudioRecords) {
+        let lastPacketSamples = 0;
+        for (const index of record.indices) {
+            const samples = opusMultistreamPacketSamples(packets[index], streamCount);
+            if (samples === undefined) {
+                audioStructureOk = false;
+            }
+            else {
+                audioSamplesTotal += samples;
+                lastPacketSamples = samples;
+            }
+        }
+        audioGranuleChecks.push({ granule: record.granule, cumulative: audioSamplesTotal, lastPacketSamples });
+    }
     let durationSamples;
     if (complete && audioStructureOk && packets.length >= 3 && audioGranuleChecks.length > 0) {
         // HB-1041 addendum 5: every intermediate granule is
@@ -527,9 +705,19 @@ const parseOggOpusInternal = (input) => {
                 const playable = Number(last.granule - BigInt(preSkip));
                 durationSamples = playable > 0 ? playable : undefined;
             }
+            else {
+                // HB-1041 addendum 7: the final granule is
+                // judged like the intermediate ones — an
+                // overshoot past the TOC total, or an
+                // undershoot reaching before the final
+                // packet, is a stream whose granules no
+                // decoder agrees with, not a complete
+                // stream that merely proves no duration.
+                complete = false;
+            }
         }
     }
-    return { packets, serial, preSkip, complete, durationSamples };
+    return { packets, serial, preSkip, complete, durationSamples, streamCount };
 };
 const parseOggOpusPackets = (input) => {
     const { packets, serial, preSkip, complete } = parseOggOpusInternal(input);
@@ -606,9 +794,10 @@ const encodeOpusFrameLength = (length) => {
 };
 /**
  * Largest frame-data length the two-byte code-3 length form can
- * represent: 255 + 4 * 255 (HB-801 add. 1).
+ * represent: 255 + 4 * 255 (HB-801 add. 1) — the same bound
+ * every Opus frame carries (HB-1041 addendum 8).
  */
-const MAX_CODE3_FRAME_DATA = 1275;
+const MAX_CODE3_FRAME_DATA = MAX_OPUS_FRAME_BYTES;
 /** Largest segment count one page header can carry (the count field is a single byte). */
 const MAX_SEGMENTS_PER_PAGE = 255;
 const buildOggPage = (headerType, granule, serial, sequence, packet) => {
@@ -680,7 +869,7 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
     if (!isBytes(input) || (0, safe_render_js_1.intrinsicByteLength)(input) < 4 || !startsWithAscii((0, safe_render_js_1.copyIntrinsicBytes)(input), 0, 'OggS')) {
         return input;
     }
-    const { packets, serial, preSkip, complete } = (0, exports.parseOggOpusPackets)(input);
+    const { packets, serial, preSkip, complete, streamCount } = parseOggOpusInternal(input);
     const head = packets[0];
     // HB-801 addendum 3: the second packet was written back as
     // the tags page on assumption — a stream whose second
@@ -695,6 +884,15 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
         !startsWithAscii(head, 0, 'OpusHead') ||
         tags === undefined ||
         !startsWithAscii(tags, 0, 'OpusTags')) {
+        return input;
+    }
+    // HB-801 addendum 8: a multistream packet holds one
+    // self-delimiting Opus packet per stream — regrouping
+    // read the whole packet as one code-0 frame and minted
+    // a corrupt code-3 packet stamped as a successful
+    // regroup. Like a non-code-0 stream, a multistream
+    // stream keeps the untouched promise.
+    if (streamCount > 1) {
         return input;
     }
     const audioPackets = packets.slice(2);

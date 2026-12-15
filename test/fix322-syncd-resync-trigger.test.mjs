@@ -458,15 +458,22 @@ test('HB-1035 add.14 facet 3: a failed resync withholds the account_sync clean a
 	}
 })
 
-test('HB-1035 add.14 facet 3: without keys there is no sync iq and the legacy clean stands', async () => {
+test('HB-1035 add.14 facet 3: without keys the fetch still leaves and the legacy clean stands (add.26)', async () => {
+	// Addendum 26 superseded the keyless no-fetch gate: a
+	// companion holding no app-state key must still send the
+	// sync iq so the snapshot can name the key it needs (the
+	// key request itself is fix324's coverage). Adoption
+	// stays impossible without the key, and the dirty clean
+	// keeps its legacy keyless behavior.
 	const server = seededServer()
 	const { rig, client } = await startClient(server, {}, { lastAccountSyncTimestamp: 111 })
 	try {
 		await pushNode(rig, { tag: 'ib', attrs: {}, content: [{ tag: 'offline' }] })
 		await pushDirty(rig, 222)
 		await waitFor(() => cleanIq(rig) !== undefined, 'the legacy clean')
-		assert.equal(syncIqs(rig).length, 0, 'no sync iq without key material')
+		assert.ok(syncIqs(rig).length >= 1, 'the sync iq leaves even without key material')
 		await waitFor(() => client.creds()?.lastAccountSyncTimestamp === 222, 'the mark persisted')
+		assert.equal(client.creds()?.appStateCollections?.regular_low, undefined, 'nothing adopted without the key')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()

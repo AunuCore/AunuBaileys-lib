@@ -24,7 +24,8 @@ import { constants as fsConstants, promises as fs } from 'node:fs'
 import path from 'node:path'
 
 import { classifyAddress, type IdentityMap } from '../identity/identity.js'
-import { KernelError } from '../kernel/errors.js'
+import { KernelError, safeErrorMessage } from '../kernel/errors.js'
+import { adoptThenable } from '../kernel/thenable.js'
 import {
 	MAX_EPOCH_SECONDS,
 	normalizeCredentials,
@@ -43,6 +44,7 @@ import {
 	assertSerializedSessionConsistent,
 	assertSignedPreKeySignatureConsistent,
 	isKeyPairConsistent,
+	isLowOrderCurvePoint,
 	type SenderKeyState,
 	type SignalStore
 } from '../signal/signal-store.js'
@@ -194,12 +196,61 @@ const MAX_STORE_VALUE_LENGTH = 8 * 1024 * 1024
 // that fits beside that fits under every namespace the adapter allows.
 const MAX_STORE_NAMESPACE_PREFIX = 65
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-	typeof value === 'object' && value !== null && !Array.isArray(value)
+// HB-1004 addenda 237/238: shape probes on host-supplied values
+// must survive a revoked Proxy — `Array.isArray` and `instanceof`
+// run the proxy's getPrototypeOf trap, which throws a raw
+// TypeError once revoked, replacing the structured migration
+// verdict the probe exists to produce. An unprobeable value is
+// simply not the probed shape, so each site's own refusal speaks.
+const probeIsArray = (value: unknown): boolean | undefined => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return undefined
+	}
+}
 
-const isByteArray = (value: unknown): value is number[] =>
-	Array.isArray(value) &&
-	value.every((entry) => typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 255)
+const isKernelError = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 239: a revoked callable Proxy keeps a
+// function's typeof while every call on it throws — a save/link
+// method accepted on typeof alone is dead on arrival and its
+// first call escapes raw mid-apply. The liveness probe beside
+// the typeof verdict refuses it at the target boundary, before
+// any write; a live Proxy wrapping a function passes.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && probeIsArray(value) === false
+
+const isByteArray = (value: unknown): value is number[] => {
+	if (probeIsArray(value) !== true) {
+		return false
+	}
+
+	try {
+		return (value as unknown[]).every((entry) => typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 255)
+	} catch {
+		return false
+	}
+}
 
 const BASE64_SHAPE = /^[A-Za-z0-9+/]*={0,2}$/
 
@@ -466,7 +517,7 @@ const readJsonFile = async (dir: string, name: string): Promise<{ ok: true; valu
 			await handle.close()
 		}
 	} catch (err) {
-		return { ok: false, reason: `file could not be read: ${err instanceof Error ? err.message : String(err)}` }
+		return { ok: false, reason: `file could not be read: ${safeErrorMessage(err)}` }
 	}
 
 	try {
@@ -544,11 +595,22 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 		throw migrationError('bad-creds', 'legacy creds.json is not a JSON object')
 	}
 
-	if (raw['registered'] === false) {
+	// HB-676 addendum 107: the legacy registered flag is a
+	// boolean in the predecessor format. A present non-boolean
+	// (the string "false" above all) is a malformed creds file,
+	// not a registered session — judging it by `=== false`
+	// alone migrated a string-flagged unregistered account as
+	// registered with its identity intact.
+	const registeredRaw = raw['registered']
+	if (registeredRaw === false) {
 		throw migrationError(
 			'not-registered',
 			'legacy creds are marked unregistered: there is no completed session to migrate; pair again on v3 instead'
 		)
+	}
+
+	if (registeredRaw !== undefined && typeof registeredRaw !== 'boolean') {
+		throw migrationError('bad-creds', 'legacy creds field "registered" must be a boolean when present', { field: 'registered' })
 	}
 
 	const identityPair = requireRawPair(raw['signedIdentityKey'], 'signedIdentityKey')
@@ -640,7 +702,7 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 	try {
 		creds = normalizeCredentials(rawCreds)
 	} catch (err) {
-		throw migrationError('bad-creds', `legacy credentials failed v3 normalization: ${err instanceof Error ? err.message : String(err)}`)
+		throw migrationError('bad-creds', `legacy credentials failed v3 normalization: ${safeErrorMessage(err)}`)
 	}
 
 	report.add('creds/identity-key', 'moved', 'signing identity key pair crossed through the v3 normalization boundary')
@@ -750,7 +812,11 @@ const convertCreds = async (dir: string, report: ReportSink): Promise<CredsOutco
 				// applyMigration refuse the whole result.
 				// HB-975 addendum 59: the all-zero point is refused
 				// by the destination the same way.
-				if (identifier === undefined || !keyBytes || keyBytes[0] !== 0x05 || keyBytes.subarray(1).every((byte) => byte === 0)) {
+				// HB-975 addendum 67: the destination refuses every
+				// small-order point, not only the all-zero one — a
+				// non-zero small-order pin reported moved here only
+				// refused mid-apply, after creds had landed.
+				if (identifier === undefined || !keyBytes || keyBytes[0] !== 0x05 || isLowOrderCurvePoint(keyBytes.subarray(1))) {
 					rejected += 1
 					continue
 				}
@@ -1175,7 +1241,10 @@ const senderKeyStateFromRecord = (value: unknown): SenderKeyState | undefined =>
 	// HB-975 addendum 59: the all-zero point is not a signing
 	// public key — every destination load refuses it, so the
 	// entry does not map.
-	if (signingPublicKey.subarray(1).every((byte) => byte === 0)) {
+	// HB-975 addendum 67: every small-order point is refused the
+	// same way — a receive-only state carrying one reported
+	// moved here only refused mid-apply, after creds had landed.
+	if (isLowOrderCurvePoint(signingPublicKey.subarray(1))) {
 		return undefined
 	}
 
@@ -1674,11 +1743,11 @@ export const convertLegacyAuthState = async (sourceDir: string): Promise<Migrati
 
 		names.sort()
 	} catch (err) {
-		if (err instanceof KernelError) {
+		if (isKernelError(err)) {
 			throw err
 		}
 
-		throw migrationError('source-not-found', `legacy auth-state source directory cannot be listed: ${err instanceof Error ? err.message : String(err)}`)
+		throw migrationError('source-not-found', `legacy auth-state source directory cannot be listed: ${safeErrorMessage(err)}`)
 	}
 
 	const seen = createDestinationKeys()
@@ -1748,7 +1817,11 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		try {
 			return read()
 		} catch (error) {
-			if (error instanceof KernelError) {
+			// HB-1004 addendum 237: the classification itself must
+			// survive a revoked throw — a getter throwing a
+			// revoked Proxy made the catch's own `instanceof`
+			// throw a raw TypeError instead of bad-targets.
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -1756,11 +1829,11 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		}
 	}
 
-	const credsStoreRaw = readTarget(() => (targets && typeof targets === 'object' && !Array.isArray(targets) ? targets.credsStore : undefined))
-	const signalStoreRaw = readTarget(() => (targets && typeof targets === 'object' && !Array.isArray(targets) ? targets.signalStore : undefined))
-	const identityMapRaw = readTarget(() => (targets && typeof targets === 'object' && !Array.isArray(targets) ? targets.identityMap : undefined))
+	const credsStoreRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined))
+	const signalStoreRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined))
+	const identityMapRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.identityMap : undefined))
 
-	if (!result || typeof result !== 'object' || Array.isArray(result) || !credsStoreRaw || typeof credsStoreRaw !== 'object' || Array.isArray(credsStoreRaw) || !signalStoreRaw || typeof signalStoreRaw !== 'object' || Array.isArray(signalStoreRaw)) {
+	if (!result || typeof result !== 'object' || probeIsArray(result) !== false || !credsStoreRaw || typeof credsStoreRaw !== 'object' || probeIsArray(credsStoreRaw) !== false || !signalStoreRaw || typeof signalStoreRaw !== 'object' || probeIsArray(signalStoreRaw) !== false) {
 		badTargets()
 	}
 
@@ -1805,33 +1878,38 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	// watermark.
 	const loadSessionPruneTombstones = readTarget(() => signalStore.loadSessionPruneTombstones)
 	const linkIdentity = readTarget(() =>
-		identityMapRaw && typeof identityMapRaw === 'object' && !Array.isArray(identityMapRaw) ? identityMapRaw.link : undefined
+		identityMapRaw && typeof identityMapRaw === 'object' && probeIsArray(identityMapRaw) === false ? identityMapRaw.link : undefined
 	)
+	// HB-1004 addendum 239: the verdicts probe liveness beside
+	// typeof — a revoked save/link method answered 'function',
+	// was accepted here, and threw raw mid-apply after earlier
+	// writes had landed. A dead method refuses as bad-targets,
+	// before the first write, like a non-function one.
 	if (
-		typeof saveCreds !== 'function' ||
-		typeof saveIdentity !== 'function' ||
-		typeof saveRegistrationId !== 'function' ||
-		typeof savePreKey !== 'function' ||
-		typeof saveSignedPreKey !== 'function' ||
-		typeof saveSession !== 'function' ||
-		typeof savePeerIdentity !== 'function' ||
-		typeof saveSenderKeyState !== 'function' ||
-		(savePreKeyHighWater !== undefined && typeof savePreKeyHighWater !== 'function') ||
+		!isLiveFunction(saveCreds) ||
+		!isLiveFunction(saveIdentity) ||
+		!isLiveFunction(saveRegistrationId) ||
+		!isLiveFunction(savePreKey) ||
+		!isLiveFunction(saveSignedPreKey) ||
+		!isLiveFunction(saveSession) ||
+		!isLiveFunction(savePeerIdentity) ||
+		!isLiveFunction(saveSenderKeyState) ||
+		(savePreKeyHighWater !== undefined && !isLiveFunction(savePreKeyHighWater)) ||
 		// The required load slots are judged in the emptiness
 		// proof below, not here: a poisoned result must keep its
 		// bad-result verdict even against a save-only target,
 		// while a target whose emptiness cannot be proven still
 		// refuses before the first write.
-		(loadSignedPreKeyIds !== undefined && typeof loadSignedPreKeyIds !== 'function') ||
-		(loadSessionAddresses !== undefined && typeof loadSessionAddresses !== 'function') ||
-		(loadPeerIdentityIds !== undefined && typeof loadPeerIdentityIds !== 'function') ||
-		(loadSenderKeyStateKeys !== undefined && typeof loadSenderKeyStateKeys !== 'function') ||
-		(loadPreKeyHighWater !== undefined && typeof loadPreKeyHighWater !== 'function') ||
-		(loadPairingWindow !== undefined && typeof loadPairingWindow !== 'function') ||
-		(loadRetiredSenderKeyIds !== undefined && typeof loadRetiredSenderKeyIds !== 'function') ||
-		(loadGroupSenderKeyHolders !== undefined && typeof loadGroupSenderKeyHolders !== 'function') ||
-		(loadSessionPruneTombstones !== undefined && typeof loadSessionPruneTombstones !== 'function') ||
-		(identityMapRaw !== undefined && typeof linkIdentity !== 'function')
+		(loadSignedPreKeyIds !== undefined && !isLiveFunction(loadSignedPreKeyIds)) ||
+		(loadSessionAddresses !== undefined && !isLiveFunction(loadSessionAddresses)) ||
+		(loadPeerIdentityIds !== undefined && !isLiveFunction(loadPeerIdentityIds)) ||
+		(loadSenderKeyStateKeys !== undefined && !isLiveFunction(loadSenderKeyStateKeys)) ||
+		(loadPreKeyHighWater !== undefined && !isLiveFunction(loadPreKeyHighWater)) ||
+		(loadPairingWindow !== undefined && !isLiveFunction(loadPairingWindow)) ||
+		(loadRetiredSenderKeyIds !== undefined && !isLiveFunction(loadRetiredSenderKeyIds)) ||
+		(loadGroupSenderKeyHolders !== undefined && !isLiveFunction(loadGroupSenderKeyHolders)) ||
+		(loadSessionPruneTombstones !== undefined && !isLiveFunction(loadSessionPruneTombstones)) ||
+		(identityMapRaw !== undefined && !isLiveFunction(linkIdentity))
 	) {
 		badTargets()
 	}
@@ -1858,7 +1936,9 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		try {
 			return read()
 		} catch (error) {
-			if (error instanceof KernelError) {
+			// HB-1004 addendum 237: see readTarget — the catch's
+			// own classification must survive a revoked throw.
+			if (isKernelError(error)) {
 				throw error
 			}
 
@@ -1885,17 +1965,16 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		Object.getPrototypeOf(Uint8Array.prototype) as object,
 		'byteLength'
 	)?.get
-	const migrationSubarray = Uint8Array.prototype.subarray as (
-		this: Uint8Array,
-		begin?: number,
-		end?: number
-	) => Uint8Array
 	const intrinsicLength = (value: unknown): number | undefined => {
-		if (!(value instanceof Uint8Array)) {
-			return undefined
-		}
-
+		// HB-1004 addendum 238: the instanceof gate itself sat
+		// outside the try — a revoked publicKey threw a raw
+		// TypeError there instead of taking the bad-result
+		// verdict the length check exists to produce.
 		try {
+			if (!(value instanceof Uint8Array)) {
+				return undefined
+			}
+
 			return migrationByteLengthGetter === undefined ? value.byteLength : (migrationByteLengthGetter.call(value) as number)
 		} catch {
 			return undefined
@@ -1960,12 +2039,21 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	// materialised and copied every entry first. The snapshot is
 	// taken by index under the coarse cap, never by spread.
 	const collectionOf = (value: unknown, field: string, distinctCap: number): unknown[] => {
-		if (!Array.isArray(value)) {
+		if (probeIsArray(value) !== true) {
 			badResult(`applyMigration needs result.${field} to be an array`, field)
 		}
 
 		const entries = value as unknown[]
 		const count = readResult(() => entries.length, field)
+		// HB-1004 addendum 260: the length claim is judged as a
+		// count before it bounds anything — a non-number length
+		// ('x' from a Proxy array) made both comparisons below
+		// false and the whole collection migrated as silently
+		// empty under a success summary.
+		if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+			badResult(`applyMigration needs result.${field} to be an array`, field)
+		}
+
 		if (count > distinctCap * 4) {
 			badResult(`applyMigration needs result.${field} to hold at most ${distinctCap} distinct entries`, field)
 		}
@@ -1983,11 +2071,11 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	const peerIdentityEntries = collectionOf(peerIdentitiesRaw, 'peerIdentities', MAX_PEER_IDENTITIES)
 	const senderKeyEntries = collectionOf(senderKeysRaw, 'senderKeys', MAX_SENDER_KEY_FILES)
 	const lidMappingEntries = collectionOf(lidMappingsRaw, 'lidMappings', MAX_LID_MAPPINGS)
-	if (appStateSyncKeysRaw !== undefined && !Array.isArray(appStateSyncKeysRaw)) {
+	if (appStateSyncKeysRaw !== undefined && probeIsArray(appStateSyncKeysRaw) !== true) {
 		badResult('applyMigration needs result.appStateSyncKeys to be an array when present', 'appStateSyncKeys')
 	}
 
-	if (appStateSyncVersionsRaw !== undefined && !Array.isArray(appStateSyncVersionsRaw)) {
+	if (appStateSyncVersionsRaw !== undefined && probeIsArray(appStateSyncVersionsRaw) !== true) {
 		badResult('applyMigration needs result.appStateSyncVersions to be an array when present', 'appStateSyncVersions')
 	}
 
@@ -2004,8 +2092,19 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			return undefined
 		}
 
+		// HB-1004 addendum 274 (migration facet): subarray builds
+		// its result through Symbol.species — a subclass whose
+		// species fabricates another buffer silently substituted
+		// foreign bytes for the measured view. Allocate and copy
+		// per index instead; no species is ever consulted.
 		try {
-			return new Uint8Array(migrationSubarray.call(value as Uint8Array, 0, byteLength))
+			const source = value as Uint8Array
+			const out = new Uint8Array(byteLength)
+			for (let index = 0; index < byteLength; index += 1) {
+				out[index] = source[index] as number
+			}
+
+			return out
 		} catch {
 			return undefined
 		}
@@ -2153,7 +2252,11 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			// HB-975 addendum 59: the all-zero point is refused
 			// by the store at save; refuse it here, before any
 			// write, instead of mid-apply.
-			identityKey.subarray(1).every((byte) => byte === 0)
+			// HB-975 addendum 67: the store refuses every
+			// small-order point — the zero-only check let a
+			// non-zero small-order pin through to a mid-apply
+			// refusal after creds had landed.
+			isLowOrderCurvePoint(identityKey.subarray(1))
 		) {
 			badResult('applyMigration needs every result.peerIdentities entry to carry a non-empty identifier and identity key bytes', 'peerIdentities')
 		}
@@ -2193,13 +2296,20 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			signingPublicKey[0] !== 0x05 ||
 			// HB-975 addendum 59: the all-zero signing point is
 			// refused by the store at save; refuse it here.
-			signingPublicKey.subarray(1).every((byte) => byte === 0) ||
-			!Array.isArray(skippedRaw)
+			// HB-975 addendum 67: every small-order signing point
+			// is refused the same way (see peer identities).
+			isLowOrderCurvePoint(signingPublicKey.subarray(1)) ||
+			probeIsArray(skippedRaw) !== true
 		) {
 			badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys')
 		}
 
-		if (readResult(() => (skippedRaw as unknown[]).length, 'senderKeys') > MAX_SKIPPED_MESSAGE_KEYS) {
+		const skippedCount = readResult(() => (skippedRaw as unknown[]).length, 'senderKeys')
+		if (typeof skippedCount !== 'number' || !Number.isSafeInteger(skippedCount) || skippedCount < 0) {
+			badResult('applyMigration needs every sender-key state to carry a skippedMessageKeys array', 'senderKeys')
+		}
+
+		if (skippedCount > MAX_SKIPPED_MESSAGE_KEYS) {
 			badResult('applyMigration needs every sender-key state to hold at most 200 skipped message keys', 'senderKeys')
 		}
 
@@ -2212,7 +2322,17 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		const skippedIterator = readResult(() => (skippedRaw as unknown[])[Symbol.iterator](), 'senderKeys')
 		for (;;) {
 			const step = readResult(() => skippedIterator.next(), 'senderKeys')
-			if (readResult(() => step.done, 'senderKeys')) {
+			// HB-676 addendum 112: IteratorResult.done is a
+			// boolean in the contract. A truthy non-boolean
+			// (done: 1) ended this walk as if the list were
+			// exhausted, silently dropping the skipped entry
+			// it carried from the migrated state.
+			const stepDone: unknown = readResult(() => step.done, 'senderKeys')
+			if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+				badResult('applyMigration needs every sender-key state to carry a skippedMessageKeys array', 'senderKeys')
+			}
+
+			if (stepDone === true) {
 				break
 			}
 
@@ -2359,10 +2479,42 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			// of that second `then` read instead of the
 			// could-not-be-read refusal. Probe readability
 			// inside the wrap (the callBackend discipline).
+			let resultThen: unknown
+			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+				try {
+					resultThen = (result as { then?: unknown }).then
+					Object.getPrototypeOf(result)
+				} catch {
+					return nonEmptyTarget(`${slot} could not be read to prove it empty`)
+				}
+			}
+
+			// HB-1004 addendum 264 (migration facet): the probe
+			// above is not the last read — the return
+			// assimilation reads `then` again outside this try,
+			// and an answer flipping between the two escaped
+			// raw. The assimilation is judged here, in the
+			// same synchronous stretch as the return (the
+			// callBackend discipline): a non-thenable answer
+			// is probed once more; a thenable one is
+			// assimilated inside the wrap first.
+			if (typeof resultThen === 'function') {
+				const assimilated = await adoptThenable(result)
+				if (assimilated !== null && (typeof assimilated === 'object' || typeof assimilated === 'function')) {
+					try {
+						void (assimilated as { then?: unknown }).then
+						Object.getPrototypeOf(assimilated)
+					} catch {
+						return nonEmptyTarget(`${slot} could not be read to prove it empty`)
+					}
+				}
+
+				return assimilated as T
+			}
+
 			if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
 				try {
 					void (result as { then?: unknown }).then
-					Object.getPrototypeOf(result)
 				} catch {
 					return nonEmptyTarget(`${slot} could not be read to prove it empty`)
 				}
@@ -2373,12 +2525,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			// The classification itself must survive a revoked
 			// throw: instanceof runs the proxy's getPrototypeOf
 			// trap, which throws raw once revoked.
-			let isBadTargets = false
-			try {
-				isBadTargets = error instanceof KernelError && error.code === 'migration/bad-targets'
-			} catch {
-				isBadTargets = false
-			}
+			const isBadTargets = isKernelError(error) && error.code === 'migration/bad-targets'
 
 			if (isBadTargets) {
 				throw error
@@ -2565,7 +2712,36 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		}
 	}
 
-	await saveCreds.call(credsStore, creds)
+	// HB-676 addendum 106: the save phase wraps every host
+	// save/link call like the load phase already wraps its
+	// probes. A host save throwing a plain Error used to escape
+	// raw — no migration/* code, no signal which slot failed,
+	// and no warning that earlier writes had already landed
+	// (the emptiness proof then refuses a re-apply until the
+	// host clears the half-migrated target by hand). A
+	// KernelError is the store's own structured verdict and
+	// passes through; anything else becomes
+	// migration/apply-failed naming the slot, with partial:true
+	// once the first write has landed.
+	let writesLanded = false
+	const applySave = async (slot: string, invoke: () => unknown): Promise<void> => {
+		try {
+			await adoptThenable(invoke())
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw migrationError('apply-failed', `applyMigration ${slot} save failed: ${safeErrorMessage(error)}`, {
+				slot,
+				partial: writesLanded
+			})
+		}
+
+		writesLanded = true
+	}
+
+	await applySave('creds', () => saveCreds.call(credsStore, creds))
 	// Representation translation at this boundary: credentials hold the
 	// identity public key as 32 raw bytes (the creds normalization
 	// contract), while the signal store holds the 33-byte prefixed form
@@ -2575,11 +2751,13 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	const identityPublicKey = new Uint8Array(33)
 	identityPublicKey[0] = 0x05
 	identityPublicKey.set(creds.identityKey.publicKey, 1)
-	await saveIdentity.call(signalStore, {
-		publicKey: identityPublicKey,
-		privateKey: new Uint8Array(creds.identityKey.privateKey)
-	})
-	await saveRegistrationId.call(signalStore, creds.registrationId)
+	await applySave('identity', () =>
+		saveIdentity.call(signalStore, {
+			publicKey: identityPublicKey,
+			privateKey: new Uint8Array(creds.identityKey.privateKey)
+		})
+	)
+	await applySave('registration-id', () => saveRegistrationId.call(signalStore, creds.registrationId))
 	// The summary counts distinct destination keys actually applied:
 	// a result carrying two records for one key (only possible for a
 	// hand-built result — the converter rejects collisions) applies
@@ -2605,10 +2783,12 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			prefixed.set(publicKey, 1)
 			publicKey = prefixed
 		}
-		await savePreKey.call(signalStore, {
-			keyId: record.keyId,
-			keyPair: { publicKey, privateKey: record.keyPair.privateKey }
-		})
+		await applySave('pre-key', () =>
+			savePreKey.call(signalStore, {
+				keyId: record.keyId,
+				keyPair: { publicKey, privateKey: record.keyPair.privateKey }
+			})
+		)
 		preKeyCount += 1
 	}
 
@@ -2639,7 +2819,8 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 
 	const highWaterSeed = Math.max(maxMigratedId, counterFloor)
 	if (highWaterSeed > 0 && savePreKeyHighWater !== undefined) {
-		await savePreKeyHighWater.call(signalStore, highWaterSeed)
+		const saveHighWater: SignalStore['savePreKeyHighWater'] = savePreKeyHighWater
+		await applySave('pre-key-high-water', () => saveHighWater.call(signalStore, highWaterSeed))
 	}
 
 	if (signedPreKey) {
@@ -2659,11 +2840,13 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 			publicKey = prefixed
 		}
 
-		await saveSignedPreKey.call(signalStore, {
-			keyId: signedPreKey.keyId,
-			keyPair: { publicKey, privateKey: signedPreKey.keyPair.privateKey },
-			signature: signedPreKey.signature
-		})
+		await applySave('signed-pre-key', () =>
+			saveSignedPreKey.call(signalStore, {
+				keyId: signedPreKey.keyId,
+				keyPair: { publicKey, privateKey: signedPreKey.keyPair.privateKey },
+				signature: signedPreKey.signature
+			})
+		)
 	}
 
 	const appliedSessionAddresses = new Set<string>()
@@ -2674,7 +2857,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		}
 
 		appliedSessionAddresses.add(session.address)
-		await saveSession.call(signalStore, session.address, session.serialized)
+		await applySave('session', () => saveSession.call(signalStore, session.address, session.serialized))
 		sessionCount += 1
 	}
 
@@ -2686,7 +2869,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		}
 
 		appliedPeerIdentifiers.add(identity.identifier)
-		await savePeerIdentity.call(signalStore, identity.identifier, identity.identityKey)
+		await applySave('peer-identity', () => savePeerIdentity.call(signalStore, identity.identifier, identity.identityKey))
 		peerIdentityCount += 1
 	}
 
@@ -2698,7 +2881,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		}
 
 		appliedSenderKeyStates.add(senderKey.stateKey)
-		await saveSenderKeyState.call(signalStore, senderKey.stateKey, senderKey.state)
+		await applySave('sender-key', () => saveSenderKeyState.call(signalStore, senderKey.stateKey, senderKey.state))
 		senderKeyCount += 1
 	}
 
@@ -2713,7 +2896,7 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 
 			appliedLidPns.add(mapping.pnJid)
 			appliedLidLids.add(mapping.lidJid)
-			linkIdentity.call(identityMapRaw, mapping.pnJid, mapping.lidJid)
+			await applySave('lid-mapping', () => (linkIdentity as IdentityMap['link']).call(identityMapRaw, mapping.pnJid, mapping.lidJid))
 			lidMappingCount += 1
 		}
 	}

@@ -35,7 +35,7 @@ import type { BinaryNode } from '../kernel/codec/index.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
-import { adoptThenable } from '../kernel/thenable.js'
+import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { assertIqOk, attrOf, isCleanIdentifier, stanzaErrorOf } from './iq.js'
@@ -362,9 +362,15 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 	// HB-1018 addendum 16: a whitespace-bearing id/server_id is
 	// absent, the ack-parser rule — a blank server_id must not
 	// shadow a valid id, and blank alone is still refused.
+	// HB-1051 addendum 1: parser and ack builder now share
+	// one id contract — the clean-identifier binding (the
+	// 256-char cap included). The parser used to accept an
+	// id the ack builder could never name, so the status
+	// parsed, emitted, and redelivered forever unacked.
 	const nonBlankId = (value: unknown): string | undefined =>
 		typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) && !hasLoneSurrogate(value) ? value : undefined
-	const id = nonBlankId(hostRead(() => attrs['server_id'], 'invalid-status-node')) ?? nonBlankId(hostRead(() => attrs['id'], 'invalid-status-node'))
+	const cleanId = (value: unknown): string | undefined => (isCleanIdentifier(value) ? value : undefined)
+	const id = cleanId(hostRead(() => attrs['server_id'], 'invalid-status-node')) ?? cleanId(hostRead(() => attrs['id'], 'invalid-status-node'))
 	if (id === undefined) {
 		return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id')
 	}
@@ -442,11 +448,18 @@ export const buildChannelStatusAckNode = (node: unknown): BinaryNode | undefined
 
 	const stanza = node as BinaryNode
 	const from = attrOf(stanza, 'from')
-	const id = attrOf(stanza, 'id')
+	// HB-1051 addendum 1: a stanza naming itself only by
+	// server_id is acked by that id — the parser accepts
+	// server_id as the status identity, so the ack builder
+	// must be able to name it too. The id attribute wins
+	// when both are stated (it names the stanza).
+	const idAttr = attrOf(stanza, 'id')
+	const serverIdAttr = attrOf(stanza, 'server_id')
+	const id = isCleanIdentifier(idAttr) ? idAttr : isCleanIdentifier(serverIdAttr) ? serverIdAttr : undefined
 	// HB-1018 addendum 30: same clean-identifier binding as the
 	// call ack — whitespace/C0/DEL identifiers are not acked or
 	// echoed.
-	if (!isCleanIdentifier(from) || !isCleanIdentifier(id)) {
+	if (!isCleanIdentifier(from) || id === undefined) {
 		return undefined
 	}
 
@@ -495,6 +508,26 @@ export class ChannelStatusReceiver implements DomainService {
 	// non-function) re-registered on every start() and
 	// dispose() could not release what it held.
 	private subscribed = false
+	/**
+	 * HB-899 addendum 13: the subscription generation. A
+	 * handler whose release failed (dead handle, async
+	 * adoption still pending) stays registered at the port;
+	 * the generation moves on dispose/restart so the
+	 * orphaned handler stays inert instead of acking a
+	 * second time beside its replacement.
+	 */
+	private subscriptionGeneration = 0
+	/**
+	 * HB-1004 addendum 258 + HB-975 addendum 66: the port and
+	 * bus slots, snapshotted and bound at construction.
+	 * start() read `this.port.onNode` live, so a slot revoked
+	 * after construction threw raw at subscribe time; bus.emit
+	 * and port.sendNode were never judged at all, so a dead
+	 * emit/ack path silently lost valid statuses.
+	 */
+	private readonly portOnNode: SessionPort['onNode']
+	private readonly portSendNode: SessionPort['sendNode']
+	private readonly busEmit: TypedBus<ChannelStatusEventMap>['emit'] | undefined
 
 	constructor(
 		private readonly port: SessionPort,
@@ -504,8 +537,37 @@ export class ChannelStatusReceiver implements DomainService {
 		// structured error instead of letting start() throw a raw
 		// TypeError (mirrors the guarded makeNewsletterStatusSender
 		// in this same module).
-		if (!isLiveFunction(readPortMethod(port, 'onNode'))) {
+		const onNodeSlot = readPortMethod(port, 'onNode')
+		if (!isLiveFunction(onNodeSlot)) {
 			fail('invalid-port', 'ChannelStatusReceiver requires a session port with onNode')
+		}
+
+		const sendNodeSlot = readPortMethod(port, 'sendNode')
+		if (!isLiveFunction(sendNodeSlot)) {
+			fail('invalid-port', 'ChannelStatusReceiver requires a session port with sendNode')
+		}
+
+		const bindSlot = <T extends (...args: never[]) => unknown>(slot: unknown): T => {
+			try {
+				return (slot as T).bind(port) as T
+			} catch {
+				return fail('invalid-port', 'ChannelStatusReceiver port slots could not be bound')
+			}
+		}
+		this.portOnNode = bindSlot<SessionPort['onNode']>(onNodeSlot)
+		this.portSendNode = bindSlot<SessionPort['sendNode']>(sendNodeSlot)
+
+		if (bus !== undefined) {
+			const emitSlot = readPortMethod(bus, 'emit')
+			if (!isLiveFunction(emitSlot)) {
+				fail('invalid-port', 'ChannelStatusReceiver bus must be an event bus with an emit() method')
+			}
+
+			try {
+				this.busEmit = (emitSlot as TypedBus<ChannelStatusEventMap>['emit']).bind(bus)
+			} catch {
+				fail('invalid-port', 'ChannelStatusReceiver bus.emit could not be bound')
+			}
 		}
 	}
 
@@ -514,24 +576,84 @@ export class ChannelStatusReceiver implements DomainService {
 			return
 		}
 
-		// HB-899 addendum 7: only a function return is an
-		// unsubscribe handle; anything else leaves the
-		// subscription held by the flag alone (the handler
-		// below checks it, so dispose still silences a
-		// subscription the port gave no handle for).
-		const unsubscribe: unknown = this.port.onNode('status', (node) => {
-			if (!this.subscribed) {
-				return
+		const generation = this.subscriptionGeneration + 1
+		this.subscriptionGeneration = generation
+		let unsubscribe: unknown
+		try {
+			unsubscribe = this.portOnNode('status', (node) => {
+				if (!this.subscribed || generation !== this.subscriptionGeneration) {
+					return
+				}
+
+				try {
+					this.handleStatusNode(node)
+				} catch {
+					// Peer data must never break the receive loop.
+				}
+			})
+		} catch (error) {
+			this.subscriptionGeneration += 1
+			if (isKernelErrorValue(error)) {
+				throw error
 			}
 
-			try {
-				this.handleStatusNode(node)
-			} catch {
-				// Peer data must never break the receive loop.
+			fail('invalid-port', 'the channel status subscription could not be started')
+		}
+
+		// HB-899 addendum 13: a revoked callable handle takes
+		// the refusal a non-function handle takes at sibling
+		// services — the registration it stranded stays inert
+		// under the moved generation. A thenable handle is
+		// adopted: the subscription is live under the flag
+		// while adoption runs, and a handle resolving after
+		// dispose is released on arrival instead of leaking.
+		if (typeof unsubscribe === 'function') {
+			if (!isLiveFunction(unsubscribe)) {
+				this.subscriptionGeneration += 1
+				fail('invalid-port', 'the channel status subscription returned a dead unsubscribe handle')
 			}
-		})
+
+			this.subscribed = true
+			this.unsubscribe = unsubscribe as () => void
+			return
+		}
+
+		let thenable = false
+		try {
+			thenable =
+				unsubscribe !== null &&
+				(typeof unsubscribe === 'object' || typeof unsubscribe === 'function') &&
+				typeof (unsubscribe as { then?: unknown }).then === 'function'
+		} catch {
+			thenable = false
+		}
+
 		this.subscribed = true
-		this.unsubscribe = typeof unsubscribe === 'function' ? (unsubscribe as () => void) : undefined
+		if (thenable) {
+			void adoptThenable(unsubscribe as PromiseLike<unknown>).then(
+				(resolved) => {
+					if (typeof resolved === 'function' && isLiveFunction(resolved)) {
+						if (this.subscribed && generation === this.subscriptionGeneration) {
+							this.unsubscribe = resolved as () => void
+						} else {
+							try {
+								settleThenable((resolved as () => unknown)())
+							} catch {
+								// The generation guard already silences it.
+							}
+						}
+					}
+				},
+				() => {
+					// A failed adoption leaves the flag-held
+					// subscription; dispose still silences it.
+				}
+			)
+		}
+		// HB-899 addendum 7: anything else leaves the
+		// subscription held by the flag alone (the handler
+		// above checks it, so dispose still silences a
+		// subscription the port gave no handle for).
 	}
 
 	dispose(): void {
@@ -541,13 +663,21 @@ export class ChannelStatusReceiver implements DomainService {
 		// so every retry threw again and start() never
 		// re-registered. The throw itself is structured,
 		// never the port's raw error.
+		// HB-899 addendum 13: the generation moves first, so
+		// a handler whose release fails stays inert across
+		// the restart instead of acking twice.
+		this.subscriptionGeneration += 1
 		const unsubscribe = this.unsubscribe
 		this.unsubscribe = undefined
 		this.subscribed = false
 		this.seenStatuses.clear()
 		if (unsubscribe !== undefined) {
 			try {
-				unsubscribe()
+				// HB-676 addendum 110: the unsubscribe result
+				// was discarded — an async release rejecting
+				// escaped dispose() as an unhandled rejection.
+				// Settle it like the sibling services do.
+				settleThenable(unsubscribe())
 			} catch {
 				fail('unsubscribe-failed', 'the channel status subscription could not be released')
 			}
@@ -562,6 +692,7 @@ export class ChannelStatusReceiver implements DomainService {
 			received = undefined
 		}
 
+		let dedupeKey: string | undefined
 		if (received !== undefined) {
 			// HB-1051: a decoded status used to emit and
 			// return unacked, so the server redelivered it
@@ -573,22 +704,47 @@ export class ChannelStatusReceiver implements DomainService {
 			// throws leaves the stanza unacked and unmarked,
 			// so its redelivery retries the emit instead of
 			// being swallowed.
-			const dedupeKey = JSON.stringify([received.channelJid, received.id])
+			dedupeKey = JSON.stringify([received.channelJid, received.id])
 			if (!this.seenStatuses.has(dedupeKey)) {
-				this.bus?.emit('newsletter.channel-status', { status: received })
+				const emitResult: unknown = this.busEmit?.('newsletter.channel-status', { status: received })
 				this.seenStatuses.set(dedupeKey, true)
 				while (this.seenStatuses.size > MAX_CHANNEL_STATUS_DEDUPE) {
 					const oldest = this.seenStatuses.keys().next().value as string
 					this.seenStatuses.delete(oldest)
 				}
+
+				// HB-676 addendum 118: an async emit result was
+				// discarded — its rejection orphaned after the
+				// dedupe mark landed. Settle it; a rejected
+				// emit releases the mark so the redelivery
+				// retries the emit.
+				const markKey = dedupeKey
+				void adoptThenable(emitResult as PromiseLike<unknown>).then(undefined, () => {
+					this.seenStatuses.delete(markKey)
+				})
 			}
 		}
 
 		const ack = buildChannelStatusAckNode(node)
 		if (ack !== undefined) {
+			// HB-676 addendum 118: the ack send's async result
+			// was discarded the same way — a rejected ack
+			// orphaned and the dedupe mark kept the status
+			// from ever re-acking. Settle it; an ack failure
+			// (sync or async) releases the mark so the
+			// redelivery emits and acks again.
 			try {
-				this.port.sendNode(ack)
+				const ackResult: unknown = this.portSendNode(ack)
+				const markKey = dedupeKey
+				void adoptThenable(ackResult as PromiseLike<unknown>).then(undefined, () => {
+					if (markKey !== undefined) {
+						this.seenStatuses.delete(markKey)
+					}
+				})
 			} catch {
+				if (dedupeKey !== undefined) {
+					this.seenStatuses.delete(dedupeKey)
+				}
 				// A failed ack is a missed redelivery guard, never a crash.
 			}
 		}

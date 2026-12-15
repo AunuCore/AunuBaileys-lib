@@ -23,10 +23,24 @@ const sanitizeContextValue = (value, depth) => {
     if (typeof value === 'string') {
         return (0, safe_render_js_1.hasLoneSurrogate)(value) ? (0, safe_render_js_1.toWellFormedText)(value) : value;
     }
-    if (depth <= 0 || value === null || typeof value !== 'object' || value instanceof Uint8Array) {
+    // HB-1004 addendum 248: the shape probes run inside a
+    // guard — `instanceof`/`Array.isArray` on a revoked Proxy
+    // threw a raw TypeError out of the KernelError constructor
+    // itself, replacing the structured error being built. A
+    // value that cannot answer its own shape skips sanitizing.
+    let isBytes = false;
+    let isArray = false;
+    try {
+        isBytes = value instanceof Uint8Array;
+        isArray = Array.isArray(value);
+    }
+    catch {
         return value;
     }
-    if (Array.isArray(value)) {
+    if (depth <= 0 || value === null || typeof value !== 'object' || isBytes) {
+        return value;
+    }
+    if (isArray) {
         let changed = false;
         const copy = value.map((entry) => {
             const next = sanitizeContextValue(entry, depth - 1);
@@ -37,9 +51,16 @@ const sanitizeContextValue = (value, depth) => {
         });
         return changed ? copy : value;
     }
+    let entries;
+    try {
+        entries = Object.entries(value);
+    }
+    catch {
+        return value;
+    }
     let changed = false;
     const copy = {};
-    for (const [key, entry] of Object.entries(value)) {
+    for (const [key, entry] of entries) {
         const next = sanitizeContextValue(entry, depth - 1);
         if (next !== entry) {
             changed = true;
@@ -119,7 +140,14 @@ exports.safeStringify = safeStringify;
  */
 const safeErrorMessage = (error) => {
     try {
-        const text = error instanceof Error ? error.message : String(error);
+        let isError = false;
+        try {
+            isError = error instanceof Error;
+        }
+        catch {
+            isError = false;
+        }
+        const text = isError ? error.message : String(error);
         // HB-1018 addendum 73: cap without splitting a surrogate
         // pair, and never echo a lone surrogate the source
         // message already carried.

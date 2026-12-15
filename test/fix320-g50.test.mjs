@@ -613,9 +613,22 @@ test('HB-609 add. 65: a corrupt first EXIF entry does not shadow a valid second'
 	}
 
 	const enc = (s) => new TextEncoder().encode(s)
-	const garbageFirst = webpOf([vp8l(10, 12), chunk('EXIF', tiff([enc('not json!!'), enc('{"sticker-pack-name":"Good"}')]))])
+	// Batch 3.0.24 item 104 (HB-1037 addendum 8): the EXIF
+	// read now stands on container coherence, so the
+	// fixture carries its EXIF in a coherent extended
+	// container (VP8X first, EXIF flag set) — the entry
+	// shadowing judgement under test is unchanged.
+	const vp8xExif = () => {
+		const data = new Uint8Array(10)
+		data[0] = 0x08
+		data[4] = 9
+		data[7] = 11
+		return chunk('VP8X', data)
+	}
+
+	const garbageFirst = webpOf([vp8xExif(), vp8l(10, 12), chunk('EXIF', tiff([enc('not json!!'), enc('{"sticker-pack-name":"Good"}')]))])
 	assert.equal(readStickerExifFromWebP(garbageFirst)?.packName, 'Good')
-	const goodFirst = webpOf([vp8l(10, 12), chunk('EXIF', tiff([enc('{"sticker-pack-name":"Good"}'), enc('not json!!')]))])
+	const goodFirst = webpOf([vp8xExif(), vp8l(10, 12), chunk('EXIF', tiff([enc('{"sticker-pack-name":"Good"}'), enc('not json!!')]))])
 	assert.equal(readStickerExifFromWebP(goodFirst)?.packName, 'Good')
 })
 

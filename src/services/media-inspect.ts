@@ -322,10 +322,12 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 		}
 	}
 
-	if (first !== undefined) {
-		return first
-	}
-
+	// HB-984 addendum 8: an incomplete main candidate no
+	// longer shadows the nested slots below — returning it
+	// here reported missing-media-key for a node whose
+	// stickerAudio/product half was complete. The nested
+	// blocks judge first; the incomplete candidate stands
+	// only when no nested half is complete either.
 	// Sound stickers (HB-984): the parsed shape nests the two media
 	// halves under `stickerAudio` instead of a top-level media key,
 	// so the walk above never classified them and a fully keyed,
@@ -377,6 +379,10 @@ const findMedia = (node: RecordLike): { mediaType: MediaType; record: RecordLike
 		if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation && extracted.hasHash) {
 			return { mediaType: 'product', record: image, extracted }
 		}
+	}
+
+	if (first !== undefined) {
+		return first
 	}
 
 	return undefined
@@ -487,7 +493,28 @@ const nodeVerdictTier = (node: RecordLike, forMediaType: boolean): number => {
 	return 0
 }
 
-const leadsToVerdictTier = (node: RecordLike, budget: number, memo: Map<object, number>, minTier: number, forMediaType: boolean): boolean => {
+// HB-982 addendum 117: one examined budget shared by
+// every descent probe of an inspection — the per-probe
+// memo alone let the two tiers × every candidate ×
+// every level re-examine the same nodes without bound
+// (a 37-node DAG paid 17k field reads). Past the budget
+// the probe answers "no verdict this way" and the walk
+// falls back to its first candidate, still bounded by
+// the depth and cycle guards.
+const MAX_DESCENT_EXAMINED = 8192
+
+interface DescentBudget {
+	examined: number
+}
+
+const leadsToVerdictTier = (
+	node: RecordLike,
+	budget: number,
+	memo: Map<object, number>,
+	minTier: number,
+	forMediaType: boolean,
+	descentBudget: DescentBudget
+): boolean => {
 	if (budget < 0) {
 		return false
 	}
@@ -498,6 +525,11 @@ const leadsToVerdictTier = (node: RecordLike, budget: number, memo: Map<object, 
 	}
 
 	memo.set(node, budget)
+	if (descentBudget.examined >= MAX_DESCENT_EXAMINED) {
+		return false
+	}
+
+	descentBudget.examined += 1
 	if (nodeVerdictTier(node, forMediaType) >= minTier) {
 		return true
 	}
@@ -506,15 +538,34 @@ const leadsToVerdictTier = (node: RecordLike, budget: number, memo: Map<object, 
 		return false
 	}
 
-	return descentCandidates(node).some((candidate) => leadsToVerdictTier(candidate.next, budget - 1, memo, minTier, forMediaType))
+	return descentCandidates(node).some((candidate) => leadsToVerdictTier(candidate.next, budget - 1, memo, minTier, forMediaType, descentBudget))
 }
 
 /** The descent candidate to follow: the first reaching a complete verdict within the remaining descents, else the first reaching any verdict, else the first (so depth/cycle verdicts land as before). */
-const pickDescent = (node: RecordLike, remainingDescents: number, forMediaType = false): { next: RecordLike; wrapper?: string } | undefined => {
+const pickDescent = (
+	node: RecordLike,
+	remainingDescents: number,
+	forMediaType: boolean,
+	visited: ReadonlySet<object>,
+	descentBudget: DescentBudget
+): { next: RecordLike; wrapper?: string } | undefined => {
 	const candidates = descentCandidates(node)
 	for (const minTier of [2, 1]) {
+		// HB-984 addendum 7: the probe memo is seeded with
+		// the walk's visited set — a branch leading back
+		// to an ancestor was judged by what that ancestor
+		// could reach through a sibling the walk never
+		// took, outranking a directly complete branch
+		// and landing the walk on its own cycle verdict.
+		// A visited node reaches no verdict for the probe:
+		// the walk itself stops there.
+		const memo = new Map<object, number>([[node, remainingDescents]])
+		for (const seen of visited) {
+			memo.set(seen, remainingDescents)
+		}
+
 		for (const candidate of candidates) {
-			if (leadsToVerdictTier(candidate.next, remainingDescents - 1, new Map<object, number>([[node, remainingDescents]]), minTier, forMediaType)) {
+			if (leadsToVerdictTier(candidate.next, remainingDescents - 1, memo, minTier, forMediaType, descentBudget)) {
 				return candidate
 			}
 		}
@@ -530,6 +581,7 @@ const getMediaTypeWalk = (visited: Set<object>, start: unknown): MediaType | und
 	// the descent looks for a complete candidate, exactly as
 	// the inspection keeps its incomplete verdict pending.
 	let incompleteType: MediaType | undefined
+	const descentBudget: DescentBudget = { examined: 0 }
 	for (let depth = 0; depth <= MAX_UNWRAP_DEPTH; depth++) {
 		if (!isRecord(current) || visited.has(current)) {
 			return incompleteType
@@ -545,7 +597,7 @@ const getMediaTypeWalk = (visited: Set<object>, start: unknown): MediaType | und
 			incompleteType ??= found.mediaType
 		}
 
-		const descent = pickDescent(current, MAX_UNWRAP_DEPTH - depth, true)
+		const descent = pickDescent(current, MAX_UNWRAP_DEPTH - depth, true, visited, descentBudget)
 		if (descent === undefined) {
 			return incompleteType
 		}
@@ -774,6 +826,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 	// stops cycles). getMediaType already counts all descents.
 	let descents = 0
 	const visited = new Set<object>()
+	const descentBudget: DescentBudget = { examined: 0 }
 	let current: unknown = input
 
 	const unavailable = (reason: MediaDownloadUnavailableReason, mediaType?: MediaType): MediaDownloadInspection => {
@@ -893,7 +946,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 		// HB-633 addendum 8: an empty first wrapper no longer
 		// shadows a later wrapper carrying complete media —
 		// the first candidate that can reach a verdict wins.
-		const descent = pickDescent(current, MAX_UNWRAP_DEPTH - descents)
+		const descent = pickDescent(current, MAX_UNWRAP_DEPTH - descents, false, visited, descentBudget)
 		if (descent === undefined) {
 			break
 		}

@@ -46,6 +46,28 @@ import { safeStringify, SessionError } from '../kernel/errors.js';
 import { hasLoneSurrogate } from '../kernel/safe-render.js';
 import { hasProvisionalPairingMarkers } from '../kernel/session/pairing-code.js';
 import { BUNDLED_WA_VERSION } from './wa-version.js';
+// HB-1004 addenda 247/248: shape probes must survive a revoked
+// Proxy — `Array.isArray` and `instanceof` run the proxy's
+// getPrototypeOf trap, which throws a raw TypeError once the
+// proxy is revoked, replacing this boundary's structured
+// refusal. A value that cannot answer its own shape is simply
+// not that shape.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 134: read one host-supplied credentials field,
 // converting a throwing getter into the structured bad-credentials
 // refusal instead of letting the raw host throw escape.
@@ -97,12 +119,12 @@ export const snapshotClientPayloadOptions = (options) => {
     // HB-975 addendum 29: only an omitted options value defaults —
     // a present null/array/non-object silently became the default
     // payload identity.
-    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+    if (options !== undefined && (options === null || typeof options !== 'object' || isArrayValue(options))) {
         throw new SessionError('bad-client-payload-options', 'client payload options must be an object when supplied');
     }
     const raw = options ?? {};
     const appVersionRaw = optRead(() => raw.appVersion);
-    if (appVersionRaw !== undefined && (typeof appVersionRaw !== 'object' || appVersionRaw === null || Array.isArray(appVersionRaw))) {
+    if (appVersionRaw !== undefined && (typeof appVersionRaw !== 'object' || appVersionRaw === null || isArrayValue(appVersionRaw))) {
         throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts');
     }
     let appVersion = appVersionRaw;
@@ -240,9 +262,12 @@ const intrinsicByteLength = (bytes) => {
 const typedArraySubarray = Uint8Array.prototype.subarray;
 const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
 const requireKeyBytes = (value, label, lengths) => {
-    const byteLength = value instanceof Uint8Array ? intrinsicByteLength(value) : -1;
-    if (!(value instanceof Uint8Array) || !lengths.includes(byteLength)) {
-        throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${value instanceof Uint8Array ? `${byteLength} bytes` : typeof value}`);
+    // HB-1004 addendum 248: the instanceof gate itself is
+    // guarded — a revoked view threw raw here, replacing the
+    // structured bad-credentials verdict the gate produces.
+    const byteLength = isByteArray(value) ? intrinsicByteLength(value) : -1;
+    if (!isByteArray(value) || !lengths.includes(byteLength)) {
+        throw new SessionError('bad-credentials', `${label} must be a Uint8Array of ${lengths.join(' or ')} bytes, got ${isByteArray(value) ? `${byteLength} bytes` : typeof value}`);
     }
     // HB-1004 add. 53: copy the key material into the payload — the
     // caller's array handed over live let a post-compose mutation
@@ -348,7 +373,7 @@ const resolveAppVersion = (options) => {
             tertiary: BUNDLED_WA_VERSION[2] ?? 0
         };
     }
-    if (typeof appVersion !== 'object' || appVersion === null || Array.isArray(appVersion)) {
+    if (typeof appVersion !== 'object' || appVersion === null || isArrayValue(appVersion)) {
         throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts');
     }
     const primary = appVersion.primary;
@@ -422,13 +447,13 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // (normalizeLoadedCreds) — so malformed input fails with a
     // structured SessionError here instead of a raw TypeError from a
     // dereference or a silently coerced field on the wire.
-    if (!creds || typeof creds !== 'object' || Array.isArray(creds)) {
+    if (!creds || typeof creds !== 'object' || isArrayValue(creds)) {
         throw new SessionError('bad-credentials', 'cannot compose a client payload without credentials');
     }
     const meRaw = hostRead(() => creds.me);
     let me;
     if (meRaw !== undefined && meRaw !== null) {
-        if (typeof meRaw !== 'object' || Array.isArray(meRaw)) {
+        if (typeof meRaw !== 'object' || isArrayValue(meRaw)) {
             throw new SessionError('bad-credentials', 'credentials.me.id must be a string');
         }
         const meId = hostRead(() => meRaw.id);
@@ -573,8 +598,8 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // Registration mode: the pairing material is mandatory. Composing
     // without it would emit a payload the server cannot pair against —
     // the exact silent failure HB-715 documented — so fail loudly.
-    const signedPreKeyRaw = hostRead(() => (registration && typeof registration === 'object' && !Array.isArray(registration) ? registration.signedPreKey : undefined));
-    if (!registration || typeof registration !== 'object' || Array.isArray(registration) || !signedPreKeyRaw || typeof signedPreKeyRaw !== 'object' || Array.isArray(signedPreKeyRaw)) {
+    const signedPreKeyRaw = hostRead(() => (registration && typeof registration === 'object' && !isArrayValue(registration) ? registration.signedPreKey : undefined));
+    if (!registration || typeof registration !== 'object' || isArrayValue(registration) || !signedPreKeyRaw || typeof signedPreKeyRaw !== 'object' || isArrayValue(signedPreKeyRaw)) {
         throw new SessionError('bad-credentials', 'an unregistered payload requires the signed pre-key registration material (composeClientPayload third argument)');
     }
     const signedPreKey = hostRead(() => ({
@@ -584,7 +609,7 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     }));
     const registrationId = hostRead(() => creds.registrationId);
     const identityKeyRaw = hostRead(() => creds.identityKey);
-    const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !Array.isArray(identityKeyRaw) ? identityKeyRaw.publicKey : undefined));
+    const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !isArrayValue(identityKeyRaw) ? identityKeyRaw.publicKey : undefined));
     const versionString = `${appVersion.primary}.${appVersion.secondary}.${appVersion.tertiary}`;
     payload.pull = false;
     payload.devicePairingData = {

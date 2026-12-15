@@ -874,6 +874,17 @@ const readWebpExifView = (webp) => {
     if (!isBytes(webp)) {
         return undefined;
     }
+    // HB-1037 addendum 8: the EXIF read stands on the same
+    // container coherence the canvas/inspect readers
+    // require — walking chunks alone surfaced metadata
+    // (pack id, sound hash) from containers this tree
+    // itself rejects (a simple-format file carrying
+    // EXIF, VP8X flags disagreeing with the chunks,
+    // duplicated metadata), so a sticker the inspector
+    // refused still yielded trusted metadata here.
+    if (analyzeWebp(webp) === undefined) {
+        return undefined;
+    }
     const chunks = tryReadWebpChunks(webp);
     if (chunks === undefined) {
         return undefined;

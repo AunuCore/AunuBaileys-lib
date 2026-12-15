@@ -27,7 +27,7 @@
 import { createDecipheriv, createHmac } from 'node:crypto'
 
 import { formatJid, parseJid } from '../kernel/codec/jid.js'
-import { KernelError } from '../kernel/errors.js'
+import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 import type { ParsedMessage } from './message-proto.js'
 import { parseMessageProto } from './message-proto.js'
@@ -59,8 +59,25 @@ const isEditSecretType = (value: unknown): boolean => value === 'MESSAGE_EDIT' |
 
 type RecordLike = Record<string, unknown>
 
-const isRecord = (value: unknown): value is RecordLike =>
-	typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array)
+// HB-1004 addenda 243/244: Array.isArray and instanceof
+// both throw on a revoked proxy; the shape probes are
+// guarded so a revoked host value takes the site's
+// structured refusal instead of a raw TypeError.
+const isBytes = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+const isRecord = (value: unknown): value is RecordLike => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value) && !isBytes(value)
+	} catch {
+		return false
+	}
+}
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text)
 
@@ -106,9 +123,9 @@ const requireSecret = (secret: unknown): Uint8Array => {
 	// 16-byte secret claiming 32 through a shadowed length
 	// derived a key from the wrong material instead of
 	// refusing as message-edit-secret-invalid.
-	if (!(secret instanceof Uint8Array) || intrinsicByteLength(secret) !== MESSAGE_SECRET_LENGTH) {
+	if (!isBytes(secret) || intrinsicByteLength(secret) !== MESSAGE_SECRET_LENGTH) {
 		throw new KernelError('messages/message-edit-secret-invalid', 'decrypting a message edit requires the original message secret as exactly 32 bytes', {
-			length: secret instanceof Uint8Array ? intrinsicByteLength(secret) : -1
+			length: isBytes(secret) ? intrinsicByteLength(secret) : -1
 		})
 	}
 
@@ -185,7 +202,7 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 	}
 
 	const payloadRaw = node['encPayload']
-	if (!(payloadRaw instanceof Uint8Array) || intrinsicByteLength(payloadRaw) === 0) {
+	if (!isBytes(payloadRaw) || intrinsicByteLength(payloadRaw) === 0) {
 		throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload')
 	}
 
@@ -194,9 +211,9 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 	// payload a shadowed length claim cannot mis-slice.
 	const payload = copyIntrinsicBytes(payloadRaw)
 	const ivRaw = node['encIv']
-	if (!(ivRaw instanceof Uint8Array) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH) {
+	if (!isBytes(ivRaw) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH) {
 		throw new KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
-			length: ivRaw instanceof Uint8Array ? intrinsicByteLength(ivRaw) : -1
+			length: isBytes(ivRaw) ? intrinsicByteLength(ivRaw) : -1
 		})
 	}
 
@@ -215,7 +232,7 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 		decipher.setAuthTag(Buffer.from(payload.subarray(payload.length - GCM_TAG_LENGTH)))
 		plaintext = Buffer.concat([decipher.update(Buffer.from(payload.subarray(0, payload.length - GCM_TAG_LENGTH))), decipher.final()])
 	} catch (err) {
-		throw new KernelError('messages/message-edit-decrypt-failed', `message edit decryption failed: ${err instanceof Error ? err.message : String(err)}`, {
+		throw new KernelError('messages/message-edit-decrypt-failed', `message edit decryption failed: ${safeErrorMessage(err)}`, {
 			originalMsgId
 		})
 	}
@@ -224,7 +241,7 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 	try {
 		message = parseMessageProto(new Uint8Array(plaintext))
 	} catch (err) {
-		throw new KernelError('messages/message-edit-decode-failed', `the decrypted edit did not decode as a message: ${err instanceof Error ? err.message : String(err)}`, {
+		throw new KernelError('messages/message-edit-decode-failed', `the decrypted edit did not decode as a message: ${safeErrorMessage(err)}`, {
 			originalMsgId
 		})
 	}

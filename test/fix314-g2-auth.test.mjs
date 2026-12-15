@@ -265,7 +265,10 @@ test('HB-1015: malformed backend returns are structured corrupt-record refusals,
 		}
 	})
 	await assert.rejects(mongo.get('k'), corrupt)
-	await assert.rejects(mongo.list('default:'), corrupt)
+	// HB-982 add. 120 (batch 3.0.24): foreign rows without a string _id
+	// are skipped by Mongo list (shared-collection tolerance), so a
+	// null row lists empty instead of wedging; get stays corrupt-record.
+	assert.deepEqual(await mongo.list('default:'), [])
 
 	const redis = new RedisKeyValueStore({
 		async get() {

@@ -100,7 +100,9 @@ export declare class PairingMachine {
      * that event is illegal, a spent-budget retry instead points at
      * reset or the attempt window shifting (HB-721 addendum 5).
      */
-    dispatch(event: PairingEvent): {
+    dispatch(event: PairingEvent, options?: {
+        chargeAttempt?: boolean;
+    }): {
         state: PairingState;
         attemptsExhausted: boolean;
     };

@@ -220,15 +220,28 @@ test('D-1100-A: the receive reader never throws on malformed or hostile EXIF', (
 	new DataView(overrun.buffer).setUint32(14, 99999, true)
 	const overrunWebp = riffWrap([chunkBytes('VP8X', vp8xData(8, 8, 0x08)), chunkBytes('EXIF', overrun)])
 	assert.equal(readStickerExifFromWebP(overrunWebp), undefined)
+	// Batch 3.0.24 item 104 (HB-1037 addendum 8): the EXIF read
+	// stands on container coherence — an imageless VP8X+EXIF
+	// container is one this tree itself rejects, so its metadata
+	// no longer surfaces (still without throwing). The per-field
+	// dropping below is therefore exercised on a coherent
+	// container carrying its VP8L image chunk.
+	const imageless = riffWrap([
+		chunkBytes('VP8X', vp8xData(8, 8, 0x08)),
+		chunkBytes('EXIF', buildRawExif({ 'sticker-pack-id': 'pack-9' }))
+	])
+	assert.equal(readStickerExifFromWebP(imageless), undefined)
 	// Wrong-typed fields are dropped per field; a document with only
 	// wrong-typed fields reads as no metadata.
 	const wrongTypes = riffWrap([
 		chunkBytes('VP8X', vp8xData(8, 8, 0x08)),
+		chunkBytes('VP8L', vp8lData(8, 8)),
 		chunkBytes('EXIF', buildRawExif({ 'sticker-pack-id': 42, emojis: '😀' }))
 	])
 	assert.equal(readStickerExifFromWebP(wrongTypes), undefined)
 	const mixed = riffWrap([
 		chunkBytes('VP8X', vp8xData(8, 8, 0x08)),
+		chunkBytes('VP8L', vp8lData(8, 8)),
 		chunkBytes('EXIF', buildRawExif({ 'sticker-pack-id': 'pack-9', emojis: '😀' }))
 	])
 	assert.deepEqual(readStickerExifFromWebP(mixed), { packId: 'pack-9' })

@@ -17,6 +17,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.PrivacyService = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 const iq_js_1 = require("./iq.js");
 /** The recorded PrivacyCategory values, for the runtime boundary check in setPrivacy (HB-940). */
 const PRIVACY_CATEGORIES = new Set(['readreceipts', 'last', 'online', 'profile', 'status', 'groupadd', 'calladd', 'messages']);
@@ -42,12 +43,46 @@ const MEX_REASON = 'the mex privacy layer has no query id, variables shape or da
  * raw scan behind it.
  */
 const MAX_PRIVACY_SETTINGS_ENTRIES = 256;
+// HB-1004 addendum 269: Array.isArray throws on a revoked
+// proxy — the constructor's shape probes escaped raw
+// instead of taking the structured refusal below.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return true;
+    }
+};
+// HB-1004 addendum 269: typeof answers 'function' for a
+// revoked callable proxy — the slot verdicts accepted a
+// query/emit seam that could never be called.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 class PrivacyService {
-    bus;
     name = 'privacy';
     iq;
+    /**
+     * The bus emit snapshot bound once at construction
+     * (HB-1004 addendum 268): setPrivacy used to read a
+     * fresh `emit` off the host bus after its iq had
+     * already landed on the server, so a throwing emit
+     * reported failure for a write that had taken effect
+     * (and a rejecting one orphaned). The emit now goes
+     * through this snapshot, isolated from the verdict.
+     */
+    busEmit;
     constructor(port, bus) {
-        this.bus = bus;
         // HB-975 addendum 56: the constructor validated nothing —
         // a port {} constructed cleanly and the first query died
         // raw, and a bus without emit let setPrivacy land its
@@ -55,7 +90,7 @@ class PrivacyService {
         // saw failure for a write that had already taken effect.
         // The slot reads are pinned under a guard (the HB-975
         // addendum 54 shape), before the iq client is built.
-        if (typeof port !== 'object' || port === null || Array.isArray(port)) {
+        if (typeof port !== 'object' || port === null || isArrayValue(port)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'PrivacyService requires a session port', {});
         }
         let querySlot;
@@ -65,24 +100,26 @@ class PrivacyService {
         catch {
             throw new errors_js_1.KernelError('service/invalid-request', 'PrivacyService port.query could not be read', {});
         }
-        if (typeof querySlot !== 'function') {
+        if (!isLiveFunction(querySlot)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'PrivacyService port.query must be a function', {});
         }
+        let emitSlot;
         if (bus !== undefined) {
-            if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+            if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'PrivacyService bus must be an event bus with an emit() method', {});
             }
-            let emitSlot;
             try {
                 emitSlot = bus.emit;
             }
             catch {
                 throw new errors_js_1.KernelError('service/invalid-request', 'PrivacyService bus.emit could not be read', {});
             }
-            if (typeof emitSlot !== 'function') {
+            if (!isLiveFunction(emitSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'PrivacyService bus must be an event bus with an emit() method', {});
             }
         }
+        this.busEmit =
+            bus === undefined ? undefined : emitSlot.bind(bus);
         this.iq = new iq_js_1.IqClient(port);
     }
     start() { }
@@ -167,7 +204,19 @@ class PrivacyService {
                 content: [{ tag: 'category', attrs: { name: category, value } }]
             }
         });
-        this.bus?.emit('settings.update', { category, value });
+        // HB-1004 addendum 268: the iq above already landed
+        // on the server — the settings emit is isolated
+        // from the verdict, so a throwing or rejecting
+        // host bus loses the event, never reports this
+        // landed write as failed.
+        if (this.busEmit !== undefined) {
+            try {
+                (0, thenable_js_1.settleThenable)(this.busEmit('settings.update', { category, value }));
+            }
+            catch {
+                // The write stands; only the event is lost.
+            }
+        }
     }
     async setReadReceiptsPrivacy(value) {
         return this.setPrivacy('readreceipts', value);

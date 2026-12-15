@@ -378,6 +378,17 @@ const MAX_PARTICIPATING_EXAMINE = 16_384
 /** HB-982 addendum 40: longest display text (subject/description) surfaced or sent — a 1.000.000-char subject was copied into cache, emit and return whole. */
 const MAX_DISPLAY_TEXT_LENGTH = 4096
 
+/**
+ * HB-1018 addendum 96: peer-controlled display text carried C0
+ * controls and bidi overrides verbatim to the host, where a
+ * U+202E in a subject spoofs the rendered name. Display text
+ * refuses C0/DEL/C1 controls (tab/newline/carriage-return stay
+ * legal description formatting) and the bidi embedding/override
+ * and isolate controls; joining marks and direction marks that
+ * legitimate RTL/emoji text needs stay legal.
+ */
+const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
+
 /** HB-982 addendum 40: largest group encryption-key byte string accepted — the recorded keys are tens of bytes; a megabyte of "key" bytes is not key material. */
 const MAX_GROUP_ENCRYPTION_KEY_BYTES = 1024
 
@@ -390,7 +401,11 @@ const MAX_GROUP_ENCRYPTION_KEY_BYTES = 1024
 const settleUnsubscribe = (unsubscribe: (() => unknown) | undefined): void => {
 	// HB-899 addendum 4: a host bus may hand back a non-function
 	// handle — calling it threw a raw TypeError out of dispose().
-	if (typeof unsubscribe !== 'function') {
+	// HB-899 addendum 13: a revoked callable answers typeof
+	// 'function' while every call throws; a dead handle cannot
+	// release anything, so it is not called — the subscription
+	// generation guard keeps its orphaned handler inert.
+	if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
 		return
 	}
 
@@ -596,7 +611,9 @@ const nonBlankText = (value: string | undefined): string | undefined =>
 	// HB-1018 addendum 61: a lone-surrogate display text is not
 	// a stated subject/description either — inbound, it counts
 	// as absent like a blank one.
-	value !== undefined && value.length <= MAX_DISPLAY_TEXT_LENGTH && value.trim().length > 0 && !hasLoneSurrogate(value) ? value : undefined
+	// HB-1018 addendum 96: control/bidi-bearing display text
+	// counts as absent the same way (see DISPLAY_TEXT_FORBIDDEN).
+	value !== undefined && value.length <= MAX_DISPLAY_TEXT_LENGTH && value.trim().length > 0 && !hasLoneSurrogate(value) && !DISPLAY_TEXT_FORBIDDEN.test(value) ? value : undefined
 
 /**
  * Parse one recorded encryption-key child (D-1722-A): `key_id` /
@@ -1256,6 +1273,32 @@ export class GroupsService implements DomainService {
 	private unsubscribeGroupsUpdate: (() => void) | undefined
 	/** HB-912 add. 1: unsubscribe handle for the group-participants.update invalidation listener. */
 	private unsubscribeGroupParticipantsUpdate: (() => void) | undefined
+	/**
+	 * HB-899 addenda 13/15: the cache-listener generation. A bus
+	 * whose on() registered the handler and then answered a
+	 * dead handle (revoked callable, non-function) leaves the
+	 * registration behind with no working release path; the
+	 * generation moves on rollback/dispose so the orphaned
+	 * handler stays inert instead of merging updates for a
+	 * service that never started (or already stopped).
+	 */
+	private cacheSubscriptionGeneration = 0
+	private groupsUpdateHandler: ((payload: ServiceEventMap['groups.update']) => void) | undefined
+	private groupParticipantsHandler: ((payload: ServiceEventMap['group-participants.update']) => void) | undefined
+
+	/**
+	 * HB-631 addendum 4: the disposed latch reaches the method
+	 * surface — dispose() used to set the flag that only the
+	 * cache writer read, so every query and emit of a disposed
+	 * service still departed. A disposed service refuses with
+	 * the structured disposed verdict the app-state patcher
+	 * already speaks; start() clears the latch.
+	 */
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the groups service was disposed', {})
+		}
+	}
 	private readonly metadataCacheSize: number
 	/**
 	 * HB-1004 addendum 204: the bus emit slot, snapshotted
@@ -1377,7 +1420,10 @@ export class GroupsService implements DomainService {
 	 * finally emit included).
 	 */
 	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
-		if (this.busEmit === undefined) {
+		// HB-631 addendum 4: a call still in flight when
+		// dispose() lands must not publish from the disposed
+		// service — the latch silences the emit side too.
+		if (this.disposedFlag || this.busEmit === undefined) {
 			return
 		}
 
@@ -1435,18 +1481,94 @@ export class GroupsService implements DomainService {
 		}
 	}
 
+	/**
+	 * HB-899 addenda 13/15: release one cache subscription by
+	 * every path the bus offers — the unsubscribe handle when
+	 * it is live, and the bus's own off() for the registration
+	 * a dead handle stranded. A bus without off() leaves the
+	 * registration to the generation guard, which keeps the
+	 * orphaned handler inert.
+	 */
+	private releaseCacheSubscription<K extends keyof ServiceEventMap>(
+		event: K,
+		handler: ((payload: ServiceEventMap[K]) => void) | undefined,
+		unsubscribe: (() => void) | undefined
+	): void {
+		settleUnsubscribe(unsubscribe)
+		if (handler === undefined || this.bus === undefined) {
+			return
+		}
+
+		let offSlot: unknown
+		try {
+			offSlot = (this.bus as { off?: unknown }).off
+		} catch {
+			return
+		}
+
+		if (typeof offSlot !== 'function' || !isLiveCallable(offSlot)) {
+			return
+		}
+
+		try {
+			;(offSlot as (e: K, h: (payload: ServiceEventMap[K]) => void) => void).call(this.bus, event, handler)
+		} catch {
+			// The generation guard still silences the handler.
+		}
+	}
+
 	private subscribeCacheListeners(): void {
 		if (this.bus === undefined) {
 			return
+		}
+
+		// HB-918: a start() on a live service is a no-op. The
+		// generation claim below used to run even when both
+		// subscriptions were already installed, so a second
+		// start() moved the generation past the live handlers'
+		// captured one and silently inerted both listeners —
+		// the dispose -> start -> start cycle the HB-918 test
+		// drives lost cache coherence with no error anywhere.
+		// A half-installed pair (one handle live, one missing)
+		// releases its live half first, so the pair always
+		// re-subscribes together under the fresh generation
+		// instead of the bump inerting the surviving handler.
+		if (this.unsubscribeGroupsUpdate !== undefined && this.unsubscribeGroupParticipantsUpdate !== undefined) {
+			return
+		}
+
+		if (this.unsubscribeGroupsUpdate !== undefined) {
+			const unsubscribe = this.unsubscribeGroupsUpdate
+			this.unsubscribeGroupsUpdate = undefined
+			const handler = this.groupsUpdateHandler
+			this.groupsUpdateHandler = undefined
+			this.releaseCacheSubscription('groups.update', handler, unsubscribe)
+		}
+
+		if (this.unsubscribeGroupParticipantsUpdate !== undefined) {
+			const unsubscribe = this.unsubscribeGroupParticipantsUpdate
+			this.unsubscribeGroupParticipantsUpdate = undefined
+			const handler = this.groupParticipantsHandler
+			this.groupParticipantsHandler = undefined
+			this.releaseCacheSubscription('group-participants.update', handler, unsubscribe)
 		}
 
 		// HB-899 addendum 10: remember whether THIS call
 		// installed the first subscription — a throwing
 		// second subscribe must roll back exactly what this
 		// call added, never a handle an earlier call owns.
+		// HB-899 addenda 13/15: this call claims a fresh
+		// generation first, so a handler stranded by an
+		// earlier dead handle is inert from here on.
+		const generation = this.cacheSubscriptionGeneration + 1
+		this.cacheSubscriptionGeneration = generation
 		let firstSubscribedNow = false
 		if (this.unsubscribeGroupsUpdate === undefined) {
-			const unsubscribe = this.subscribeBus('groups.update', (payload) => {
+			const handler = (payload: ServiceEventMap['groups.update']): void => {
+				if (generation !== this.cacheSubscriptionGeneration || this.disposedFlag) {
+					return
+				}
+
 				// HB-1004 addendum 143: one update whose getters
 				// throw must not abort the merge of the updates
 				// behind it (or throw back into the emitter).
@@ -1500,12 +1622,30 @@ export class GroupsService implements DomainService {
 						// remaining updates still apply.
 					}
 				}
-			})
+			}
+			this.groupsUpdateHandler = handler
+			let unsubscribe: unknown
+			try {
+				unsubscribe = this.subscribeBus('groups.update', handler)
+			} catch (error) {
+				this.cacheSubscriptionGeneration += 1
+				this.releaseCacheSubscription('groups.update', handler, undefined)
+				this.groupsUpdateHandler = undefined
+				throw error
+			}
 			// HB-899 addendum 8: a non-function handle stored
 			// verbatim left dispose() unable to release the
 			// listener, so the next start() stacked a second
 			// one. Refuse it before the handle is committed.
-			if (typeof unsubscribe !== 'function') {
+			// HB-899 addenda 13/15: a revoked callable (or a
+			// thenable where a handle belongs) takes the same
+			// refusal, and the registration on() already made
+			// is rolled back through off() + the generation
+			// move instead of leaking for the process life.
+			if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
+				this.cacheSubscriptionGeneration += 1
+				this.releaseCacheSubscription('groups.update', handler, undefined)
+				this.groupsUpdateHandler = undefined
 				throw new KernelError('service/invalid-request', 'GroupsService bus on must return an unsubscribe function', {})
 			}
 			this.unsubscribeGroupsUpdate = unsubscribe as () => void
@@ -1519,9 +1659,10 @@ export class GroupsService implements DomainService {
 			// subscription — the rollback below only ran
 			// on the handle-shape path. Roll the pair
 			// back on the throw path too, then rethrow.
-			let unsubscribe: unknown
-			try {
-				unsubscribe = this.subscribeBus('group-participants.update', (payload) => {
+			const handler = (payload: ServiceEventMap['group-participants.update']): void => {
+				if (generation !== this.cacheSubscriptionGeneration || this.disposedFlag) {
+					return
+				}
 				// HB-1004 add. 44: snapshot the id once — a getter that
 				// flips between the type check and the invalidation
 				// used to invalidate a different group than the one
@@ -1544,11 +1685,19 @@ export class GroupsService implements DomainService {
 						// listener must not throw back into the emitter.
 					}
 				}
-				})
+			}
+			this.groupParticipantsHandler = handler
+			let unsubscribe: unknown
+			try {
+				unsubscribe = this.subscribeBus('group-participants.update', handler)
 			} catch (error) {
+				this.cacheSubscriptionGeneration += 1
+				this.releaseCacheSubscription('group-participants.update', handler, undefined)
+				this.groupParticipantsHandler = undefined
 				if (firstSubscribedNow) {
-					settleUnsubscribe(this.unsubscribeGroupsUpdate)
+					this.releaseCacheSubscription('groups.update', this.groupsUpdateHandler, this.unsubscribeGroupsUpdate)
 					this.unsubscribeGroupsUpdate = undefined
+					this.groupsUpdateHandler = undefined
 				}
 
 				throw error
@@ -1557,10 +1706,18 @@ export class GroupsService implements DomainService {
 			// HB-899 addendum 8: same refusal as the
 			// groups.update handle above; roll the first
 			// subscription back so the pair stays atomic.
-			if (typeof unsubscribe !== 'function') {
+			// HB-899 addenda 13/15: the liveness half and the
+			// off()/generation rollback mirror the first
+			// subscription — a revoked first handle no longer
+			// leaks its registration on this path either.
+			if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
+				this.cacheSubscriptionGeneration += 1
+				this.releaseCacheSubscription('group-participants.update', handler, undefined)
+				this.groupParticipantsHandler = undefined
 				if (firstSubscribedNow) {
-					settleUnsubscribe(this.unsubscribeGroupsUpdate)
+					this.releaseCacheSubscription('groups.update', this.groupsUpdateHandler, this.unsubscribeGroupsUpdate)
 					this.unsubscribeGroupsUpdate = undefined
+					this.groupsUpdateHandler = undefined
 				}
 
 				throw new KernelError('service/invalid-request', 'GroupsService bus on must return an unsubscribe function', {})
@@ -1580,14 +1737,23 @@ export class GroupsService implements DomainService {
 
 	dispose(): void {
 		this.disposedFlag = true
+		// HB-899 addenda 13/15: the generation moves before any
+		// handle runs, so a handler whose release fails (dead
+		// handle, bus without off()) is inert from here on and
+		// a later start() cannot revive it.
+		this.cacheSubscriptionGeneration += 1
 		// HB-899 addendum 4: clear both handles before settling
 		// either, so teardown state is clean whatever a handle does.
 		const unsubscribeGroupsUpdate = this.unsubscribeGroupsUpdate
 		this.unsubscribeGroupsUpdate = undefined
 		const unsubscribeGroupParticipantsUpdate = this.unsubscribeGroupParticipantsUpdate
 		this.unsubscribeGroupParticipantsUpdate = undefined
-		settleUnsubscribe(unsubscribeGroupsUpdate)
-		settleUnsubscribe(unsubscribeGroupParticipantsUpdate)
+		const groupsUpdateHandler = this.groupsUpdateHandler
+		this.groupsUpdateHandler = undefined
+		const groupParticipantsHandler = this.groupParticipantsHandler
+		this.groupParticipantsHandler = undefined
+		this.releaseCacheSubscription('groups.update', groupsUpdateHandler, unsubscribeGroupsUpdate)
+		this.releaseCacheSubscription('group-participants.update', groupParticipantsHandler, unsubscribeGroupParticipantsUpdate)
 		this.metadataCache.clear()
 		this.metadataInFlight.clear()
 		this.metadataFetchTicket.clear()
@@ -1706,7 +1872,7 @@ export class GroupsService implements DomainService {
 		this.metadataInFlight.delete(key)
 	}
 
-	private cacheMetadata(metadata: GroupMetadata): void {
+	private cacheMetadata(metadata: GroupMetadata, expectedEpoch?: number): void {
 		// HB-631 add. 1: a write landing after dispose() (an
 		// in-flight createGroup resolving late) resurrects the
 		// entry dispose() cleared — and with the update listeners
@@ -1714,7 +1880,15 @@ export class GroupsService implements DomainService {
 		// single-fetch path is already ticket-guarded against
 		// this (HB-795 add. 3); the cache writer itself is the
 		// choke point every path shares.
-		if (this.disposedFlag) {
+		// Batch 3.0.24 item 55 (HB-631 addendum 4): the disposed
+		// flag alone is not a generation — a dispose -> start
+		// cycle clears it, so a pre-dispose create resolving
+		// after the restart wrote its stale entry into the new
+		// lifecycle's cache. A caller that awaited across the
+		// boundary pins the epoch it sent under; dispose()
+		// moves the epoch, so the late write is refused even
+		// though the service is live again.
+		if (this.disposedFlag || (expectedEpoch !== undefined && expectedEpoch !== this.metadataCacheEpoch)) {
 			return
 		}
 
@@ -1962,6 +2136,7 @@ export class GroupsService implements DomainService {
 		// normalized the same id. Normalize at this choke point so
 		// every group method addresses the wire the same way, and a
 		// non-string is refused before anything is sent.
+		this.assertLive()
 		return this.iq.queryIq({ to: normalizeGroupId(jid), xmlns: 'w:g2', type, children })
 	}
 
@@ -1971,10 +2146,12 @@ export class GroupsService implements DomainService {
 	 * refuses the bare server address as a caller-supplied group id.
 	 */
 	private groupServerQuery(type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {
+		this.assertLive()
 		return this.iq.queryIq({ to: GROUP_SERVER_JID, xmlns: 'w:g2', type, children })
 	}
 
 	async getGroupMetadata(jid: string, options?: { fresh?: boolean }): Promise<GroupMetadata> {
+		this.assertLive()
 		// HB-793: the cache is keyed by the normalized id parseGroupNode
 		// produces, so lookups, coalescing and the query itself must use
 		// that form — a bare caller id otherwise never hits the cache.
@@ -2066,6 +2243,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async createGroup(subject: string, participants: string[]): Promise<GroupMetadata> {
+		this.assertLive()
 		// HB-805: a non-string subject used to be dropped by the
 		// encoder, so the group was created without the requested
 		// subject while the call resolved as a success.
@@ -2074,7 +2252,7 @@ export class GroupsService implements DomainService {
 		// HB-982 addendum 40: the caller's subject is capped like
 		// the parsed one — a 1.000.000-char subject departed
 		// verbatim into the create stanza.
-		if (typeof subject !== 'string' || subject.length > MAX_DISPLAY_TEXT_LENGTH || subject.trim().length === 0 || hasLoneSurrogate(subject)) {
+		if (typeof subject !== 'string' || subject.length > MAX_DISPLAY_TEXT_LENGTH || subject.trim().length === 0 || hasLoneSurrogate(subject) || DISPLAY_TEXT_FORBIDDEN.test(subject)) {
 			throw new KernelError('service/invalid-request', 'createGroup requires a non-empty string subject within the length cap', {})
 		}
 
@@ -2189,6 +2367,12 @@ export class GroupsService implements DomainService {
 		// group silently missing members. It is refused above, before
 		// the snapshot (HB-982 addendum 9).
 
+		// Batch 3.0.24 item 55: pin the cache epoch this create
+		// is sent under — a dispose (with or without a restart)
+		// landing while the query is in flight moves the epoch,
+		// and the cache write below must not resurrect the
+		// cleared entry into the next lifecycle.
+		const epochAtSend = this.metadataCacheEpoch
 		const result = await this.groupServerQuery('set', [
 			{
 				tag: 'create',
@@ -2224,12 +2408,13 @@ export class GroupsService implements DomainService {
 		// reachable by the host. HB-1004 add. 49: the emit carries
 		// its own copy too, so a listener mutating the upsert
 		// cannot poison the object this caller receives.
-		this.cacheMetadata(copyGroupMetadata(metadata))
+		this.cacheMetadata(copyGroupMetadata(metadata), epochAtSend)
 		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
 		return metadata
 	}
 
 	async leaveGroup(jid: string): Promise<void> {
+		this.assertLive()
 		// HB-849 add. 1: the <group id> child is the other wire
 		// surface carrying the caller's id (the query itself is
 		// addressed to the group server) — a bare id used to ride
@@ -2252,6 +2437,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async updateSubject(jid: string, subject: string): Promise<void> {
+		this.assertLive()
 		// HB-847: TextEncoder.encode stringifies almost anything
 		// (42 -> "42", null -> "null", {} -> "[object Object]",
 		// undefined -> ""), so a wrong-typed subject used to be
@@ -2262,7 +2448,7 @@ export class GroupsService implements DomainService {
 		// (the createGroup guard) — it departed and was emitted.
 		// HB-982 addendum 40: overlong subjects are refused like
 		// empty ones (the createGroup cap).
-		if (typeof subject !== 'string' || subject.length > MAX_DISPLAY_TEXT_LENGTH || subject.trim().length === 0 || hasLoneSurrogate(subject)) {
+		if (typeof subject !== 'string' || subject.length > MAX_DISPLAY_TEXT_LENGTH || subject.trim().length === 0 || hasLoneSurrogate(subject) || DISPLAY_TEXT_FORBIDDEN.test(subject)) {
 			throw new KernelError('service/invalid-request', 'updateSubject requires a non-empty string subject within the length cap', {})
 		}
 
@@ -2287,6 +2473,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async updateDescription(jid: string, description?: string): Promise<void> {
+		this.assertLive()
 		// HB-848: a wrong-typed description used to be stringified
 		// into the body when truthy (5 -> "5", true -> "true") and
 		// to silently DELETE the description when falsy (0, null) —
@@ -2306,7 +2493,8 @@ export class GroupsService implements DomainService {
 			(typeof description !== 'string' ||
 				description.length > MAX_DISPLAY_TEXT_LENGTH ||
 				(description.length > 0 && description.trim().length === 0) ||
-				hasLoneSurrogate(description))
+				hasLoneSurrogate(description) ||
+				DISPLAY_TEXT_FORBIDDEN.test(description))
 		) {
 			throw new KernelError('service/invalid-request', 'updateDescription description must be a string within the length cap when present', {})
 		}
@@ -2375,6 +2563,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
+		this.assertLive()
 		// HB-982 addendum 66: a total cap binds the whole call —
 		// the per-stanza batching below had no total bound, so a
 		// 10.240-entry list departed as ten queries in one call.
@@ -2753,6 +2942,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async inviteCode(jid: string): Promise<string> {
+		this.assertLive()
 		const result = await this.groupQuery(jid, 'get', [{ tag: 'invite', attrs: {} }])
 		const code = inviteCodeOf(result)
 		if (!code) {
@@ -2763,6 +2953,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async revokeInviteCode(jid: string): Promise<string> {
+		this.assertLive()
 		const result = await this.groupQuery(jid, 'set', [{ tag: 'invite', attrs: {} }])
 		const code = inviteCodeOf(result)
 		if (!code) {
@@ -2790,6 +2981,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async acceptInvite(code: string): Promise<string> {
+		this.assertLive()
 		this.assertInviteCode(code)
 		const result = await this.groupServerQuery('set', [{ tag: 'invite', attrs: { code } }])
 		// HB-609 addendum 61: the first <group> child used to
@@ -2848,6 +3040,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async acceptInviteWithStatus(code: string): Promise<{ status: 'joined' | 'pending'; jid?: string }> {
+		this.assertLive()
 		this.assertInviteCode(code)
 		const result = await this.groupServerQuery('set', [{ tag: 'invite', attrs: { code } }])
 		// HB-609 addendum 61: candidates are tried in order
@@ -2962,6 +3155,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async getInviteInfo(code: string): Promise<GroupMetadata> {
+		this.assertLive()
 		this.assertInviteCode(code)
 		const result = await this.groupServerQuery('get', [{ tag: 'invite', attrs: { code } }])
 		return parseMetadataResponse(result)
@@ -2971,6 +3165,7 @@ export class GroupsService implements DomainService {
 		jid: string,
 		setting: { announce?: boolean; restrict?: boolean; memberAddMode?: 'admin' | 'all_member' }
 	): Promise<void> {
+		this.assertLive()
 		// HB-729: a wrong-typed truthy/falsy value used to coerce into the
 		// opposite wire value ('false' -> announcement, 0 -> unlocked).
 		// Refuse it at the boundary instead of sending a command that
@@ -3102,6 +3297,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async toggleEphemeral(jid: string, durationSeconds: number): Promise<void> {
+		this.assertLive()
 		// HB-727: sanitizeInt used to collapse every invalid input to 0,
 		// which silently DISABLED disappearing messages (NaN, negatives,
 		// Infinity and wrong-typed values all sent [not_ephemeral]), and
@@ -3142,6 +3338,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async joinApprovalMode(jid: string, on: boolean): Promise<void> {
+		this.assertLive()
 		// HB-729: a truthy non-boolean ('false') used to send state "on".
 		if (typeof on !== 'boolean') {
 			throw new KernelError('service/invalid-request', 'joinApprovalMode on must be a boolean', {})
@@ -3171,6 +3368,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async memberAddMode(jid: string, mode: 'admin' | 'all_member'): Promise<void> {
+		this.assertLive()
 		// HB-729: any unrecorded mode used to fall through to 'admin_add'.
 		if (mode !== 'admin' && mode !== 'all_member') {
 			throw new KernelError('service/invalid-request', "memberAddMode mode must be 'admin' or 'all_member'", {})
@@ -3196,6 +3394,7 @@ export class GroupsService implements DomainService {
 	}
 
 	async fetchAllParticipating(): Promise<Record<string, GroupMetadata>> {
+		this.assertLive()
 		// HB-795 add. 1: snapshot the fetch tickets as the bulk
 		// query is sent. A ticket already in this snapshot belongs
 		// to a single fetch that started before the query, so the

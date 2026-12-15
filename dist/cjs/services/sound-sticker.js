@@ -218,6 +218,13 @@ const resolveSoundStickerOptions = (input) => {
         catch {
             return invalid('stickerAudio.mentions could not be read');
         }
+        // HB-676 addendum 111: the pinned length is judged
+        // before the walk — a length trap answering a
+        // non-number read as an empty list and resolved
+        // with the mentions silently dropped.
+        if (!Number.isSafeInteger(mentionLength) || mentionLength < 0) {
+            return invalid('stickerAudio.mentions could not be read');
+        }
         if (mentionLength > MAX_MENTIONS * 64) {
             return invalid('stickerAudio.mentions must be an array of JID strings');
         }
@@ -261,6 +268,9 @@ const resolveSoundStickerOptions = (input) => {
                 }
                 seenMentions.add(jid);
                 snapshot.push(jid);
+            }
+            if (examinedMentions !== mentionLength) {
+                return invalid('stickerAudio.mentions could not be read');
             }
         }
         catch {
@@ -328,6 +338,13 @@ const sanitizeAllowedUploadHosts = (value) => {
     catch {
         return invalid('sound sticker uploadOptions.allowedUploadHosts could not be read');
     }
+    // HB-676 addendum 111: the pinned length is judged
+    // before the walk — a length trap answering a
+    // non-number read as an empty host list and the
+    // named hosts silently vanished.
+    if (!Number.isSafeInteger(pinnedLength) || pinnedLength < 0) {
+        return invalid('sound sticker uploadOptions.allowedUploadHosts could not be read');
+    }
     if (pinnedLength > 64 * 64) {
         return invalid('sound sticker uploadOptions.allowedUploadHosts must be an array of at most 64 hostnames when present');
     }
@@ -361,6 +378,9 @@ const sanitizeAllowedUploadHosts = (value) => {
             }
             seenHosts.add(parsed.hostname);
             hosts.push(parsed.hostname);
+        }
+        if (examinedHosts !== pinnedLength) {
+            return invalid('sound sticker uploadOptions.allowedUploadHosts could not be read');
         }
     }
     catch (error) {

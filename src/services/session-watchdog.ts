@@ -76,6 +76,55 @@ const sanitisePositiveMs = (value: number | undefined, fallback: number): number
 	// HB-963 add. 2 — checkIntervalMs shares this sanitizer).
 	typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback
 
+// HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
+// must survive a revoked Proxy — `Array.isArray` and `instanceof`
+// run the proxy's getPrototypeOf trap, which throws a raw
+// TypeError once the proxy is revoked, replacing the structured
+// verdict the probe exists to produce. A value that cannot answer
+// its own shape is simply not that shape.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isKernelErrorValue = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+const isWeakMapValue = (value: unknown): value is WeakMap<object, SharedWatchdogEpisode> => {
+	try {
+		return value instanceof WeakMap
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 250: `typeof` alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — the
+// verdict accepted a dead probe/clock/emit as live, so the
+// watchdog either never reported or died at its first emit. A
+// function that cannot answer its own prototype is not
+// callable in any usable sense.
+const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 const probeOrFalse = (probe: () => boolean): boolean => {
 	try {
 		// HB-729 addendum 7: only the boolean true proves the
@@ -95,15 +144,63 @@ const probeOrFalse = (probe: () => boolean): boolean => {
 // bus's session, not of one watchdog instance — two
 // watchdogs over one bus each reported the same deaf
 // episode. Instances over one bus share the episode
-// clock and the fired flag (per-module-copy coordination,
-// like the version store's shared chain); the first
-// report wins and one recovered report closes it.
+// clock and the fired flag; the first report wins and
+// one recovered report closes it.
+// HB-795 addendum 52: the shared episode lived in a
+// per-module-copy WeakMap, so the dual ESM+CJS copies of
+// this module each kept their own episode over one bus
+// and the same deaf episode reported twice. The episode
+// now rides the bus instance itself under a global-
+// registry symbol (the creds-store shape), with a
+// globalThis fallback map for a bus that refuses the
+// property — both copies resolve the one episode.
 interface SharedWatchdogEpisode {
 	lastInboundAt: number
 	firedForEpisode: boolean
 }
 
-const sharedEpisodeByBus = new WeakMap<object, SharedWatchdogEpisode>()
+const SHARED_EPISODE_KEY = Symbol.for('aunucore.watchdog-episode.v1')
+
+const globalEpisodeFallback = (): WeakMap<object, SharedWatchdogEpisode> => {
+	const key = Symbol.for('aunucore.watchdog-episode-fallback.v1')
+	const holder = globalThis as Record<symbol, unknown>
+	const existing = holder[key]
+	if (isWeakMapValue(existing)) {
+		return existing
+	}
+
+	const created = new WeakMap<object, SharedWatchdogEpisode>()
+	holder[key] = created
+	return created
+}
+
+const sharedEpisodeFor = (bus: object, create: () => SharedWatchdogEpisode): SharedWatchdogEpisode => {
+	try {
+		const existing: unknown = (bus as Record<symbol, unknown>)[SHARED_EPISODE_KEY]
+		if (
+			typeof existing === 'object' &&
+			existing !== null &&
+			typeof (existing as SharedWatchdogEpisode).lastInboundAt === 'number' &&
+			typeof (existing as SharedWatchdogEpisode).firedForEpisode === 'boolean'
+		) {
+			return existing as SharedWatchdogEpisode
+		}
+
+		const episode = create()
+		Object.defineProperty(bus, SHARED_EPISODE_KEY, { value: episode, writable: true, configurable: true })
+		return episode
+	} catch {
+		const fallback = globalEpisodeFallback()
+		const existing = fallback.get(bus)
+		if (existing !== undefined) {
+			return existing
+		}
+
+		const episode = create()
+		fallback.set(bus, episode)
+		return episode
+	}
+}
 
 export class SessionWatchdogService implements DomainService {
 	readonly name = 'session-watchdog'
@@ -117,10 +214,17 @@ export class SessionWatchdogService implements DomainService {
 	private readonly shared: SharedWatchdogEpisode
 
 	private timer: ReturnType<typeof setInterval> | undefined
+	// HB-631 addendum 5: dispose() is terminal. Without the
+	// latch, markInbound/checkNow after dispose still emitted
+	// recovered/deaf reports on a bus whose owner had torn the
+	// service down, and start() quietly resurrected it
+	// (running=true) — a disposed watchdog reporting deaf
+	// sessions nobody owns anymore.
+	private disposed = false
 
 	constructor(options: SessionWatchdogOptions) {
 		// HB-975 addendum 29: an array is not an options record.
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService requires an options object with a bus', {})
 		}
 
@@ -131,7 +235,12 @@ export class SessionWatchdogService implements DomainService {
 			try {
 				return read()
 			} catch (error) {
-				if (error instanceof KernelError) {
+				// HB-1004 addendum 249: the classification probe
+				// runs guarded — a getter that throws a revoked
+				// Proxy made the catch's own `instanceof` throw
+				// raw out of the error path, replacing the
+				// structured refusal.
+				if (isKernelErrorValue(error)) {
 					throw error
 				}
 
@@ -145,13 +254,17 @@ export class SessionWatchdogService implements DomainService {
 		// TypeError with the episode already marked fired and the deaf
 		// report burned.
 		const emit = hostRead(() =>
-			typeof bus === 'object' && bus !== null && !Array.isArray(bus) ? (bus as TypedBus<ServiceEventMap>).emit : undefined
+			typeof bus === 'object' && bus !== null && !isArrayValue(bus) ? (bus as TypedBus<ServiceEventMap>).emit : undefined
 		)
-		if (typeof emit !== 'function') {
+		if (!isLiveFunction(emit)) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {})
 		}
 
-		this.emit = emit.bind(bus)
+		// HB-1004 addendum 250: binding reads the function's own
+		// `bind` member — a hostile shadow on an otherwise live
+		// emit threw raw here; the bind takes the same
+		// structured refusal as every other options read.
+		this.emit = hostRead(() => emit.bind(bus))
 		// HB-1004 addendum 59: pin every option exactly once —
 		// typeof-checking a probe and then re-reading it for the
 		// assignment let a getter answer a function first and a
@@ -169,43 +282,37 @@ export class SessionWatchdogService implements DomainService {
 		// default — a host that wired isConnected to a config
 		// string got deaf reports on no evidence. Only an absent
 		// probe defaults.
-		if (isConnected !== undefined && typeof isConnected !== 'function') {
+		if (isConnected !== undefined && !isLiveFunction(isConnected)) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService isConnected must be a function when supplied', {
 				received: typeof isConnected
 			})
 		}
 
-		if (isHealthy !== undefined && typeof isHealthy !== 'function') {
+		if (isHealthy !== undefined && !isLiveFunction(isHealthy)) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService isHealthy must be a function when supplied', {
 				received: typeof isHealthy
 			})
 		}
 
-		if (now !== undefined && typeof now !== 'function') {
+		if (now !== undefined && !isLiveFunction(now)) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService now must be a function when supplied', {
 				received: typeof now
 			})
 		}
 
-		this.isConnected = typeof isConnected === 'function' ? isConnected : () => true
-		this.isHealthy = typeof isHealthy === 'function' ? isHealthy : () => true
-		this.nowFn = typeof now === 'function' ? now : Date.now
+		this.isConnected = isLiveFunction(isConnected) ? isConnected : () => true
+		this.isHealthy = isLiveFunction(isHealthy) ? isHealthy : () => true
+		this.nowFn = isLiveFunction(now) ? now : Date.now
 		// The episode clock starts at construction: a session that has
 		// never carried traffic is quiet from the moment the watchdog
 		// begins watching it, not from some earlier epoch. A
 		// sibling watchdog over the same bus joins the
 		// episode already running (HB-795 add. 24).
-		let shared = sharedEpisodeByBus.get(bus as object)
-		if (shared === undefined) {
-			shared = { lastInboundAt: this.safeNow(), firedForEpisode: false }
-			sharedEpisodeByBus.set(bus as object, shared)
-		}
-
-		this.shared = shared
+		this.shared = sharedEpisodeFor(bus as object, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false }))
 	}
 
 	start(): void {
-		if (this.timer !== undefined) {
+		if (this.disposed || this.timer !== undefined) {
 			return
 		}
 
@@ -227,6 +334,7 @@ export class SessionWatchdogService implements DomainService {
 	}
 
 	dispose(): void {
+		this.disposed = true
 		if (this.timer !== undefined) {
 			clearInterval(this.timer)
 			this.timer = undefined
@@ -235,6 +343,10 @@ export class SessionWatchdogService implements DomainService {
 
 	/** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
 	markInbound(): void {
+		if (this.disposed) {
+			return
+		}
+
 		this.shared.lastInboundAt = this.safeNow()
 		if (this.shared.firedForEpisode) {
 			// HB-698 addendum 29: close the episode BEFORE the
@@ -260,6 +372,10 @@ export class SessionWatchdogService implements DomainService {
 
 	/** One synchronous check; returns true exactly when it emitted a deaf report. */
 	checkNow(): boolean {
+		if (this.disposed) {
+			return false
+		}
+
 		if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
 			return false
 		}

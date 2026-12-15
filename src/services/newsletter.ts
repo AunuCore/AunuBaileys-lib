@@ -13,7 +13,7 @@ import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js'
-import { adoptThenable } from '../kernel/thenable.js'
+import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, assertIqOk, attrOf, childOf, isCleanIdentifier, iterateChildren, sanitizeInt, sanitizeLimit } from './iq.js'
@@ -349,14 +349,32 @@ export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo):
 export const buildForwardChannelContent = (content: ContentInput, info: ForwardedNewsletterInfo): ContentInput => {
 	const normalized = normalizeForwardedNewsletterInfo(info)
 	const kind = contentKindOf(content)
-	const inner = (content as Record<string, unknown>)[kind]
-	if (typeof inner !== 'object' || inner === null || Array.isArray(inner)) {
+	// HB-1004 addendum 257: the inner read and the spread ran
+	// unguarded — a throwing inner getter or ownKeys trap
+	// escaped raw instead of the structured refusal the same
+	// site gives a wrong-typed content. Both run guarded,
+	// and the shape probe is the guarded isArrayValue below.
+	let inner: unknown
+	try {
+		inner = (content as Record<string, unknown>)[kind]
+	} catch {
+		throw new KernelError('service/invalid-request', 'forwarded content could not be read (an accessor threw)', {})
+	}
+
+	if (typeof inner !== 'object' || inner === null || isArrayValue(inner)) {
 		throw new KernelError('service/invalid-request', `content kind "${kind}" carries no contextual object to forward with`, {
 			kind
 		})
 	}
 
-	return { [kind]: { ...(inner as Record<string, unknown>), forwardedNewsletter: normalized } } as ContentInput
+	let merged: Record<string, unknown>
+	try {
+		merged = { ...(inner as Record<string, unknown>), forwardedNewsletter: normalized }
+	} catch {
+		throw new KernelError('service/invalid-request', 'forwarded content could not be read (an accessor threw)', {})
+	}
+
+	return { [kind]: merged } as unknown as ContentInput
 }
 
 // HB-1004 addendum 225: Array.isArray on a revoked proxy throws a
@@ -381,8 +399,42 @@ const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown 
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
+	// HB-1004 addenda 254/255: the probe runs guarded — a
+	// revoked payload proxy takes the structured refusal
+	// instead of a raw TypeError out of Array.isArray.
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
 }
+
+// HB-1004 addendum 254: catch-block KernelError classification
+// guarded the same way (instanceof throws on a revoked
+// caught value inside the catch that produces the verdict).
+const isKernelErrorValue = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 255: the picture gate's instanceof probe
+// threw raw on a revoked imageBytes proxy.
+const isByteArray = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+/** HB-982 addendum 114: longest channel display text (name/description) surfaced — the group display cap (4096) the metadata text never took. */
+const MAX_NEWSLETTER_TEXT_LENGTH = 4096
+
+/** HB-1018 addendum 96 display alphabet (see groups): C0/DEL/C1 controls and bidi embedding/override/isolate controls state no display text; tab/newline description formatting stays legal. */
+const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
 
 /**
  * Strict non-negative integer parse for server-supplied values
@@ -432,7 +484,7 @@ const hostRead = <T>(read: () => T): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelErrorValue(error)) {
 			throw error
 		}
 
@@ -587,6 +639,16 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	}
 	const stringValue = (value: unknown): string | undefined =>
 		typeof value === 'string' && value.length > 0 && !hasLoneSurrogate(value) ? value : undefined
+	// HB-982 addendum 114: name/description surfaced whole at
+	// any length (a 100.000-char name passed) while every
+	// other display surface caps at 4096. Display text takes
+	// the cap and the display alphabet; an overlong or
+	// control-bearing value counts as absent, like every
+	// other unbound field in this parser.
+	const displayTextValue = (value: unknown): string | undefined => {
+		const text = textValue(value) ?? stringValue(value)
+		return text !== undefined && text.length <= MAX_NEWSLETTER_TEXT_LENGTH && !DISPLAY_TEXT_FORBIDDEN.test(text) ? text : undefined
+	}
 
 	// Each field resolves independently: a thread field that is present
 	// wins, and one that is absent falls back to the flat field, so a
@@ -596,14 +658,29 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	const creationRaw = threadCreation ?? rawCreation
 	const metadata: NewsletterMetadata = {
 		id,
-		name: textValue(threadNameRaw) ?? stringValue(rawNameRaw) ?? ''
+		name: displayTextValue(threadNameRaw) ?? displayTextValue(rawNameRaw) ?? ''
 	}
-	const description = textValue(threadDescriptionRaw) ?? stringValue(rawDescriptionRaw)
+	const description = displayTextValue(threadDescriptionRaw) ?? displayTextValue(rawDescriptionRaw)
 	if (description !== undefined) {
 		metadata.description = description
 	}
 
-	const invite = stringValue(threadInviteRaw) ?? stringValue(rawInviteRaw)
+	// HB-982 addendum 114: the invite surfaced verbatim at
+	// any length and shape. It binds to the invite shape
+	// the resolver accepts (a code, or a link carrying one,
+	// within the invite length cap); anything else names no
+	// invite and is omitted.
+	const inviteCandidate = stringValue(threadInviteRaw) ?? stringValue(rawInviteRaw)
+	let invite: string | undefined
+	if (inviteCandidate !== undefined) {
+		try {
+			extractNewsletterInviteCode(inviteCandidate)
+			invite = inviteCandidate
+		} catch {
+			invite = undefined
+		}
+	}
+
 	if (invite !== undefined) {
 		metadata.invite = invite
 	}
@@ -658,7 +735,12 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		}
 	}
 
-	const verification = stringValue(threadVerificationRaw) ?? stringValue(rawVerificationRaw)
+	// HB-982 addendum 114: verification is a stated token,
+	// not free text — it binds to the clean-identifier
+	// shape (bounded, no whitespace/control bytes) like
+	// every other token this parser surfaces.
+	const verificationCandidate = stringValue(threadVerificationRaw) ?? stringValue(rawVerificationRaw)
+	const verification = isCleanIdentifier(verificationCandidate) ? verificationCandidate : undefined
 	if (verification !== undefined) {
 		metadata.verification = verification
 	}
@@ -697,8 +779,8 @@ export const parseNewsletterInsights = (raw: unknown): NewsletterInsight[] => {
 	// HB-1004 addendum 60: snapshot raw.insights once — the guard
 	// and the value used to be two reads a getter could flip.
 	const insightsRaw = hostRead(() => (isRecord(raw) ? raw.insights : undefined))
-	const list: unknown = Array.isArray(insightsRaw) ? insightsRaw : raw
-	if (!Array.isArray(list)) {
+	const list: unknown = isArrayValue(insightsRaw) ? insightsRaw : raw
+	if (!isArrayValue(list)) {
 		throw new KernelError('service/invalid-response', 'newsletter insights payload was not a list', {})
 	}
 
@@ -713,63 +795,74 @@ export const parseNewsletterInsights = (raw: unknown): NewsletterInsight[] => {
 	// fact). The first reading per metric wins.
 	const seenMetrics = new Set<string>()
 	let examinedInsights = 0
-	for (const entry of list as unknown[]) {
-		examinedInsights++
-		if (examinedInsights > MAX_INSIGHT_ENTRIES * 64) {
-			break
+	// HB-1004 addendum 254: the walk itself ran outside
+	// any guard — a throwing iterator/element getter
+	// escaped raw instead of this parser's verdict.
+	try {
+		for (const entry of list as unknown[]) {
+			examinedInsights++
+			if (examinedInsights > MAX_INSIGHT_ENTRIES * 64) {
+				break
+			}
+
+			if (!isRecord(entry)) {
+				throw new KernelError('service/invalid-response', 'newsletter insights entry was not an object', {})
+			}
+
+			// HB-1004 addendum 67: snapshot each entry field once —
+			// metric used to be read for the type check and again by
+			// stringField, so a flip changed the accepted metric.
+			const metricField: unknown = hostRead(() => entry.metric)
+			const metricIdField: unknown = hostRead(() => entry.metric_id)
+			const idField: unknown = hostRead(() => entry.id)
+			const metricRaw: unknown = metricField ?? metricIdField ?? idField
+			// HB-896 addendum 1: a metric id is an identifier —
+			// a blank or control-bearing string (' ', 'a\x07b')
+			// used to surface as a metric name beside the real
+			// readings. The string form takes the clean-
+			// identifier binding every other id in this module
+			// carries; the numeric form already takes its
+			// non-negative safe-integer domain below.
+			const stringValue = (value: unknown): string | undefined => (isCleanIdentifier(value) ? value : undefined)
+			// HB-974 addendum 11: a numeric metric id in the
+			// answer takes the request-side domain — a negative
+			// or fractional number is not an id, and stringifying
+			// it fabricated one.
+			const metric =
+				typeof metricRaw === 'number' && Number.isSafeInteger(metricRaw) && metricRaw >= 0
+					? String(metricRaw)
+					: stringValue(metricField) ?? stringValue(metricIdField) ?? stringValue(idField)
+			const valueRaw: unknown = hostRead(() => entry.value)
+			if (metric === undefined || metric.length === 0 || (typeof valueRaw !== 'number' && typeof valueRaw !== 'string')) {
+				throw new KernelError('service/invalid-response', 'newsletter insights entry carried no metric id or numeric value', {})
+			}
+
+			// HB-896: sanitizeInt collapsed a present-but-garbage value
+			// ("abc", -5, null) to its 0 fallback, fabricating a "0"
+			// reading for a metric that was never measured. A value that
+			// is not a finite non-negative integer refuses the entry
+			// instead, like getSubscribers (HB-888) does for its count.
+			const value = strictNonNegativeInt(valueRaw)
+			if (value === undefined) {
+				throw new KernelError('service/invalid-response', 'newsletter insights entry carried an unusable numeric value', {})
+			}
+
+			if (seenMetrics.has(metric)) {
+				continue
+			}
+
+			seenMetrics.add(metric)
+			insights.push({ metric, value })
+			if (insights.length >= MAX_INSIGHT_ENTRIES) {
+				break
+			}
+		}
+	} catch (error) {
+		if (isKernelErrorValue(error)) {
+			throw error
 		}
 
-		if (!isRecord(entry)) {
-			throw new KernelError('service/invalid-response', 'newsletter insights entry was not an object', {})
-		}
-
-		// HB-1004 addendum 67: snapshot each entry field once —
-		// metric used to be read for the type check and again by
-		// stringField, so a flip changed the accepted metric.
-		const metricField: unknown = hostRead(() => entry.metric)
-		const metricIdField: unknown = hostRead(() => entry.metric_id)
-		const idField: unknown = hostRead(() => entry.id)
-		const metricRaw: unknown = metricField ?? metricIdField ?? idField
-		// HB-896 addendum 1: a metric id is an identifier —
-		// a blank or control-bearing string (' ', 'a\x07b')
-		// used to surface as a metric name beside the real
-		// readings. The string form takes the clean-
-		// identifier binding every other id in this module
-		// carries; the numeric form already takes its
-		// non-negative safe-integer domain below.
-		const stringValue = (value: unknown): string | undefined => (isCleanIdentifier(value) ? value : undefined)
-		// HB-974 addendum 11: a numeric metric id in the
-		// answer takes the request-side domain — a negative
-		// or fractional number is not an id, and stringifying
-		// it fabricated one.
-		const metric =
-			typeof metricRaw === 'number' && Number.isSafeInteger(metricRaw) && metricRaw >= 0
-				? String(metricRaw)
-				: stringValue(metricField) ?? stringValue(metricIdField) ?? stringValue(idField)
-		const valueRaw: unknown = hostRead(() => entry.value)
-		if (metric === undefined || metric.length === 0 || (typeof valueRaw !== 'number' && typeof valueRaw !== 'string')) {
-			throw new KernelError('service/invalid-response', 'newsletter insights entry carried no metric id or numeric value', {})
-		}
-
-		// HB-896: sanitizeInt collapsed a present-but-garbage value
-		// ("abc", -5, null) to its 0 fallback, fabricating a "0"
-		// reading for a metric that was never measured. A value that
-		// is not a finite non-negative integer refuses the entry
-		// instead, like getSubscribers (HB-888) does for its count.
-		const value = strictNonNegativeInt(valueRaw)
-		if (value === undefined) {
-			throw new KernelError('service/invalid-response', 'newsletter insights entry carried an unusable numeric value', {})
-		}
-
-		if (seenMetrics.has(metric)) {
-			continue
-		}
-
-		seenMetrics.add(metric)
-		insights.push({ metric, value })
-		if (insights.length >= MAX_INSIGHT_ENTRIES) {
-			break
-		}
+		throw new KernelError('service/invalid-response', 'newsletter insights payload could not be read (an accessor threw)', {})
 	}
 
 	return insights
@@ -783,8 +876,8 @@ export const parseNewsletterInsights = (raw: unknown): NewsletterInsight[] => {
  */
 export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingInvite[] => {
 	const invitesRaw = hostRead(() => (isRecord(raw) ? raw.invites : undefined))
-	const list: unknown = Array.isArray(invitesRaw) ? invitesRaw : raw
-	if (!Array.isArray(list)) {
+	const list: unknown = isArrayValue(invitesRaw) ? invitesRaw : raw
+	if (!isArrayValue(list)) {
 		throw new KernelError('service/invalid-response', 'newsletter pending invites payload was not a list', {})
 	}
 
@@ -799,48 +892,59 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 	// budget bounds the scan.
 	const seenInvites = new Set<string>()
 	let examinedInvites = 0
-	for (const entry of list as unknown[]) {
-		examinedInvites++
-		if (examinedInvites > MAX_PENDING_INVITES * 64) {
-			break
-		}
-		if (!isRecord(entry)) {
-			throw new KernelError('service/invalid-response', 'newsletter pending invite entry was not an object', {})
-		}
+	// HB-1004 addendum 254: the walk itself ran outside
+	// any guard — a throwing iterator/element getter
+	// escaped raw instead of this parser's verdict.
+	try {
+		for (const entry of list as unknown[]) {
+			examinedInvites++
+			if (examinedInvites > MAX_PENDING_INVITES * 64) {
+				break
+			}
+			if (!isRecord(entry)) {
+				throw new KernelError('service/invalid-response', 'newsletter pending invite entry was not an object', {})
+			}
 
-		// HB-657 addendum 5: every field is bound to its
-		// domain/value set — a group jid, a channel userId or
-		// an unrecorded state forwarded verbatim made the
-		// host act on an invite that names nobody. A field
-		// that does not bind is omitted, and an entry left
-		// with nothing bound is skipped, never forwarded as
-		// an empty invite.
-		const invite: NewsletterPendingInvite = {}
-		const jid = channelJidField(hostRead(() => entry['jid'])) ?? channelJidField(hostRead(() => entry['newsletter_id'])) ?? channelJidField(hostRead(() => entry['id']))
-		if (jid !== undefined) {
-			invite.jid = jid
-		}
+			// HB-657 addendum 5: every field is bound to its
+			// domain/value set — a group jid, a channel userId or
+			// an unrecorded state forwarded verbatim made the
+			// host act on an invite that names nobody. A field
+			// that does not bind is omitted, and an entry left
+			// with nothing bound is skipped, never forwarded as
+			// an empty invite.
+			const invite: NewsletterPendingInvite = {}
+			const jid = channelJidField(hostRead(() => entry['jid'])) ?? channelJidField(hostRead(() => entry['newsletter_id'])) ?? channelJidField(hostRead(() => entry['id']))
+			if (jid !== undefined) {
+				invite.jid = jid
+			}
 
-		const userId = userJidField(hostRead(() => entry['user_id'])) ?? userJidField(hostRead(() => entry['userId']))
-		if (userId !== undefined) {
-			invite.userId = userId
-		}
+			const userId = userJidField(hostRead(() => entry['user_id'])) ?? userJidField(hostRead(() => entry['userId']))
+			if (userId !== undefined) {
+				invite.userId = userId
+			}
 
-		const state = stringField(entry, 'state')
-		if (state !== undefined && RECORDED_INVITE_STATES.has(state)) {
-			invite.state = state
-		}
+			const state = stringField(entry, 'state')
+			if (state !== undefined && RECORDED_INVITE_STATES.has(state)) {
+				invite.state = state
+			}
 
-		if (invite.jid !== undefined || invite.userId !== undefined || invite.state !== undefined) {
-			const inviteKey = invite.jid ?? JSON.stringify([invite.userId ?? '', invite.state ?? ''])
-			if (!seenInvites.has(inviteKey)) {
-				seenInvites.add(inviteKey)
-				invites.push(invite)
-				if (invites.length >= MAX_PENDING_INVITES) {
-					break
+			if (invite.jid !== undefined || invite.userId !== undefined || invite.state !== undefined) {
+				const inviteKey = invite.jid ?? JSON.stringify([invite.userId ?? '', invite.state ?? ''])
+				if (!seenInvites.has(inviteKey)) {
+					seenInvites.add(inviteKey)
+					invites.push(invite)
+					if (invites.length >= MAX_PENDING_INVITES) {
+						break
+					}
 				}
 			}
 		}
+	} catch (error) {
+		if (isKernelErrorValue(error)) {
+			throw error
+		}
+
+		throw new KernelError('service/invalid-response', 'newsletter pending invites payload could not be read (an accessor threw)', {})
 	}
 
 	return invites
@@ -880,8 +984,8 @@ const MAX_TIMER_MS = 2_147_483_647
 export const parseNewsletterSubscribedList = (raw: unknown): NewsletterMetadata[] => {
 	const newslettersRaw = hostRead(() => (isRecord(raw) ? raw.newsletters : undefined))
 	const subscribedRaw = hostRead(() => (isRecord(raw) ? raw.subscribed : undefined))
-	const list: unknown = Array.isArray(newslettersRaw) ? newslettersRaw : Array.isArray(subscribedRaw) ? subscribedRaw : raw
-	if (!Array.isArray(list)) {
+	const list: unknown = isArrayValue(newslettersRaw) ? newslettersRaw : isArrayValue(subscribedRaw) ? subscribedRaw : raw
+	if (!isArrayValue(list)) {
 		throw new KernelError('service/invalid-response', 'newsletter subscribed payload was not a list', {})
 	}
 
@@ -896,22 +1000,33 @@ export const parseNewsletterSubscribedList = (raw: unknown): NewsletterMetadata[
 	// first entry per channel id wins.
 	const seenChannels = new Set<string>()
 	let examinedSubscribed = 0
-	for (const entry of list as unknown[]) {
-		examinedSubscribed++
-		if (examinedSubscribed > MAX_SUBSCRIBED_ENTRIES * 64) {
-			break
+	// HB-1004 addendum 254: the walk itself ran outside
+	// any guard — a throwing iterator/element getter
+	// escaped raw instead of this parser's verdict.
+	try {
+		for (const entry of list as unknown[]) {
+			examinedSubscribed++
+			if (examinedSubscribed > MAX_SUBSCRIBED_ENTRIES * 64) {
+				break
+			}
+
+			const metadata = parseNewsletterMetadata(entry)
+			if (seenChannels.has(metadata.id)) {
+				continue
+			}
+
+			seenChannels.add(metadata.id)
+			subscribed.push(metadata)
+			if (subscribed.length >= MAX_SUBSCRIBED_ENTRIES) {
+				break
+			}
+		}
+	} catch (error) {
+		if (isKernelErrorValue(error)) {
+			throw error
 		}
 
-		const metadata = parseNewsletterMetadata(entry)
-		if (seenChannels.has(metadata.id)) {
-			continue
-		}
-
-		seenChannels.add(metadata.id)
-		subscribed.push(metadata)
-		if (subscribed.length >= MAX_SUBSCRIBED_ENTRIES) {
-			break
-		}
+		throw new KernelError('service/invalid-response', 'newsletter subscribed payload could not be read (an accessor threw)', {})
 	}
 
 	return subscribed
@@ -920,6 +1035,13 @@ export const parseNewsletterSubscribedList = (raw: unknown): NewsletterMetadata[
 export class NewsletterService implements DomainService {
 	readonly name = 'newsletter'
 	private readonly iq: IqClient
+	/**
+	 * HB-975 addendum 66 (service side): the bus emit slot,
+	 * snapshotted and bound at construction — every emit site
+	 * read `this.bus?.emit` live, so a revoked or flipping
+	 * emit slot threw raw after the write had landed.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		private readonly port: SessionPort,
@@ -950,7 +1072,7 @@ export class NewsletterService implements DomainService {
 		// HB-975 addendum 25: an array bus with an emit property
 		// is not an event bus.
 		if (bus !== undefined) {
-			if (typeof bus !== 'object' || bus === null || Array.isArray(bus)) {
+			if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
 				throw new KernelError('service/invalid-request', 'NewsletterService bus must be an event bus with an emit() method', {})
 			}
 
@@ -961,8 +1083,14 @@ export class NewsletterService implements DomainService {
 				throw new KernelError('service/invalid-request', 'NewsletterService bus.emit could not be read', {})
 			}
 
-			if (typeof emitSlot !== 'function') {
+			if (!isLiveFunction(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'NewsletterService bus must be an event bus with an emit() method', {})
+			}
+
+			try {
+				this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
+			} catch {
+				throw new KernelError('service/invalid-request', 'NewsletterService bus.emit could not be bound', {})
 			}
 		}
 
@@ -971,6 +1099,18 @@ export class NewsletterService implements DomainService {
 
 	start(): void {}
 	dispose(): void {}
+
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
+		if (this.busEmit === undefined) {
+			return
+		}
+
+		try {
+			settleThenable(this.busEmit(event, payload))
+		} catch {
+			// A throwing host bus loses this event only.
+		}
+	}
 
 	async getNewsletterMetadata(jid: string): Promise<NewsletterMetadata> {
 		// HB-961: an undefined/empty jid was dropped by
@@ -1024,8 +1164,15 @@ export class NewsletterService implements DomainService {
 			}
 		}
 
-		throw lastError instanceof Error
-			? lastError
+		let lastIsError = false
+		try {
+			lastIsError = lastError instanceof Error
+		} catch {
+			lastIsError = false
+		}
+
+		throw lastIsError
+			? (lastError as Error)
 			: new KernelError('service/invalid-response', 'newsletter metadata fetch failed under every recorded query id', {})
 	}
 
@@ -1040,13 +1187,28 @@ export class NewsletterService implements DomainService {
 	async fetchInsights(jid: string, metrics: readonly (number | string)[]): Promise<NewsletterInsight[]> {
 		const channelJid = canonicalNewsletterJid(jid, 'fetchInsights requires a channel JID')
 
-		if (!Array.isArray(metrics)) {
+		if (!isArrayValue(metrics)) {
 			throw new KernelError('service/invalid-request', 'fetchInsights requires at least one metric id', {})
 		}
 
-		if (metrics.length > MAX_INSIGHT_ENTRIES * 64) {
+		// HB-1004 addendum 254: the length claim and the walk
+		// below ran unguarded — a throwing length/iterator/
+		// element getter escaped raw instead of this site's
+		// invalid-request verdict.
+		let metricsLength: number
+		try {
+			metricsLength = metrics.length
+		} catch {
+			throw new KernelError('service/invalid-request', 'fetchInsights metric ids could not be read (an accessor threw)', {})
+		}
+
+		if (!Number.isSafeInteger(metricsLength) || metricsLength < 0) {
+			throw new KernelError('service/invalid-request', 'fetchInsights metric ids could not be read (an accessor threw)', {})
+		}
+
+		if (metricsLength > MAX_INSIGHT_ENTRIES * 64) {
 			throw new KernelError('service/invalid-request', `fetchInsights accepts at most ${MAX_INSIGHT_ENTRIES} metric ids`, {
-				count: metrics.length,
+				count: metricsLength,
 				max: MAX_INSIGHT_ENTRIES
 			})
 		}
@@ -1061,53 +1223,61 @@ export class NewsletterService implements DomainService {
 		const metricIds: string[] = []
 		const seenMetricIds = new Set<string>()
 		let examinedMetrics = 0
-		for (const metric of metrics as unknown[]) {
-			examinedMetrics++
-			if (examinedMetrics > MAX_INSIGHT_ENTRIES * 64) {
-				throw new KernelError('service/invalid-request', `fetchInsights accepts at most ${MAX_INSIGHT_ENTRIES} metric ids`, {
-					count: examinedMetrics,
-					max: MAX_INSIGHT_ENTRIES
-				})
-			}
-
-			let metricId: string
-			if (typeof metric === 'number') {
-				// HB-974 addendum 11: a numeric metric id is a
-				// count-shaped identifier — a negative or
-				// fractional value used to be truncated into
-				// an id the caller never named ('-5', '1').
-				if (!Number.isSafeInteger(metric) || metric < 0) {
-					throw new KernelError('service/invalid-request', 'fetchInsights metric ids must be non-negative safe integers or non-empty strings', {})
+		try {
+			for (const metric of metrics as unknown[]) {
+				examinedMetrics++
+				if (examinedMetrics > MAX_INSIGHT_ENTRIES * 64) {
+					throw new KernelError('service/invalid-request', `fetchInsights accepts at most ${MAX_INSIGHT_ENTRIES} metric ids`, {
+						count: examinedMetrics,
+						max: MAX_INSIGHT_ENTRIES
+					})
 				}
 
-				metricId = String(metric)
-			} else if (
-				// A metric label may carry internal spaces (HB-1018
-				// add. 9 display-text shape); cap its length and refuse
-				// control bytes (HB-982 add. 17 / HB-1018 add. 24).
-				typeof metric === 'string' &&
-				metric.trim().length > 0 &&
-				metric.length <= 256 &&
-				!/[\u0000-\u001f\u007f]/.test(metric)
-			) {
-				metricId = metric
-			} else {
-				throw new KernelError('service/invalid-request', 'fetchInsights metric ids must be finite numbers or non-empty strings', {})
+				let metricId: string
+				if (typeof metric === 'number') {
+					// HB-974 addendum 11: a numeric metric id is a
+					// count-shaped identifier — a negative or
+					// fractional value used to be truncated into
+					// an id the caller never named ('-5', '1').
+					if (!Number.isSafeInteger(metric) || metric < 0) {
+						throw new KernelError('service/invalid-request', 'fetchInsights metric ids must be non-negative safe integers or non-empty strings', {})
+					}
+
+					metricId = String(metric)
+				} else if (
+					// A metric label may carry internal spaces (HB-1018
+					// add. 9 display-text shape); cap its length and refuse
+					// control bytes (HB-982 add. 17 / HB-1018 add. 24).
+					typeof metric === 'string' &&
+					metric.trim().length > 0 &&
+					metric.length <= 256 &&
+					!/[\u0000-\u001f\u007f]/.test(metric)
+				) {
+					metricId = metric
+				} else {
+					throw new KernelError('service/invalid-request', 'fetchInsights metric ids must be finite numbers or non-empty strings', {})
+				}
+
+				if (seenMetricIds.has(metricId)) {
+					continue
+				}
+
+				if (metricIds.length >= MAX_INSIGHT_ENTRIES) {
+					throw new KernelError('service/invalid-request', `fetchInsights accepts at most ${MAX_INSIGHT_ENTRIES} metric ids`, {
+						count: metricIds.length + 1,
+						max: MAX_INSIGHT_ENTRIES
+					})
+				}
+
+				seenMetricIds.add(metricId)
+				metricIds.push(metricId)
+			}
+		} catch (error) {
+			if (isKernelErrorValue(error)) {
+				throw error
 			}
 
-			if (seenMetricIds.has(metricId)) {
-				continue
-			}
-
-			if (metricIds.length >= MAX_INSIGHT_ENTRIES) {
-				throw new KernelError('service/invalid-request', `fetchInsights accepts at most ${MAX_INSIGHT_ENTRIES} metric ids`, {
-					count: metricIds.length + 1,
-					max: MAX_INSIGHT_ENTRIES
-				})
-			}
-
-			seenMetricIds.add(metricId)
-			metricIds.push(metricId)
+			throw new KernelError('service/invalid-request', 'fetchInsights metric ids could not be read (an accessor threw)', {})
 		}
 
 		if (metricIds.length === 0) {
@@ -1156,8 +1326,24 @@ export class NewsletterService implements DomainService {
 			QUERY_IDS.create,
 			DATA_PATHS.create
 		)
-		const metadata = parseNewsletterMetadata(raw)
-		this.bus?.emit('newsletter.status', { jid: metadata.id, status: 'created' })
+		// HB-882 addendum 1: a parse failure after the create
+		// landed carried no recovery context — the host could
+		// not tell the channel may already exist and a blind
+		// retry created a second one. The verdict carries
+		// the possibly-created fact and the reconcile route.
+		let metadata: NewsletterMetadata
+		try {
+			metadata = parseNewsletterMetadata(raw)
+		} catch (error) {
+			throw new KernelError('service/invalid-response', 'newsletter create response could not be parsed; the channel may already exist', {
+				possiblyCreated: true,
+				recovery: 'fetchSubscribedNewsletters',
+				name,
+				cause: isKernelErrorValue(error) ? error.code : 'unknown'
+			})
+		}
+
+		this.emitEvent('newsletter.status', { jid: metadata.id, status: 'created' })
 		return metadata
 	}
 
@@ -1166,7 +1352,7 @@ export class NewsletterService implements DomainService {
 		const channelJid = canonicalNewsletterJid(jid, 'deleteNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.delete, DATA_PATHS.delete)
-		this.bus?.emit('newsletter.status', { jid: channelJid, status: 'deleted' })
+		this.emitEvent('newsletter.status', { jid: channelJid, status: 'deleted' })
 	}
 
 	/** D-1698-C: fetch every channel the account is subscribed to, via the recorded subscribed-list Mex query. */
@@ -1207,13 +1393,26 @@ export class NewsletterService implements DomainService {
 		// A separate examined budget keeps a lying iterator
 		// bounded (HB-982 addendum 9: the walk still refuses
 		// during iteration, never after a full copy).
-		if (!Array.isArray(jids)) {
+		if (!isArrayValue(jids)) {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction requires at least one channel JID', {})
 		}
 
-		if (jids.length > MAX_NEWSLETTER_BATCH * 64) {
-			throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jids.length}`, {
-				count: jids.length,
+		// HB-1004 addendum 254: guarded length claim + walk,
+		// the fetchInsights shape.
+		let jidsLength: number
+		try {
+			jidsLength = jids.length
+		} catch {
+			throw new KernelError('service/invalid-request', 'newsletterBatchAction channel JIDs could not be read (an accessor threw)', {})
+		}
+
+		if (!Number.isSafeInteger(jidsLength) || jidsLength < 0) {
+			throw new KernelError('service/invalid-request', 'newsletterBatchAction channel JIDs could not be read (an accessor threw)', {})
+		}
+
+		if (jidsLength > MAX_NEWSLETTER_BATCH * 64) {
+			throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jidsLength}`, {
+				count: jidsLength,
 				max: MAX_NEWSLETTER_BATCH
 			})
 		}
@@ -1221,34 +1420,42 @@ export class NewsletterService implements DomainService {
 		const jidList: string[] = []
 		const seenBatchJids = new Set<string>()
 		let examinedBatchJids = 0
-		for (const jid of jids as unknown[]) {
-			examinedBatchJids++
-			if (examinedBatchJids > MAX_NEWSLETTER_BATCH * 64) {
-				throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${examinedBatchJids}`, {
-					count: examinedBatchJids,
-					max: MAX_NEWSLETTER_BATCH
-				})
+		try {
+			for (const jid of jids as unknown[]) {
+				examinedBatchJids++
+				if (examinedBatchJids > MAX_NEWSLETTER_BATCH * 64) {
+					throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${examinedBatchJids}`, {
+						count: examinedBatchJids,
+						max: MAX_NEWSLETTER_BATCH
+					})
+				}
+
+				// HB-849 addendum 14: entries canonicalise — a
+				// leading-zero entry acted on a ghost channel, and
+				// two spellings of one channel acted twice. The
+				// dedupe and the cap count canonical channels.
+				const channelJid = canonicalNewsletterJid(jid, 'newsletterBatchAction entries must be channel JIDs')
+
+				if (seenBatchJids.has(channelJid)) {
+					continue
+				}
+
+				if (jidList.length >= MAX_NEWSLETTER_BATCH) {
+					throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jidList.length + 1}`, {
+						count: jidList.length + 1,
+						max: MAX_NEWSLETTER_BATCH
+					})
+				}
+
+				seenBatchJids.add(channelJid)
+				jidList.push(channelJid)
+			}
+		} catch (error) {
+			if (isKernelErrorValue(error)) {
+				throw error
 			}
 
-			// HB-849 addendum 14: entries canonicalise — a
-			// leading-zero entry acted on a ghost channel, and
-			// two spellings of one channel acted twice. The
-			// dedupe and the cap count canonical channels.
-			const channelJid = canonicalNewsletterJid(jid, 'newsletterBatchAction entries must be channel JIDs')
-
-			if (seenBatchJids.has(channelJid)) {
-				continue
-			}
-
-			if (jidList.length >= MAX_NEWSLETTER_BATCH) {
-				throw new KernelError('service/invalid-request', `newsletterBatchAction accepts at most ${MAX_NEWSLETTER_BATCH} channels, got ${jidList.length + 1}`, {
-					count: jidList.length + 1,
-					max: MAX_NEWSLETTER_BATCH
-				})
-			}
-
-			seenBatchJids.add(channelJid)
-			jidList.push(channelJid)
+			throw new KernelError('service/invalid-request', 'newsletterBatchAction channel JIDs could not be read (an accessor threw)', {})
 		}
 
 		if (jidList.length === 0) {
@@ -1273,7 +1480,7 @@ export class NewsletterService implements DomainService {
 		// present delayMs must be a finite non-negative number —
 		// a string/NaN/negative delay silently became the default
 		// pacing while the caller believed its own applied.
-		if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+		if (options !== undefined && (typeof options !== 'object' || options === null || isArrayValue(options))) {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction options must be an object when supplied', {})
 		}
 
@@ -1287,7 +1494,12 @@ export class NewsletterService implements DomainService {
 		} catch {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction options could not be read', {})
 		}
-		if (sleepOption !== undefined && typeof sleepOption !== 'function') {
+		// HB-1004 addendum 258: the typeof verdict accepted a
+		// revoked sleep callable, so the batch ran and each
+		// delayed item failed batch-sleep-failed where a
+		// non-function sleep refuses the whole call. Liveness
+		// is part of the verdict.
+		if (sleepOption !== undefined && !isLiveFunction(sleepOption)) {
 			throw new KernelError('service/invalid-request', 'newsletterBatchAction sleep must be a function when supplied', {})
 		}
 
@@ -1334,7 +1546,7 @@ export class NewsletterService implements DomainService {
 				try {
 					await adoptThenable(sleep(delayMs))
 				} catch (error) {
-					outcomes.push({ jid, ok: false, errorCode: error instanceof KernelError ? error.code : 'service/batch-sleep-failed' })
+					outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? error.code : 'service/batch-sleep-failed' })
 					continue
 				}
 			}
@@ -1343,7 +1555,7 @@ export class NewsletterService implements DomainService {
 				await runOne(jid)
 				outcomes.push({ jid, ok: true })
 			} catch (error) {
-				outcomes.push({ jid, ok: false, errorCode: error instanceof KernelError ? error.code : 'service/batch-action-failed' })
+				outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? error.code : 'service/batch-action-failed' })
 			}
 		}
 
@@ -1402,7 +1614,7 @@ export class NewsletterService implements DomainService {
 			settings['picture'] = typeof settings['picture'] === 'string' && settings['picture'].length === 0 ? 'removed' : 'updated'
 		}
 
-		this.bus?.emit('newsletter-settings.update', { jid: channelJid, settings })
+		this.emitEvent('newsletter-settings.update', { jid: channelJid, settings })
 	}
 
 	async updateNewsletterName(jid: string, name: string): Promise<void> {
@@ -1423,7 +1635,7 @@ export class NewsletterService implements DomainService {
 		// HB-982 addendum 103: no cap stood before the base64
 		// encode — 20 MiB departed as a 27.9 MB body. The
 		// image takes the sticker-class 5 MiB cap.
-		const byteLength = imageBytes instanceof Uint8Array ? intrinsicByteLength(imageBytes) : -1
+		const byteLength = isByteArray(imageBytes) ? intrinsicByteLength(imageBytes) : -1
 		if (byteLength <= 0) {
 			throw new KernelError('service/invalid-request', 'updateNewsletterPicture requires non-empty image bytes', {
 				length: byteLength
@@ -1452,7 +1664,7 @@ export class NewsletterService implements DomainService {
 		const channelJid = canonicalNewsletterJid(jid, 'followNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.follow, DATA_PATHS.follow)
-		this.bus?.emit('newsletter-participants.update', { jid: channelJid, action: 'follow' })
+		this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'follow' })
 	}
 
 	async unfollowNewsletter(jid: string): Promise<void> {
@@ -1460,7 +1672,7 @@ export class NewsletterService implements DomainService {
 		const channelJid = canonicalNewsletterJid(jid, 'unfollowNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow)
-		this.bus?.emit('newsletter-participants.update', { jid: channelJid, action: 'unfollow' })
+		this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'unfollow' })
 	}
 
 	async muteNewsletter(jid: string): Promise<void> {
@@ -1471,7 +1683,7 @@ export class NewsletterService implements DomainService {
 		// HB-669: every other channel state mutation in this class
 		// emits after the Mex call succeeds; mute must too, so stores
 		// tracking muteState do not keep the stale value.
-		this.bus?.emit('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'ON' } })
+		this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'ON' } })
 	}
 
 	async unmuteNewsletter(jid: string): Promise<void> {
@@ -1479,7 +1691,7 @@ export class NewsletterService implements DomainService {
 		const channelJid = canonicalNewsletterJid(jid, 'unmuteNewsletter requires a channel JID')
 
 		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unmute, DATA_PATHS.unmute)
-		this.bus?.emit('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'OFF' } })
+		this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'OFF' } })
 	}
 
 	async reactToMessage(jid: string, messageId: string, reaction?: string): Promise<void> {
@@ -1549,7 +1761,7 @@ export class NewsletterService implements DomainService {
 		// must not be mistaken for success. assertIqOk is the same
 		// error validation without demanding an iq tag.
 		assertIqOk(result, 'newsletter:reaction')
-		this.bus?.emit('newsletter.reaction', {
+		this.emitEvent('newsletter.reaction', {
 			jid: channelJid,
 			messageId,
 			...(reaction ? { reaction } : {})
@@ -1640,7 +1852,7 @@ export class NewsletterService implements DomainService {
 				break
 			}
 		}
-		this.bus?.emit('newsletter.view', { jid: channelJid, count: refs.length })
+		this.emitEvent('newsletter.view', { jid: channelJid, count: refs.length })
 		return refs
 	}
 

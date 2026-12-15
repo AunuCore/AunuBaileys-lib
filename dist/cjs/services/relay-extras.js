@@ -21,6 +21,7 @@ const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const content_js_1 = require("./content.js");
+const interop_js_1 = require("./interop.js");
 const message_proto_js_1 = require("./message-proto.js");
 const serviceFail = (code, message, context) => {
     throw new errors_js_1.KernelError(`service/${code}`, message, context);
@@ -77,8 +78,20 @@ const hostRead = (read, fail) => {
  * (HB-858 addendum 5), mirrored from the encoder's predicate:
  * a known chat domain with a digit user part (the named
  * broadcast `status` included, group ids in their dash form).
+ *
+ * HB-858 addendum 14: the binding is the send path's own
+ * (isDigitChatAddress in messages.ts), segment cap and
+ * interop form included — a location card to an interop
+ * peer the service delivers to used to refuse here, and a
+ * 40-digit ghost user part the service refuses used to
+ * pass. One target, one verdict, at every gate.
  */
+const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 const isDigitChatAddress = (value) => {
+    const interop = (0, interop_js_1.parseInteropJid)(value);
+    if (interop !== undefined) {
+        return isCappedDigitSegment(interop.user);
+    }
     const parsed = (0, jid_js_1.parseJid)(value);
     if (parsed === undefined) {
         return false;
@@ -87,11 +100,13 @@ const isDigitChatAddress = (value) => {
         case 'user-pn':
         case 'user-lid':
         case 'newsletter':
-            return /^\d+$/.test(parsed.user);
-        case 'group':
-            return /^\d+(-\d+)?$/.test(parsed.user);
+            return isCappedDigitSegment(parsed.user);
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+        }
         case 'broadcast':
-            return parsed.user === 'status' || /^\d+$/.test(parsed.user);
+            return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
         default:
             return false;
     }
@@ -207,6 +222,23 @@ const canonicalBroadcastJid = (entry) => {
  * structurally before any send happens.
  */
 const validateBroadcastJidList = (input) => {
+    // HB-1004 addendum 261: the walk reads the caller's live
+    // list — a throwing length, element getter or iterator
+    // used to escape raw from this boundary. Every read
+    // below runs under one guard: an unreadable list takes
+    // the same structured refusal as a malformed one.
+    try {
+        return validateBroadcastJidListInner(input);
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        return serviceFail('broadcast-invalid-list', 'a broadcast relay list could not be read (an accessor threw)');
+    }
+};
+exports.validateBroadcastJidList = validateBroadcastJidList;
+const validateBroadcastJidListInner = (input) => {
     if (!isArrayValue(input) || input.length === 0) {
         return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs');
     }
@@ -248,8 +280,11 @@ const validateBroadcastJidList = (input) => {
         // list, and 'status@broadcast' is the status surface,
         // not a list a generic sender may deliver to. A
         // broadcast list carries a digit user part.
+        // HB-858 addendum 14: the digit part takes the send
+        // path's 32-digit segment cap — a 40-digit ghost
+        // list the service refuses used to relay here.
         const parsed = (0, jid_js_1.parseJid)(entry);
-        if (parsed === undefined || !/^\d+$/.test(parsed.user)) {
+        if (parsed === undefined || !isCappedDigitSegment(parsed.user)) {
             return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast list address with a digit user part', { jid: entry });
         }
         const canonical = canonicalBroadcastJid(entry);
@@ -265,7 +300,6 @@ const validateBroadcastJidList = (input) => {
     }
     return jids;
 };
-exports.validateBroadcastJidList = validateBroadcastJidList;
 /** Broadcast-list relay over an injected sender port. One instance, no module-level state. */
 class BroadcastRelay {
     sender;
@@ -382,9 +416,10 @@ class BroadcastRelay {
                     // already attached, never an orphan.
                     await new Promise((resolve, reject) => {
                         const timer = setTimeout(() => {
-                            reject(new errors_js_1.KernelError('service/broadcast-send-timeout', `the broadcast send to ${jid} did not settle within ${sendTimeoutMs} ms`, {
+                            reject(new errors_js_1.KernelError('service/broadcast-send-timeout', `the broadcast send to ${jid} did not settle within ${sendTimeoutMs} ms and may still be delivered`, {
                                 jid,
-                                sendTimeoutMs
+                                sendTimeoutMs,
+                                mayStillDeliver: true
                             }));
                         }, sendTimeoutMs);
                         sendPromise.then(() => {
@@ -399,6 +434,7 @@ class BroadcastRelay {
                 delivered.push(jid);
             }
             catch (error) {
+                const code = isKernelErrorValue(error) ? ((0, safe_render_js_1.safeErrorCode)(error) ?? 'service/broadcast-send-failed') : 'service/broadcast-send-failed';
                 failures.push({
                     jid,
                     // HB-1004 addendum 186: the code read is
@@ -406,8 +442,14 @@ class BroadcastRelay {
                     // to escape this capture raw and abort
                     // the fan-out before later recipients
                     // were attempted.
-                    code: isKernelErrorValue(error) ? ((0, safe_render_js_1.safeErrorCode)(error) ?? 'service/broadcast-send-failed') : 'service/broadcast-send-failed',
-                    message: safeErrorMessage(error)
+                    code,
+                    message: safeErrorMessage(error),
+                    // HB-676 addendum 117: a timeout failure is
+                    // its own class — the send may still land,
+                    // so the entry is marked may-still-deliver
+                    // instead of reading as a certain failure
+                    // a host would blindly retry.
+                    ...(code === 'service/broadcast-send-timeout' ? { mayStillDeliver: true } : {})
                 });
             }
         }
@@ -457,8 +499,20 @@ const validateAudioNormalizeParams = (input) => {
     return resolved;
 };
 exports.validateAudioNormalizeParams = validateAudioNormalizeParams;
+// HB-1004 addendum 244: instanceof runs getPrototypeOf on
+// the host value — a revoked proxy throws afresh inside
+// the shape probe, replacing the structured refusal the
+// probe exists to produce.
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
 const reqAudioBytes = (value) => {
-    if (!(value instanceof Uint8Array) || actualByteLength(value) === 0) {
+    if (!isBytes(value) || actualByteLength(value) === 0) {
         return serviceFail('audio-normalize-invalid-audio', 'audio normalisation needs a non-empty Uint8Array of audio bytes');
     }
     return value;
@@ -492,7 +546,7 @@ class AudioNormalizer {
                 reason: safeErrorMessage(error)
             });
         }
-        if (!(raw instanceof Uint8Array) || actualByteLength(raw) === 0) {
+        if (!isBytes(raw) || actualByteLength(raw) === 0) {
             return serviceFail('audio-normalize-invalid-response', 'the audio normalisation processor must answer with a non-empty Uint8Array');
         }
         return { audio: new Uint8Array(raw), params };
@@ -516,9 +570,14 @@ exports.normalizeAudioWith = normalizeAudioWith;
 // receive pipeline mints store keys under. A channel, group
 // or status participant, or a foreign-domain chat, used to
 // reach the port verbatim.
-const KEEP_DIGIT_USER_PART = /^\d+$/;
-const KEEP_GROUP_USER_PART = /^\d+(-\d+)?$/;
+// HB-858 addendum 14: the bindings take the send path's
+// segment cap and interop form — a 40-digit ghost chat the
+// service refuses used to reach the port as a keep key.
 const isKeepChatAddress = (jid) => {
+    const interop = (0, interop_js_1.parseInteropJid)(jid);
+    if (interop !== undefined) {
+        return isCappedDigitSegment(interop.user);
+    }
     const parsed = (0, jid_js_1.parseJid)(jid);
     if (parsed === undefined) {
         return false;
@@ -528,9 +587,11 @@ const isKeepChatAddress = (jid) => {
         case 'user-lid':
         case 'newsletter':
         case 'broadcast':
-            return KEEP_DIGIT_USER_PART.test(parsed.user);
-        case 'group':
-            return KEEP_GROUP_USER_PART.test(parsed.user);
+            return isCappedDigitSegment(parsed.user);
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+        }
         default:
             return false;
     }
@@ -541,7 +602,7 @@ const isKeepParticipantAddress = (jid) => {
         return false;
     }
     const parsed = (0, jid_js_1.parseJid)(jid);
-    return parsed !== undefined && KEEP_DIGIT_USER_PART.test(parsed.user);
+    return parsed !== undefined && isCappedDigitSegment(parsed.user);
 };
 const validateKeepMessageKey = (input) => {
     if (!isRecord(input)) {
@@ -551,8 +612,11 @@ const validateKeepMessageKey = (input) => {
     const reqKeyString = (value, what) => {
         // HB-1018 addendum 1: a whitespace-bearing key field
         // names no message — refuse it like the empty string.
-        if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
-            return serviceFail('keep-in-chat-invalid-key', `${what} must be a non-empty string`, { what });
+        // HB-858 addendum 14: the 256-character caller cap
+        // joins it — a 5.000-character id reached the port
+        // verbatim while the send path refuses the same id.
+        if (typeof value !== 'string' || value.length === 0 || value.length > 256 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+            return serviceFail('keep-in-chat-invalid-key', `${what} must be a non-empty string within the length cap`, { what });
         }
         return value;
     };

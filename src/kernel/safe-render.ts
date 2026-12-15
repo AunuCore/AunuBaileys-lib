@@ -62,10 +62,35 @@ export const intrinsicByteLength = (bytes: Uint8Array): number => {
 	}
 }
 
+const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'buffer'
+)?.get as ((this: Uint8Array) => ArrayBufferLike) | undefined
+
+const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array).prototype as object,
+	'byteOffset'
+)?.get as ((this: Uint8Array) => number) | undefined
+
 /** A copy of the view's intrinsic bytes, ignoring any shadowed length claim. */
 export const copyIntrinsicBytes = (bytes: Uint8Array): Uint8Array => {
+	// HB-1004 addendum 270: the copy used to ride the view's
+	// own subarray method — a subclass whose subarray throws
+	// (or answers a different view) silently produced an
+	// empty or fabricated copy that parsers then judged as
+	// the real bytes. The copy is built from the intrinsic
+	// buffer/offset/length instead, so no method on the
+	// supplied view participates.
 	try {
-		return new Uint8Array(bytes.subarray(0, intrinsicByteLength(bytes)))
+		const length = intrinsicByteLength(bytes)
+		if (length < 0 || !typedArrayBufferGetter || !typedArrayByteOffsetGetter) {
+			return new Uint8Array(0)
+		}
+
+		const view = new Uint8Array(typedArrayBufferGetter.call(bytes), typedArrayByteOffsetGetter.call(bytes), length)
+		const out = new Uint8Array(length)
+		out.set(view)
+		return out
 	} catch {
 		return new Uint8Array(0)
 	}

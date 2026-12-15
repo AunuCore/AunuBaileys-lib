@@ -96,8 +96,12 @@ const formatJid = (user, server, device) => {
     // device outside that range cannot be represented and must not be
     // stringified into a corrupt address.
     if (device !== undefined && (!Number.isInteger(device) || device < 0 || device > 0xffff)) {
-        throw new errors_js_1.CodecError('invalid-jid-device', `JID device index ${String(device)} is outside the representable range 0..65535`, {
-            device
+        // HB-1004 addendum 257: String(device) threw raw for a
+        // revoked or null-prototype device value, replacing
+        // this structured refusal; render defensively and
+        // keep the unrenderable value out of the context.
+        throw new errors_js_1.CodecError('invalid-jid-device', `JID device index ${(0, errors_js_1.safeStringify)(device)} is outside the representable range 0..65535`, {
+            device: typeof device === 'number' ? device : (0, errors_js_1.safeStringify)(device)
         });
     }
     return device === undefined ? `${user}@${server}` : `${user}:${device}@${server}`;

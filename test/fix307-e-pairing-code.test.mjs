@@ -291,7 +291,14 @@ test('HB-819 (R): a query failure after a QR pairing completed does not roll the
 	const request = harness.manager.requestPairingCode('6281234567890')
 	await harness.completeQrPairing()
 	releaseQuery()
-	await assert.rejects(request, (err) => err instanceof Error && err.message === 'rig transport dropped')
+	// HB-676 addendum 109: a raw port.query failure no longer
+	// escapes verbatim — it takes the structured
+	// session/pairing-query-failed verdict, with the rig's
+	// failure text carried in the message.
+	await assert.rejects(
+		request,
+		(err) => isSessionCode('pairing-query-failed')(err) && err.message.includes('rig transport dropped')
+	)
 	assert.equal(harness.creds.me.id, '6281234567890@s.whatsapp.net')
 	const stored = await harness.store.load()
 	assert.equal(stored.me.id, '6281234567890@s.whatsapp.net')

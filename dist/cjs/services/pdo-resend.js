@@ -33,6 +33,32 @@ const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 /** Own identities accepted per enumeration (HB-982 addendum 13). */
 const MAX_OWN_JIDS = 64;
+// HB-1004 addendum 240: `instanceof` runs getPrototypeOf on
+// the caught value, which throws afresh on a revoked proxy
+// a host getter threw — inside the catches below that
+// exist to produce the structured invalid-input verdict,
+// the raw TypeError replaced it. A value that cannot
+// answer the prototype question is not structured.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 241: Array.isArray throws on a revoked
+// proxy too — the ownJids shape probe ran outside any try,
+// so a revoked ownJids escaped raw instead of taking the
+// structured refusal every other malformed ownJids takes.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 // HB-953 addendum 2: candidate keys name stored messages —
 // a remote chat must be a known digit chat domain and a
 // participant (or own identity) a digit user address, the
@@ -117,7 +143,7 @@ const buildPdoResendKeys = (input) => {
         resolveAltJid = input.resolveAltJid;
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration input could not be read (an accessor threw)', {});
@@ -166,7 +192,7 @@ const buildPdoResendKeys = (input) => {
     // targetFromMe leaked verbatim into every result key's fromMe.
     // Null stays tolerated as "omitted", matching the existing
     // ?? / uncertain semantics below.
-    if (ownJidsInput !== undefined && ownJidsInput !== null && !Array.isArray(ownJidsInput)) {
+    if (ownJidsInput !== undefined && ownJidsInput !== null && !isArrayValue(ownJidsInput)) {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids must be an array of JID strings when present', {});
     }
     if (targetFromMe !== undefined && targetFromMe !== null && typeof targetFromMe !== 'boolean') {
@@ -183,10 +209,10 @@ const buildPdoResendKeys = (input) => {
     // or element getter answered raw here too.
     let ownCount = 0;
     try {
-        ownCount = Array.isArray(ownJidsInput) ? ownJidsInput.length : 0;
+        ownCount = isArrayValue(ownJidsInput) ? ownJidsInput.length : 0;
     }
     catch (error) {
-        if (error instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});
@@ -195,7 +221,7 @@ const buildPdoResendKeys = (input) => {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', `ownJids must hold at most ${MAX_OWN_JIDS} identities`, {});
     }
     const ownJidsSnapshot = [];
-    if (Array.isArray(ownJidsInput)) {
+    if (isArrayValue(ownJidsInput)) {
         for (let index = 0; index < ownCount; index += 1) {
             // HB-953 addendum 2: an own identity is a digit
             // user address — a ghost-domain entry can never
@@ -207,7 +233,7 @@ const buildPdoResendKeys = (input) => {
                 entry = ownJidsInput[index];
             }
             catch (error) {
-                if (error instanceof errors_js_1.KernelError) {
+                if (isKernelErrorValue(error)) {
                     throw error;
                 }
                 throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});

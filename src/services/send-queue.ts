@@ -14,7 +14,11 @@
 // the gaps are measured from send start times (the per-minute cap is
 // a rolling 60-second window over start times). Sending itself runs
 // through a caller-injected port — the caller wires the tree's
-// MessagesService.send — so this module owns pacing only.
+// MessagesService.send — so this module owns pacing only. The one
+// relaxation is a port call that outlives its timeout verdict
+// (HB-676 addendum 117): it keeps its own chat's serial slot until
+// it settles, while other chats proceed — per-chat order never
+// overlaps, and the timeout verdict is may-still-deliver.
 //
 // All state lives in the queue instance (no module singleton). One
 // entry's failure settles only that entry's promise; the queue keeps
@@ -30,6 +34,7 @@ import { KernelError, safeStringify } from '../kernel/errors.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import { snapshotPlainValue } from './content.js'
+import { parseInteropJid } from './interop.js'
 import type { ContentInput } from './message-proto.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
@@ -52,6 +57,17 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown => {
 	try {
 		return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 245: instanceof on a revoked thrown
+// value throws afresh inside the catch that exists to
+// produce the structured verdict.
+const isKernelErrorValue = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
 	} catch {
 		return false
 	}
@@ -83,8 +99,24 @@ const MAX_CHAT_ID_LENGTH = 256
  * gate, wait out its pacing, stamp the per-minute window,
  * and only then earn the port's refusal, delaying the next
  * legitimate send by a full window.
+ *
+ * HB-858 addendum 14: the binding is the send path's own
+ * (isDigitChatAddress in messages.ts), segment cap and
+ * interop form included — the queue used to refuse an
+ * interop target the service delivers to, and to admit a
+ * 40-digit ghost user part the service refuses, burning a
+ * per-minute slot on a send that could never leave. One
+ * target, one verdict, at every gate.
  */
+const isCappedDigitSegment = (segment: string): boolean =>
+	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
+
 const isDigitChatAddress = (value: string): boolean => {
+	const interop = parseInteropJid(value)
+	if (interop !== undefined) {
+		return isCappedDigitSegment(interop.user)
+	}
+
 	const parsed = parseJid(value)
 	if (parsed === undefined) {
 		return false
@@ -96,11 +128,14 @@ const isDigitChatAddress = (value: string): boolean => {
 		case 'lid':
 		case 'hosted.lid':
 		case 'newsletter':
-			return /^\d+$/.test(parsed.user)
-		case 'g.us':
-			return /^\d+(-\d+)?$/.test(parsed.user)
+			return isCappedDigitSegment(parsed.user)
+		case 'g.us': {
+			const segments = parsed.user.split('-')
+			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+		}
+
 		case 'broadcast':
-			return parsed.user === 'status' || /^\d+$/.test(parsed.user)
+			return parsed.user === 'status' || isCappedDigitSegment(parsed.user)
 		default:
 			return false
 	}
@@ -172,6 +207,15 @@ export interface SendQueueOptions {
 	 * must-settle: an in-flight send settles on its own even
 	 * after dispose(), though dispose() still settles idle
 	 * waiters at once.
+	 *
+	 * A timeout verdict means MAY STILL DELIVER (HB-676
+	 * addendum 117): the bound cannot cancel the port call,
+	 * so the timed-out send may yet reach its recipient —
+	 * the rejection carries `mayStillDeliver: true`, and
+	 * retrying it blindly can duplicate the message. The
+	 * next entry for the same chat starts only after the
+	 * timed-out call settles, preserving per-chat serial
+	 * order; entries for other chats proceed meanwhile.
 	 */
 	portTimeoutMs?: number
 	/** Injectable clock; tests pass a scripted one. */
@@ -185,6 +229,8 @@ interface QueueEntry {
 	content: ContentInput
 	resolve: (value: unknown) => void
 	reject: (error: unknown) => void
+	/** Per-chat pacing key: computed when the pump first considers the entry, revalidated before its start stamp (HB-858 addendum 15). */
+	pacingKey?: string
 }
 
 // HB-974 addendum 20: the queue sanitizers take the count
@@ -281,6 +327,18 @@ export class SendQueue {
 	/** The in-flight port call's timeout timer and its rejecter, while a bounded send runs (HB-676 addendum 99). */
 	private portTimer: ReturnType<typeof setTimeout> | undefined
 	private portReject: ((error: unknown) => void) | undefined
+	/**
+	 * Port calls that outlived their timeout verdict, by
+	 * pacing key (HB-676 addendum 117): the timeout cannot
+	 * cancel the call, so the next entry for the same chat
+	 * waits for the zombie to settle instead of running
+	 * concurrently with it — per-chat serial order holds,
+	 * and the timeout verdict is documented as
+	 * may-still-deliver rather than a certain failure.
+	 * Each value settles (never rejects) when its zombie
+	 * does; entries for other chats proceed meanwhile.
+	 */
+	private readonly zombies = new Map<string, Promise<void>>()
 
 	constructor(port: SendQueuePort, options: SendQueueOptions = {}) {
 		if (!isLiveFunction(port)) {
@@ -325,7 +383,13 @@ export class SendQueue {
 		this.perChatDelayMs = sanitizeGap(perChatDelayMs, 'perChatDelayMs')
 		this.maxPerMinute = sanitizePerMinute(maxPerMinute)
 		this.maxQueueSize = sanitizeQueueSize(maxQueueSize)
-		if (canonicalizeChatIdOption !== undefined && typeof canonicalizeChatIdOption !== 'function') {
+		// HB-1004 addendum 246: the function verdicts probe
+		// liveness, not just typeof — a revoked callable
+		// passes typeof, so construction used to accept a
+		// dead canonicalizer/clock/wait and the failure
+		// surfaced later as a raw throw or a silent
+		// degradation to spelling-only keying / wall clock.
+		if (canonicalizeChatIdOption !== undefined && !isLiveFunction(canonicalizeChatIdOption)) {
 			fail('send-queue-invalid-options', 'canonicalizeChatId must be a function when supplied', { canonicalizeChatId: typeof canonicalizeChatIdOption })
 		}
 
@@ -335,11 +399,11 @@ export class SendQueue {
 		// a non-function now/sleep used to pass construction and then
 		// throw inside pump(), where the failure dropped a shifted
 		// entry and orphaned the caller's promise.
-		if (nowOption !== undefined && typeof nowOption !== 'function') {
+		if (nowOption !== undefined && !isLiveFunction(nowOption)) {
 			fail('send-queue-invalid-options', 'now must be a function when supplied', { now: typeof nowOption })
 		}
 
-		if (sleepOption !== undefined && typeof sleepOption !== 'function') {
+		if (sleepOption !== undefined && !isLiveFunction(sleepOption)) {
 			fail('send-queue-invalid-options', 'sleep must be a function when supplied', { sleep: typeof sleepOption })
 		}
 
@@ -468,7 +532,7 @@ export class SendQueue {
 	 * port settling after its timeout settles into handlers
 	 * that are already attached, never an orphan.
 	 */
-	private callPort(entry: QueueEntry): Promise<unknown> {
+	private callPort(entry: QueueEntry, key: string): Promise<unknown> {
 		// HB-676 addendum 53: adopt the port result so a
 		// then() returning a rejected promise cannot
 		// orphan that rejection.
@@ -479,6 +543,7 @@ export class SendQueue {
 
 		const timeoutMs = this.portTimeoutMs
 		return new Promise<unknown>((resolve, reject) => {
+			let timedOut = false
 			const clearPortTimer = (): void => {
 				if (this.portTimer !== undefined) {
 					clearTimeout(this.portTimer)
@@ -490,21 +555,47 @@ export class SendQueue {
 
 			this.portReject = reject
 			this.portTimer = setTimeout(() => {
+				timedOut = true
 				clearPortTimer()
+				// HB-676 addendum 117: the call outlives its
+				// verdict — register it as this chat's zombie
+				// so the next same-chat entry waits for its
+				// settle instead of overlapping it, and mark
+				// the verdict may-still-deliver: the message
+				// may yet arrive, so a blind retry duplicates.
+				const settled = portPromise.then(
+					() => undefined,
+					() => undefined
+				)
+				this.zombies.set(key, settled)
+				void settled.then(() => {
+					if (this.zombies.get(key) === settled) {
+						this.zombies.delete(key)
+					}
+				})
 				reject(
-					new KernelError('runtime/send-queue-port-timeout', `the send port did not settle within ${timeoutMs} ms; the entry was timed out`, {
-						portTimeoutMs: timeoutMs
-					})
+					new KernelError(
+						'runtime/send-queue-port-timeout',
+						`the send port did not settle within ${timeoutMs} ms; the entry was timed out and may still be delivered`,
+						{
+							portTimeoutMs: timeoutMs,
+							mayStillDeliver: true
+						}
+					)
 				)
 			}, timeoutMs)
 			portPromise.then(
 				(value) => {
-					clearPortTimer()
-					resolve(value)
+					if (!timedOut) {
+						clearPortTimer()
+						resolve(value)
+					}
 				},
 				(error: unknown) => {
-					clearPortTimer()
-					reject(error)
+					if (!timedOut) {
+						clearPortTimer()
+						reject(error)
+					}
 				}
 			)
 		})
@@ -574,15 +665,50 @@ export class SendQueue {
 		this.running = true
 		try {
 			for (;;) {
-				const entry = this.entries.shift()
-				if (entry === undefined) {
+				if (this.disposed) {
+					const waiting = this.entries.splice(0, this.entries.length)
+					for (const entry of waiting) {
+						entry.reject(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
+					}
+
 					break
 				}
 
-				if (this.disposed) {
-					entry.reject(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
+				// Pick the first entry whose chat has no zombie
+				// port call in flight (HB-676 addendum 117): a
+				// timed-out call keeps its chat's serial slot
+				// until it settles, while other chats proceed.
+				// The pacing key is computed on first
+				// consideration and revalidated before the
+				// start stamp (HB-858 addendum 15) — one key
+				// governs the wait lookup and the stamp, so a
+				// canonicalizer that learns a new spelling
+				// mid-wait cannot split the gap across keys.
+				let pickedIndex = -1
+				for (let index = 0; index < this.entries.length; index += 1) {
+					const candidate = this.entries[index] as QueueEntry
+					candidate.pacingKey ??= this.pacingKey(candidate.chatId)
+					if (!this.zombies.has(candidate.pacingKey)) {
+						pickedIndex = index
+						break
+					}
+				}
+
+				if (pickedIndex === -1) {
+					if (this.entries.length === 0 && this.zombies.size === 0) {
+						break
+					}
+
+					// Everything left waits on a zombie (or the
+					// queue is empty but a zombie is still in
+					// flight, so idle() must not settle yet):
+					// sleep until one settles or dispose cuts in.
+					await Promise.race([...this.zombies.values(), this.disposedSignal])
 					continue
 				}
+
+				const [entry] = this.entries.splice(pickedIndex, 1) as [QueueEntry]
+				let key = entry.pacingKey as string
 
 				// The whole per-entry body is guarded (HB-676): the
 				// entry is already shifted, so a throwing injected
@@ -592,7 +718,50 @@ export class SendQueue {
 				// forever) and left pump()'s own promise an unhandled
 				// rejection.
 				try {
-					await this.waitForSlot(entry.chatId)
+					// HB-858 addendum 15: the pacing key is
+					// revalidated after the wait until it is
+					// stable — the wait lookup and the start
+					// stamp must name the SAME key, and that
+					// key must be the canonicalizer's current
+					// answer: a link learned during the wait
+					// (the wait can run a full per-minute
+					// window) used to leave the wait honouring
+					// the old key while the stamp landed under
+					// the new one, whose last start could be
+					// moments old — two starts to one peer
+					// closer than perChatDelayMs. A key that
+					// keeps flipping is a broken canonicalizer:
+					// fail the entry structurally instead of
+					// starting it under a guessed key. The
+					// zombie slot is rechecked under the final
+					// key for the same reason (HB-676
+					// addendum 117).
+					for (let round = 0; ; round += 1) {
+						if (round > 16) {
+							fail('send-queue-wait-failed', 'the send queue pacing key did not stabilise across waits')
+						}
+
+						await this.waitForSlot(key)
+						if (this.disposed) {
+							break
+						}
+
+						const rechecked = this.pacingKey(entry.chatId)
+						if (rechecked !== key) {
+							key = rechecked
+							entry.pacingKey = key
+							continue
+						}
+
+						const zombie = this.zombies.get(key)
+						if (zombie !== undefined) {
+							await Promise.race([zombie, this.disposedSignal])
+							continue
+						}
+
+						break
+					}
+
 					if (this.disposed) {
 						entry.reject(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
 						continue
@@ -605,7 +774,10 @@ export class SendQueue {
 					// waitForSlot's lookup. Addendum 11: the
 					// host identity canonicalizer, when bound,
 					// keys both spellings of one peer together.
-					this.lastChatStartAt.set(this.pacingKey(entry.chatId), startedAt)
+					// Addendum 15: the stamp reads the entry's
+					// revalidated key, the same one the final
+					// wait used.
+					this.lastChatStartAt.set(key, startedAt)
 					// Start times are recorded ONLY when a per-minute cap
 					// is configured (HB-610): the rolling window is the
 					// array's only reader, and uncapped it was pushed on
@@ -616,13 +788,13 @@ export class SendQueue {
 					}
 
 					try {
-						entry.resolve(await this.callPort(entry))
+						entry.resolve(await this.callPort(entry, key))
 					} catch (error) {
 						entry.reject(error)
 					}
 				} catch (error) {
 					entry.reject(
-						error instanceof KernelError
+						isKernelErrorValue(error)
 							? error
 							: new KernelError('runtime/send-queue-wait-failed', 'the send queue pacing wait failed for this entry', {
 									cause: safeErrorMessage(error)
@@ -657,8 +829,14 @@ export class SendQueue {
 		}
 	}
 
-	/** Wait until the global gap, the per-chat gap and the per-minute cap all allow the next start. */
-	private async waitForSlot(chatId: string): Promise<void> {
+	/**
+	 * Wait until the global gap, the per-chat gap and the
+	 * per-minute cap all allow the next start. The per-chat
+	 * lookup reads the key the pump revalidates around the
+	 * wait (HB-858 addendum 15), so lookup and stamp share
+	 * one stable key.
+	 */
+	private async waitForSlot(key: string): Promise<void> {
 		// HB-676 addendum 32: a finite but frozen injected clock
 		// plus an instantly-resolving sleep left waitMs constant
 		// forever — a microtask spin that starved dispose() and
@@ -682,7 +860,7 @@ export class SendQueue {
 				waitMs = Math.max(waitMs, this.lastGlobalStartAt + this.minDelayMs - now)
 			}
 
-			const lastChat = this.lastChatStartAt.get(this.pacingKey(chatId))
+			const lastChat = this.lastChatStartAt.get(key)
 			if (lastChat !== undefined) {
 				waitMs = Math.max(waitMs, lastChat + this.perChatDelayMs - now)
 			}

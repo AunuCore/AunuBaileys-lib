@@ -32,9 +32,9 @@ export interface NewsletterVoteReceipt {
  * the wire shape is not recorded in this tree.
  */
 export declare class NewsletterVotePoll {
-    private readonly sendVote?;
     private readonly now;
-    constructor(sendVote?: NewsletterVotePort | undefined, options?: {
+    private readonly sendVote;
+    constructor(sendVote?: NewsletterVotePort, options?: {
         now?: () => number;
     });
     /** Validate and cast one vote on a newsletter poll message. */

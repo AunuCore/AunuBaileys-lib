@@ -15,6 +15,40 @@ import { KernelError } from '../kernel/errors.js';
 import { settleThenable } from '../kernel/thenable.js';
 /** The client events this bridge forwards, in subscription order. */
 const BRIDGED_EVENTS = ['connection', 'close', 'creds'];
+// HB-1004 addendum 269: Array.isArray and instanceof throw
+// on a revoked proxy — the shape probes and the subscribe
+// catch below escaped raw instead of taking the
+// structured refusal they exist to produce, and a revoked
+// callable unsubscribe passed typeof and was committed as
+// a live handle dispose() could never release.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return true;
+    }
+};
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 export class ClientEventBridge {
     clientBus;
     name = 'event-bridge';
@@ -42,7 +76,7 @@ export class ClientEventBridge {
         // HB-889 addendum 2: the slot reads are pinned under a
         // guard — a throwing on/emit getter used to escape
         // construction raw.
-        if (!clientBus || typeof clientBus !== 'object' || Array.isArray(clientBus)) {
+        if (!clientBus || typeof clientBus !== 'object' || isArrayValue(clientBus)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
         }
         let onSlot;
@@ -52,10 +86,10 @@ export class ClientEventBridge {
         catch {
             throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on could not be read', {});
         }
-        if (typeof onSlot !== 'function') {
+        if (!isLiveFunction(onSlot)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
         }
-        if (!serviceBus || typeof serviceBus !== 'object' || Array.isArray(serviceBus)) {
+        if (!serviceBus || typeof serviceBus !== 'object' || isArrayValue(serviceBus)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
         }
         let emitSlot;
@@ -65,7 +99,7 @@ export class ClientEventBridge {
         catch {
             throw new KernelError('service/invalid-request', 'ClientEventBridge service bus emit could not be read', {});
         }
-        if (typeof emitSlot !== 'function') {
+        if (!isLiveFunction(emitSlot)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
         }
         this.serviceEmit = emitSlot.bind(serviceBus);
@@ -90,7 +124,7 @@ export class ClientEventBridge {
         catch {
             throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on could not be read', {});
         }
-        if (typeof onSlot !== 'function') {
+        if (!isLiveFunction(onSlot)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
         }
         let off;
@@ -98,7 +132,7 @@ export class ClientEventBridge {
             off = onSlot.call(this.clientBus, event, handler);
         }
         catch (error) {
-            if (error instanceof KernelError) {
+            if (isKernelErrorValue(error)) {
                 throw error;
             }
             throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on() threw when subscribing', {});
@@ -107,7 +141,7 @@ export class ClientEventBridge {
         // left dispose() unable to release the subscription, so
         // the next start() stacked a second one. Refuse it
         // before the handle is committed.
-        if (typeof off !== 'function') {
+        if (!isLiveFunction(off)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on must return an unsubscribe function', {});
         }
         return off;
@@ -154,10 +188,17 @@ export class ClientEventBridge {
                     // payload getter must not escape the
                     // handler any more than a throwing emit.
                     try {
+                        // HB-1004 addendum 269: pin each fact
+                        // to ONE read — state/reason were read
+                        // twice, so a flipping payload getter
+                        // forwarded contradictory facts
+                        // ({connection:'closed', isOnline:true}).
+                        const state = payload.state;
+                        const reason = payload.reason;
                         this.forward('connection.update', {
-                            connection: payload.state,
-                            ...(payload.state === 'open' ? { isOnline: true } : {}),
-                            ...(payload.reason !== undefined ? { reason: payload.reason } : {})
+                            connection: state,
+                            ...(state === 'open' ? { isOnline: true } : {}),
+                            ...(reason !== undefined ? { reason } : {})
                         });
                     }
                     catch {
@@ -172,10 +213,13 @@ export class ClientEventBridge {
                         return;
                     }
                     try {
+                        // HB-1004 addendum 269: one pinned
+                        // read, as on the connection forward.
+                        const reason = payload.reason;
                         this.forward('connection.update', {
                             connection: 'closed',
                             isOnline: false,
-                            ...(payload.reason !== undefined ? { reason: payload.reason } : {})
+                            ...(reason !== undefined ? { reason } : {})
                         });
                     }
                     catch {

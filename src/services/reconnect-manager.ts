@@ -51,13 +51,48 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`runtime/${code}`, message, context)
 }
 
+// HB-1004 addenda 247/249/250: shape, error and callable probes
+// must survive a revoked Proxy — `Array.isArray`, `instanceof`
+// and a bare `typeof` verdict respectively throw raw, throw
+// inside the catch that exists to produce the structured
+// verdict, or accept a dead callable as live. A value that
+// cannot answer its own shape is simply not that shape.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addendum 134: read one host-supplied option, converting a
 // throwing getter into the structured invalid-options refusal.
 const hostRead = <T>(read: () => T): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -216,7 +251,7 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 	}
 
 	// HB-975 addendum 29: an array is not an anti-ban options record.
-	if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+	if (value !== undefined && (value === null || typeof value !== 'object' || isArrayValue(value))) {
 		fail('reconnect-invalid-options', 'antiBan must be an options object or false when present', { antiBan: safeStringify(value) })
 	}
 
@@ -229,7 +264,14 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 	let codes: number[] = [503]
 	const rawCodes = opts.codes
 	if (rawCodes !== undefined) {
-		if (!Array.isArray(rawCodes) || rawCodes.length > 32 * 64) {
+		let rawCodesLength = -1
+		try {
+			rawCodesLength = isArrayValue(rawCodes) ? rawCodes.length : -1
+		} catch {
+			rawCodesLength = -1
+		}
+
+		if (!isArrayValue(rawCodes) || rawCodesLength < 0 || rawCodesLength > 32 * 64) {
 			fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
 		}
 
@@ -300,7 +342,7 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
  */
 const snapshotCloseInfo = (value: unknown): ReconnectCloseInfo => {
 	try {
-		if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+		if (value === null || typeof value !== 'object' || isArrayValue(value)) {
 			return { unexpected: true }
 		}
 
@@ -325,16 +367,20 @@ const snapshotCloseInfo = (value: unknown): ReconnectCloseInfo => {
  * (null, `{}`, undefined) is a failed attempt, never a socket.
  */
 const hasSocketShape = (value: unknown): value is ReconnectSocket => {
-	if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+	if (value === null || typeof value !== 'object' || isArrayValue(value)) {
 		return false
 	}
 
-	const events = (value as { events?: unknown }).events
-	if (events === null || typeof events !== 'object' || Array.isArray(events)) {
+	try {
+		const events = (value as { events?: unknown }).events
+		if (events === null || typeof events !== 'object' || isArrayValue(events)) {
+			return false
+		}
+
+		return isLiveFunction((events as { on?: unknown }).on) && isLiveFunction((value as { connect?: unknown }).connect)
+	} catch {
 		return false
 	}
-
-	return typeof (events as { on?: unknown }).on === 'function' && typeof (value as { connect?: unknown }).connect === 'function'
 }
 
 /** A thenable is any object/function with a callable `then` — the minimum an injected sleep must return for `await` to actually wait (HB-676 add. 6). */
@@ -371,7 +417,7 @@ const sanitizeVersion = (value: unknown): number[] | undefined => {
 		return undefined
 	}
 
-	if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
+	if (!isArrayValue(value) || value.length === 0 || value.length > 8) {
 		return undefined
 	}
 
@@ -443,7 +489,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private settleFirst: (() => void) | undefined
 
 	constructor(options: ReconnectManagerOptions) {
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
 		}
 
@@ -467,7 +513,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 		const antiBanOption = hostRead(() => options.antiBan)
 		const onWaiting = hostRead(() => options.onWaiting)
 		const now = hostRead(() => options.now)
-		if (typeof connect !== 'function') {
+		if (!isLiveFunction(connect)) {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
 		}
 
@@ -478,31 +524,31 @@ class ReconnectManagerImpl implements ReconnectManager {
 		// isLoggedOutClose never true, so a logged-out session
 		// reconnected until the budget ran out). Same refusal as
 		// the ports below.
-		if (onSocket !== undefined && typeof onSocket !== 'function') {
+		if (onSocket !== undefined && !isLiveFunction(onSocket)) {
 			fail('reconnect-invalid-options', 'onSocket must be a function when present', { onSocket: typeof onSocket })
 		}
 
-		if (versionProvider !== undefined && typeof versionProvider !== 'function') {
+		if (versionProvider !== undefined && !isLiveFunction(versionProvider)) {
 			fail('reconnect-invalid-options', 'versionProvider must be a function when present', { versionProvider: typeof versionProvider })
 		}
 
-		if (onGiveUp !== undefined && typeof onGiveUp !== 'function') {
+		if (onGiveUp !== undefined && !isLiveFunction(onGiveUp)) {
 			fail('reconnect-invalid-options', 'onGiveUp must be a function when present', { onGiveUp: typeof onGiveUp })
 		}
 
-		if (isLoggedOutClose !== undefined && typeof isLoggedOutClose !== 'function') {
+		if (isLoggedOutClose !== undefined && !isLiveFunction(isLoggedOutClose)) {
 			fail('reconnect-invalid-options', 'isLoggedOutClose must be a function when present', { isLoggedOutClose: typeof isLoggedOutClose })
 		}
 
-		if (sleep !== undefined && typeof sleep !== 'function') {
+		if (sleep !== undefined && !isLiveFunction(sleep)) {
 			fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof sleep })
 		}
 
-		if (now !== undefined && typeof now !== 'function') {
+		if (now !== undefined && !isLiveFunction(now)) {
 			fail('reconnect-invalid-options', 'now must be a function when present', { now: typeof now })
 		}
 
-		if (onWaiting !== undefined && typeof onWaiting !== 'function') {
+		if (onWaiting !== undefined && !isLiveFunction(onWaiting)) {
 			fail('reconnect-invalid-options', 'onWaiting must be a function when present', { onWaiting: typeof onWaiting })
 		}
 

@@ -5,7 +5,16 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BoundedMap = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
+// HB-982 addendum 112: a rejected option echoed into an error
+// message or context is capped at 512 characters — a
+// 100.000-character rejected cap rode whole into the message
+// (and every log line printing it). A numeric rejection keeps
+// its number in the context; anything else rides as the
+// capped echo.
+const echoRejectedValue = (value) => (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512);
+const contextRejectedValue = (value) => (typeof value === 'number' ? value : echoRejectedValue(value));
 /** HB-974 addendum 13: written ceiling on a BoundedMap cap. */
 const MAX_BOUNDED_ENTRIES = 1_000_000;
 /** HB-974 addenda 7 + 13: written ceiling on a BoundedMap TTL (one year of milliseconds). */
@@ -88,7 +97,7 @@ class BoundedMap {
         // so the written ceiling is one million entries, far
         // above every in-tree collection.
         if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_BOUNDED_ENTRIES) {
-            throw new errors_js_1.ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer up to ${MAX_BOUNDED_ENTRIES}, got ${(0, errors_js_1.safeStringify)(maxEntries)}`, { maxEntries });
+            throw new errors_js_1.ConfigError('invalid-max-entries', `BoundedMap maxEntries must be a positive integer up to ${MAX_BOUNDED_ENTRIES}, got ${echoRejectedValue(maxEntries)}`, { maxEntries: contextRejectedValue(maxEntries) });
         }
         // A NaN TTL would make entries immortal (now >= NaN is always
         // false), a negative one instantly dead, and Infinity immortal;
@@ -99,8 +108,8 @@ class BoundedMap {
         // a safe integer within one year of milliseconds.
         if (ttlMs !== undefined &&
             (typeof ttlMs !== 'number' || !Number.isSafeInteger(ttlMs) || ttlMs < 0 || ttlMs > MAX_BOUNDED_TTL_MS)) {
-            throw new errors_js_1.ConfigError('invalid-ttl', `BoundedMap ttlMs must be a non-negative integer up to ${MAX_BOUNDED_TTL_MS}, got ${(0, errors_js_1.safeStringify)(ttlMs)}`, {
-                ttlMs
+            throw new errors_js_1.ConfigError('invalid-ttl', `BoundedMap ttlMs must be a non-negative integer up to ${MAX_BOUNDED_TTL_MS}, got ${echoRejectedValue(ttlMs)}`, {
+                ttlMs: contextRejectedValue(ttlMs)
             });
         }
         // HB-1004 addendum 215: the function verdicts probe

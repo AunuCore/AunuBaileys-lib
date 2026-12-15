@@ -108,6 +108,17 @@ const isKernelErrorValue = (error) => {
         return false;
     }
 };
+// HB-1004 addendum 246: a revoked callable passes typeof;
+// the sender verdict probes liveness so a dead sender
+// takes the structured invalid-sender refusal at the gate.
+const isLiveFunction = (value) => {
+    try {
+        return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined;
+    }
+    catch {
+        return false;
+    }
+};
 const reqText = (value, what, max = MAX_BUILDER_TEXT_LENGTH) => {
     // HB-1018 add. 6: a whitespace-only label/id/code (or body)
     // passed the length-only guard and encoded as a ghost
@@ -225,7 +236,7 @@ const sendVia = async (sender, jidInput, built) => {
     catch {
         return fail('builder-invalid-sender', 'this builder was created with a sender port whose send() could not be read');
     }
-    if (typeof send !== 'function') {
+    if (!isLiveFunction(send)) {
         return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method');
     }
     // Parity options (HB-743 / HB-745): build() built this content
@@ -244,11 +255,26 @@ const sendVia = async (sender, jidInput, built) => {
     // send reported whatever the callbacks said. Adoption settles
     // the returned value too, the tree's standing isolation rule
     // at host boundaries.
-    return (0, thenable_js_1.adoptThenable)(send.call(sender, jid, built.content, {
-        legacyInteractive: true,
-        mentionFormat: 'keep',
-        ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
-    }));
+    // HB-676 addendum 108: the sender handoff is wrapped
+    // like sendViaPort wraps its own — adoption closed the
+    // orphan facet (addendum 84) but a raw sender throw
+    // still escaped with no code. A structured sender
+    // failure keeps its own code.
+    try {
+        return await (0, thenable_js_1.adoptThenable)(send.call(sender, jid, built.content, {
+            legacyInteractive: true,
+            mentionFormat: 'keep',
+            ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+        }));
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        return fail('builder-sender-failed', 'this builder sender port failed', {
+            reason: (0, errors_js_1.safeErrorMessage)(error)
+        });
+    }
 };
 /**
  * Fluent rich-response builder. Text primitives compile through the

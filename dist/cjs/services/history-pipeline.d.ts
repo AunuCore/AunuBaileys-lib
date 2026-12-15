@@ -48,7 +48,19 @@ export interface ProcessedHistory {
 export declare const processHistoryDocument: (document: HistorySyncDocument) => ProcessedHistory;
 export declare class HistorySyncService implements HistorySyncRouteTarget {
     readonly name = "history-sync-pipeline";
-    private readonly bus;
+    /**
+     * The bus emit snapshot bound once at construction
+     * (HB-1004 addendum 268): the emit sites used to read a
+     * fresh `emit` off the host bus per chunk, and a
+     * throwing/rejecting emit escaped handleNotification
+     * after the chunk was already consumed (the
+     * processedAnyChunk latch stands before the emit), so
+     * the retry read isLatest=false for a chunk the host
+     * never saw. Every emit now goes through this snapshot
+     * with throw/rejection isolation: a hostile bus loses
+     * the event, never the chunk's verdict.
+     */
+    private readonly busEmit;
     private readonly downloader;
     private readonly shouldSyncHistoryMessage;
     private readonly pausedTimeoutMs;
@@ -60,6 +72,8 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
     private recentTimer;
     private disposed;
     constructor(options: HistorySyncServiceOptions);
+    /** Emit one history event through the bound snapshot, isolated (HB-1004 addendum 268). */
+    private emitHistory;
     start(): void;
     /** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. */
     dispose(): void;

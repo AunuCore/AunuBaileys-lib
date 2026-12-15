@@ -107,6 +107,26 @@ export declare class ChannelStatusReceiver implements DomainService {
     private unsubscribe;
     private readonly seenStatuses;
     private subscribed;
+    /**
+     * HB-899 addendum 13: the subscription generation. A
+     * handler whose release failed (dead handle, async
+     * adoption still pending) stays registered at the port;
+     * the generation moves on dispose/restart so the
+     * orphaned handler stays inert instead of acking a
+     * second time beside its replacement.
+     */
+    private subscriptionGeneration;
+    /**
+     * HB-1004 addendum 258 + HB-975 addendum 66: the port and
+     * bus slots, snapshotted and bound at construction.
+     * start() read `this.port.onNode` live, so a slot revoked
+     * after construction threw raw at subscribe time; bus.emit
+     * and port.sendNode were never judged at all, so a dead
+     * emit/ack path silently lost valid statuses.
+     */
+    private readonly portOnNode;
+    private readonly portSendNode;
+    private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ChannelStatusEventMap> | undefined);
     start(): void;
     dispose(): void;

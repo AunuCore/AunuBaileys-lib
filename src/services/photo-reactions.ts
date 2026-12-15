@@ -431,11 +431,34 @@ const MAX_DESCRIPTOR_CLONE_DEPTH = 8
 const MAX_DESCRIPTOR_CLONE_KEYS = 256
 const MAX_MENTIONS = 256
 const MAX_MENTIONS_EXAMINED = MAX_MENTIONS * 64
+// HB-982 addendum 116: descriptor byte fields are judged
+// by intrinsic length before any copy — the largest byte
+// field a sticker descriptor legitimately carries is its
+// jpegThumbnail (capped at 256 KiB by the encoder), and
+// the whole snapshot shares one byte budget, so a giant
+// hash or nested byte field is refused before it is
+// copied instead of after.
+const MAX_DESCRIPTOR_BYTE_FIELD_BYTES = 256 * 1024
+const MAX_DESCRIPTOR_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
-const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
+interface DescriptorCloneBudget {
+	bytes: number
+}
+
+const cloneDescriptorValue = (value: unknown, depth: number, budget: DescriptorCloneBudget): unknown => {
 	if (isBytes(value)) {
-		if (intrinsicByteLength(value) < 0) {
+		const byteLength = intrinsicByteLength(value)
+		if (byteLength < 0) {
 			fail('photo-reaction-invalid-input', 'the sticker descriptor carried an unreadable byte field')
+		}
+
+		if (byteLength > MAX_DESCRIPTOR_BYTE_FIELD_BYTES) {
+			fail('photo-reaction-invalid-input', 'the sticker descriptor carried a byte field past the snapshot cap')
+		}
+
+		budget.bytes += byteLength
+		if (budget.bytes > MAX_DESCRIPTOR_SNAPSHOT_BYTES) {
+			fail('photo-reaction-invalid-input', 'the sticker descriptor carried more bytes than one snapshot may hold')
 		}
 
 		return copyIntrinsicBytes(value)
@@ -450,11 +473,19 @@ const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
 	}
 
 	if (isArrayValue(value)) {
-		const length = value.length
+		// HB-676 addendum 111: the array length is judged
+		// before it bounds the clone — a length trap
+		// answering a non-number made the take NaN and
+		// silently cloned the list as empty.
+		const length: unknown = value.length
+		if (!Number.isSafeInteger(length) || (length as number) < 0) {
+			fail('photo-reaction-invalid-input', 'the sticker descriptor carried an unreadable array length')
+		}
+
 		const out: unknown[] = []
-		const take = Math.min(length, MAX_DESCRIPTOR_CLONE_KEYS)
+		const take = Math.min(length as number, MAX_DESCRIPTOR_CLONE_KEYS)
 		for (let i = 0; i < take; i++) {
-			out.push(cloneDescriptorValue(value[i], depth + 1))
+			out.push(cloneDescriptorValue(value[i], depth + 1, budget))
 		}
 
 		return out
@@ -467,7 +498,7 @@ const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
 	}
 
 	for (const key of keys) {
-		out[key] = cloneDescriptorValue((value as Record<string, unknown>)[key], depth + 1)
+		out[key] = cloneDescriptorValue((value as Record<string, unknown>)[key], depth + 1, budget)
 	}
 
 	return out
@@ -481,9 +512,18 @@ const cloneDescriptorValue = (value: unknown, depth: number): unknown => {
 // to 256 first truncated a 300-entry list of 200 unique
 // addresses to a silent partial set, and 300 unique
 // addresses passed as 256 instead of refusing.
-const snapshotMentions = (value: unknown): unknown => {
+const snapshotMentions = (value: unknown, budget: DescriptorCloneBudget): unknown => {
 	if (!isArrayValue(value)) {
-		return cloneDescriptorValue(value, 0)
+		return cloneDescriptorValue(value, 0, budget)
+	}
+
+	// HB-676 addendum 111: the mentions length is pinned
+	// and judged before iteration — the iterator reads a
+	// non-number length as zero, so a lying mentions list
+	// silently snapshot as no mentions at all.
+	const pinnedLength: unknown = value.length
+	if (!Number.isSafeInteger(pinnedLength) || (pinnedLength as number) < 0) {
+		fail('photo-reaction-invalid-input', 'the sticker descriptor mentions list carried an unreadable length')
 	}
 
 	const seen = new Set<unknown>()
@@ -495,7 +535,7 @@ const snapshotMentions = (value: unknown): unknown => {
 			fail('photo-reaction-invalid-input', 'the sticker descriptor mentions list could not be read within its budget')
 		}
 
-		const cloned = cloneDescriptorValue(entry, 1)
+		const cloned = cloneDescriptorValue(entry, 1, budget)
 		if (seen.has(cloned)) {
 			continue
 		}
@@ -508,12 +548,17 @@ const snapshotMentions = (value: unknown): unknown => {
 		out.push(cloned)
 	}
 
+	if (examined !== pinnedLength) {
+		fail('photo-reaction-invalid-input', 'the sticker descriptor mentions list changed length while it was read')
+	}
+
 	return out
 }
 
 const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
 	const record = descriptor as unknown as Record<string, unknown>
 	const copy: Record<string, unknown> = {}
+	const budget: DescriptorCloneBudget = { bytes: 0 }
 	for (const field of DESCRIPTOR_FIELDS) {
 		const value = hostRead(() => record[field], 'photo-reaction-invalid-input', 'the sticker descriptor could not be read (an accessor threw)')
 		if (value === undefined) {
@@ -526,7 +571,7 @@ const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
 		// throw anywhere in it is the structured refusal,
 		// never the raw host error.
 		try {
-			copy[field] = field === 'mentions' ? snapshotMentions(value) : cloneDescriptorValue(value, 0)
+			copy[field] = field === 'mentions' ? snapshotMentions(value, budget) : cloneDescriptorValue(value, 0, budget)
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -677,11 +722,24 @@ export class PhotoReactions {
 		// intrinsic length like the sibling sticker surfaces
 		// judge theirs.
 		const listLength = ((): number => {
+			let pinned: unknown
 			try {
-				return list.length
+				pinned = list.length
 			} catch {
 				return fail('photo-reaction-invalid-input', 'the sticker list could not be read (an accessor threw)')
 			}
+
+			// HB-676 addendum 111: the pinned length is
+			// judged, not only read — a length trap
+			// answering a non-number slipped past both
+			// the empty check and the cap, and the walk
+			// then read the list as empty and resolved
+			// with nothing sent.
+			if (!Number.isSafeInteger(pinned) || (pinned as number) < 0) {
+				return fail('photo-reaction-invalid-input', 'the sticker list carried an unreadable length')
+			}
+
+			return pinned as number
 		})()
 
 		if (listLength === 0) {
@@ -755,6 +813,14 @@ export class PhotoReactions {
 					distinct.push(snapshot)
 				}
 			}
+
+			// HB-676 addendum 111: the walk must account
+			// for the pinned length — an iterator that
+			// yields fewer entries than the length
+			// promised silently dropped the rest.
+			if (examined !== listLength) {
+				fail('photo-reaction-invalid-input', 'the sticker list changed length while it was read')
+			}
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -805,7 +871,13 @@ export class PhotoReactions {
 			// previous send await — a dispose landing in either
 			// stops the next reaction instead of letting it go.
 			this.assertNotDisposed()
-			const sticker = prepared[index % prepared.length] as StickerInput
+			// HB-1004 addendum 259: each send cycle hands
+			// the port its own snapshot — the prepared
+			// object used to be shared across cycles, so
+			// a send port writing into its content
+			// argument poisoned every later send of the
+			// same call.
+			const sticker = snapshotDescriptor(prepared[index % prepared.length] as StickerInput)
 			// HB-676 addendum 90: a send-port failure is wrapped
 			// like the upload, converter and sleep ports in this
 			// file (and the sticker sender of addendum 86) — a
@@ -947,6 +1019,15 @@ export class PhotoReactions {
 			// HB-698 addendum 25: a dispose during the converter
 			// await stops before the upload is even started.
 			this.assertNotDisposed()
+			// HB-982 addendum 115: the byte ceiling is
+			// judged on the converter's answer before it
+			// is copied — the snapshot used to be taken
+			// first, so a giant webp paid a full copy
+			// before the cap refused it.
+			if (isBytes(webp) && intrinsicByteLength(webp) > MAX_PHOTO_STICKER_BYTES) {
+				fail('photo-reaction-conversion-failed', 'the converter port returned webp bytes over the sticker byte cap')
+			}
+
 			if (!isWebp(webp)) {
 				fail('photo-reaction-conversion-failed', 'the converter port did not return webp bytes')
 			}
@@ -954,11 +1035,6 @@ export class PhotoReactions {
 			// The converted bytes are snapshotted before any
 			// further port sees them (HB-1004 addendum 173).
 			webp = copyIntrinsicBytes(webp)
-			// HB-982 addendum 95: the converter's answer
-			// takes the same byte ceiling as caller bytes.
-			if (webp.length > MAX_PHOTO_STICKER_BYTES) {
-				fail('photo-reaction-conversion-failed', 'the converter port returned webp bytes over the sticker byte cap')
-			}
 		}
 
 		// HB-868: same wrap for the upload port — its rejection used
@@ -1422,9 +1498,26 @@ export class ReactionTapWatcher {
 		// unreadable event is dropped, like a malformed one.
 		let removed: unknown
 		let timestampMs: unknown
+		let key: unknown
+		let reactor: unknown
+		let emoji: unknown
+		let keyChat: unknown
+		let keyId: unknown
+		let keyParticipant: unknown
+		let keyFromMe: unknown
 		try {
 			removed = event.removed
 			timestampMs = event.timestampMs
+			key = event.key
+			reactor = event.reactor
+			emoji = event.emoji
+			if (key !== null && typeof key === 'object' && !Array.isArray(key)) {
+				const record = key as Record<string, unknown>
+				keyChat = record['chat']
+				keyId = record['id']
+				keyParticipant = record['participant']
+				keyFromMe = record['fromMe']
+			}
 		} catch {
 			return
 		}
@@ -1445,6 +1538,27 @@ export class ReactionTapWatcher {
 			return
 		}
 
+		// HB-676 addendum 121: the key, reactor and emoji
+		// take the same malformed gate — an event without
+		// a key used to share one cooldown bucket with
+		// every other keyless tap, a numeric reactor
+		// collided with its string spelling, and a
+		// non-string emoji reached the handler verbatim.
+		if (
+			typeof reactor !== 'string' ||
+			reactor.length === 0 ||
+			typeof emoji !== 'string' ||
+			emoji.length === 0 ||
+			typeof keyChat !== 'string' ||
+			keyChat.length === 0 ||
+			typeof keyId !== 'string' ||
+			keyId.length === 0 ||
+			(keyParticipant !== undefined && typeof keyParticipant !== 'string') ||
+			(keyFromMe !== undefined && typeof keyFromMe !== 'boolean')
+		) {
+			return
+		}
+
 		// HB-831 addendum 2: freshness is judged both ways
 		// from one clock reading — a tap stamped beyond the
 		// future-skew bound is dropped like a stale one
@@ -1460,12 +1574,11 @@ export class ReactionTapWatcher {
 
 		const cooldownMs = this.cooldownMs
 		if (cooldownMs > 0) {
-			let tapKey: string
-			try {
-				tapKey = `${event.reactor}\u0000${event.key?.chat ?? ''}\u0000${event.key?.id ?? ''}`
-			} catch {
-				return
-			}
+			// HB-676 addendum 121: the bucket keys on the
+			// pinned, judged identity above — re-reading
+			// the event here let a flipping getter move
+			// the tap into another message's bucket.
+			const tapKey = `${reactor as string}\u0000${keyChat as string}\u0000${keyId as string}`
 			const last = this.lastTapAt.get(tapKey)
 			if (last !== undefined && now - last < cooldownMs) {
 				return

@@ -575,6 +575,8 @@ export declare class MessagesService implements DomainService {
     /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
     private readonly portNoteAppStateSyncKeyShare;
     private readonly portNoteHistorySyncCommitted;
+    /** HB-1035 addendum 26: the core's app-state key-request subscription, snapshotted like the other app-state ports. */
+    private readonly portOnAppStateKeyRequest;
     private readonly portIdentity;
     private readonly busOn;
     private readonly busEmit;
@@ -939,6 +941,8 @@ export declare class MessagesService implements DomainService {
     private receiptUnsubscribe;
     private ackUnsubscribe;
     private settingsUnsubscribe;
+    /** HB-1035 addendum 26: the app-state key-request subscription's unsubscribe. */
+    private appStateKeyRequestUnsubscribe;
     private disposed;
     private started;
     /**
@@ -1070,6 +1074,16 @@ export declare class MessagesService implements DomainService {
     private callUnsubscribe;
     start(): void;
     dispose(): void;
+    /**
+     * HB-1035 addendum 26: ask the primary for the app-state
+     * keys the core's syncd fetch named. The request is a
+     * protocol message to the account's own primary JID
+     * (the companion's me id without its device part); the
+     * primary answers with a key share, which the receive
+     * path hands to the core. Fire-and-forget sync duty: a
+     * send failure is contained by the caller.
+     */
+    private sendAppStateKeyRequest;
     send(chatJid: string, content: ContentInput, opts?: SendOptions): Promise<StoredMessage>;
     /**
      * The one send path for every stanza this service emits with content
@@ -1477,6 +1491,25 @@ export declare class MessagesService implements DomainService {
      */
     private validatedStoredRecord;
     private storeGet;
+    /**
+     * One store lookup under the service's time bound
+     * (HB-885 addendum 5 / HB-1043 addendum 7): a store get
+     * that never settles used to wedge the retry-receipt
+     * chain behind it forever and accumulate ack handlers
+     * without bound — neither caller had any other way to
+     * make progress, because the lookup IS their progress.
+     * The bound is the lock bound the rest of the service
+     * already runs on; expiry rejects with the structured
+     * store-lookup-timeout verdict, which both callers
+     * already route through their store-failure paths (the
+     * retry cap stays uncharged, the ack rejection parks).
+     * The underlying store promise is adopted through the
+     * race, so a late settlement or rejection is consumed,
+     * never orphaned.
+     */
+    private storeGetBounded;
+    /** Race one await against the service time bound; expiry rejects with the caller's structured verdict. */
+    private withServiceTimeout;
     /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
     private storeGetInbound;
     /** Commit one record, awaited (HB-676 addendum 28): a rejection propagates to the caller's commit-failure path. */
@@ -1600,13 +1633,15 @@ export declare class MessagesService implements DomainService {
     /**
      * HB-1038: a redelivery of a committed stanza whose bot
      * payload is still pending retries the payload instead of
-     * being swallowed by dedup. Returns true when a pending
-     * payload governed this delivery (the caller returns
-     * either way): on success the pending flag clears, the
-     * withheld receipt leaves, and the payload is announced;
-     * on failure the receipt stays withheld so the server
-     * redelivers again. False when no pending payload stands
-     * — the ordinary dedup behaviour applies.
+     * being swallowed by dedup. Returns 'landed' when the
+     * payload opened (the pending flag clears, the withheld
+     * receipt leaves, and the payload is announced),
+     * 'pending' when a pending payload governed this
+     * delivery but is still unopened — the caller declines
+     * the ack (HB-1035 addendum 25), because the withheld
+     * receipt alone never provoked the next redelivery —
+     * and false when no pending payload stands, so the
+     * ordinary dedup behaviour applies.
      */
     /** The sender-namespaced pending-bot key for one stanza (HB-1038 addendum 1). */
     private botPendingKeyOf;

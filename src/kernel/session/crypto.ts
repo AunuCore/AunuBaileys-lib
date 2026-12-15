@@ -490,23 +490,53 @@ export const xeddsaVerify = (publicKey: Uint8Array, message: Uint8Array, signatu
 
 /** Produce an XEdDSA signature with an X25519 key pair (offline rig / tests). */
 export const xeddsaSign = (pair: KeyPairBytes, message: Uint8Array): Buffer => {
-	const clamped = Buffer.from(pair.privateKey)
-	clamped[0] = clamped[0]! & 248
-	clamped[31] = (clamped[31]! & 127) | 64
-	const scalar = bytesToBigIntLE(clamped)
-	const publicPoint = edwardsScalarMult(scalar, edwardsBase())
-	const publicEncoded = encodeEdwardsPoint(publicPoint)
-	const noncePrefix = Buffer.alloc(32, 0xff)
-	noncePrefix[0] = 0xfe
-	const nonceHash = sha512(Buffer.concat([noncePrefix, clamped, Buffer.from(message)]))
-	const nonce = bytesToBigIntLE(nonceHash) % ED_L
-	const nonceEncoded = encodeEdwardsPoint(edwardsScalarMult(nonce, edwardsBase()))
-	const challenge = bytesToBigIntLE(sha512(Buffer.concat([nonceEncoded, publicEncoded, Buffer.from(message)]))) % ED_L
-	const s = (nonce + challenge * scalar) % ED_L
-	const signature = Buffer.concat([nonceEncoded, bigIntToBytesLE(s, 32)])
-	if (publicEncoded[31]! & 0x80) {
-		signature[63] = signature[63]! | 0x80
+	// HB-1004 addendum 251: gate and guard like ed25519Sign —
+	// the raw Buffer.from(pair.privateKey) signed happily over
+	// a truncated key, producing a 64-byte signature that
+	// failed verification with no signal, and a revoked
+	// pair/privateKey/message escaped as a raw TypeError. The
+	// key length is judged intrinsically (addendum 150), the
+	// message must be a measurable byte view, and every
+	// failure leaves as sign-failed.
+	let privateKey: Uint8Array
+	try {
+		privateKey = pair.privateKey
+	} catch {
+		throw new SessionError('sign-failed', 'XEdDSA signing failed — the signing key pair could not be read')
 	}
 
-	return signature
+	const privateKeyLength = intrinsicLength(privateKey)
+	if (privateKeyLength !== 32) {
+		throw new SessionError('sign-failed', `XEdDSA signing requires a 32-byte private key, got ${privateKeyLength}`)
+	}
+
+	const messageLength = intrinsicLength(message)
+	if (messageLength < 0) {
+		throw new SessionError('sign-failed', 'XEdDSA signing requires the message as a measurable byte view')
+	}
+
+	try {
+		const clamped = Buffer.from(intrinsicSubarray(privateKey, 0, 32))
+		clamped[0] = clamped[0]! & 248
+		clamped[31] = (clamped[31]! & 127) | 64
+		const messageBytes = Buffer.from(intrinsicSubarray(message, 0, messageLength))
+		const scalar = bytesToBigIntLE(clamped)
+		const publicPoint = edwardsScalarMult(scalar, edwardsBase())
+		const publicEncoded = encodeEdwardsPoint(publicPoint)
+		const noncePrefix = Buffer.alloc(32, 0xff)
+		noncePrefix[0] = 0xfe
+		const nonceHash = sha512(Buffer.concat([noncePrefix, clamped, messageBytes]))
+		const nonce = bytesToBigIntLE(nonceHash) % ED_L
+		const nonceEncoded = encodeEdwardsPoint(edwardsScalarMult(nonce, edwardsBase()))
+		const challenge = bytesToBigIntLE(sha512(Buffer.concat([nonceEncoded, publicEncoded, messageBytes]))) % ED_L
+		const s = (nonce + challenge * scalar) % ED_L
+		const signature = Buffer.concat([nonceEncoded, bigIntToBytesLE(s, 32)])
+		if (publicEncoded[31]! & 0x80) {
+			signature[63] = signature[63]! | 0x80
+		}
+
+		return signature
+	} catch {
+		throw new SessionError('sign-failed', 'XEdDSA signing failed — the signing key pair is malformed')
+	}
 }

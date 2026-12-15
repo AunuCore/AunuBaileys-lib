@@ -132,38 +132,59 @@ const ACCOUNT_LID_SHAPE = /^[^@\s]+@lid$/
  */
 export const buildHistorySyncOnDemandRequest = (input: HistorySyncOnDemandRequestInput): HistorySyncOnDemandRequestDescriptor => {
 	const raw: unknown = input
-	if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+	// HB-1004 addendum 241: Array.isArray throws on a revoked
+	// proxy — the entry shape probe itself escaped raw
+	// instead of taking the structured refusal below.
+	let isArray = false
+	try {
+		isArray = Array.isArray(raw)
+	} catch {
+		isArray = true
+	}
+
+	if (typeof raw !== 'object' || raw === null || isArray) {
 		invalidOnDemandRequest('request', 'the on-demand history-sync request input must be an object')
 	}
 
 	const record = raw as Record<string, unknown>
+	// HB-1004 addendum 241: the field reads are pinned under
+	// the same guard — a throwing field getter (or a revoked
+	// record that passed the typeof probe) escaped raw
+	// between the shape verdict and the field verdicts.
+	const readField = (field: string): unknown => {
+		try {
+			return record[field]
+		} catch {
+			return invalidOnDemandRequest('request', 'the on-demand history-sync request input could not be read (an accessor threw)')
+		}
+	}
 
-	const chatJid = record['chatJid']
+	const chatJid = readField('chatJid')
 	if (typeof chatJid !== 'string' || !CHAT_JID_SHAPE.test(chatJid)) {
 		invalidOnDemandRequest('chatJid', 'chatJid must be a non-empty JID-shaped address string (user@server)')
 	}
 
-	const onDemandMsgCount = record['onDemandMsgCount']
+	const onDemandMsgCount = readField('onDemandMsgCount')
 	if (typeof onDemandMsgCount !== 'number' || !Number.isSafeInteger(onDemandMsgCount) || onDemandMsgCount < 1 || onDemandMsgCount > HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT) {
 		invalidOnDemandRequest('onDemandMsgCount', `onDemandMsgCount must be a positive safe integer no larger than ${HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT}`)
 	}
 
-	const accountLid = record['accountLid']
+	const accountLid = readField('accountLid')
 	if (typeof accountLid !== 'string' || !ACCOUNT_LID_SHAPE.test(accountLid)) {
 		invalidOnDemandRequest('accountLid', 'accountLid must be a non-empty address string ending in @lid')
 	}
 
-	const oldestMsgId = record['oldestMsgId']
+	const oldestMsgId = readField('oldestMsgId')
 	if (typeof oldestMsgId !== 'string' || oldestMsgId.trim().length === 0) {
 		invalidOnDemandRequest('oldestMsgId', 'oldestMsgId must be a non-empty string')
 	}
 
-	const oldestMsgTimestampMs = record['oldestMsgTimestampMs']
+	const oldestMsgTimestampMs = readField('oldestMsgTimestampMs')
 	if (typeof oldestMsgTimestampMs !== 'number' || !Number.isSafeInteger(oldestMsgTimestampMs) || oldestMsgTimestampMs < 0) {
 		invalidOnDemandRequest('oldestMsgTimestampMs', 'oldestMsgTimestampMs must be a safe integer >= 0')
 	}
 
-	const oldestMsgFromMe = record['oldestMsgFromMe']
+	const oldestMsgFromMe = readField('oldestMsgFromMe')
 	if (typeof oldestMsgFromMe !== 'boolean') {
 		invalidOnDemandRequest('oldestMsgFromMe', 'oldestMsgFromMe must be a boolean')
 	}
@@ -200,9 +221,28 @@ export const encodeHistorySyncOnDemandRequest = (descriptor: HistorySyncOnDemand
 		)
 	}
 
+	// HB-1004 addendum 241: the descriptor reads take the
+	// same guard — a revoked descriptor threw raw here,
+	// replacing the structured refusal this function exists
+	// to produce. Unreadable names fall back to the recorded
+	// constants the refusal already names.
+	let requestFieldName: string = HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME
+	let memberName: string = HISTORY_SYNC_ON_DEMAND_MEMBER_NAME
+	try {
+		if (typeof descriptor.requestFieldName === 'string') {
+			requestFieldName = descriptor.requestFieldName
+		}
+
+		if (typeof descriptor.memberName === 'string') {
+			memberName = descriptor.memberName
+		}
+	} catch {
+		// The recorded constants above stand.
+	}
+
 	throw new KernelError(
 		'content/history-sync-on-demand-wire-unrecorded',
-		`the wire shape of ${descriptor.requestFieldName} is not recorded in the protocol notes (no member value, field number or wire type for ${descriptor.memberName}); encoding it would be a guess, so it is refused`,
+		`the wire shape of ${requestFieldName} is not recorded in the protocol notes (no member value, field number or wire type for ${memberName}); encoding it would be a guess, so it is refused`,
 		{ recordedName: HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, memberName: HISTORY_SYNC_ON_DEMAND_MEMBER_NAME }
 	)
 }

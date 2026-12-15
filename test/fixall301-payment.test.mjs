@@ -222,7 +222,7 @@ test('buildPaymentReminder encodes and decodes through the tree proto path', () 
 		amount: money(150, 'IDR'),
 		frequency: 'weekly',
 		recipient: '628111@s.whatsapp.net',
-		dueAt: 1735689600000,
+		dueAt: 1735689600, // epoch seconds; HB-974 add. 46 ceiling domain (batch 3.0.24)
 		note: 'Subscription renewal'
 	})
 	assert.equal(built.payload.kind, 'payment-reminder')

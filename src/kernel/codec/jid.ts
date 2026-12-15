@@ -5,7 +5,7 @@
 // for the compact AD_JID wire form; the domain type byte values below are
 // wire constants (see spec/wire-codec.md).
 
-import { CodecError } from '../errors.js'
+import { CodecError, safeStringify } from '../errors.js'
 
 /** Addressing domains for the compact JID wire form. */
 // Frozen (HB-988 addendum 4): `as const` is type-level only, and the
@@ -115,8 +115,12 @@ export const formatJid = (user: string, server: string, device?: number): string
 	// device outside that range cannot be represented and must not be
 	// stringified into a corrupt address.
 	if (device !== undefined && (!Number.isInteger(device) || device < 0 || device > 0xffff)) {
-		throw new CodecError('invalid-jid-device', `JID device index ${String(device)} is outside the representable range 0..65535`, {
-			device
+		// HB-1004 addendum 257: String(device) threw raw for a
+		// revoked or null-prototype device value, replacing
+		// this structured refusal; render defensively and
+		// keep the unrenderable value out of the context.
+		throw new CodecError('invalid-jid-device', `JID device index ${safeStringify(device)} is outside the representable range 0..65535`, {
+			device: typeof device === 'number' ? device : safeStringify(device)
 		})
 	}
 

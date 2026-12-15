@@ -10,6 +10,18 @@ export declare class PresenceService implements DomainService {
     private presenceUnsubscribe;
     private chatstateUnsubscribe;
     /**
+     * HB-899 addendum 14: the subscription generation and
+     * the started latch. dispose() cleared each handle
+     * before calling it, so a throwing unsubscribe was lost
+     * forever — the orphaned handler passed the
+     * handle-presence guard again after restart and emitted
+     * twice. Handles now survive a failed release for the
+     * next dispose/start retry, and the generation keeps a
+     * handler whose release never landed inert.
+     */
+    private subscriptionGeneration;
+    private started;
+    /**
      * HB-1004 addendum 187: the bus emit slot, snapshotted and
      * bound at construction. emitPresence read `this.bus?.emit`
      * live on every call — a bus whose emit getter turned
@@ -44,6 +56,14 @@ export declare class PresenceService implements DomainService {
      */
     private sendPresenceNode;
     start(): void;
+    /**
+     * HB-899 addendum 14: attempt both retained handles; a
+     * handle clears only when its release lands (no sync
+     * throw), so a failed release is retried by the next
+     * dispose()/start() instead of being lost. Every handle
+     * is attempted in this pass regardless.
+     */
+    private releaseRetained;
     dispose(): void;
     private handlePresence;
     private handleChatstate;

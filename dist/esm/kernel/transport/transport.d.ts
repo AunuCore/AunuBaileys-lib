@@ -43,8 +43,8 @@ export declare const backoffDelay: (attempt: number, options?: BackoffOptions) =
  * Owns the single reconnect timer for a transport. `stop()` clears the
  * pending timer and disarms the timer: after `stop()` the callback can
  * never fire and `schedule()` is a no-op until `reset()` re-arms it.
- * `reset()` also zeroes the attempt count; it does not cancel a timer
- * that is already pending.
+ * `reset()` also zeroes the attempt count and cancels a pending
+ * timer, so the next schedule recomputes its delay (HB-930 add. 1).
  */
 export declare class ReconnectTimer {
     private readonly callback;

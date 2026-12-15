@@ -19,7 +19,7 @@ import { chmod, link, mkdir, open, readdir, readFile, rename, stat, unlink } fro
 import { basename, dirname, join } from 'node:path'
 
 import { ConfigError, KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import {
@@ -140,10 +140,48 @@ const callBackend = async <T>(operation: string, invoke: () => unknown): Promise
 		// cannot answer its own `then`/prototype is a failed
 		// backend answer, and one revoked only after this
 		// probe still meets the callers' shape probes.
+		let resultThen: unknown
+		if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+			try {
+				resultThen = (result as { then?: unknown }).then
+				Object.getPrototypeOf(result)
+			} catch {
+				return fail('backend-failed', `the auth-state backend ${operation} answered an unreadable value`, { operation })
+			}
+		}
+
+		// HB-1004 addendum 264: the probe above is not the last
+		// read — returning the raw result from this async
+		// function re-assimilates it, reading `then` again
+		// outside this try. An answer whose `then` read cleanly
+		// for the probe but flipped (threw, or was revoked)
+		// before that return assimilation escaped as a raw
+		// TypeError past the backend-failed verdict. The
+		// return assimilation is therefore judged here, in
+		// the same synchronous stretch as the return itself:
+		// a non-thenable answer is probed once more (the
+		// assimilation's own read follows synchronously, so
+		// no revocation can land between them, and one that
+		// lands later still meets the callers' shape probes);
+		// a thenable answer is assimilated inside the wrap
+		// and its settled value probed the same way.
+		if (typeof resultThen === 'function') {
+			const assimilated = await adoptThenable(result)
+			if (assimilated !== null && (typeof assimilated === 'object' || typeof assimilated === 'function')) {
+				try {
+					void (assimilated as { then?: unknown }).then
+					Object.getPrototypeOf(assimilated)
+				} catch {
+					return fail('backend-failed', `the auth-state backend ${operation} answered an unreadable value`, { operation })
+				}
+			}
+
+			return assimilated as T
+		}
+
 		if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
 			try {
 				void (result as { then?: unknown }).then
-				Object.getPrototypeOf(result)
 			} catch {
 				return fail('backend-failed', `the auth-state backend ${operation} answered an unreadable value`, { operation })
 			}
@@ -240,9 +278,15 @@ const reqStoredString = (value: unknown, what: string): string => {
 // range (mirroring the provider's load guards and the in-memory
 // store); load/decode callers keep the wide default so a stored
 // record's diagnosis stays with the provider.
+// HB-982 addendum 112: a rejected value echoed into an error
+// message is capped like safeErrorMessage caps foreign error
+// text — a 100.000-character rejected id used to ride whole
+// into the message (and every log line printing it).
+const echoRejectedValue = (value: unknown): string => sliceWellFormed(safeStringify(value), 512)
+
 const reqId = (value: unknown, what: string, min = 0, max = Number.MAX_SAFE_INTEGER): number => {
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || (value as number) < min || (value as number) > max) {
-		fail('invalid-id', `${what} must be an integer in [${min}, ${max}], got ${safeStringify(value)}`, { what })
+		fail('invalid-id', `${what} must be an integer in [${min}, ${max}], got ${echoRejectedValue(value)}`, { what })
 	}
 
 	return value as number
@@ -289,6 +333,9 @@ const parseJsonRecord = (text: string, what: string): Record<string, unknown> =>
 
 /** Largest single stored value (characters); auth records are keys and small blobs, never bulk data. */
 const MAX_VALUE_LENGTH = 8 * 1024 * 1024
+// HB-1059 addendum 1: per-collection write-queue depth cap,
+// mirroring the apply queue's MAX_APPLY_QUEUE_DEPTH (500).
+const MAX_SERIALIZE_QUEUE_DEPTH = 500
 
 /** Largest store key (characters); keys embed addresses and state keys, which are short by construction. */
 const MAX_KEY_LENGTH = 1024
@@ -450,7 +497,17 @@ const snapshotBackendKeys = (value: unknown, what: string): string[] => {
 				fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what })
 			}
 
-			if (step.done === true) {
+			// HB-676 addendum 107: IteratorResult.done is a
+			// boolean in the contract. A present non-boolean
+			// (done: 1) is a malformed listing, not a finished
+			// one — walking past it silently dropped the
+			// entries behind it from clear/trim accounting.
+			const stepDone: unknown = step.done
+			if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+				fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what })
+			}
+
+			if (stepDone === true) {
 				break
 			}
 
@@ -882,6 +939,28 @@ const reqKeyBytes = (value: unknown, what: string, exactLength?: number, publicK
 		fail('invalid-record', `${what} must not be empty`, { what })
 	}
 
+	// HB-1004 addenda 266/271: judge (and hand back) an
+	// intrinsic copy, never the host view itself. The view's
+	// own subarray could throw raw past this boundary (a
+	// shadowed/species subarray on a genuine view) or lie —
+	// answering a genuine u-coordinate for bytes that are
+	// intrinsically small-order, so the save accepted a pin
+	// the load side then refused as corrupt, poisoning the
+	// slot with a record this store could not read back.
+	// `new Uint8Array(view)` copies the intrinsic bytes
+	// (HB-1004 addendum 69); every check below and every
+	// caller downstream works on that copy.
+	let bytes: Uint8Array
+	try {
+		bytes = new Uint8Array(value as Uint8Array)
+	} catch {
+		return fail('invalid-record', `${what} must be a measurable byte array`, { what })
+	}
+
+	if (bytes.length !== byteLength) {
+		fail('invalid-record', `${what} must be a measurable byte array`, { what })
+	}
+
 	// HB-625 addendum 8: exact length per field, mirroring the
 	// in-memory store (33-byte prefixed public keys, 32-byte
 	// private/chain/message keys, 64-byte signatures). The adapter
@@ -894,18 +973,18 @@ const reqKeyBytes = (value: unknown, what: string, exactLength?: number, publicK
 	// HB-625 addendum 10: a 33-byte public key without the 0x05
 	// type prefix is refused by the provider on every load —
 	// refuse it at save, mirroring the in-memory store.
-	if (publicKey && (value as Uint8Array)[0] !== 0x05) {
+	if (publicKey && bytes[0] !== 0x05) {
 		fail('invalid-record', `${what} must carry the 0x05 public-key prefix`, { what })
 	}
 
 	// HB-974 addendum 16: the all-zero point is refused by
 	// the provider on every load too — refuse it at save.
-	if (publicKey && isZeroPoint(value as Uint8Array)) {
+	if (publicKey && isZeroPoint(bytes)) {
 		fail('invalid-record', `${what} must not be the all-zero curve point`, { what })
 	}
 
 	// HB-609 addendum 75: neither is any other small-order point.
-	if (publicKey && isLowOrderCurvePoint((value as Uint8Array).subarray(1, 33))) {
+	if (publicKey && isLowOrderCurvePoint(bytes.subarray(1, 33))) {
 		fail('invalid-record', `${what} must not be a small-order curve point`, { what })
 	}
 
@@ -917,7 +996,7 @@ const reqKeyBytes = (value: unknown, what: string, exactLength?: number, publicK
 		fail('invalid-record', `${what} must be at most ${maxLength} bytes`, { what })
 	}
 
-	return value as Uint8Array
+	return bytes
 }
 
 const encodePreKey = (record: PreKeyRecord, signed: boolean): string => {
@@ -1304,7 +1383,7 @@ const resolveNamespace = (options: AuthStateOptions): string => {
 
 	const namespace = namespaceRaw === undefined ? 'default' : namespaceRaw
 	if (typeof namespace !== 'string' || !NAMESPACE_SHAPE.test(namespace)) {
-		throw new ConfigError('invalid-namespace', 'auth-state namespace must be 1-64 characters of [A-Za-z0-9._-]', { namespace: safeStringify(namespace) })
+		throw new ConfigError('invalid-namespace', 'auth-state namespace must be 1-64 characters of [A-Za-z0-9._-]', { namespace: echoRejectedValue(namespace) })
 	}
 
 	return namespace
@@ -1432,6 +1511,11 @@ interface SharedNamespaceChains {
 	// overlapping clears must not let the first one's finish
 	// reopen the sweep window while the second still deletes.
 	clearDepth: number
+	// HB-1059 addendum 1: unsettled tasks per collection chain
+	// (queued + running), so serializeCollection can refuse
+	// past a depth cap instead of queueing without bound
+	// behind a stalled backend.
+	depths: Map<string, number>
 }
 
 const sharedChainsByBackend = new WeakMap<object, Map<string, SharedNamespaceChains>>()
@@ -1445,7 +1529,7 @@ const sharedChainsFor = (store: AuthKeyValueStore, namespace: string): SharedNam
 
 	let shared = byNamespace.get(namespace)
 	if (shared === undefined) {
-		shared = { tails: new Map(), epoch: 0, clearDepth: 0 }
+		shared = { tails: new Map(), epoch: 0, clearDepth: 0, depths: new Map() }
 		byNamespace.set(namespace, shared)
 	}
 
@@ -1942,7 +2026,16 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			for (const victim of victims) {
 				try {
 					const stored: unknown = await storeMethods.get(victim)
-					if (typeof stored === 'string') {
+					// HB-982 addendum 121: this direct backend read
+					// bypasses the capped funnel every other read
+					// takes — a foreign oversize value under a
+					// collection key was retained whole and
+					// sha256'd whole for its fingerprint. A value
+					// past the write cap can never be one this
+					// store wrote, so its fingerprint could never
+					// match a legitimate rescue save either;
+					// retain only values within the cap.
+					if (typeof stored === 'string' && stored.length <= MAX_VALUE_LENGTH) {
 						victimValues.set(victim, stored)
 					}
 				} catch {
@@ -2015,6 +2108,21 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// re-serialised); a save issued any other time is
 		// judged by value identity alone.
 		const rescueOrigin = notifyingEvictions
+		// HB-1059 addendum 1: the chain is depth-capped like
+		// the apply queue (MAX_APPLY_QUEUE_DEPTH). Behind a
+		// stalled backend every save used to queue silently —
+		// unbounded promise retention, and no signal to the
+		// caller that its write was parked behind hundreds of
+		// others. Past the cap the save refuses structured at
+		// issue time; the caller can retry once the backend
+		// drains. The depth counts queued + running tasks and
+		// is released exactly once, when the task settles.
+		const depth = sharedChains.depths.get(innerPrefix) ?? 0
+		if (depth >= MAX_SERIALIZE_QUEUE_DEPTH) {
+			return fail('queue-full', `the auth-state ${innerPrefix} write queue is full (${MAX_SERIALIZE_QUEUE_DEPTH} writes pending)`, { collection: innerPrefix })
+		}
+
+		sharedChains.depths.set(innerPrefix, depth + 1)
 		const previous = collectionTails.get(innerPrefix) ?? Promise.resolve()
 		// HB-1014 addendum 4: an epoch-stale task used to resolve
 		// undefined — a queued save reported success while its
@@ -2045,6 +2153,14 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				() => undefined,
 				() => undefined
 			)
+		)
+		void result.then(
+			() => {
+				sharedChains.depths.set(innerPrefix, Math.max(0, (sharedChains.depths.get(innerPrefix) ?? 1) - 1))
+			},
+			() => {
+				sharedChains.depths.set(innerPrefix, Math.max(0, (sharedChains.depths.get(innerPrefix) ?? 1) - 1))
+			}
 		)
 		return result
 	}
@@ -2084,6 +2200,11 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// attempts count past the written cap and a
 			// fractional or astronomical window start are
 			// corrupt records, not a spent budget.
+			// HB-732 addenda 3/4: the two fields cohere or the
+			// record is corrupt — attempts spent without a
+			// window start, or a window start with no attempts,
+			// is a shape no writer produces (the cleared state
+			// is {0, 0}).
 			if (
 				typeof attempts !== 'number' ||
 				!Number.isSafeInteger(attempts) ||
@@ -2092,7 +2213,9 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				typeof windowStartedAt !== 'number' ||
 				!Number.isSafeInteger(windowStartedAt) ||
 				windowStartedAt < 0 ||
-				windowStartedAt > MAX_EPOCH_MS
+				windowStartedAt > MAX_EPOCH_MS ||
+				(attempts > 0 && windowStartedAt === 0) ||
+				(attempts === 0 && windowStartedAt > 0)
 			) {
 				fail('corrupt-record', 'a stored pairing window needs an attempts count within the written cap and an epoch-millisecond windowStartedAt')
 			}
@@ -2128,6 +2251,17 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				!Number.isSafeInteger(windowStartedAt) ||
 				windowStartedAt < 0 ||
 				windowStartedAt > MAX_EPOCH_MS ||
+				// HB-732 addenda 3/4: the fields cohere or the
+				// save refuses — attempts without a window start
+				// (addendum 3) and a window start without
+				// attempts (addendum 4) both exempted themselves
+				// from the monotonic guard below (its stale check
+				// keys on a non-zero start and a lower count),
+				// overwrote a live spent window, and refunded
+				// the pairing budget. The cleared state {0, 0}
+				// is the one zero-start shape that stays legal.
+				(attempts > 0 && windowStartedAt === 0) ||
+				(attempts === 0 && windowStartedAt > 0) ||
 				// HB-907 addendum 1: refuse a far-future start at the
 				// boundary — accepted, it poisoned the monotonic guard
 				// below and every later real save was dropped as stale.
@@ -2181,6 +2315,13 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 								Number.isSafeInteger(startedAt) &&
 								startedAt >= 0 &&
 								startedAt <= MAX_EPOCH_MS &&
+								// HB-732 addenda 3/4: an incoherent
+								// stored shape is corrupt like a
+								// far-future one — leaving `current`
+								// absent lets the coherent save land
+								// and overwrite it.
+								!(currentAttempts > 0 && startedAt === 0) &&
+								!(currentAttempts === 0 && startedAt > 0) &&
 								!isFarFuturePairingWindowStart(startedAt)
 							) {
 								current = { attempts: currentAttempts, windowStartedAt: startedAt }
@@ -2240,6 +2381,18 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		if (identityText !== undefined) {
 			const identityPublicKey = decodePair(identityText, 'identity').publicKey
 			const stamped = parseJsonRecord(text, 'signed pre-key')['identityFingerprint']
+			// HB-1015 addendum 27: the stamp this store writes
+			// is a sha256 hex digest (64 lowercase hex chars).
+			// Any other present stamp shape ('x', a number) is
+			// not a superseded record — it is a malformed one:
+			// classifying it as superseded skipped signature
+			// verification entirely and loaded a garbage-signed
+			// record clean. Only a well-formed foreign digest
+			// takes the superseded path.
+			if (stamped !== undefined && (typeof stamped !== 'string' || !/^[0-9a-f]{64}$/.test(stamped))) {
+				fail('corrupt-record', 'a stored signed pre-key record carries a malformed identity fingerprint')
+			}
+
 			if (typeof stamped === 'string' && stamped !== identityFingerprint(identityPublicKey)) {
 				return record
 			}
@@ -3360,7 +3513,16 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 							break
 						}
 
-						if (step.done === true) {
+						// HB-676 addendum 107: a present non-boolean
+						// done is a malformed listing, not a
+						// finished one (see snapshotBackendKeys).
+						const stepDone: unknown = step.done
+						if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+							noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'))
+							break
+						}
+
+						if (stepDone === true) {
 							break
 						}
 
@@ -3778,7 +3940,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					})
 				}
 
-				let text: string
+				let text = ''
 				try {
 					text = await readFile(this.path, 'utf8')
 				} catch (error) {
@@ -3808,13 +3970,24 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 						return this.cache
 					}
 
-					throw error
+					// HB-676 addendum 113: a direct-use read
+					// failure (EISDIR, EACCES) escaped as a raw fs
+					// Error with no auth-state/* code — through
+					// the adapter callBackend wrapped it, but the
+					// store's own contract is the structured
+					// verdict on every surface.
+					fail('backend-failed', `the single-file auth store could not be read: ${safeErrorMessage(error)}`, { path: this.path })
 				}
 
-				if (text.length > MAX_FILE_TEXT_LENGTH) {
+				// HB-1008 addendum 2: the cap is measured in
+				// bytes on both sides (see the write side) —
+				// the post-read check counts the same unit the
+				// stat pre-check and the writer enforce.
+				const textByteLength = Buffer.byteLength(text, 'utf8')
+				if (textByteLength > MAX_FILE_TEXT_LENGTH) {
 					fail('corrupt-file', 'the single-file auth store exceeds the file size cap', {
 						path: this.path,
-						length: text.length
+						length: textByteLength
 					})
 				}
 
@@ -4066,16 +4239,31 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 
 	private enqueueWrite(mutate: (next: Map<string, string>) => boolean): Promise<void> {
 		const run = async (): Promise<void> => {
-			// HB-646 addendum 1: the directory holding key
-			// material is created owner-only, like the file —
-			// the default mode left it world-traversable under
-			// a permissive umask.
-			await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
-			const release = await this.acquireFileLock()
+			// HB-676 addendum 113: every fs failure on the
+			// write path (mkdir under a regular file, a temp
+			// open/write/rename failure) takes the structured
+			// verdict — direct use of this store used to
+			// surface raw fs Errors with no auth-state/* code.
+			// The store's own structured verdicts (corrupt
+			// file, caps) pass through unchanged.
 			try {
-				await this.persistWrite(mutate)
-			} finally {
-				await release()
+				// HB-646 addendum 1: the directory holding key
+				// material is created owner-only, like the file —
+				// the default mode left it world-traversable under
+				// a permissive umask.
+				await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
+				const release = await this.acquireFileLock()
+				try {
+					await this.persistWrite(mutate)
+				} finally {
+					await release()
+				}
+			} catch (error) {
+				if (isKernelError(error)) {
+					throw error
+				}
+
+				fail('backend-failed', `the single-file auth store could not be written: ${safeErrorMessage(error)}`, { path: this.path })
 			}
 		}
 		const task = this.tail.then(run)
@@ -4173,10 +4361,18 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 
 				next = candidate
 				const payload = JSON.stringify({ version: FILE_FORMAT_VERSION, entries: Object.fromEntries(next) })
-				if (payload.length > MAX_FILE_TEXT_LENGTH) {
+				// HB-1008 addendum 2: the write cap counts BYTES,
+				// the unit the load side enforces (stat size and
+				// the post-read check). Counting UTF-16 code
+				// units here let a lawful multibyte file persist
+				// past the byte cap — a file this same store
+				// then refused to load, locking every namespace
+				// in it.
+				const payloadByteLength = Buffer.byteLength(payload, 'utf8')
+				if (payloadByteLength > MAX_FILE_TEXT_LENGTH) {
 					fail('file-too-large', 'the single-file auth store size cap would be exceeded by this write', {
 						path: this.path,
-						length: payload.length
+						length: payloadByteLength
 					})
 				}
 				// The file holds private key material, so it is created
@@ -4543,7 +4739,16 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 					fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)')
 				}
 
-				if (step.done === true) {
+				// HB-676 addendum 112: a present non-boolean done
+				// is a malformed answer, not a finished one —
+				// walking past it read a truncated row set as
+				// complete.
+				const stepDone: unknown = step.done
+				if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+					fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)')
+				}
+
+				if (stepDone === true) {
 					break
 				}
 
@@ -4670,7 +4875,14 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 					fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)')
 				}
 
-				if (step.done === true) {
+				// HB-676 addendum 107: a present non-boolean done
+				// is a malformed listing, not a finished one.
+				const stepDone: unknown = step.done
+				if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+					fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)')
+				}
+
+				if (stepDone === true) {
 					break
 				}
 
@@ -4805,7 +5017,15 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		} catch {
 			throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState MongoAuthCollection methods could not be read')
 		}
-		if (typeof findOne !== 'function' || typeof updateOne !== 'function' || typeof deleteOne !== 'function' || typeof find !== 'function') {
+		// HB-1004 addendum 239: `find` is bound and invoked
+		// synchronously below (not through callBackend), so
+		// its verdict probes liveness beside typeof — a
+		// revoked callable answered 'function', bound cleanly,
+		// and threw a raw TypeError on the first list(). The
+		// callBackend-wrapped methods keep the typeof verdict:
+		// a revoked one takes the structured backend-failed
+		// verdict at its first wrapped call.
+		if (typeof findOne !== 'function' || typeof updateOne !== 'function' || typeof deleteOne !== 'function' || !isLiveFunction(find)) {
 			throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState needs a MongoAuthCollection with findOne/updateOne/deleteOne/find methods')
 		}
 
@@ -4820,7 +5040,7 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		this.findOne = (filter) => callBackend('findOne', () => findOne.call(collection, filter))
 		this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options))
 		this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter))
-		this.find = find.bind(collection)
+		this.find = (find as MongoAuthCollection['find']).bind(collection)
 	}
 
 	async get(key: string): Promise<string | undefined> {
@@ -4893,6 +5113,20 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 			} catch {
 				fail('write-failed', 'a document auth-state write acknowledgement could not be read (an accessor threw)')
 			}
+			// HB-676 addendum 107: the ack fields are typed in
+			// the driver contract — acknowledged a boolean, the
+			// counts safe integers. A present field of any
+			// other shape (acknowledged: 0, matchedCount: '1')
+			// is a malformed answer, not a landed write:
+			// judging only `=== false` and `=== 0` resolved
+			// both as landed.
+			if (
+				(acknowledged !== undefined && typeof acknowledged !== 'boolean') ||
+				(matched !== undefined && (typeof matched !== 'number' || !Number.isSafeInteger(matched) || matched < 0)) ||
+				(upserted !== undefined && (typeof upserted !== 'number' || !Number.isSafeInteger(upserted) || upserted < 0))
+			) {
+				fail('write-failed', 'a document auth-state write acknowledgement could not be read (an accessor threw)')
+			}
 			if (acknowledged === false || (matched === 0 && upserted === 0)) {
 				fail('write-failed', 'a document auth-state write matched and upserted no document')
 			}
@@ -4921,9 +5155,23 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 
 		if (isRecord(ack)) {
 			let acknowledged: unknown
+			let deleted: unknown
 			try {
 				acknowledged = ack['acknowledged']
+				deleted = ack['deletedCount']
 			} catch {
+				fail('write-failed', 'a document auth-state delete acknowledgement could not be read (an accessor threw)')
+			}
+
+			// HB-676 addendum 107: a present acknowledged of
+			// any non-boolean shape ('no', 0) or a malformed
+			// deletedCount is a malformed answer, not a
+			// landed delete — judging only `=== false`
+			// resolved both as landed.
+			if (
+				(acknowledged !== undefined && typeof acknowledged !== 'boolean') ||
+				(deleted !== undefined && (typeof deleted !== 'number' || !Number.isSafeInteger(deleted) || deleted < 0))
+			) {
 				fail('write-failed', 'a document auth-state delete acknowledgement could not be read (an accessor threw)')
 			}
 
@@ -5001,7 +5249,14 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 					fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)')
 				}
 
-				if (step.done === true) {
+				// HB-676 addendum 107: a present non-boolean done
+				// is a malformed listing, not a finished one.
+				const stepDone: unknown = step.done
+				if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+					fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)')
+				}
+
+				if (stepDone === true) {
 					break
 				}
 
@@ -5033,8 +5288,17 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 			} catch {
 				fail('corrupt-record', 'a document auth-state entry could not be read (an accessor threw)')
 			}
+			// HB-982 addendum 120: a document whose _id is not
+			// a string cannot be one of this store's records
+			// (every key it writes is a string) — it is a
+			// foreign document sharing the collection, stepped
+			// over like the foreign string ids below, not
+			// corruption of this store's own data. Judging it
+			// before the prefix filter wedged every list() —
+			// and with it every collection save — for as long
+			// as the foreign document sat in the collection.
 			if (typeof docId !== 'string') {
-				fail('corrupt-record', 'a document auth-state entry must carry a string _id')
+				continue
 			}
 
 			if (!(docId as string).startsWith(prefix)) {
@@ -5138,7 +5402,7 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 		// the negated shape class without also refusing valid
 		// pairs, so it is refused beside the shape test.
 		if (typeof keyPrefix !== 'string' || !REDIS_PREFIX_SHAPE.test(keyPrefix) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyPrefix)) {
-			throw new ConfigError('invalid-redis-prefix', 'redis keyPrefix must be 1-64 characters without whitespace or glob characters', { keyPrefix: safeStringify(keyPrefix) })
+			throw new ConfigError('invalid-redis-prefix', 'redis keyPrefix must be 1-64 characters without whitespace or glob characters', { keyPrefix: echoRejectedValue(keyPrefix) })
 		}
 
 		// HB-676 addenda 58/65: adopt the command results so a
@@ -5187,7 +5451,13 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 		// used to be discarded while the key stayed stored.
 		// A count of 0 is the legitimate absent-key answer,
 		// and a void/undefined ack stays accepted, like set().
-		if (ack !== undefined && (typeof ack !== 'number' || !Number.isFinite(ack) || ack < 0)) {
+		// HB-676 addendum 112: DEL answers the number of keys
+		// removed — for this single-key delete, 0 or 1. A
+		// fractional or over-range count (1.5, 2) is a
+		// malformed answer, not a landed delete: the finite
+		// non-negative check resolved both as landed. A void
+		// answer stays accepted (fire-and-forget clients).
+		if (ack !== undefined && ack !== 0 && ack !== 1) {
 			fail('write-failed', 'a redis auth-state delete answered no usable acknowledgement')
 		}
 	}
@@ -5288,7 +5558,15 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 						fail('corrupt-record', 'a redis key list could not be read (an accessor threw)')
 					}
 
-					if (step.done === true) {
+					// HB-676 addendum 112: a present non-boolean
+					// done is a malformed listing, not a
+					// finished one.
+					const stepDone: unknown = step.done
+					if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+						fail('corrupt-record', 'a redis key list could not be read (an accessor threw)')
+					}
+
+					if (stepDone === true) {
 						break
 					}
 

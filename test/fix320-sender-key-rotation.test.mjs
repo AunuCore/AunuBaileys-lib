@@ -88,7 +88,11 @@ test('HB-1044 (b): a late joiner receiving the running-iteration distribution ca
 	for (const [label, body] of [['m0', m0], ['m1', m1], ['m2', m2]]) {
 		await assert.rejects(
 			lateJoiner.decryptFromGroup(GROUP, SENDER_ID, body),
-			(err) => err instanceof SignalError && err.code === 'signal/replayed-message',
+			// HB-695 add. 10 (batch 3.0.24): a fresh install past
+			// iteration 0 carries the evicted watermark, so
+			// pre-join ciphertext answers no-sender-key (evicted)
+			// rather than replayed-message; still refused.
+			(err) => err instanceof SignalError && err.code === 'signal/no-sender-key',
 			`pre-join ciphertext ${label} must not decrypt for the late joiner`
 		)
 	}

@@ -108,6 +108,14 @@ const MAX_RETIRED_SENDER_KEY_IDS = 64;
 /** HB-627 addendum 9: prune tombstones retained per session address (one per pruned chain, newest last). */
 const MAX_PRUNE_TOMBSTONES_PER_ADDRESS = 64;
 /**
+ * HB-1059: operations (running + queued) one serial chain
+ * may hold. Each queued operation pins its caller's
+ * snapshots, so an unbounded queue is unbounded memory
+ * behind one slow store; past the cap a new operation is
+ * refused with lock-timeout instead of queueing.
+ */
+const MAX_OP_CHAIN_DEPTH = 64;
+/**
  * Bound on one serialised signal operation and on the identity
  * bootstrap (HB-577): the same 30s default the per-chat locks and
  * the handshake use elsewhere in this tree. A host store call that
@@ -333,12 +341,30 @@ const isIntegerInRange = (value, min, max) => typeof value === 'number' && Numbe
  * refused here, at the one predicate every site shares.
  */
 const isPublicKey = (value) => {
-    if (!isBytes(value) || byteLengthOf(value) !== 33 || value[0] !== 0x05) {
+    if (!isBytes(value) || byteLengthOf(value) !== 33) {
+        return false;
+    }
+    // HB-1004 addenda 263/271: judge an intrinsic copy. The
+    // caller's subarray() could throw through a hostile
+    // species — escaping as a raw Error that struck the
+    // prekey store — or lie, answering a genuine
+    // u-coordinate for a small-order intrinsic key. The
+    // TypedArray copy constructor consults no species and
+    // reads the internal slots, so the copy's bytes are
+    // the bytes every check below reads.
+    let bytes;
+    try {
+        bytes = new Uint8Array(value);
+    }
+    catch {
+        return false;
+    }
+    if (bytes[0] !== 0x05) {
         return false;
     }
     let nonZero = false;
     for (let index = 1; index < 33; index += 1) {
-        if (value[index] !== 0) {
+        if (bytes[index] !== 0) {
             nonZero = true;
             break;
         }
@@ -354,7 +380,7 @@ const isPublicKey = (value) => {
     // poisoned group state no same-id distribution could heal).
     // No genuine key pair ever carries one, so the one shared
     // predicate refuses it at every boundary at once.
-    return !isLowOrderCurvePoint(value.subarray(1, 33));
+    return !isLowOrderCurvePoint(bytes.subarray(1, 33));
 };
 /**
  * HB-1004 addendum 85: stringifying an untrusted value for an
@@ -941,7 +967,19 @@ class EngineStorageAdapter {
                 address: id
             });
         }
-        if (pin !== undefined && isBytes(pin)) {
+        // HB-800 addendum 4: a malformed pin is pin-slot
+        // corruption, not session corruption. The bind below
+        // compared bytes verbatim, so a 32-byte or string pin
+        // took the corrupt-session verdict (and its rebuild
+        // cycle) while the trust check's corrupt-peer-identity
+        // never ran. Validate the shape first, exactly like
+        // isTrustedIdentityWithHint does.
+        if (pin !== undefined && !isPublicKey(pin)) {
+            throw new SignalError('corrupt-peer-identity', 'the stored peer identity pin is not a 33-byte prefixed public key', {
+                peerId: canonical
+            });
+        }
+        if (pin !== undefined) {
             const sessions = record.sessions;
             const entries = isRecord(sessions) ? Object.values(sessions) : [];
             for (const entryRaw of entries) {
@@ -1773,6 +1811,27 @@ const assertSessionRecordShape = (record, id) => {
         let hasSendingChain = false;
         let hasAnySendingChain = false;
         let sendingChainKeyedByEphemeral = false;
+        // HB-636 addenda 38/39: the current receiving chain
+        // (keyed by lastRemoteEphemeralKey) must be present
+        // and hold key material. The prune always retains
+        // it, so its absence — or a key=false material —
+        // is a record no honest writer produced, and
+        // genuine messages on it failed as
+        // invalid-ciphertext / decrypt-failed strikes
+        // instead of taking the corrupt-session recovery.
+        // One honest absence exists: an outgoing session
+        // still awaiting its first reply names the peer's
+        // signed pre-key as lastRemoteEphemeralKey and
+        // holds no receiving chain for it yet — that
+        // state always carries pendingPreKey (validated
+        // above), and the first decrypt creates the chain
+        // and clears the pending marker together. The
+        // checks bind the OPEN entry only: an archived
+        // entry's chains legitimately lose key material
+        // at ratchet steps, and its shape must never veto
+        // the live session beside it (HB-636 addendum 32).
+        let hasCurrentReceivingChain = false;
+        let currentReceivingChainHasMaterial = false;
         for (const [chainKeyText, chainRaw] of Object.entries(chains)) {
             const chain = rec(chainRaw, 'a chain entry is not an object');
             const chainType = chain['chainType'];
@@ -1805,7 +1864,24 @@ const assertSessionRecordShape = (record, id) => {
             const chainKey = rec(chain['chainKey'], 'a chain key record is missing');
             if (!isWireCounter(chainKey['counter']))
                 fail('a chain counter is out of range');
+            // HB-636 addendum 37: a sending counter parked at
+            // the wire ceiling can never advance — the next
+            // encrypt persists 2^32, the save guard answers
+            // invalid-record, and the rollback parks the
+            // record at the ceiling forever with no
+            // corrupt-session verdict to trigger send-side
+            // recovery. Refuse it here, on the open entry
+            // that encrypts; a closed entry's frozen counter
+            // never encrypts again.
+            if (chainType === 1 && closed === -1 && chainKey['counter'] >= MAX_WIRE_COUNTER) {
+                fail('a sending chain counter is at the wire ceiling');
+            }
             const keyMaterial = chainKey['key'];
+            if (isBytes(lastRemote) && byteLengthOf(lastRemote) === 33 && chainKeyBytes.equals(Buffer.from(lastRemote))) {
+                hasCurrentReceivingChain = true;
+                currentReceivingChainHasMaterial =
+                    isBytes(keyMaterial) && byteLengthOf(keyMaterial) === 32;
+            }
             if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
                 if (!isBytes(keyMaterial) || byteLengthOf(keyMaterial) !== 32) {
                     fail('a chain key is not 32 bytes');
@@ -1861,6 +1937,17 @@ const assertSessionRecordShape = (record, id) => {
         // step failed invalid-ciphertext forever.
         if (hasAnySendingChain && !sendingChainKeyedByEphemeral) {
             fail('a session entry sending chain is not keyed by its ephemeral key');
+        }
+        if (lastRemote !== undefined && lastRemote !== null) {
+            if (!isPublicKey(lastRemote)) {
+                fail('a session entry lastRemoteEphemeralKey is not a 33-byte prefixed public key');
+            }
+            if (closed === -1 && !hasCurrentReceivingChain && pendingPreKey === undefined) {
+                fail('a session entry holds no receiving chain for its last remote ephemeral key');
+            }
+            if (closed === -1 && hasCurrentReceivingChain && !currentReceivingChainHasMaterial) {
+                fail('the current receiving chain holds no key material');
+            }
         }
         if (closed === -1) {
             openEntries += 1;
@@ -2083,6 +2170,16 @@ const assertSenderKeyState = (state, stateKey) => {
         if (validEntryIteration >= validIteration) {
             fail('a skipped message key entry is not behind the chain iteration');
         }
+        // HB-627 addendum 11: the list is oldest-first by
+        // contract and every eviction takes the front. An
+        // unsorted stored list made shift() evict the newest
+        // key while the watermark claimed the older retained
+        // keys were gone — disorder is corruption here, at
+        // the load boundary the save guard mirrors.
+        const previousSkipped = skippedMessageKeys[skippedMessageKeys.length - 1];
+        if (previousSkipped !== undefined && validEntryIteration <= previousSkipped.iteration) {
+            fail('skippedMessageKeys entries are not in ascending iteration order');
+        }
         skippedMessageKeys.push({ iteration: validEntryIteration, messageKey: new Uint8Array(validEntryMessageKey) });
     }
     if (validDistributionMessage !== undefined) {
@@ -2255,6 +2352,8 @@ export class EngineSignalProvider {
      * ever holds keys with work in flight — it cannot grow unboundedly.
      */
     opChains = new Map();
+    /** HB-1059: running + queued operations per chain key, for the depth cap. Entries delete themselves at zero. */
+    opChainDepths = new Map();
     /**
      * The chain key of the operation currently executing, carried
      * across its awaits (HB-913 addendum 2): `ensureIdentity` must
@@ -2924,12 +3023,46 @@ export class EngineSignalProvider {
      * own settlement — never by a wait timeout expiring while the
      * body is still writing (HB-577 addendum, HB-799).
      */
-    chainOp(key, operation) {
+    chainOp(key, operation, startDeadline) {
+        // HB-1059: the chain had no depth cap, so one slow
+        // store let callers queue operations (and their
+        // pinned snapshots) without bound. Past the cap the
+        // refusal is the same lock-timeout a wait expiry
+        // answers — the operation never queues.
+        const depth = this.opChainDepths.get(key) ?? 0;
+        if (depth >= MAX_OP_CHAIN_DEPTH) {
+            return Promise.reject(new SignalError('lock-timeout', `signal operation queue for "${key}" is full`, {
+                operation: `chain:${key}`,
+                timeoutMs: this.operationTimeoutMs
+            }));
+        }
+        this.opChainDepths.set(key, depth + 1);
         const previous = this.opChains.get(key) ?? Promise.resolve();
-        const result = previous.then(() => this.chainContext.run(key, operation));
+        const result = previous.then(() => {
+            // HB-1059: an operation whose start deadline
+            // passed while it sat in the queue never runs.
+            // The timeout used to bound only the caller's
+            // wait, so the queued body executed later as a
+            // zombie — consuming a message key its caller
+            // had given up on, and the redelivery answered
+            // replayed-message. An operation that already
+            // started still runs to settlement: a store
+            // call cannot be un-called.
+            if (startDeadline !== undefined && Date.now() >= startDeadline) {
+                throw new SignalError('lock-timeout', `signal operation "chain:${key}" did not settle within ${this.operationTimeoutMs}ms`, { operation: `chain:${key}`, timeoutMs: this.operationTimeoutMs });
+            }
+            return this.chainContext.run(key, operation);
+        });
         const tail = result.then(() => undefined, () => undefined);
         this.opChains.set(key, tail);
         void tail.then(() => {
+            const remaining = (this.opChainDepths.get(key) ?? 1) - 1;
+            if (remaining <= 0) {
+                this.opChainDepths.delete(key);
+            }
+            else {
+                this.opChainDepths.set(key, remaining);
+            }
             if (this.opChains.get(key) === tail) {
                 this.opChains.delete(key);
             }
@@ -2938,7 +3071,10 @@ export class EngineSignalProvider {
     }
     /** Run `operation` after every previously queued operation for `key` settles. */
     serializeOp(key, operation) {
-        return this.withOperationTimeout(this.chainOp(key, operation), `chain:${key}`);
+        // HB-1059: the caller's wait bound doubles as the
+        // start deadline — an operation that has not started
+        // by then is cancelled, never run as a zombie.
+        return this.withOperationTimeout(this.chainOp(key, operation, Date.now() + this.operationTimeoutMs), `chain:${key}`);
     }
     /**
      * Raw signed pre-key creation: generate, sign with the identity key,
@@ -3550,6 +3686,56 @@ export class EngineSignalProvider {
      * verifies under the installed identity is that identity's
      * own partial restore and keeps its sessions.
      */
+    /**
+     * HB-967 addendum 5: does the store hold identity-bound
+     * state (1:1 sessions or peer pins)? The enumerations
+     * are the only witness available when the signed
+     * pre-key slot is empty; a store without them cannot
+     * prove presence (and cannot be swept either — the same
+     * capability split invalidateIdentityBoundState has).
+     * The scan is bounded and stops at the first valid
+     * entry. A throwing enumeration answers "present": the
+     * sweep then attempts the invalidation, which surfaces
+     * its own failures on the host seam, instead of
+     * silently keeping state it could not inspect.
+     */
+    async hasIdentityBoundState() {
+        for (const slot of ['sessionAddresses', 'peerIdentityIds']) {
+            let enumerate;
+            try {
+                const candidate = this.store[slot];
+                enumerate = typeof candidate === 'function' ? candidate : undefined;
+            }
+            catch {
+                return true;
+            }
+            if (enumerate === undefined)
+                continue;
+            let raw;
+            try {
+                raw = await enumerate.call(this.store);
+            }
+            catch {
+                return true;
+            }
+            if (!isArrayValue(raw))
+                continue;
+            let scanned = 0;
+            try {
+                for (const entry of raw) {
+                    scanned += 1;
+                    if (scanned > MAX_SWEEP_ENUMERATION)
+                        break;
+                    if (typeof entry === 'string' && entry.length > 0)
+                        return true;
+                }
+            }
+            catch {
+                return true;
+            }
+        }
+        return false;
+    }
     async sweepStateBoundToForeignIdentity(identity, freshlyGenerated) {
         let foreign = freshlyGenerated;
         // A store whose load mirrors the signature check refuses
@@ -3577,6 +3763,19 @@ export class EngineSignalProvider {
                 foreign = true;
             }
         }
+        // HB-967 addendum 5: an absent witness is not a clean
+        // verdict. A partial restore that lost identity+SPK
+        // but kept old-era sessions passed this sweep whole
+        // (loaded === undefined left foreign false), and the
+        // corpse sessions wedged every later decrypt with no
+        // self-heal. Identity-bound state present beside an
+        // absent SPK is itself the foreign verdict — without
+        // the witness nothing proves the state belongs to
+        // the installed identity. An empty store stays a
+        // no-op.
+        if (!foreign && current === undefined && (await this.hasIdentityBoundState())) {
+            foreign = true;
+        }
         if (!foreign) {
             return;
         }
@@ -3595,8 +3794,40 @@ export class EngineSignalProvider {
         // no mintable slot — it is dropped here, and the
         // bootstrap heal's verified-empty mint covers the
         // current record.
-        const candidateIds = [...new Set(enumerated ?? (current === undefined ? [] : [current.keyId]))].filter((keyId) => isIntegerInRange(keyId, 1, MAX_KEY_ID));
+        // HB-967 addendum 6: without an enumeration the sweep
+        // used to re-mint only the newest id, leaving older
+        // foreign ids wedged behind the never-re-mint rule.
+        // Probe the id range instead, newest first (surviving
+        // records cluster at the newest ids under id-ordered
+        // store eviction), under the written probe budget of
+        // MAX_SIGNED_PRE_KEY_ID_ENUMERATION loads; ids past
+        // the budget in a store retaining more generations
+        // without an enumeration stay wedged (recorded
+        // residue).
+        let candidateIds;
+        if (enumerated !== undefined) {
+            candidateIds = [...new Set(enumerated)].filter((keyId) => isIntegerInRange(keyId, 1, MAX_KEY_ID));
+        }
+        else if (current !== undefined && isIntegerInRange(current.keyId, 1, MAX_KEY_ID)) {
+            candidateIds = [];
+            for (let keyId = current.keyId; keyId >= INITIAL_SIGNED_PRE_KEY_ID && candidateIds.length < MAX_SIGNED_PRE_KEY_ID_ENUMERATION; keyId -= 1) {
+                candidateIds.push(keyId);
+            }
+        }
+        else {
+            candidateIds = [];
+        }
+        let sinceYield = 0;
         for (const keyId of candidateIds) {
+            // HB-967 addendum 6: a probing sweep over a
+            // synchronous store is a microtask loop — yield
+            // periodically so timers keep firing (the HB-864
+            // addendum 1 discipline).
+            sinceYield += 1;
+            if (sinceYield >= 32) {
+                sinceYield = 0;
+                await yieldToEventLoop();
+            }
             let record;
             try {
                 const loadedRecord = await this.store.loadSignedPreKey(keyId);
@@ -4049,10 +4280,14 @@ export class EngineSignalProvider {
                 // 0 reads as "unknown" downstream, so keeping
                 // it wedged every bundled retry receipt for
                 // this installation.
-                if (registrationId !== undefined && registrationId !== 0) {
-                    assertStoredRegistrationId(registrationId);
-                }
-                if (registrationId === undefined || registrationId === 0) {
+                // HB-609 addendum 82: the heal domain is the
+                // whole complement of [1, MAX_REGISTRATION_ID].
+                // An out-of-domain stored value (20000, "5")
+                // used to hit the assertion on every bootstrap
+                // and wedge the provider permanently, although
+                // the registration id is local material that
+                // re-mints exactly like 0.
+                if (!isIntegerInRange(registrationId, 1, MAX_REGISTRATION_ID)) {
                     // The engine generator masks to 14 bits and
                     // can answer 0 (1 in 16384 mints); the
                     // shared domain starts at 1.
@@ -5006,39 +5241,56 @@ export class EngineSignalProvider {
             // dead session's identity (TOFU with no pin), so
             // the lockout the reset meant to clear restored
             // itself with no signal.
-            let pinSnapshot;
+            // HB-570 addendum 4: validate the snapshot's shape
+            // BEFORE committing to the pin-first order. A
+            // malformed pin (32 bytes, a string) snapshot by
+            // bytes alone could not be restored — the save
+            // boundary refuses it — so a failed session
+            // removal left the pin gone beside the live
+            // session, the exact half-reset addendum 3 exists
+            // to prevent. A pin that is not a restorable
+            // public key flips the order below: session
+            // first, so a failing session removal leaves the
+            // pre-reset state whole, and a failing pin
+            // removal afterwards still leaves the malformed
+            // pin blocking trust checks (no silent re-pin)
+            // for the retry to clear.
             const storedPin = await store.loadPeerIdentity(address);
-            if (storedPin !== undefined && isBytes(storedPin)) {
-                pinSnapshot = new Uint8Array(storedPin);
-            }
-            // Pin first, session second (HB-570 addendum): the pin is
-            // the record that locks the peer out — if its removal is
-            // the one that fails, nothing has changed and a retry
-            // starts from the intact pre-reset state. Removing the
-            // session first would leave a half-reset peer (session
-            // gone, stale pin still rejecting the peer's new
-            // identity) whenever the second removal failed.
-            await removePeerIdentity.call(store, address);
-            try {
+            const pinSnapshot = storedPin !== undefined && isPublicKey(storedPin) ? new Uint8Array(storedPin) : undefined;
+            if (storedPin !== undefined && pinSnapshot === undefined) {
                 await removeSession.call(store, address);
+                await removePeerIdentity.call(store, address);
             }
-            catch (sessionError) {
-                // Roll the pin back so the failed reset leaves
-                // the pre-reset state whole: with the pin
-                // restored, ordinary traffic keeps answering
-                // identity-changed instead of re-pinning the
-                // dead session. Best-effort — a failing
-                // restore is surfaced on the host seam and the
-                // reset still answers reset-failed.
-                if (pinSnapshot !== undefined) {
-                    try {
-                        await store.savePeerIdentity(address, pinSnapshot);
-                    }
-                    catch (restoreError) {
-                        this.noteStoreFailure(new SignalError('store-failed', `failed to restore the peer identity pin after a failed reset: ${describe(restoreError)}`, { peerId: address }));
-                    }
+            else {
+                // Pin first, session second (HB-570 addendum): the pin is
+                // the record that locks the peer out — if its removal is
+                // the one that fails, nothing has changed and a retry
+                // starts from the intact pre-reset state. Removing the
+                // session first would leave a half-reset peer (session
+                // gone, stale pin still rejecting the peer's new
+                // identity) whenever the second removal failed.
+                await removePeerIdentity.call(store, address);
+                try {
+                    await removeSession.call(store, address);
                 }
-                throw sessionError;
+                catch (sessionError) {
+                    // Roll the pin back so the failed reset leaves
+                    // the pre-reset state whole: with the pin
+                    // restored, ordinary traffic keeps answering
+                    // identity-changed instead of re-pinning the
+                    // dead session. Best-effort — a failing
+                    // restore is surfaced on the host seam and the
+                    // reset still answers reset-failed.
+                    if (pinSnapshot !== undefined) {
+                        try {
+                            await store.savePeerIdentity(address, pinSnapshot);
+                        }
+                        catch (restoreError) {
+                            this.noteStoreFailure(new SignalError('store-failed', `failed to restore the peer identity pin after a failed reset: ${describe(restoreError)}`, { peerId: address }));
+                        }
+                    }
+                    throw sessionError;
+                }
             }
             // The session the tombstones describe is gone; a
             // rebuilt session's chains are new ratchet keys, so
@@ -5113,6 +5365,30 @@ export class EngineSignalProvider {
                             break;
                         }
                         const closed = entry['indexInfo']['closed'];
+                        // HB-636 addendum 37: an open entry whose
+                        // sending counter sits one step below the
+                        // wire ceiling cannot encrypt usefully —
+                        // this encrypt would persist the ceiling
+                        // itself, and the load guard then refuses
+                        // the record the save guard just accepted
+                        // only to die as invalid-record one step
+                        // later. Name it corrupt-session here, one
+                        // step early, so send-side recovery fires
+                        // instead. Shape surprises fall through to
+                        // the load guard like everything else in
+                        // this pre-check.
+                        if (closed === -1 && isRecord(entry['_chains'])) {
+                            for (const chainKeyText in entry['_chains']) {
+                                const chain = entry['_chains'][chainKeyText];
+                                if (!isRecord(chain) || chain['chainType'] !== 1 || !isRecord(chain['chainKey'])) {
+                                    continue;
+                                }
+                                const counter = chain['chainKey']['counter'];
+                                if (typeof counter === 'number' && counter >= MAX_WIRE_COUNTER - 1) {
+                                    throw new SignalError('corrupt-session', 'encryptForPeer: the sending chain counter is at the wire ceiling', { peerId });
+                                }
+                            }
+                        }
                         // HB-636 addendum 31: closed=0 used to pass
                         // this scan (integer, not negative) and take
                         // the no-session verdict for a record the
@@ -6246,18 +6522,35 @@ export class EngineSignalProvider {
      * HB-660 addendum 8: capture the raw stored session record
      * before an operation that advances the ratchet (encrypt,
      * bundle init), so a failure AFTER the engine persisted
-     * its advance can be rolled back. `captured` separates
-     * "no record stored" from "the capture read failed": on a
-     * failed capture the operation proceeds unprotected, but
-     * the engine's own load reads the same store first and
-     * surfaces the store failure before any ratchet moves.
+     * its advance can be rolled back.
+     *
+     * HB-660 addendum 11: the capture used to swallow a load
+     * failure whole (captured: false, no retry, no host-seam
+     * note) on the theory that the engine's own load would
+     * surface the same failure first. A fail-once store
+     * refutes it: the capture read eats the transient
+     * failure, the engine read succeeds, the session
+     * persists, the pin commit fails — and the rollback
+     * no-ops on captured: false, leaving the advance durable
+     * with no trace. The capture now retries once (the
+     * snapshotSession discipline), notes a still-failing
+     * read on the host seam, and fails closed with
+     * store-failed before the engine can persist anything.
      */
     async captureSessionRollback(address) {
         try {
             return { captured: true, raw: await this.store.loadSession(address) };
         }
-        catch {
-            return { captured: false, raw: undefined };
+        catch (firstError) {
+            try {
+                return { captured: true, raw: await this.store.loadSession(address) };
+            }
+            catch {
+                this.noteStoreFailure(new SignalError('store-failed', `session rollback capture load failed after one retry: ${describe(firstError)}`, { peerId: address }));
+                throw new SignalError('store-failed', `failed to capture the stored session for rollback: ${describe(firstError)}`, {
+                    peerId: address
+                });
+            }
         }
     }
     /**
@@ -6557,13 +6850,23 @@ export class EngineSignalProvider {
         // save carry the same wrapping as the other group paths — a
         // throwing host store surfaces as signal/store-failed, never
         // a raw host error.
-        const loadedExisting = await this.loadSenderKeyStateWrapped(stateKey);
+        // HB-695 addendum 9: a corrupt own slot heals by
+        // minting over it — creation is a healing path, and
+        // asserting the slot inline wedged the group behind
+        // a state no rotation could replace either.
+        const current = await this.loadSenderKeyStatePeeked(stateKey);
         // The validated one-read snapshot is what the branch below
         // consults (HB-1004 addendum 43): re-reading
         // `existing.signingPrivateKey` on the stored object let a
         // changing getter take the mint arm and overwrite a live
         // own state.
-        const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined;
+        const existing = current.state;
+        if (current.corruptError !== undefined) {
+            if (current.corruptKeyId !== undefined) {
+                await this.noteRetiredSenderKeyId(stateKey, current.corruptKeyId);
+            }
+            return this.mintOwnSenderKeyState(stateKey, current.corruptKeyId);
+        }
         if (existing && existing.signingPrivateKey && existing.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
             // HB-751 addendum 5: our own chain parked inside the
             // ceiling window encodes a distribution every
@@ -6606,8 +6909,17 @@ export class EngineSignalProvider {
     async rotateGroupSessionLocked(group) {
         await this.ensureIdentity();
         const stateKey = this.ownSenderKeyId(group);
-        const loadedExisting = await this.loadSenderKeyStateWrapped(stateKey);
-        const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined;
+        // HB-695 addendum 9: rotation is the healing path for
+        // a corrupt own slot — mint over it instead of
+        // asserting it into a permanent wedge.
+        const current = await this.loadSenderKeyStatePeeked(stateKey);
+        const existing = current.state;
+        if (current.corruptError !== undefined) {
+            if (current.corruptKeyId !== undefined) {
+                await this.noteRetiredSenderKeyId(stateKey, current.corruptKeyId);
+            }
+            return this.mintOwnSenderKeyState(stateKey, current.corruptKeyId);
+        }
         // HB-1044: retire the replaced key id BEFORE minting, so
         // a failure anywhere below leaves the old chain intact
         // and a delayed copy of its distribution can never be
@@ -6930,13 +7242,23 @@ export class EngineSignalProvider {
      * surface only when the artefact in hand names that chain.
      * A store failure still propagates: the store itself is
      * failing, not one slot's shape.
+     *
+     * HB-695 addendum 9: the CURRENT slot gets the same
+     * peeked treatment. Asserting it inline made corruption
+     * block every healing path at once — distribution
+     * processing, own rotation/creation, and fallback
+     * decryption all threw before reaching the artefact
+     * that could replace the slot. Callers now decide per
+     * path: healing paths install over the corrupt slot
+     * (retiring its peeked id), decrypt surfaces the
+     * corrupt verdict only for ciphertexts naming it.
      */
-    async loadPreviousSenderKeyState(previousKey) {
-        const loaded = await this.loadSenderKeyStateWrapped(previousKey);
+    async loadSenderKeyStatePeeked(stateKey) {
+        const loaded = await this.loadSenderKeyStateWrapped(stateKey);
         if (!loaded)
             return {};
         try {
-            return { state: assertSenderKeyState(loaded, previousKey) };
+            return { state: assertSenderKeyState(loaded, stateKey) };
         }
         catch (err) {
             if (!isSignalError(err))
@@ -6952,6 +7274,9 @@ export class EngineSignalProvider {
             }
             return corruptKeyId === undefined ? { corruptError: err } : { corruptKeyId, corruptError: err };
         }
+    }
+    async loadPreviousSenderKeyState(previousKey) {
+        return this.loadSenderKeyStatePeeked(previousKey);
     }
     /**
      * HB-695 addenda 7/8: retire a sender-key id whose chain has
@@ -7068,6 +7393,10 @@ export class EngineSignalProvider {
             // carry over — they belong to this same chain —
             // and the jumped-over iterations derive nothing.
             const carried = existing.skippedMessageKeys.filter((entry) => entry.iteration < state.iteration);
+            // HB-627 addendum 11: eviction takes the oldest
+            // iterations by counter, never shift()'s victim
+            // on a list whose order this merge did not build.
+            carried.sort((a, b) => a.iteration - b.iteration);
             while (carried.length > MAX_SKIPPED_MESSAGE_KEYS) {
                 carried.shift();
             }
@@ -7130,6 +7459,11 @@ export class EngineSignalProvider {
             if (jump > MAX_SKIPPED_MESSAGE_KEYS) {
                 noteSkippedEviction(state, state.iteration - MAX_SKIPPED_MESSAGE_KEYS - 1);
             }
+            // HB-627 addendum 11: sort by iteration before
+            // evicting, so the victims are the oldest keys
+            // by counter and the watermark advances over
+            // exactly what was dropped.
+            merged.sort((a, b) => a.iteration - b.iteration);
             while (merged.length > MAX_SKIPPED_MESSAGE_KEYS) {
                 const evicted = merged.shift();
                 if (evicted !== undefined)
@@ -7145,7 +7479,11 @@ export class EngineSignalProvider {
         }
         const state = this.decodeDistribution(distributionMessage);
         const stateKey = this.peerSenderKeyId(group, sender.address);
-        const loadedExisting = await this.loadSenderKeyStateWrapped(stateKey);
+        // HB-695 addendum 9: peek the CURRENT slot instead of
+        // asserting it — a distribution is the healing
+        // artefact for a corrupt slot, and asserting inline
+        // refused it with the very corruption it replaces.
+        const current = await this.loadSenderKeyStatePeeked(stateKey);
         // Snapshot before ANY field is consulted (HB-1004 addendum
         // 43): the retired check, the signing-key compare, the
         // skipped-key carry and the retire-on-rotation below all
@@ -7153,7 +7491,7 @@ export class EngineSignalProvider {
         // object let a changing keyId getter retire a wrong id and
         // reopen the rollback guard, and changing byte/array
         // getters escaped as raw TypeErrors.
-        const existing = loadedExisting ? assertSenderKeyState(loadedExisting, stateKey) : undefined;
+        const existing = current.state;
         // HB-695 addendum 1: the retired check runs BEFORE the
         // stored-state branch, not only inside its rotation arm —
         // when the stored state is gone (evicted at the store cap
@@ -7162,6 +7500,10 @@ export class EngineSignalProvider {
         // were a fresh chain. The live chain's own id is exempt: it
         // is by definition not retired.
         const retiredIds = await this.retiredSenderKeyIdsFor(stateKey);
+        // HB-695 addendum 9: the live-id exemption needs a
+        // VALID current state to vouch for the id — a corrupt
+        // slot's peeked id earns no exemption, so a retired
+        // id stays stale even when the corrupt slot names it.
         if (retiredIds.includes(state.keyId) && !(existing && existing.keyId === state.keyId)) {
             throw new SignalError('distribution-stale', 'group distribution uses a sender key id that was already replaced by a rotation', { groupId: group, senderId, keyId: state.keyId });
         }
@@ -7198,6 +7540,12 @@ export class EngineSignalProvider {
         if (previous.state && previous.state.keyId === state.keyId) {
             await this.mergeRedeliveredDistribution(state, previous.state, group, senderId);
             await this.saveSenderKeyStateWrapped(stateKey, state);
+            // HB-695 addendum 9: with a corrupt CURRENT slot
+            // there is no displaced chain to demote — the
+            // promotion save above already overwrote the
+            // corrupt slot, and the fallback keeps its copy
+            // of the promoted chain until the next rotation
+            // demotes over it.
             if (existing) {
                 // The swap's second half: the chain this
                 // promotion displaced takes the fallback slot.
@@ -7260,6 +7608,36 @@ export class EngineSignalProvider {
                 overwrittenPreviousKeyId = overwritten;
             }
         }
+        else if (current.corruptError !== undefined) {
+            // HB-695 addendum 9: heal a corrupt CURRENT slot by
+            // installing the incoming chain over it. The
+            // corrupt slot vouches for nothing — no signing
+            // identity to compare, no skipped keys to carry —
+            // so the install is a fresh one under the fresh
+            // ceiling guard, over the sender's authenticated
+            // 1:1 channel the rotation arm already trusts.
+            // Iterations below the distribution's position
+            // that the corrupt slot may have buffered are
+            // lost; the watermark says so, drawing
+            // redistributions instead of replay strikes. The
+            // peeked corrupt id retires once the replacement
+            // is durable — unless the fallback slot still
+            // holds that chain validly, in which case it
+            // stays the retained fallback.
+            if (state.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
+                throw new SignalError('invalid-distribution', 'group distribution fresh iteration is too close to the maximum chain iteration', { groupId: group, senderId, iteration: state.iteration });
+            }
+            if (state.iteration > 0) {
+                noteSkippedEviction(state, state.iteration - 1);
+            }
+            await this.saveSenderKeyStateWrapped(stateKey, state);
+            if (current.corruptKeyId !== undefined &&
+                current.corruptKeyId !== state.keyId &&
+                previous.state?.keyId !== current.corruptKeyId) {
+                await this.retireReplacedSenderKeyId(stateKey, current.corruptKeyId, group, senderId);
+            }
+            return;
+        }
         else {
             // HB-751 addendum 3: the rotation arm above refuses a chain
             // parked within one chain-jump window of the iteration
@@ -7273,6 +7651,17 @@ export class EngineSignalProvider {
             // distribution in this window has no legitimate origin.
             if (state.iteration > MAX_KEY_ID - MAX_CHAIN_JUMP) {
                 throw new SignalError('invalid-distribution', 'group distribution fresh iteration is too close to the maximum chain iteration', { groupId: group, senderId, iteration: state.iteration });
+            }
+            // HB-695 addendum 10: a fresh install past
+            // iteration 0 (a late join, or the slot this
+            // chain lived in was evicted) never held the
+            // earlier keys — they are unavailable, not
+            // consumed. The watermark says so, drawing the
+            // receipt/redistribution verdict instead of a
+            // replay strike, exactly as the corrupt-slot
+            // heal arm (addendum 9) records its loss.
+            if (state.iteration > 0) {
+                noteSkippedEviction(state, state.iteration - 1);
             }
         }
         await this.saveSenderKeyStateWrapped(stateKey, state);
@@ -7797,8 +8186,13 @@ export class EngineSignalProvider {
         const data = validateCiphertextBody(body, 'decryptFromGroup');
         const envelope = this.decodeGroupMessage(data);
         const stateKey = this.peerSenderKeyId(group, sender.address);
-        const loaded = await this.loadSenderKeyStateWrapped(stateKey);
-        const validated = loaded ? assertSenderKeyState(loaded, stateKey) : undefined;
+        // HB-695 addendum 9: peek the CURRENT slot — asserting
+        // it inline threw the corrupt verdict before the
+        // fallback chain was ever consulted, so a corrupt
+        // CURRENT slot wedged even the traffic the retained
+        // fallback could still decrypt.
+        const current = await this.loadSenderKeyStatePeeked(stateKey);
+        const validated = current.state;
         if (validated && envelope.keyId === validated.keyId) {
             return this.decryptWithSenderKeyState(validated, stateKey, envelope, group, senderId);
         }
@@ -7811,6 +8205,15 @@ export class EngineSignalProvider {
         const previous = await this.loadPreviousSenderKeyState(previousKey);
         if (previous.state && envelope.keyId === previous.state.keyId) {
             return this.decryptWithSenderKeyState(previous.state, previousKey, envelope, group, senderId);
+        }
+        // The corrupt verdict speaks only for the chain the
+        // envelope names (or, when the slot's id could not
+        // even be peeked, for the unreadable slot itself);
+        // an envelope naming another chain takes the
+        // no-sender-key verdict below, which draws the
+        // redistribution that heals the slot.
+        if (current.corruptError && (current.corruptKeyId === undefined || current.corruptKeyId === envelope.keyId)) {
+            throw current.corruptError;
         }
         if (previous.corruptError && previous.corruptKeyId === envelope.keyId) {
             throw previous.corruptError;

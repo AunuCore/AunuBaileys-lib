@@ -26,6 +26,46 @@ const intrinsicByteLength = (bytes) => {
 };
 const typedArraySubarray = Uint8Array.prototype.subarray;
 const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
+// HB-1004 addendum 248: `instanceof` runs the getPrototypeOf
+// trap on host values — a revoked Proxy throws a raw
+// TypeError out of the shape gate itself, replacing the
+// structured refusal the gate exists to produce. A value
+// that cannot answer its own shape is not a byte array.
+const isByteArray = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isSessionError = (value) => {
+    try {
+        return value instanceof errors_js_1.SessionError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 252: the encoders below read host payload
+// fields exactly once through this guard — a throwing (or
+// revoked-Proxy) accessor escaped raw from encodeClientPayload
+// and, through the NoiseInitiator constructor, replaced the
+// structured bad-noise-options verdict with a bare Error. An
+// unreadable field takes the same bad-protobuf-value refusal
+// as a wrongly-typed one; a SessionError from a nested encode
+// passes through untouched.
+const hostRead = (read) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (isSessionError(error)) {
+            throw error;
+        }
+        throw new errors_js_1.SessionError('bad-protobuf-value', 'a protobuf payload field could not be read (an accessor threw)');
+    }
+};
 // ---- generic writer -------------------------------------------------------
 /** Largest single length-delimited field the writer emits — aligned with the session frame cap. */
 const MAX_BYTES_FIELD_LENGTH = 10 * 1024 * 1024;
@@ -96,7 +136,9 @@ class ProtoWriter {
         // Type gate (HB-513 addendum): a plain string used to be iterated
         // into NUL bytes with the right length, and null/undefined died as
         // raw TypeErrors. Only real byte arrays are encodable.
-        if (!(data instanceof Uint8Array)) {
+        // HB-1004 addendum 248: the gate itself is guarded — a
+        // revoked view threw raw out of `instanceof`.
+        if (!isByteArray(data)) {
             throw new errors_js_1.SessionError('bad-protobuf-value', `bytes field ${(0, errors_js_1.safeStringify)(field)} requires a Uint8Array, got ${typeof data}`);
         }
         // HB-1004 addendum 193: the declared length, the cap
@@ -135,21 +177,36 @@ const readProtoFields = (data) => {
     // Every decoder in this module funnels through here, so this is the
     // single guard that keeps a non-byte payload (null, a string, a plain
     // object from a JS host) from surfacing as a raw TypeError.
-    if (!(data instanceof Uint8Array)) {
+    // HB-1004 addendum 248: the gate is guarded (a revoked view
+    // threw raw out of `instanceof`), and the walk runs over an
+    // intrinsic copy — a Proxy-wrapped view passes `instanceof`
+    // yet its length/index/subarray reads answer through traps
+    // that throw or lie. An unmeasurable view is refused here;
+    // a measurable one is copied once and the copy is plain.
+    if (!isByteArray(data)) {
         throw new errors_js_1.SessionError('bad-protobuf', 'a protobuf payload must be a Uint8Array of wire bytes', {
             received: data === null ? 'null' : typeof data
         });
     }
+    const byteLength = intrinsicByteLength(data);
+    if (byteLength < 0) {
+        throw new errors_js_1.SessionError('bad-protobuf', 'a protobuf payload could not be measured (not a genuine byte view)');
+    }
+    // The copy preserves the input's byte shape (Buffer in,
+    // Buffer fields out) so decoded field bytes keep the
+    // type downstream consumers already observe.
+    const view = intrinsicSubarray(data, 0, byteLength);
+    const bytes = Buffer.isBuffer(data) ? Buffer.from(view) : Uint8Array.from(view);
     const fields = [];
     let cursor = 0;
     const readVarint = () => {
         let result = 0n;
         let shift = 0n;
         for (let i = 0; i < 10; i++) {
-            if (cursor >= data.length) {
+            if (cursor >= bytes.length) {
                 throw new errors_js_1.SessionError('bad-protobuf', 'truncated varint in protobuf payload');
             }
-            const byte = data[cursor++];
+            const byte = bytes[cursor++];
             result |= BigInt(byte & 0x7f) << shift;
             if ((byte & 0x80) === 0) {
                 return result;
@@ -158,7 +215,7 @@ const readProtoFields = (data) => {
         }
         throw new errors_js_1.SessionError('bad-protobuf', 'varint longer than 10 bytes in protobuf payload');
     };
-    while (cursor < data.length) {
+    while (cursor < bytes.length) {
         if (fields.length >= exports.MAX_PROTO_FIELDS) {
             throw new errors_js_1.SessionError('bad-protobuf', `protobuf payload carries more than ${exports.MAX_PROTO_FIELDS} fields`, {
                 limit: exports.MAX_PROTO_FIELDS
@@ -181,25 +238,25 @@ const readProtoFields = (data) => {
         }
         else if (wire === 2) {
             const lengthBig = readVarint();
-            if (lengthBig > BigInt(data.length - cursor)) {
+            if (lengthBig > BigInt(bytes.length - cursor)) {
                 throw new errors_js_1.SessionError('bad-protobuf', 'length-delimited field overruns the payload');
             }
             const length = Number(lengthBig);
-            fields.push({ field, wire, bytes: data.subarray(cursor, cursor + length) });
+            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + length) });
             cursor += length;
         }
         else if (wire === 1) {
-            if (cursor + 8 > data.length) {
+            if (cursor + 8 > bytes.length) {
                 throw new errors_js_1.SessionError('bad-protobuf', 'truncated 64-bit field in protobuf payload');
             }
-            fields.push({ field, wire, bytes: data.subarray(cursor, cursor + 8) });
+            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + 8) });
             cursor += 8;
         }
         else if (wire === 5) {
-            if (cursor + 4 > data.length) {
+            if (cursor + 4 > bytes.length) {
                 throw new errors_js_1.SessionError('bad-protobuf', 'truncated 32-bit field in protobuf payload');
             }
-            fields.push({ field, wire, bytes: data.subarray(cursor, cursor + 4) });
+            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + 4) });
             cursor += 4;
         }
         else {
@@ -254,16 +311,23 @@ const encodeClientHello = (ephemeral) => {
 };
 exports.encodeClientHello = encodeClientHello;
 const encodeServerHello = (hello) => {
+    // HB-1004 addendum 252: snapshot each host field once
+    // under hostRead before encoding (see the helper).
+    const ephemeral = hostRead(() => hello.ephemeral);
+    const encryptedStatic = hostRead(() => hello.encryptedStatic);
+    const encryptedPayload = hostRead(() => hello.encryptedPayload);
     const body = new ProtoWriter()
-        .bytesField(1, hello.ephemeral)
-        .bytesField(2, hello.encryptedStatic)
-        .bytesField(3, hello.encryptedPayload)
+        .bytesField(1, ephemeral)
+        .bytesField(2, encryptedStatic)
+        .bytesField(3, encryptedPayload)
         .finish();
     return new ProtoWriter().bytesField(3, body).finish();
 };
 exports.encodeServerHello = encodeServerHello;
 const encodeClientFinish = (finish) => {
-    const body = new ProtoWriter().bytesField(1, finish.encryptedStatic).bytesField(2, finish.encryptedPayload).finish();
+    const encryptedStatic = hostRead(() => finish.encryptedStatic);
+    const encryptedPayload = hostRead(() => finish.encryptedPayload);
+    const body = new ProtoWriter().bytesField(1, encryptedStatic).bytesField(2, encryptedPayload).finish();
     return new ProtoWriter().bytesField(4, body).finish();
 };
 exports.encodeClientFinish = encodeClientFinish;
@@ -302,7 +366,9 @@ const decodeHandshakeMessage = (data) => {
 };
 exports.decodeHandshakeMessage = decodeHandshakeMessage;
 const encodeCertificate = (cert) => {
-    return new ProtoWriter().bytesField(1, cert.details).bytesField(2, cert.signature).finish();
+    const details = hostRead(() => cert.details);
+    const signature = hostRead(() => cert.signature);
+    return new ProtoWriter().bytesField(1, details).bytesField(2, signature).finish();
 };
 const decodeCertificate = (data) => {
     const fields = (0, exports.readProtoFields)(data);
@@ -314,7 +380,9 @@ const decodeCertificate = (data) => {
     return { details, signature };
 };
 const encodeCertChain = (chain) => {
-    return new ProtoWriter().bytesField(1, encodeCertificate(chain.leaf)).bytesField(2, encodeCertificate(chain.intermediate)).finish();
+    const leaf = hostRead(() => chain.leaf);
+    const intermediate = hostRead(() => chain.intermediate);
+    return new ProtoWriter().bytesField(1, encodeCertificate(leaf)).bytesField(2, encodeCertificate(intermediate)).finish();
 };
 exports.encodeCertChain = encodeCertChain;
 const decodeCertChain = (data) => {
@@ -333,15 +401,20 @@ exports.decodeCertChain = decodeCertChain;
 // issuerSerial = 6) rejected every live server certificate at
 // decode time, so no real handshake could ever complete.
 const encodeCertificateDetails = (details) => {
-    const writer = new ProtoWriter().varintField(1, details.serial);
-    if (details.issuerSerial !== undefined) {
-        writer.varintField(2, details.issuerSerial);
+    const serial = hostRead(() => details.serial);
+    const issuerSerial = hostRead(() => details.issuerSerial);
+    const key = hostRead(() => details.key);
+    const notBefore = hostRead(() => details.notBefore);
+    const notAfter = hostRead(() => details.notAfter);
+    const writer = new ProtoWriter().varintField(1, serial);
+    if (issuerSerial !== undefined) {
+        writer.varintField(2, issuerSerial);
     }
-    writer.bytesField(3, details.key);
-    if (details.notBefore !== undefined) {
-        writer.varintField(4, details.notBefore);
+    writer.bytesField(3, key);
+    if (notBefore !== undefined) {
+        writer.varintField(4, notBefore);
     }
-    writer.varintField(5, details.notAfter);
+    writer.varintField(5, notAfter);
     return writer.finish();
 };
 exports.encodeCertificateDetails = encodeCertificateDetails;
@@ -375,12 +448,17 @@ const decodeCertificateDetails = (data) => {
 };
 exports.decodeCertificateDetails = decodeCertificateDetails;
 const encodeAppVersion = (av) => {
-    const writer = new ProtoWriter().varintField(1, av.primary).varintField(2, av.secondary).varintField(3, av.tertiary);
-    if (av.quaternary !== undefined) {
-        writer.varintField(4, av.quaternary);
+    const primary = hostRead(() => av.primary);
+    const secondary = hostRead(() => av.secondary);
+    const tertiary = hostRead(() => av.tertiary);
+    const quaternary = hostRead(() => av.quaternary);
+    const quinary = hostRead(() => av.quinary);
+    const writer = new ProtoWriter().varintField(1, primary).varintField(2, secondary).varintField(3, tertiary);
+    if (quaternary !== undefined) {
+        writer.varintField(4, quaternary);
     }
-    if (av.quinary !== undefined) {
-        writer.varintField(5, av.quinary);
+    if (quinary !== undefined) {
+        writer.varintField(5, quinary);
     }
     return writer.finish();
 };
@@ -405,42 +483,59 @@ const decodeAppVersion = (data) => {
     return av;
 };
 const encodeUserAgent = (ua) => {
+    // HB-1004 addendum 252: every field is read once into a
+    // local — the presence check and the encode used to read
+    // the same getter twice, so a flipping accessor could
+    // pass the check with one value and encode another (or
+    // throw raw on the second read).
+    const platform = hostRead(() => ua.platform);
+    const appVersion = hostRead(() => ua.appVersion);
+    const mcc = hostRead(() => ua.mcc);
+    const mnc = hostRead(() => ua.mnc);
+    const osVersion = hostRead(() => ua.osVersion);
+    const manufacturer = hostRead(() => ua.manufacturer);
+    const device = hostRead(() => ua.device);
+    const osBuildNumber = hostRead(() => ua.osBuildNumber);
+    const phoneId = hostRead(() => ua.phoneId);
+    const releaseChannel = hostRead(() => ua.releaseChannel);
+    const localeLanguageIso6391 = hostRead(() => ua.localeLanguageIso6391);
+    const localeCountryIso31661Alpha2 = hostRead(() => ua.localeCountryIso31661Alpha2);
     const writer = new ProtoWriter();
-    if (ua.platform !== undefined) {
-        writer.varintField(1, ua.platform);
+    if (platform !== undefined) {
+        writer.varintField(1, platform);
     }
-    if (ua.appVersion) {
-        writer.bytesField(2, encodeAppVersion(ua.appVersion));
+    if (appVersion) {
+        writer.bytesField(2, encodeAppVersion(appVersion));
     }
-    if (ua.mcc !== undefined) {
-        writer.stringField(3, ua.mcc);
+    if (mcc !== undefined) {
+        writer.stringField(3, mcc);
     }
-    if (ua.mnc !== undefined) {
-        writer.stringField(4, ua.mnc);
+    if (mnc !== undefined) {
+        writer.stringField(4, mnc);
     }
-    if (ua.osVersion !== undefined) {
-        writer.stringField(5, ua.osVersion);
+    if (osVersion !== undefined) {
+        writer.stringField(5, osVersion);
     }
-    if (ua.manufacturer !== undefined) {
-        writer.stringField(6, ua.manufacturer);
+    if (manufacturer !== undefined) {
+        writer.stringField(6, manufacturer);
     }
-    if (ua.device !== undefined) {
-        writer.stringField(7, ua.device);
+    if (device !== undefined) {
+        writer.stringField(7, device);
     }
-    if (ua.osBuildNumber !== undefined) {
-        writer.stringField(8, ua.osBuildNumber);
+    if (osBuildNumber !== undefined) {
+        writer.stringField(8, osBuildNumber);
     }
-    if (ua.phoneId !== undefined) {
-        writer.stringField(9, ua.phoneId);
+    if (phoneId !== undefined) {
+        writer.stringField(9, phoneId);
     }
-    if (ua.releaseChannel !== undefined) {
-        writer.varintField(10, ua.releaseChannel);
+    if (releaseChannel !== undefined) {
+        writer.varintField(10, releaseChannel);
     }
-    if (ua.localeLanguageIso6391 !== undefined) {
-        writer.stringField(11, ua.localeLanguageIso6391);
+    if (localeLanguageIso6391 !== undefined) {
+        writer.stringField(11, localeLanguageIso6391);
     }
-    if (ua.localeCountryIso31661Alpha2 !== undefined) {
-        writer.stringField(12, ua.localeCountryIso31661Alpha2);
+    if (localeCountryIso31661Alpha2 !== undefined) {
+        writer.stringField(12, localeCountryIso31661Alpha2);
     }
     return writer.finish();
 };
@@ -482,39 +577,50 @@ const decodeUserAgent = (data) => {
     return ua;
 };
 const encodeHistorySyncConfig = (config) => {
+    const storageQuotaMb = hostRead(() => config.storageQuotaMb);
+    const inlineInitialPayloadInE2EeMsg = hostRead(() => config.inlineInitialPayloadInE2EeMsg);
+    const supportCallLogHistory = hostRead(() => config.supportCallLogHistory);
+    const supportBotUserAgentChatHistory = hostRead(() => config.supportBotUserAgentChatHistory);
+    const supportCagReactionsAndPolls = hostRead(() => config.supportCagReactionsAndPolls);
+    const supportBizHostedMsg = hostRead(() => config.supportBizHostedMsg);
+    const supportRecentSyncChunkMessageCountTuning = hostRead(() => config.supportRecentSyncChunkMessageCountTuning);
+    const supportHostedGroupMsg = hostRead(() => config.supportHostedGroupMsg);
+    const supportFbidBotChatHistory = hostRead(() => config.supportFbidBotChatHistory);
+    const supportMessageAssociation = hostRead(() => config.supportMessageAssociation);
+    const supportGroupHistory = hostRead(() => config.supportGroupHistory);
     const writer = new ProtoWriter();
-    if (config.storageQuotaMb !== undefined) {
-        writer.varintField(3, config.storageQuotaMb);
+    if (storageQuotaMb !== undefined) {
+        writer.varintField(3, storageQuotaMb);
     }
-    if (config.inlineInitialPayloadInE2EeMsg !== undefined) {
-        writer.boolField(4, config.inlineInitialPayloadInE2EeMsg);
+    if (inlineInitialPayloadInE2EeMsg !== undefined) {
+        writer.boolField(4, inlineInitialPayloadInE2EeMsg);
     }
-    if (config.supportCallLogHistory !== undefined) {
-        writer.boolField(6, config.supportCallLogHistory);
+    if (supportCallLogHistory !== undefined) {
+        writer.boolField(6, supportCallLogHistory);
     }
-    if (config.supportBotUserAgentChatHistory !== undefined) {
-        writer.boolField(7, config.supportBotUserAgentChatHistory);
+    if (supportBotUserAgentChatHistory !== undefined) {
+        writer.boolField(7, supportBotUserAgentChatHistory);
     }
-    if (config.supportCagReactionsAndPolls !== undefined) {
-        writer.boolField(8, config.supportCagReactionsAndPolls);
+    if (supportCagReactionsAndPolls !== undefined) {
+        writer.boolField(8, supportCagReactionsAndPolls);
     }
-    if (config.supportBizHostedMsg !== undefined) {
-        writer.boolField(9, config.supportBizHostedMsg);
+    if (supportBizHostedMsg !== undefined) {
+        writer.boolField(9, supportBizHostedMsg);
     }
-    if (config.supportRecentSyncChunkMessageCountTuning !== undefined) {
-        writer.boolField(10, config.supportRecentSyncChunkMessageCountTuning);
+    if (supportRecentSyncChunkMessageCountTuning !== undefined) {
+        writer.boolField(10, supportRecentSyncChunkMessageCountTuning);
     }
-    if (config.supportHostedGroupMsg !== undefined) {
-        writer.boolField(11, config.supportHostedGroupMsg);
+    if (supportHostedGroupMsg !== undefined) {
+        writer.boolField(11, supportHostedGroupMsg);
     }
-    if (config.supportFbidBotChatHistory !== undefined) {
-        writer.boolField(12, config.supportFbidBotChatHistory);
+    if (supportFbidBotChatHistory !== undefined) {
+        writer.boolField(12, supportFbidBotChatHistory);
     }
-    if (config.supportMessageAssociation !== undefined) {
-        writer.boolField(14, config.supportMessageAssociation);
+    if (supportMessageAssociation !== undefined) {
+        writer.boolField(14, supportMessageAssociation);
     }
-    if (config.supportGroupHistory !== undefined) {
-        writer.boolField(15, config.supportGroupHistory);
+    if (supportGroupHistory !== undefined) {
+        writer.boolField(15, supportGroupHistory);
     }
     return writer.finish();
 };
@@ -549,21 +655,26 @@ const decodeHistorySyncConfig = (data) => {
     return config;
 };
 const encodeDeviceProps = (props) => {
+    const os = hostRead(() => props.os);
+    const version = hostRead(() => props.version);
+    const platformType = hostRead(() => props.platformType);
+    const requireFullSync = hostRead(() => props.requireFullSync);
+    const historySyncConfig = hostRead(() => props.historySyncConfig);
     const writer = new ProtoWriter();
-    if (props.os !== undefined) {
-        writer.stringField(1, props.os);
+    if (os !== undefined) {
+        writer.stringField(1, os);
     }
-    if (props.version) {
-        writer.bytesField(2, encodeAppVersion(props.version));
+    if (version) {
+        writer.bytesField(2, encodeAppVersion(version));
     }
-    if (props.platformType !== undefined) {
-        writer.varintField(3, props.platformType);
+    if (platformType !== undefined) {
+        writer.varintField(3, platformType);
     }
-    if (props.requireFullSync !== undefined) {
-        writer.boolField(4, props.requireFullSync);
+    if (requireFullSync !== undefined) {
+        writer.boolField(4, requireFullSync);
     }
-    if (props.historySyncConfig) {
-        writer.bytesField(5, encodeHistorySyncConfig(props.historySyncConfig));
+    if (historySyncConfig) {
+        writer.bytesField(5, encodeHistorySyncConfig(historySyncConfig));
     }
     return writer.finish();
 };
@@ -598,15 +709,23 @@ const decodeDeviceProps = (data) => {
     return props;
 };
 const encodeDevicePairingRegistration = (registration) => {
+    const eRegid = hostRead(() => registration.eRegid);
+    const eKeytype = hostRead(() => registration.eKeytype);
+    const eIdent = hostRead(() => registration.eIdent);
+    const eSkeyId = hostRead(() => registration.eSkeyId);
+    const eSkeyVal = hostRead(() => registration.eSkeyVal);
+    const eSkeySig = hostRead(() => registration.eSkeySig);
+    const buildHash = hostRead(() => registration.buildHash);
+    const deviceProps = hostRead(() => registration.deviceProps);
     return new ProtoWriter()
-        .bytesField(1, registration.eRegid)
-        .bytesField(2, registration.eKeytype)
-        .bytesField(3, registration.eIdent)
-        .bytesField(4, registration.eSkeyId)
-        .bytesField(5, registration.eSkeyVal)
-        .bytesField(6, registration.eSkeySig)
-        .bytesField(7, registration.buildHash)
-        .bytesField(8, encodeDeviceProps(registration.deviceProps))
+        .bytesField(1, eRegid)
+        .bytesField(2, eKeytype)
+        .bytesField(3, eIdent)
+        .bytesField(4, eSkeyId)
+        .bytesField(5, eSkeyVal)
+        .bytesField(6, eSkeySig)
+        .bytesField(7, buildHash)
+        .bytesField(8, encodeDeviceProps(deviceProps))
         .finish();
 };
 const decodeDevicePairingRegistration = (data) => {
@@ -637,43 +756,63 @@ const decodeDevicePairingRegistration = (data) => {
     };
 };
 const encodeClientPayload = (payload) => {
+    // HB-1004 addendum 252: snapshot every host field once
+    // under hostRead before encoding — the direct reads let
+    // a throwing username getter escape raw from here and,
+    // through the NoiseInitiator constructor, replace the
+    // structured construction verdict with a bare Error.
+    // Nested payloads snapshot the same way in their own
+    // encoders, so a revoked webInfo/userAgent object takes
+    // the structured refusal too.
+    const username = hostRead(() => payload.username);
+    const passive = hostRead(() => payload.passive);
+    const userAgent = hostRead(() => payload.userAgent);
+    const webInfo = hostRead(() => payload.webInfo);
+    const pushName = hostRead(() => payload.pushName);
+    const connectType = hostRead(() => payload.connectType);
+    const connectReason = hostRead(() => payload.connectReason);
+    const device = hostRead(() => payload.device);
+    const devicePairingData = hostRead(() => payload.devicePairingData);
+    const pull = hostRead(() => payload.pull);
+    const lidDbMigrated = hostRead(() => payload.lidDbMigrated);
     const writer = new ProtoWriter();
-    if (payload.username !== undefined) {
-        writer.varintField(1, payload.username);
+    if (username !== undefined) {
+        writer.varintField(1, username);
     }
-    if (payload.passive !== undefined) {
-        writer.boolField(3, payload.passive);
+    if (passive !== undefined) {
+        writer.boolField(3, passive);
     }
-    if (payload.userAgent) {
-        writer.bytesField(5, encodeUserAgent(payload.userAgent));
+    if (userAgent) {
+        writer.bytesField(5, encodeUserAgent(userAgent));
     }
-    if (payload.webInfo) {
+    if (webInfo) {
+        const webSubPlatform = hostRead(() => webInfo.webSubPlatform);
         const webWriter = new ProtoWriter();
-        if (payload.webInfo.webSubPlatform !== undefined) {
-            webWriter.varintField(4, payload.webInfo.webSubPlatform);
+        if (webSubPlatform !== undefined) {
+            webWriter.varintField(4, webSubPlatform);
         }
         writer.bytesField(6, webWriter.finish());
     }
-    if (payload.pushName !== undefined) {
-        writer.stringField(7, payload.pushName);
+    if (pushName !== undefined) {
+        writer.stringField(7, pushName);
     }
-    if (payload.connectType !== undefined) {
-        writer.varintField(12, payload.connectType);
+    if (connectType !== undefined) {
+        writer.varintField(12, connectType);
     }
-    if (payload.connectReason !== undefined) {
-        writer.varintField(13, payload.connectReason);
+    if (connectReason !== undefined) {
+        writer.varintField(13, connectReason);
     }
-    if (payload.device !== undefined) {
-        writer.varintField(18, payload.device);
+    if (device !== undefined) {
+        writer.varintField(18, device);
     }
-    if (payload.devicePairingData) {
-        writer.bytesField(19, encodeDevicePairingRegistration(payload.devicePairingData));
+    if (devicePairingData) {
+        writer.bytesField(19, encodeDevicePairingRegistration(devicePairingData));
     }
-    if (payload.pull !== undefined) {
-        writer.boolField(33, payload.pull);
+    if (pull !== undefined) {
+        writer.boolField(33, pull);
     }
-    if (payload.lidDbMigrated !== undefined) {
-        writer.boolField(41, payload.lidDbMigrated);
+    if (lidDbMigrated !== undefined) {
+        writer.boolField(41, lidDbMigrated);
     }
     return writer.finish();
 };

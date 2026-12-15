@@ -149,6 +149,27 @@ export declare class GroupsService implements DomainService {
     private unsubscribeGroupsUpdate;
     /** HB-912 add. 1: unsubscribe handle for the group-participants.update invalidation listener. */
     private unsubscribeGroupParticipantsUpdate;
+    /**
+     * HB-899 addenda 13/15: the cache-listener generation. A bus
+     * whose on() registered the handler and then answered a
+     * dead handle (revoked callable, non-function) leaves the
+     * registration behind with no working release path; the
+     * generation moves on rollback/dispose so the orphaned
+     * handler stays inert instead of merging updates for a
+     * service that never started (or already stopped).
+     */
+    private cacheSubscriptionGeneration;
+    private groupsUpdateHandler;
+    private groupParticipantsHandler;
+    /**
+     * HB-631 addendum 4: the disposed latch reaches the method
+     * surface — dispose() used to set the flag that only the
+     * cache writer read, so every query and emit of a disposed
+     * service still departed. A disposed service refuses with
+     * the structured disposed verdict the app-state patcher
+     * already speaks; start() clears the latch.
+     */
+    private assertLive;
     private readonly metadataCacheSize;
     /**
      * HB-1004 addendum 204: the bus emit slot, snapshotted
@@ -195,6 +216,15 @@ export declare class GroupsService implements DomainService {
      * or on() call used to escape construction/start raw.
      */
     private subscribeBus;
+    /**
+     * HB-899 addenda 13/15: release one cache subscription by
+     * every path the bus offers — the unsubscribe handle when
+     * it is live, and the bus's own off() for the registration
+     * a dead handle stranded. A bus without off() leaves the
+     * registration to the generation guard, which keeps the
+     * orphaned handler inert.
+     */
+    private releaseCacheSubscription;
     private subscribeCacheListeners;
     start(): void;
     dispose(): void;

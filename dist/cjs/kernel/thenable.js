@@ -83,8 +83,31 @@ const settleReturned = (returned, depth = 0, seen = new Set()) => {
  * settled and swallowed instead of orphaning. A `then` getter or
  * `then()` call that throws rejects the adopted promise, matching
  * native assimilation.
+ *
+ * HB-676 addendum 116: the fulfilment recursion is bounded by
+ * identity and depth, like settleReturned. A thenable that
+ * fulfils with itself synchronously recursed until the stack
+ * gave out (a raw RangeError as the rejection reason), and the
+ * microtask variant re-adopted itself forever, starving every
+ * timer in the process. A cycle — or a chain past the cap —
+ * rejects with a TypeError, the same verdict native promise
+ * resolution gives a self-resolution cycle. Only the first
+ * callback counts, as with native settlement: a thenable
+ * calling fulfilment twice used to re-run the adoption (and
+ * the inner thenable's then()) for a promise already settled.
  */
-const adoptThenable = (result) => new Promise((resolve, reject) => {
+const MAX_ADOPT_DEPTH = 64;
+const adoptInner = (result, seen, depth) => new Promise((resolve, reject) => {
+    if (result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        seen.has(result)) {
+        reject(new TypeError('thenable adoption cycle detected'));
+        return;
+    }
+    if (depth > MAX_ADOPT_DEPTH) {
+        reject(new TypeError('thenable adoption chain exceeded the depth cap'));
+        return;
+    }
     // HB-676 addendum 81: the single readThen local is
     // both the thenability verdict and the callable —
     // a second `.then` read at call time could flip to
@@ -101,15 +124,29 @@ const adoptThenable = (result) => new Promise((resolve, reject) => {
         resolve(result);
         return;
     }
+    if (typeof result === 'object' || typeof result === 'function') {
+        seen.add(result);
+    }
+    let callbackFired = false;
     let returned;
     try {
         returned = then.call(result, (value) => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
             // The fulfilment value may itself be a foreign
             // thenable; adopt it recursively so its then()
             // return is settled too instead of being
             // discarded by native resolution assimilation.
-            void (0, exports.adoptThenable)(value).then(resolve, reject);
-        }, (err) => reject(err));
+            void adoptInner(value, seen, depth + 1).then(resolve, reject);
+        }, (err) => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            reject(err);
+        });
     }
     catch (err) {
         reject(err);
@@ -117,6 +154,7 @@ const adoptThenable = (result) => new Promise((resolve, reject) => {
     }
     settleReturned(returned);
 });
+const adoptThenable = (result) => adoptInner(result, new Set(), 0);
 exports.adoptThenable = adoptThenable;
 /**
  * Fire-and-forget settlement for a host result whose value nobody
@@ -135,7 +173,18 @@ const settleThenable = (result) => {
         if (then === undefined) {
             return;
         }
-        settleReturned(then.call(result, () => { }, () => { }));
+        settleReturned(then.call(result, (value) => {
+            // HB-676 addendum 116 (same site): the
+            // fulfilment value is settled too — a
+            // thenable fulfilling with a rejected
+            // promise orphaned that rejection,
+            // because nobody ever attached a handler
+            // to the value. settleReturned carries
+            // the cycle/depth bounds, so a
+            // self-fulfilling thenable cannot spin
+            // here either.
+            settleReturned(value);
+        }, () => { }));
     }
     catch {
         // Same reasoning as settleReturned: a throwing then

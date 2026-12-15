@@ -201,7 +201,15 @@ test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine 
 	store.planted = tamperSnapshot(state, (envelope) => {
 		envelope.chainKey = flipBase64Byte(envelope.chainKey)
 	})
-	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
+	// HB-695 add. 9 (batch 3.0.24): createGroupSession is a healing
+	// path — a corrupt own slot is re-minted, never handed out. The
+	// load guard itself still refuses on the non-healing encrypt path.
+	await assert.rejects(a.encryptForGroup('group-1', enc.encode('x')), hasCode('signal/corrupt-sender-key-state'))
+	const healed1 = await a.createGroupSession('group-1')
+	assert.notEqual(healed1.keyId, created.keyId)
+	store.planted = undefined
+	const healedState1 = await store.loadSenderKeyState('own:group-1')
+	assert.equal(healedState1.keyId, healed1.keyId)
 
 	// TA2: snapshot iteration == state iteration, chainKey flipped.
 	store.planted = tamperSnapshot(state, (envelope) => {
@@ -209,27 +217,34 @@ test('HB-936 add. 4: non-ancestor distribution snapshot is refused; the genuine 
 		envelope.chainKey = Buffer.from(state.chainKey).toString('base64')
 		envelope.chainKey = flipBase64Byte(envelope.chainKey)
 	})
-	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
+	await assert.rejects(a.encryptForGroup('group-1', enc.encode('x')), hasCode('signal/corrupt-sender-key-state'))
+	const healed2 = await a.createGroupSession('group-1')
+	assert.notEqual(healed2.keyId, healed1.keyId)
+	store.planted = undefined
 
 	// TA3: snapshot iteration ahead of the state.
 	store.planted = tamperSnapshot(state, (envelope) => {
 		envelope.iteration = state.iteration + 10
 	})
-	await assert.rejects(a.createGroupSession('group-1'), hasCode('signal/corrupt-sender-key-state'))
+	await assert.rejects(a.encryptForGroup('group-1', enc.encode('x')), hasCode('signal/corrupt-sender-key-state'))
+	const healed3 = await a.createGroupSession('group-1')
+	assert.notEqual(healed3.keyId, healed2.keyId)
+	store.planted = undefined
 
 	// Residue control: a lag past the chain-jump budget is
 	// accepted unverified (documented in the guard).
+	const healedState3 = await store.loadSenderKeyState('own:group-1')
 	store.planted = {
-		...state,
-		iteration: state.iteration + 1001,
+		...healedState3,
+		iteration: healedState3.iteration + 1001,
 		chainKey: new Uint8Array(32).fill(9)
 	}
 	const far = await a.createGroupSession('group-1')
 	// HB-1044: the accepted state's distribution encodes its own
 	// (planted) running position — same key id, planted iteration.
 	const farEnvelope = JSON.parse(new TextDecoder().decode(far.distributionMessage))
-	assert.equal(far.keyId, created.keyId)
-	assert.equal(farEnvelope.iteration, state.iteration + 1001)
+	assert.equal(far.keyId, healed3.keyId)
+	assert.equal(farEnvelope.iteration, healedState3.iteration + 1001)
 })
 
 const senderState = (distributionMessage) => ({

@@ -70,13 +70,66 @@ const typedArraySubarray = Uint8Array.prototype.subarray as (
 const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array =>
 	typedArraySubarray.call(bytes, begin, end)
 
+// HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
+// must survive a revoked Proxy — `Array.isArray` and `instanceof`
+// run the proxy's getPrototypeOf trap, which throws a raw
+// TypeError once the proxy is revoked, replacing the structured
+// verdict the probe exists to produce. A value that cannot answer
+// its own shape is simply not that shape.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const isByteArray = (value: unknown): value is Uint8Array => {
+	try {
+		return value instanceof Uint8Array
+	} catch {
+		return false
+	}
+}
+
+const isSessionErrorValue = (value: unknown): value is SessionError => {
+	try {
+		return value instanceof SessionError
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 250: `typeof` alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — the
+// verdict accepted a dead expiry callback as live, so an expired
+// partial frame was dropped with no signal anywhere. A function
+// that cannot answer its own prototype is not callable in any
+// usable sense.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addendum 141: read one host-supplied value, converting a
 // throwing getter into the structured refusal for that boundary.
 const hostRead = <T>(read: () => T, code: string, message: string): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof SessionError) {
+		// HB-1004 addendum 249: the classification probe runs
+		// guarded — a getter that throws a revoked Proxy made
+		// the catch's own `instanceof` throw raw out of the
+		// error path, replacing the structured refusal.
+		if (isSessionErrorValue(error)) {
 			throw error
 		}
 
@@ -174,7 +227,7 @@ export interface FrameReassemblerOptions {
 export const buildStreamIntro = (routingInfo?: Uint8Array): Uint8Array => {
 	// HB-975 add. 4: a string routingInfo used to be coerced into
 	// zero bytes by Uint8Array.set; only real bytes (or absence) pass.
-	if (routingInfo !== undefined && !(routingInfo instanceof Uint8Array)) {
+	if (routingInfo !== undefined && !isByteArray(routingInfo)) {
 		throw new SessionError('bad-routing-info', 'routing info must be a Uint8Array of wire bytes')
 	}
 
@@ -213,7 +266,7 @@ export const buildStreamIntro = (routingInfo?: Uint8Array): Uint8Array => {
 
 /** Prefix a payload with its 3-byte big-endian frame length. */
 export const frameMessage = (payload: Uint8Array): Uint8Array => {
-	if (!(payload instanceof Uint8Array)) {
+	if (!isByteArray(payload)) {
 		throw new SessionError('bad-frame', 'a frame payload must be a Uint8Array of wire bytes')
 	}
 
@@ -271,7 +324,7 @@ export class FrameReassembler {
 	private disposed = false
 
 	constructor(options: FrameReassemblerOptions = {}) {
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			// The `= {}` default only covers undefined; a null options
 			// object from a JS host is a structured failure (S-1850).
 			throw new SessionError('bad-frame-options', 'FrameReassembler options must be an object')
@@ -282,7 +335,7 @@ export class FrameReassembler {
 		// every other host boundary in this module.
 		const partialFrameTimeoutMs = hostRead(() => options.partialFrameTimeoutMs, 'bad-frame-options', 'FrameReassembler options could not be read (an accessor threw)')
 		const onPartialFrameTimeout = hostRead(() => options.onPartialFrameTimeout, 'bad-frame-options', 'FrameReassembler options could not be read (an accessor threw)')
-		if (onPartialFrameTimeout !== undefined && typeof onPartialFrameTimeout !== 'function') {
+		if (onPartialFrameTimeout !== undefined && !isLiveFunction(onPartialFrameTimeout)) {
 			throw new SessionError('bad-frame-options', 'onPartialFrameTimeout must be a function when supplied')
 		}
 
@@ -310,7 +363,7 @@ export class FrameReassembler {
 		// A non-byte chunk from a JS host must fail structured: reading
 		// `.length` off null throws a raw TypeError, and a string would be
 		// silently treated as zero bytes and drop wire data.
-		if (!(chunk instanceof Uint8Array)) {
+		if (!isByteArray(chunk)) {
 			throw new SessionError('bad-frame', 'a frame chunk must be a Uint8Array of wire bytes', {
 				received: chunk === null ? 'null' : typeof chunk
 			})
@@ -461,7 +514,7 @@ export class FrameReassembler {
 				const result: unknown = this.onPartialFrameTimeout(error)
 				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
 					const then = (result as { then?: unknown }).then
-					if (typeof then === 'function') {
+					if (isLiveFunction(then)) {
 						// An async callback is legal for a void type; its
 						// rejection must not orphan from the timer
 						// (HB-676 add. 25).
@@ -627,9 +680,9 @@ export class TransportCipher {
 		initialCounters: { send?: number; receive?: number } = {}
 	) {
 		if (
-			!(sendKey instanceof Uint8Array) ||
+			!isByteArray(sendKey) ||
 			intrinsicByteLength(sendKey) !== 32 ||
-			!(recvKey instanceof Uint8Array) ||
+			!isByteArray(recvKey) ||
 			intrinsicByteLength(recvKey) !== 32
 		) {
 			throw new SessionError('bad-counter', 'transport cipher keys must be 32-byte arrays')
@@ -640,9 +693,9 @@ export class TransportCipher {
 		// The `= {}` default only covers undefined: a null (or
 		// otherwise non-object) counters value from a JS host would
 		// dereference into a raw TypeError here (sweep fix, session).
-		if (!initialCounters || typeof initialCounters !== 'object' || Array.isArray(initialCounters)) {
+		if (!initialCounters || typeof initialCounters !== 'object' || isArrayValue(initialCounters)) {
 			throw new SessionError('bad-counter', 'transport initial counters must be an object when supplied', {
-				received: initialCounters === null ? 'null' : Array.isArray(initialCounters) ? 'array' : typeof initialCounters
+				received: initialCounters === null ? 'null' : isArrayValue(initialCounters) ? 'array' : typeof initialCounters
 			})
 		}
 
@@ -663,7 +716,7 @@ export class TransportCipher {
 		// advance it after a successful encrypt — a failed encrypt
 		// used to consume a nonce, so the next valid frame failed
 		// authentication at the peer.
-		if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) < 0) {
+		if (!isByteArray(plaintext) || intrinsicByteLength(plaintext) < 0) {
 			throw new SessionError('bad-frame', 'transport plaintext must be a Uint8Array of wire bytes')
 		}
 
@@ -673,7 +726,7 @@ export class TransportCipher {
 	}
 
 	decrypt(ciphertext: Uint8Array): Buffer {
-		if (!(ciphertext instanceof Uint8Array) || intrinsicByteLength(ciphertext) < 0) {
+		if (!isByteArray(ciphertext) || intrinsicByteLength(ciphertext) < 0) {
 			throw new SessionError('bad-frame', 'transport ciphertext must be a Uint8Array of wire bytes')
 		}
 
@@ -681,7 +734,17 @@ export class TransportCipher {
 			throw new SessionError('counter-exhausted', 'transport receive counter is exhausted — negotiate a new session instead of reusing a nonce')
 		}
 
-		return aesGcmDecrypt(this.recvKey, counterIv(this.recvCounter++), ciphertext)
+		// HB-975 addendum 68: the receive counter advances
+		// only after a successful decrypt (the encrypt leg's
+		// HB-975 add. 4 discipline). The post-increment burned
+		// a counter value on every failed decrypt, so one
+		// garbage frame desynchronized the session past
+		// recovery and repeated failures walked the counter
+		// unbounded toward exhaustion. A fresh cipher per
+		// session resets both counters.
+		const plaintext = aesGcmDecrypt(this.recvKey, counterIv(this.recvCounter), ciphertext)
+		this.recvCounter += 1
+		return plaintext
 	}
 }
 
@@ -710,7 +773,7 @@ class NoiseCore {
 	}
 
 	encrypt(plaintext: Uint8Array): Buffer {
-		if (!(plaintext instanceof Uint8Array)) {
+		if (!isByteArray(plaintext)) {
 			throw new SessionError('bad-frame', 'handshake plaintext must be a Uint8Array of wire bytes')
 		}
 
@@ -721,11 +784,15 @@ class NoiseCore {
 	}
 
 	decrypt(ciphertext: Uint8Array): Buffer {
-		if (!(ciphertext instanceof Uint8Array)) {
+		if (!isByteArray(ciphertext)) {
 			throw new SessionError('bad-frame', 'handshake ciphertext must be a Uint8Array of wire bytes')
 		}
 
-		const plaintext = aesGcmDecrypt(this.cipherKey, counterIv(this.counter++), ciphertext, this.hash)
+		// HB-975 addendum 68: same discipline on the handshake
+		// leg — a failed decrypt must not consume the counter
+		// (or authenticate a frame that never decrypted).
+		const plaintext = aesGcmDecrypt(this.cipherKey, counterIv(this.counter), ciphertext, this.hash)
+		this.counter += 1
 		this.authenticate(ciphertext)
 		return plaintext
 	}
@@ -764,21 +831,21 @@ export const verifyCertChain = (
 	// guard — a throwing leaf/intermediate getter escaped raw
 	// instead of taking the structured certificate refusal.
 	const certFail = 'certificate chain could not be read (an accessor threw)'
-	const leaf = hostRead(() => (chain && typeof chain === 'object' && !Array.isArray(chain) ? chain.leaf : undefined), 'bad-certificate', certFail)
-	const intermediate = hostRead(() => (chain && typeof chain === 'object' && !Array.isArray(chain) ? chain.intermediate : undefined), 'bad-certificate', certFail)
-	const leafDetailsRaw = hostRead(() => (leaf && typeof leaf === 'object' && !Array.isArray(leaf) ? leaf.details : undefined), 'bad-certificate', certFail)
-	const leafSignatureRaw = hostRead(() => (leaf && typeof leaf === 'object' && !Array.isArray(leaf) ? leaf.signature : undefined), 'bad-certificate', certFail)
-	const intermediateDetailsRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !Array.isArray(intermediate) ? intermediate.details : undefined), 'bad-certificate', certFail)
-	const intermediateSignatureRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !Array.isArray(intermediate) ? intermediate.signature : undefined), 'bad-certificate', certFail)
+	const leaf = hostRead(() => (chain && typeof chain === 'object' && !isArrayValue(chain) ? chain.leaf : undefined), 'bad-certificate', certFail)
+	const intermediate = hostRead(() => (chain && typeof chain === 'object' && !isArrayValue(chain) ? chain.intermediate : undefined), 'bad-certificate', certFail)
+	const leafDetailsRaw = hostRead(() => (leaf && typeof leaf === 'object' && !isArrayValue(leaf) ? leaf.details : undefined), 'bad-certificate', certFail)
+	const leafSignatureRaw = hostRead(() => (leaf && typeof leaf === 'object' && !isArrayValue(leaf) ? leaf.signature : undefined), 'bad-certificate', certFail)
+	const intermediateDetailsRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !isArrayValue(intermediate) ? intermediate.details : undefined), 'bad-certificate', certFail)
+	const intermediateSignatureRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !isArrayValue(intermediate) ? intermediate.signature : undefined), 'bad-certificate', certFail)
 	if (
 		!chain ||
 		typeof chain !== 'object' ||
-		Array.isArray(chain) ||
-		!(leafDetailsRaw instanceof Uint8Array) ||
-		!(leafSignatureRaw instanceof Uint8Array) ||
-		!(intermediateDetailsRaw instanceof Uint8Array) ||
-		!(intermediateSignatureRaw instanceof Uint8Array) ||
-		!(rootPublicKey instanceof Uint8Array)
+		isArrayValue(chain) ||
+		!isByteArray(leafDetailsRaw) ||
+		!isByteArray(leafSignatureRaw) ||
+		!isByteArray(intermediateDetailsRaw) ||
+		!isByteArray(intermediateSignatureRaw) ||
+		!isByteArray(rootPublicKey)
 	) {
 		throw new SessionError('bad-certificate', 'certificate chain must carry leaf and intermediate certificates with byte details and signatures')
 	}
@@ -836,7 +903,7 @@ export const verifyCertChain = (
 
 /** HB-1004 add. 5/35: copy a validated key pair out of caller reach, reading each half once. */
 const snapshotKeyPair = (value: unknown): KeyPairBytes | undefined => {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) {
+	if (!value || typeof value !== 'object' || isArrayValue(value)) {
 		return undefined
 	}
 
@@ -857,9 +924,9 @@ const snapshotKeyPair = (value: unknown): KeyPairBytes | undefined => {
 	// mid-handshake blaming the peer. A Proxy-wrapped half
 	// measures -1 and is refused the same way.
 	if (
-		!(publicKey instanceof Uint8Array) ||
+		!isByteArray(publicKey) ||
 		intrinsicByteLength(publicKey) !== 32 ||
-		!(privateKey instanceof Uint8Array) ||
+		!isByteArray(privateKey) ||
 		intrinsicByteLength(privateKey) !== 32
 	) {
 		return undefined
@@ -898,13 +965,13 @@ const snapshotCertChain = (value: unknown): CertChain | undefined => {
 	}
 
 	if (
-		!(leafDetails instanceof Uint8Array) ||
+		!isByteArray(leafDetails) ||
 		intrinsicByteLength(leafDetails) < 0 ||
-		!(leafSignature instanceof Uint8Array) ||
+		!isByteArray(leafSignature) ||
 		intrinsicByteLength(leafSignature) < 0 ||
-		!(intermediateDetails instanceof Uint8Array) ||
+		!isByteArray(intermediateDetails) ||
 		intrinsicByteLength(intermediateDetails) < 0 ||
-		!(intermediateSignature instanceof Uint8Array) ||
+		!isByteArray(intermediateSignature) ||
 		intrinsicByteLength(intermediateSignature) < 0
 	) {
 		return undefined
@@ -946,7 +1013,7 @@ export class NoiseInitiator {
 	private stage: InitiatorStage = 'start'
 
 	constructor(options: InitiatorOptions) {
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
 		}
 
@@ -970,12 +1037,12 @@ export class NoiseInitiator {
 		if (
 			!identity ||
 			(ephemeralOption !== undefined && !ephemeral) ||
-			!(prologue instanceof Uint8Array) ||
+			!isByteArray(prologue) ||
 			intrinsicByteLength(prologue) < 0 ||
 			!clientPayload ||
 			typeof clientPayload !== 'object' ||
-			Array.isArray(clientPayload) ||
-			(certRootPublicKey !== undefined && (!(certRootPublicKey instanceof Uint8Array) || intrinsicByteLength(certRootPublicKey) < 0))
+			isArrayValue(clientPayload) ||
+			(certRootPublicKey !== undefined && (!isByteArray(certRootPublicKey) || intrinsicByteLength(certRootPublicKey) < 0))
 		) {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
 		}
@@ -1100,7 +1167,7 @@ export class NoiseResponder {
 	private stage: ResponderStage = 'start'
 
 	constructor(options: ResponderOptions) {
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
 
@@ -1119,7 +1186,7 @@ export class NoiseResponder {
 		const ephemeral = ephemeralOption === undefined ? undefined : snapshotKeyPair(ephemeralOption)
 		const prologue = hostRead(() => options.prologue, 'bad-noise-options', optFail)
 		const certChain = snapshotCertChain(hostRead(() => options.certChain, 'bad-noise-options', optFail))
-		if (!identity || (ephemeralOption !== undefined && !ephemeral) || !(prologue instanceof Uint8Array) || intrinsicByteLength(prologue) < 0 || !certChain) {
+		if (!identity || (ephemeralOption !== undefined && !ephemeral) || !isByteArray(prologue) || intrinsicByteLength(prologue) < 0 || !certChain) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
 

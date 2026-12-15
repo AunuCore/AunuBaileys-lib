@@ -49,6 +49,54 @@ const sanitisePositiveMs = (value, fallback) =>
 // setInterval spins checkNow() at ~1 ms forever (HB-547 add. 4 /
 // HB-963 add. 2 — checkIntervalMs shares this sanitizer).
 typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : fallback;
+// HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
+// must survive a revoked Proxy — `Array.isArray` and `instanceof`
+// run the proxy's getPrototypeOf trap, which throws a raw
+// TypeError once the proxy is revoked, replacing the structured
+// verdict the probe exists to produce. A value that cannot answer
+// its own shape is simply not that shape.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelErrorValue = (value) => {
+    try {
+        return value instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const isWeakMapValue = (value) => {
+    try {
+        return value instanceof WeakMap;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 250: `typeof` alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — the
+// verdict accepted a dead probe/clock/emit as live, so the
+// watchdog either never reported or died at its first emit. A
+// function that cannot answer its own prototype is not
+// callable in any usable sense.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const probeOrFalse = (probe) => {
     try {
         // HB-729 addendum 7: only the boolean true proves the
@@ -64,7 +112,42 @@ const probeOrFalse = (probe) => {
         return false;
     }
 };
-const sharedEpisodeByBus = new WeakMap();
+const SHARED_EPISODE_KEY = Symbol.for('aunucore.watchdog-episode.v1');
+const globalEpisodeFallback = () => {
+    const key = Symbol.for('aunucore.watchdog-episode-fallback.v1');
+    const holder = globalThis;
+    const existing = holder[key];
+    if (isWeakMapValue(existing)) {
+        return existing;
+    }
+    const created = new WeakMap();
+    holder[key] = created;
+    return created;
+};
+const sharedEpisodeFor = (bus, create) => {
+    try {
+        const existing = bus[SHARED_EPISODE_KEY];
+        if (typeof existing === 'object' &&
+            existing !== null &&
+            typeof existing.lastInboundAt === 'number' &&
+            typeof existing.firedForEpisode === 'boolean') {
+            return existing;
+        }
+        const episode = create();
+        Object.defineProperty(bus, SHARED_EPISODE_KEY, { value: episode, writable: true, configurable: true });
+        return episode;
+    }
+    catch {
+        const fallback = globalEpisodeFallback();
+        const existing = fallback.get(bus);
+        if (existing !== undefined) {
+            return existing;
+        }
+        const episode = create();
+        fallback.set(bus, episode);
+        return episode;
+    }
+};
 class SessionWatchdogService {
     name = 'session-watchdog';
     emit;
@@ -75,9 +158,16 @@ class SessionWatchdogService {
     nowFn;
     shared;
     timer;
+    // HB-631 addendum 5: dispose() is terminal. Without the
+    // latch, markInbound/checkNow after dispose still emitted
+    // recovered/deaf reports on a bus whose owner had torn the
+    // service down, and start() quietly resurrected it
+    // (running=true) — a disposed watchdog reporting deaf
+    // sessions nobody owns anymore.
+    disposed = false;
     constructor(options) {
         // HB-975 addendum 29: an array is not an options record.
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService requires an options object with a bus', {});
         }
         // HB-1004 addenda 134/141: a throwing bus/emit/option
@@ -88,7 +178,12 @@ class SessionWatchdogService {
                 return read();
             }
             catch (error) {
-                if (error instanceof errors_js_1.KernelError) {
+                // HB-1004 addendum 249: the classification probe
+                // runs guarded — a getter that throws a revoked
+                // Proxy made the catch's own `instanceof` throw
+                // raw out of the error path, replacing the
+                // structured refusal.
+                if (isKernelErrorValue(error)) {
                     throw error;
                 }
                 throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService options could not be read (an accessor threw)', {});
@@ -100,11 +195,15 @@ class SessionWatchdogService {
         // non-function after validation, so checkNow threw a raw
         // TypeError with the episode already marked fired and the deaf
         // report burned.
-        const emit = hostRead(() => typeof bus === 'object' && bus !== null && !Array.isArray(bus) ? bus.emit : undefined);
-        if (typeof emit !== 'function') {
+        const emit = hostRead(() => typeof bus === 'object' && bus !== null && !isArrayValue(bus) ? bus.emit : undefined);
+        if (!isLiveFunction(emit)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {});
         }
-        this.emit = emit.bind(bus);
+        // HB-1004 addendum 250: binding reads the function's own
+        // `bind` member — a hostile shadow on an otherwise live
+        // emit threw raw here; the bind takes the same
+        // structured refusal as every other options read.
+        this.emit = hostRead(() => emit.bind(bus));
         // HB-1004 addendum 59: pin every option exactly once —
         // typeof-checking a probe and then re-reading it for the
         // assignment let a getter answer a function first and a
@@ -122,38 +221,33 @@ class SessionWatchdogService {
         // default — a host that wired isConnected to a config
         // string got deaf reports on no evidence. Only an absent
         // probe defaults.
-        if (isConnected !== undefined && typeof isConnected !== 'function') {
+        if (isConnected !== undefined && !isLiveFunction(isConnected)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService isConnected must be a function when supplied', {
                 received: typeof isConnected
             });
         }
-        if (isHealthy !== undefined && typeof isHealthy !== 'function') {
+        if (isHealthy !== undefined && !isLiveFunction(isHealthy)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService isHealthy must be a function when supplied', {
                 received: typeof isHealthy
             });
         }
-        if (now !== undefined && typeof now !== 'function') {
+        if (now !== undefined && !isLiveFunction(now)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService now must be a function when supplied', {
                 received: typeof now
             });
         }
-        this.isConnected = typeof isConnected === 'function' ? isConnected : () => true;
-        this.isHealthy = typeof isHealthy === 'function' ? isHealthy : () => true;
-        this.nowFn = typeof now === 'function' ? now : Date.now;
+        this.isConnected = isLiveFunction(isConnected) ? isConnected : () => true;
+        this.isHealthy = isLiveFunction(isHealthy) ? isHealthy : () => true;
+        this.nowFn = isLiveFunction(now) ? now : Date.now;
         // The episode clock starts at construction: a session that has
         // never carried traffic is quiet from the moment the watchdog
         // begins watching it, not from some earlier epoch. A
         // sibling watchdog over the same bus joins the
         // episode already running (HB-795 add. 24).
-        let shared = sharedEpisodeByBus.get(bus);
-        if (shared === undefined) {
-            shared = { lastInboundAt: this.safeNow(), firedForEpisode: false };
-            sharedEpisodeByBus.set(bus, shared);
-        }
-        this.shared = shared;
+        this.shared = sharedEpisodeFor(bus, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false }));
     }
     start() {
-        if (this.timer !== undefined) {
+        if (this.disposed || this.timer !== undefined) {
             return;
         }
         this.timer = setInterval(() => {
@@ -175,6 +269,7 @@ class SessionWatchdogService {
         }
     }
     dispose() {
+        this.disposed = true;
         if (this.timer !== undefined) {
             clearInterval(this.timer);
             this.timer = undefined;
@@ -182,6 +277,9 @@ class SessionWatchdogService {
     }
     /** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
     markInbound() {
+        if (this.disposed) {
+            return;
+        }
         this.shared.lastInboundAt = this.safeNow();
         if (this.shared.firedForEpisode) {
             // HB-698 addendum 29: close the episode BEFORE the
@@ -207,6 +305,9 @@ class SessionWatchdogService {
     }
     /** One synchronous check; returns true exactly when it emitted a deaf report. */
     checkNow() {
+        if (this.disposed) {
+            return false;
+        }
         if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
             return false;
         }

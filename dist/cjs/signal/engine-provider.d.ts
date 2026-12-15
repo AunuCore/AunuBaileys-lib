@@ -62,6 +62,8 @@ export declare class EngineSignalProvider implements SignalProvider {
      * ever holds keys with work in flight — it cannot grow unboundedly.
      */
     private readonly opChains;
+    /** HB-1059: running + queued operations per chain key, for the depth cap. Entries delete themselves at zero. */
+    private readonly opChainDepths;
     /**
      * The chain key of the operation currently executing, carried
      * across its awaits (HB-913 addendum 2): `ensureIdentity` must
@@ -411,6 +413,20 @@ export declare class EngineSignalProvider implements SignalProvider {
      * verifies under the installed identity is that identity's
      * own partial restore and keeps its sessions.
      */
+    /**
+     * HB-967 addendum 5: does the store hold identity-bound
+     * state (1:1 sessions or peer pins)? The enumerations
+     * are the only witness available when the signed
+     * pre-key slot is empty; a store without them cannot
+     * prove presence (and cannot be swept either — the same
+     * capability split invalidateIdentityBoundState has).
+     * The scan is bounded and stops at the first valid
+     * entry. A throwing enumeration answers "present": the
+     * sweep then attempts the invalidation, which surfaces
+     * its own failures on the host seam, instead of
+     * silently keeping state it could not inspect.
+     */
+    private hasIdentityBoundState;
     private sweepStateBoundToForeignIdentity;
     private invalidateIdentityBoundState;
     /**
@@ -541,11 +557,20 @@ export declare class EngineSignalProvider implements SignalProvider {
      * HB-660 addendum 8: capture the raw stored session record
      * before an operation that advances the ratchet (encrypt,
      * bundle init), so a failure AFTER the engine persisted
-     * its advance can be rolled back. `captured` separates
-     * "no record stored" from "the capture read failed": on a
-     * failed capture the operation proceeds unprotected, but
-     * the engine's own load reads the same store first and
-     * surfaces the store failure before any ratchet moves.
+     * its advance can be rolled back.
+     *
+     * HB-660 addendum 11: the capture used to swallow a load
+     * failure whole (captured: false, no retry, no host-seam
+     * note) on the theory that the engine's own load would
+     * surface the same failure first. A fail-once store
+     * refutes it: the capture read eats the transient
+     * failure, the engine read succeeds, the session
+     * persists, the pin commit fails — and the rollback
+     * no-ops on captured: false, leaving the advance durable
+     * with no trace. The capture now retries once (the
+     * snapshotSession discipline), notes a still-failing
+     * read on the host seam, and fails closed with
+     * store-failed before the engine can persist anything.
      */
     private captureSessionRollback;
     /**
@@ -687,7 +712,18 @@ export declare class EngineSignalProvider implements SignalProvider {
      * surface only when the artefact in hand names that chain.
      * A store failure still propagates: the store itself is
      * failing, not one slot's shape.
+     *
+     * HB-695 addendum 9: the CURRENT slot gets the same
+     * peeked treatment. Asserting it inline made corruption
+     * block every healing path at once — distribution
+     * processing, own rotation/creation, and fallback
+     * decryption all threw before reaching the artefact
+     * that could replace the slot. Callers now decide per
+     * path: healing paths install over the corrupt slot
+     * (retiring its peeked id), decrypt surfaces the
+     * corrupt verdict only for ciphertexts naming it.
      */
+    private loadSenderKeyStatePeeked;
     private loadPreviousSenderKeyState;
     /**
      * HB-695 addenda 7/8: retire a sender-key id whose chain has

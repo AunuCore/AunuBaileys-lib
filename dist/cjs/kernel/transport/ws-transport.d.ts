@@ -42,6 +42,19 @@ export declare class WsTransport implements Transport {
     private lastAttemptFailed;
     /** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
     private closeNotified;
+    /**
+     * HB-994 addendum 1: every socket whose close has been
+     * notified, by identity. A failed attempt whose error
+     * handler reconnected synchronously installs a replacement
+     * socket before the old socket's 'close' event arrives;
+     * the identity guard then dropped that close entirely, so
+     * the failed attempt was never close-notified. The
+     * superseded branch of the close handler consults this
+     * set to emit the deferred notification exactly once —
+     * and never for a socket the force-close path already
+     * notified synthetically.
+     */
+    private readonly notifiedSockets;
     /** Last moment the peer proved liveness (any inbound message or a pong). */
     private lastActivityAt;
     private readonly options;
@@ -91,7 +104,7 @@ export declare class WsTransport implements Transport {
     private clearPartialFrameTimer;
     private clearConnectTimer;
     private emitError;
-    /** Notify close subscribers, then engage the reconnect policy for an unexpected close. */
+    /** Notify close subscribers, then engage the reconnect policy for an unexpected close (unless a replacement attempt already owns the connection — HB-994 addendum 1). */
     private emitClose;
 }
 export {};

@@ -11,6 +11,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.MemoryCredsStore = exports.isFarFuturePairingWindowStart = exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = exports.sameCredentialsSnapshot = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = exports.MAX_PAIRING_ATTEMPTS = exports.MAX_EPOCH_SECONDS = exports.MAX_APP_STATE_COLLECTIONS = exports.MAX_APP_STATE_SYNC_KEYS = void 0;
 const jid_js_1 = require("../codec/jid.js");
 const errors_js_1 = require("../errors.js");
+const safe_render_js_1 = require("../safe-render.js");
 const crypto_js_1 = require("./crypto.js");
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
 /**
@@ -66,12 +67,23 @@ const intrinsicByteLength = (bytes) => {
         throw new errors_js_1.SessionError('bad-key-material', 'key material could not be measured (not a genuine byte view)');
     }
 };
-// HB-1004 addendum 153: the subarray is taken through the
-// intrinsic TypedArray method captured here, never through a
-// member access on the host view — an own-property subarray
-// getter on a genuine view threw raw out of every copy.
-const typedArraySubarray = Uint8Array.prototype.subarray;
-const copyBytes = (bytes) => Buffer.from(typedArraySubarray.call(bytes, 0, intrinsicByteLength(bytes)));
+// HB-1004 addendum 274: the intrinsic subarray still builds
+// its result through Symbol.species — a subclass whose species
+// fabricates another buffer silently substituted foreign bytes
+// for the measured view (a 100-byte account-details blob
+// snapshot as 3 bytes of 9s), and the blob sites carry no
+// length recheck to catch it. Allocate and copy per index
+// instead: no species, no subarray member, no shadowed length
+// is ever consulted — only the intrinsic byte length and the
+// view's own elements.
+const copyBytes = (bytes) => {
+    const length = intrinsicByteLength(bytes);
+    const out = Buffer.alloc(length);
+    for (let index = 0; index < length; index += 1) {
+        out[index] = bytes[index];
+    }
+    return out;
+};
 // HB-1004 addendum 219: shape probes must survive a revoked
 // Proxy — `Array.isArray` and `instanceof` run the proxy's
 // getPrototypeOf trap, which throws a raw TypeError once the
@@ -176,12 +188,23 @@ const requireCanonicalBase64 = (value, label, minBytes, maxBytes) => {
 };
 /** HB-1035 addendum 14: validate and copy the app-state sync key records. */
 const normalizeAppStateSyncKeys = (raw) => {
-    if (!isArrayValue(raw) || raw.length > exports.MAX_APP_STATE_SYNC_KEYS) {
+    if (!isArrayValue(raw)) {
+        throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${exports.MAX_APP_STATE_SYNC_KEYS} key records`);
+    }
+    // HB-1004 addendum 265: the length claim is snapshotted
+    // once and judged as a count. Reading `raw.length` again
+    // in the loop condition let a length getter answer 16 to
+    // the cap check and 20 to the loop — the normalized creds
+    // then violated their own cap and were refused at save,
+    // breaking normalize→save round-trips; a non-number
+    // length silently normalized to an empty list.
+    const count = hostRead(() => raw.length);
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > exports.MAX_APP_STATE_SYNC_KEYS) {
         throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${exports.MAX_APP_STATE_SYNC_KEYS} key records`);
     }
     const seenKeyIds = new Set();
     const keys = [];
-    for (let index = 0; index < raw.length; index += 1) {
+    for (let index = 0; index < count; index += 1) {
         const entry = hostRead(() => raw[index]);
         if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}] must be a key record`);
@@ -267,7 +290,11 @@ const normalizeKeyMaterial = (input, expectedLength, label) => {
     // literals below — a Symbol label from a JS host threw a raw
     // TypeError there instead of this function's structured
     // verdict. Render it defensively once.
-    const safeLabel = typeof label === 'string' ? label : (0, errors_js_1.safeStringify)(label);
+    // HB-982 addendum 112: a rejected value echoed into an
+    // error message or context is capped at 512 characters —
+    // an oversize label or id rode whole into every log line
+    // printing the refusal.
+    const safeLabel = typeof label === 'string' ? (0, safe_render_js_1.sliceWellFormed)(label, 512) : (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(label), 512);
     label = safeLabel;
     // HB-1004 addendum 183: expectedLength rides into Math.ceil
     // and the same templates — a Symbol length from a JS host
@@ -277,7 +304,7 @@ const normalizeKeyMaterial = (input, expectedLength, label) => {
     if (!Number.isSafeInteger(expectedLength) || expectedLength <= 0) {
         throw new errors_js_1.SessionError('bad-key-material', `${label} has an invalid expected length — key material lengths are positive integers`, {
             label,
-            expected: (0, errors_js_1.safeStringify)(expectedLength)
+            expected: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(expectedLength), 512)
         });
     }
     let bytes;
@@ -443,7 +470,7 @@ const normalizeCredentials = (raw) => {
         throw new errors_js_1.SessionError('bad-credentials', 'identityKey and noiseKey must be different key pairs');
     }
     if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-        throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${(0, errors_js_1.safeStringify)(registrationId)}`);
+        throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(registrationId), 512)}`);
     }
     const creds = { identityKey, noiseKey, registrationId };
     if (meRaw !== undefined) {
@@ -571,8 +598,15 @@ const requirePairShape = (pair, label) => {
     // a snapshot is the pairing rollback source and the stores'
     // save path, so a mismatched pair must not enter through
     // it either. Judged on copies, never the host views.
-    assertPairConsistent({ publicKey: copyBytes(publicKey), privateKey: copyBytes(privateKey) }, label);
-    return { publicKey, privateKey };
+    // HB-1004 addendum 273: the copies the assert judged are
+    // the values handed back. Returning the host views let a
+    // later field getter (me, read after the pairs) mutate the
+    // host bytes between the assert and the snapshot's own
+    // copy — the snapshot then carried a pair no assert had
+    // ever judged, and re-snapshotting it refused.
+    const pairCopy = { publicKey: copyBytes(publicKey), privateKey: copyBytes(privateKey) };
+    assertPairConsistent(pairCopy, label);
+    return pairCopy;
 };
 /** Deep-copies validated credentials so snapshots cannot be mutated through the original. */
 const snapshotCredentials = (creds) => {
@@ -619,7 +653,7 @@ const snapshotCredentials = (creds) => {
     // with a string registrationId or numeric me.id snapshotted
     // cleanly and poisoned every later consumer.
     if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-        throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${(0, errors_js_1.safeStringify)(registrationId)}`);
+        throw new errors_js_1.SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(registrationId), 512)}`);
     }
     if (advSecretKeyRaw !== undefined && (!isByteArray(advSecretKeyRaw) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.advSecretKey must be 32 bytes');
@@ -917,6 +951,16 @@ const assertPairingWindowShape = (window) => {
         attempts < 0 ||
         attempts > exports.MAX_PAIRING_ATTEMPTS ||
         !isEpochMs(windowStartedAt) ||
+        // HB-732 addenda 3/4: the fields cohere or the shape
+        // refuses — attempts without a window start and a
+        // window start without attempts both exempted
+        // themselves from the monotonic guard below (its stale
+        // check keys on a non-zero start and a lower count),
+        // overwrote a live spent window, and refunded the
+        // pairing budget. The cleared state {0, 0} is the one
+        // zero-start shape that stays legal.
+        (attempts > 0 && windowStartedAt === 0) ||
+        (attempts === 0 && windowStartedAt > 0) ||
         (0, exports.isFarFuturePairingWindowStart)(windowStartedAt)) {
         throw new errors_js_1.SessionError('bad-pairing-window', 'a pairing attempt window needs an attempts count within the written cap and an epoch-millisecond windowStartedAt that is not far in the future');
     }
