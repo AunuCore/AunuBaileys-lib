@@ -342,6 +342,10 @@ test('item 338: an absurd credsLoadTimeoutMs is capped at five minutes', async (
 })
 
 test('item 338 control: a credsLoadTimeoutMs inside the ceiling is honoured as-is', async () => {
+	// The creds-load bound timer is unref'd; hold a ref'd
+	// keepalive so the event loop cannot drain before it
+	// fires on fast runners (cancelledByParent in CI).
+	const keepalive = setInterval(() => {}, 1000)
 	const store = {
 		load: () => new Promise(() => {}),
 		save: async () => {},
@@ -360,6 +364,7 @@ test('item 338 control: a credsLoadTimeoutMs inside the ceiling is honoured as-i
 			(err) => err.code === 'session/creds-load-timeout' && String(err.message).includes('50ms')
 		)
 	} finally {
+		clearInterval(keepalive)
 		await client.end().catch(() => {})
 	}
 })

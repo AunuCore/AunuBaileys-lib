@@ -7,12 +7,12 @@
 // the host's own shutdown. The rejection stands; only
 // the onError emission is gated.
 //
-// Determinism note: the close/death is issued in the same
-// tick as sendTracked, before the frame can drain into
-// loopback kernel buffers (a 100 ms grace let the write
-// complete on fast CI runners, resolving instead of
-// rejecting). The payload stays under the 16 MiB send
-// buffer cap so the write is genuinely queued.
+// Determinism note: loopback kernel buffers on fast CI
+// runners absorb a single 15 MiB write before close()
+// errors it, so the tracked send resolves instead of
+// rejecting. The tests therefore fill the pipe chunk by
+// chunk until one tracked write stays pending (buffers
+// full, peer paused), and use that write as the probe.
 
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
@@ -58,22 +58,49 @@ const stopBlackhole = async (wss) => {
 	await new Promise((resolve) => wss.close(resolve))
 }
 
+// Send 4 MiB chunks until one stays pending for a grace
+// window: the kernel buffers are full and the paused peer
+// cannot drain them, so that chunk is genuinely queued.
+// Returns its rejection-as-value promise.
+const queueProbe = async (transport) => {
+	await transport.connect()
+	for (let chunk = 0; chunk < 40; chunk++) {
+		const tracked = transport.sendTracked(new Uint8Array(4 * 1024 * 1024).fill(7))
+		const outcome = await Promise.race([
+			tracked.then(
+				() => 'resolved',
+				() => 'rejected'
+			),
+			sleep(400).then(() => 'pending')
+		])
+		if (outcome === 'pending') {
+			// Wrapped: returning the promise itself from this
+			// async helper would make `await queueProbe(...)`
+			// adopt it and deadlock against the close below.
+			return {
+				rejection: tracked.then(
+					() => undefined,
+					(err) => err
+				)
+			}
+		}
+
+		assert.equal(outcome, 'resolved', 'filler chunks flush or stay pending, never reject early')
+	}
+
+	assert.fail('the pipe never filled: 160 MiB absorbed without a pending write')
+}
+
 test('item 295 / HB-1058 add. 1: a host-ordered close emits no send-failed for its queued writes', async () => {
 	const wss = await startBlackhole()
 	const transport = new WsTransport({ url: `ws://127.0.0.1:${wss.address().port}` })
 	const errors = []
 	transport.onError((err) => errors.push(err))
 	try {
-		await transport.connect()
-		const tracked = transport.sendTracked(new Uint8Array(15 * 1024 * 1024).fill(7))
-		const rejection = tracked.then(
-			() => undefined,
-			(err) => err
-		)
-		const closing = transport.close()
+		const { rejection } = await queueProbe(transport)
+		await transport.close()
 		const err = await rejection
 		assert.ok(err, 'the tracked send still rejects — only the emission is gated')
-		await closing
 		await sleep(300)
 		assert.equal(
 			errors.filter((entry) => entry.code === 'transport/send-failed').length,
@@ -92,12 +119,7 @@ test('item 295 control: an unexpected peer death still emits send-failed', async
 	const errors = []
 	transport.onError((err) => errors.push(err))
 	try {
-		await transport.connect()
-		const tracked = transport.sendTracked(new Uint8Array(15 * 1024 * 1024).fill(7))
-		const rejection = tracked.then(
-			() => undefined,
-			(err) => err
-		)
+		const { rejection } = await queueProbe(transport)
 		for (const client of wss.clients) {
 			client.terminate()
 		}
