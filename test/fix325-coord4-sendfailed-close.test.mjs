@@ -6,6 +6,13 @@
 // the queued writes reported a peer-failure verdict for
 // the host's own shutdown. The rejection stands; only
 // the onError emission is gated.
+//
+// Determinism note: the close/death is issued in the same
+// tick as sendTracked, before the frame can drain into
+// loopback kernel buffers (a 100 ms grace let the write
+// complete on fast CI runners, resolving instead of
+// rejecting). The payload stays under the 16 MiB send
+// buffer cap so the write is genuinely queued.
 
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
@@ -15,6 +22,22 @@ import { WebSocketServer } from 'ws'
 import { WsTransport } from '../dist/esm/kernel/transport/index.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Poll until the predicate holds or the deadline passes; fixed
+// sleeps race the write-error path on loaded runners.
+const waitFor = async (predicate, timeoutMs = 5000) => {
+	const deadline = Date.now() + timeoutMs
+	while (Date.now() < deadline) {
+		if (predicate()) {
+			return true
+		}
+
+		await sleep(25)
+	}
+
+	return predicate()
+}
+
 const keepalive = setInterval(() => {}, 1000)
 after(() => clearInterval(keepalive))
 
@@ -47,11 +70,11 @@ test('item 295 / HB-1058 add. 1: a host-ordered close emits no send-failed for i
 			() => undefined,
 			(err) => err
 		)
-		await sleep(100)
-		await transport.close()
+		const closing = transport.close()
 		const err = await rejection
 		assert.ok(err, 'the tracked send still rejects — only the emission is gated')
-		await sleep(100)
+		await closing
+		await sleep(300)
 		assert.equal(
 			errors.filter((entry) => entry.code === 'transport/send-failed').length,
 			0,
@@ -75,18 +98,16 @@ test('item 295 control: an unexpected peer death still emits send-failed', async
 			() => undefined,
 			(err) => err
 		)
-		await sleep(100)
 		for (const client of wss.clients) {
 			client.terminate()
 		}
 
 		const err = await rejection
 		assert.ok(err, 'the tracked send rejects on peer death')
-		await sleep(100)
-		assert.ok(
-			errors.some((entry) => entry.code === 'transport/send-failed'),
-			'a genuine write failure still reaches onError'
+		const emitted = await waitFor(() =>
+			errors.some((entry) => entry.code === 'transport/send-failed')
 		)
+		assert.ok(emitted, 'a genuine write failure still reaches onError')
 	} finally {
 		transport.dispose()
 		await stopBlackhole(wss)
