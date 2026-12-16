@@ -345,8 +345,33 @@ export const applyChannelStatusAttribution = (content: ContentInput): ContentInp
 }
 
 /** Build the recorded channel-status publish stanza (D-1704-C addenda 1-2). */
+/**
+ * HB-729 addendum 40: builder inputs take a closed key
+ * set — a typo (`mediaID`) used to pass silently and
+ * publish a text status with no media_id. Unknown keys
+ * refuse.
+ */
+const rejectUnknownChannelStatusKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		return fail('invalid-input', `${what} could not be read (an accessor threw)`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			fail('invalid-input', `${what} received an unrecognised key: ${key.slice(0, 512)}`)
+		}
+	}
+}
+
+const CHANNEL_STATUS_PUBLISH_KEYS: ReadonlySet<string> = new Set(['jid', 'id', 'content', 'type', 'mediaId', 'mediaType', 'attribution'])
+const CHANNEL_STATUS_POST_KEYS: ReadonlySet<string> = new Set(['jid', 'content', 'type', 'mediaId', 'mediaType', 'attribution'])
+
 export const buildChannelStatusPublishNode = (input: ChannelStatusPublishInput): BinaryNode => {
 	const record = reqRecord(input, 'channel status publish input')
+	rejectUnknownChannelStatusKeys(record, CHANNEL_STATUS_PUBLISH_KEYS, 'channel status publish input')
 	const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'))
 	const id = reqString(hostRead(() => record['id'], 'invalid-input'), 'channel status id')
 	const contentRaw = hostRead(() => record['content'], 'invalid-input')
@@ -377,7 +402,24 @@ export const buildChannelStatusPublishNode = (input: ChannelStatusPublishInput):
 	}
 
 	const typeRaw = hostRead(() => record['type'], 'invalid-input')
-	const type = typeRaw !== undefined ? reqString(typeRaw, 'channel status type') : mediaId !== undefined ? 'media' : 'text'
+	// HB-974 addendum 62: the builder defaulted type
+	// 'text' for any content without a mediaId, while
+	// postStatus refuses non-text content without an
+	// explicit type — a location content built a stanza
+	// stamped type text. The builder takes the service's
+	// kind/type rule.
+	let type: string
+	if (typeRaw !== undefined) {
+		type = reqString(typeRaw, 'channel status type')
+	} else if (mediaId !== undefined) {
+		type = 'media'
+	} else if (contentKindOf(contentRaw as ContentInput) === 'text') {
+		type = 'text'
+	} else {
+		return fail('type-required', `channel status content of kind "${contentKindOf(contentRaw as ContentInput)}" needs an explicit type`, {
+			kind: contentKindOf(contentRaw as ContentInput)
+		})
+	}
 	const content = attributionRaw === true ? applyChannelStatusAttribution(contentRaw as ContentInput) : (contentRaw as ContentInput)
 	const protoBytes = buildMessageProto(content)
 	return {
@@ -463,7 +505,8 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 	// (2100-01-01); anything else omits the timestamp.
 	const tRaw = hostRead(() => attrs['t'], 'invalid-status-node')
 	const tSeconds = typeof tRaw === 'string' && /^[0-9]+$/.test(tRaw) ? Number(tRaw) : Number.NaN
-	const typeRaw = nonBlankId(hostRead(() => attrs['type'], 'invalid-status-node'))
+	// HB-982 addendum 150: the stanza type takes the clean-identifier binding the list parser uses — a 5000-char or C1-bearing type surfaced whole.
+	const typeRaw = cleanId(hostRead(() => attrs['type'], 'invalid-status-node'))
 	return {
 		id,
 		channelJid,
@@ -535,6 +578,9 @@ export const parseChannelStatusList = (node: unknown): ChannelStatusListEntry[] 
 	}
 
 	const entries: ChannelStatusListEntry[] = []
+	// HB-795 addendum 63: first copy wins per status id —
+	// two entries with one id fabricated two statuses.
+	const seenEntryIds = new Set<string>()
 	let examined = 0
 	for (const { tag, node: entry } of iterateChildren(container)) {
 		examined += 1
@@ -547,9 +593,11 @@ export const parseChannelStatusList = (node: unknown): ChannelStatusListEntry[] 
 		}
 
 		const id = attrOf(entry, 'id')
-		if (!isCleanIdentifier(id)) {
+		if (!isCleanIdentifier(id) || seenEntryIds.has(id)) {
 			continue
 		}
+
+		seenEntryIds.add(id)
 
 		const serverId = attrOf(entry, 'server_id')
 		const tRaw = attrOf(entry, 't')
@@ -967,6 +1015,24 @@ export class ChannelStatusService implements DomainService {
 	// latch refuses every public surface after dispose;
 	// start() clears it (the chats shape).
 	private disposedFlag = false
+	// HB-631 addendum 20: the lifecycle epoch a post pins
+	// at its head; dispose() moves it, so a post whose
+	// metadata fetch settles across a dispose (or a
+	// dispose -> start cycle) refuses instead of sending
+	// from a lifecycle that no longer owns it.
+	private lifecycleEpoch = 0
+	/**
+	 * HB-729 addendum 42: the bus slot, snapshotted and
+	 * bound at construction (the ChannelStatusReceiver
+	 * shape). The bus parameter used to be accepted and
+	 * never used — a host wiring it believed posts were
+	 * observable while nothing ever emitted. A supplied
+	 * bus now receives the recorded 'newsletter.status'
+	 * event after every successful post; an unusable bus
+	 * refuses at construction instead of silently
+	 * observing nothing.
+	 */
+	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 
 	constructor(
 		private readonly port: SessionPort,
@@ -984,6 +1050,19 @@ export class ChannelStatusService implements DomainService {
 		if (!isLiveFunction(fetchMetadata)) {
 			fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function')
 		}
+
+		if (bus !== undefined) {
+			const emitSlot = readPortMethod(bus, 'emit')
+			if (!isLiveFunction(emitSlot)) {
+				fail('invalid-port', 'ChannelStatusService bus must be an event bus with an emit() method')
+			}
+
+			try {
+				this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
+			} catch {
+				fail('invalid-port', 'ChannelStatusService bus.emit could not be bound')
+			}
+		}
 	}
 
 	// Send-only surface: no port subscription is owned, so
@@ -994,6 +1073,7 @@ export class ChannelStatusService implements DomainService {
 
 	dispose(): void {
 		this.disposedFlag = true
+		this.lifecycleEpoch += 1
 	}
 
 	private assertLive(): void {
@@ -1002,10 +1082,18 @@ export class ChannelStatusService implements DomainService {
 		}
 	}
 
+	private assertEpoch(epochAtSend: number): void {
+		if (this.disposedFlag || this.lifecycleEpoch !== epochAtSend) {
+			throw new KernelError('service/disposed', 'the channel status service has been disposed', {})
+		}
+	}
+
 	/** Post one status to a channel the caller owns or administers. */
 	async postStatus(input: ChannelStatusPostInput): Promise<ChannelStatusPostResult> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		const record = reqRecord(input, 'channel status post input')
+		rejectUnknownChannelStatusKeys(record, CHANNEL_STATUS_POST_KEYS, 'channel status post input')
 		const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'))
 		// HB-1004 addendum 114: pin content and type once — each
 		// was presence-checked and then re-read, so a changing
@@ -1086,6 +1174,11 @@ export class ChannelStatusService implements DomainService {
 			fail('not-admin', 'only the channel owner or an admin may post a channel status', { role: role ?? null })
 		}
 
+		// HB-631 addendum 20: the metadata fetch above is
+		// the await a dispose can land inside — re-assert
+		// the pinned epoch before building or sending, so
+		// a disposed service never posts.
+		this.assertEpoch(epochAtSend)
 		const id = generateMessageId()
 		const node = buildChannelStatusPublishNode({
 			jid,
@@ -1114,6 +1207,21 @@ export class ChannelStatusService implements DomainService {
 				jid,
 				reason: safeErrorMessage(error)
 			})
+		}
+
+		// HB-729 addendum 42: the post is on the wire —
+		// report it on the bus the host wired, with the
+		// recorded 'newsletter.status' event. The emit is
+		// advisory observability after a successful send:
+		// a throwing or rejecting bus loses the report,
+		// never the post's verdict, and its rejection is
+		// adopted so it cannot orphan.
+		if (this.busEmit !== undefined) {
+			try {
+				void adoptThenable(this.busEmit('newsletter.status', { jid, status: 'posted' })).then(undefined, () => {})
+			} catch {
+				// The post stands; the report is best-effort.
+			}
 		}
 
 		return { id, jid, type }

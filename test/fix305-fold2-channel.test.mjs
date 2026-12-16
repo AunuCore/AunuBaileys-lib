@@ -255,7 +255,7 @@ test('D-1768-A: rich kinds (aiRichResponse + richTagCard) send to a channel', as
 			richTagCard: {
 				text: 'Halo',
 				modelNameOverride: 'AunuCore-1',
-				invokerJid: '6281@s.whatsapp.net',
+				invokerJid: '6281281@s.whatsapp.net',
 				caps: ['RICH_RESPONSE_TABLE', 'RICH_RESPONSE_CODE']
 			}
 		},
@@ -439,7 +439,7 @@ const mediaConnResult = (hosts) =>
 
 class MediaFakePort {
 	constructor() {
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}

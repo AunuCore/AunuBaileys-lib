@@ -24,8 +24,8 @@ const credsWith = (meId) => {
 }
 
 test('HB-924 add. 3: a me getter flipping between reads cannot forge equality', () => {
-	const a = credsWith('111@s.whatsapp.net')
-	const b = credsWith('222@s.whatsapp.net')
+	const a = credsWith('628111@s.whatsapp.net')
+	const b = credsWith('628222@s.whatsapp.net')
 	// Share every other compared field so only me decides.
 	b.identityKey = a.identityKey
 	b.noiseKey = a.noiseKey
@@ -34,8 +34,8 @@ test('HB-924 add. 3: a me getter flipping between reads cannot forge equality', 
 	// baseline reads a.me for the undefined check, then a.me?.id,
 	// then a.me?.name. Flip so id-read matches b while the pinned
 	// first read does not: seq [A, B, B] forges true on baseline.
-	const meA = { id: '111@s.whatsapp.net', name: 'Rig User' }
-	const meB = { id: '222@s.whatsapp.net', name: 'Rig User' }
+	const meA = { id: '628111@s.whatsapp.net', name: 'Rig User' }
+	const meB = { id: '628222@s.whatsapp.net', name: 'Rig User' }
 	const seq = [meA, meB, meB, meB]
 	let index = 0
 	Object.defineProperty(a, 'me', {
@@ -47,8 +47,8 @@ test('HB-924 add. 3: a me getter flipping between reads cannot forge equality', 
 })
 
 test('HB-924 add. 3 control: genuinely equal snapshots still compare equal', () => {
-	const a = credsWith('111@s.whatsapp.net')
-	const b = credsWith('111@s.whatsapp.net')
+	const a = credsWith('628111@s.whatsapp.net')
+	const b = credsWith('628111@s.whatsapp.net')
 	b.identityKey = a.identityKey
 	b.noiseKey = a.noiseKey
 	b.advSecretKey = a.advSecretKey

@@ -24,7 +24,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -93,7 +93,7 @@ const startRegistered = async () => {
 
 const encMessage = (id) => ({
 	tag: 'message',
-	attrs: { id, from: '999@s.whatsapp.net', type: 'text' },
+	attrs: { id, from: '628999@s.whatsapp.net', type: 'text' },
 	content: [{ tag: 'enc', attrs: { v: '2', type: 'msg' }, content: Buffer.alloc(64, 3) }]
 })
 
@@ -165,7 +165,7 @@ test('HB-1035 add. 8: a handler resolving ACK_DECLINED declines the core ack', a
 		client.session.onNode('message', async () => ACK_DECLINED)
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'MSG-DECLINED', from: '999@s.whatsapp.net', type: 'text' },
+			attrs: { id: 'MSG-DECLINED', from: '628999@s.whatsapp.net', type: 'text' },
 			content: []
 		})
 		await new Promise((resolve) => setTimeout(resolve, 300))

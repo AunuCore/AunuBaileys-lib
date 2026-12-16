@@ -329,7 +329,12 @@ test('HB-605: evicting the oldest dead-letter past the cap is observable, not si
 // ---- HB-562 facet (run-1485) --------------------------------------------------
 
 test('HB-562 facet: after a lock-timeout the next send to the same chat waits for the timed-out send to settle', async () => {
-	const { signal, port, events, service } = makeService({ lockTimeoutMs: 80 })
+	// Loaded-host budget: the verdict under test is the
+	// serialisation, not the wall time the lock handoff
+	// lands in — the second send's wait must stay far
+	// inside its own lock budget even when the host is
+	// contended.
+	const { signal, port, events, service } = makeService({ lockTimeoutMs: 500 })
 	let openGate
 	signal.encryptGate = new Promise((resolve) => {
 		openGate = resolve

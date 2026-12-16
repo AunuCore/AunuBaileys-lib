@@ -713,6 +713,18 @@ const validateUploadedMedia = (raw: unknown, allowedUploadHosts: readonly string
 		return invalid('the sticker upload port answered a descriptor with a url outside the media host allowlist')
 	}
 
+	// HB-878 addendum 26: a caller-allowed url standing
+	// alone encodes a proto the parse cannot relay, so the
+	// encoder refuses it without its directPath. A
+	// url-only descriptor on a caller-named host derives
+	// that directPath from the pathname judged above —
+	// the same derivation the media upload response takes
+	// (HB-878 addendum 9) — instead of passing this guard
+	// and failing in the encoder after the upload landed.
+	if (!isAllowedMediaHost(parsedUrl.hostname) && descriptor.directPath === undefined) {
+		descriptor.directPath = parsedUrl.pathname
+	}
+
 	if (mediaKeyTimestamp !== undefined) {
 		// HB-974 addendum 5: the timestamp takes the encoder's
 		// count shape (a non-negative safe integer) — a

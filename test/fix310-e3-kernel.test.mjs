@@ -980,7 +980,7 @@ const registeredRaw = (label = 'Rig User') => ({
 	identityKey: rawPair(),
 	noiseKey: rawPair(),
 	registrationId: 4242,
-	me: { id: '12345@s.whatsapp.net', name: label }
+	me: { id: '6212345@s.whatsapp.net', name: label }
 })
 
 const findDescendant = (sentNode, tag) => {
@@ -1902,7 +1902,7 @@ class ParkedPort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net' }, registrationId: 42 }
+		return { me: { id: '628111@s.whatsapp.net' }, registrationId: 42 }
 	}
 }
 

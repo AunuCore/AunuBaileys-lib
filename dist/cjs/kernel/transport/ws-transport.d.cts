@@ -33,6 +33,26 @@ export declare class WsTransport implements Transport {
     private connectTimer;
     private keepAliveTimer;
     private partialFrameTimer;
+    /**
+     * HB-527 addendum 5: inbound frame-progress tracking for
+     * the partial-frame deadline. The deadline's contract is
+     * "no completed frame for the budget", but the only
+     * signal crossing from the framing layer was a boolean
+     * "a partial frame is pending" — on a pipelined stream
+     * that boolean never falls (every completion leaves a
+     * partial tail), so the timer armed on the first partial
+     * fired 30 s later against a healthy, actively-completing
+     * stream. The transport therefore watches frame
+     * boundaries itself (3-byte length prefix + body, the
+     * session framing): a completion re-anchors the deadline,
+     * while drip-fed partial bytes earn no credit — the
+     * anti-drip property HB-527 addendum 1 established.
+     * The tracker holds at most a 3-byte header and a byte
+     * countdown; it never buffers frame bodies.
+     */
+    private frameHeaderBytes;
+    private frameBodyRemaining;
+    private frameTrackerBroken;
     private readonly reconnectTimer;
     private readonly dataHandlers;
     private readonly closeHandlers;
@@ -106,8 +126,32 @@ export declare class WsTransport implements Transport {
      * timer is already armed does not extend the deadline, so a
      * drip-feed of further partial chunks cannot evade it; reporting
      * `false` (the frame completed or was dropped) disarms it.
+     *
+     * HB-527 addendum 5: a caller that knows a frame just
+     * completed while a partial tail remains may say so with
+     * `frameCompleted` — the deadline re-anchors on the
+     * completion, exactly as the reassembler's own deadline
+     * does. The in-tree caller reports the boolean alone; the
+     * transport's own frame-progress tracker supplies the
+     * completion signal for it.
      */
-    notePartialFramePending(pending: boolean): void;
+    notePartialFramePending(pending: boolean, frameCompleted?: boolean): void;
+    /** Arm (or re-arm) the partial-frame stall timer for one socket generation (HB-527 addenda 3/5). */
+    private armPartialFrameTimer;
+    private resetFrameTracker;
+    /**
+     * HB-527 addendum 5: watch inbound bytes for frame
+     * completions (3-byte big-endian length prefix + body).
+     * A completion re-anchors an armed partial-frame
+     * deadline; partial bytes earn nothing. A zero-length
+     * header earns no completion credit either, mirroring
+     * the reassembler's HB-1023 rule, and an oversize header
+     * stops the tracker — the reassembler fails that stream
+     * fatally on its own verdict.
+     */
+    private trackInboundFrameProgress;
+    /** HB-527 addendum 5: one inbound frame completed — an armed stall deadline re-anchors on the completion. */
+    private noteFrameCompleted;
     private startKeepAlive;
     private stopKeepAlive;
     private clearPartialFrameTimer;

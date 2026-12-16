@@ -99,7 +99,7 @@ const rawCreds = () => ({
 	// key pair, so the fixture's noise pair differs.
 	noiseKey: genuinePair(7),
 	registrationId: 42,
-	me: { id: '628@s.whatsapp.net' }
+	me: { id: '628628@s.whatsapp.net' }
 })
 const kv = () => {
 	const m = new Map()
@@ -194,7 +194,7 @@ const node = (tag, attrs = {}, content) => {
 
 class MediaFakePort {
 	constructor() {
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -474,10 +474,10 @@ test('HB-1004 add. 118: ciphertext gates judge intrinsic length, not the claimed
 // ---- HB-1004 addendum 119 ----------------------------------------------------
 
 test('HB-1004 add. 119: identity-map answers are validated before they become mentions', () => {
-	const content = { text: 'hi @123', mentions: ['123@lid'] }
+	const content = { text: 'hi @123', mentions: ['628123@lid'] }
 
 	const garbage = reconcileMentions(content, { pnFor: () => 42, lidFor: () => undefined }, 'pn')
-	assert.deepEqual(garbage.mentions, ['123@lid'])
+	assert.deepEqual(garbage.mentions, ['628123@lid'])
 
 	const throwing = reconcileMentions(
 		content,
@@ -489,13 +489,13 @@ test('HB-1004 add. 119: identity-map answers are validated before they become me
 		},
 		'pn'
 	)
-	assert.deepEqual(throwing.mentions, ['123@lid'])
+	assert.deepEqual(throwing.mentions, ['628123@lid'])
 
 	const wrongForm = reconcileMentions(content, { pnFor: () => '999@g.us', lidFor: () => undefined }, 'pn')
-	assert.deepEqual(wrongForm.mentions, ['123@lid'])
+	assert.deepEqual(wrongForm.mentions, ['628123@lid'])
 
-	const good = reconcileMentions(content, { pnFor: () => '628@s.whatsapp.net', lidFor: () => undefined }, 'pn')
-	assert.deepEqual(good.mentions, ['628@s.whatsapp.net'])
+	const good = reconcileMentions(content, { pnFor: () => '628628@s.whatsapp.net', lidFor: () => undefined }, 'pn')
+	assert.deepEqual(good.mentions, ['628628@s.whatsapp.net'])
 })
 
 // ---- HB-1004 addendum 120 ----------------------------------------------------

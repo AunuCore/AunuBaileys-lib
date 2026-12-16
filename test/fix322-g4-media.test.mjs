@@ -350,8 +350,8 @@ test('item 54 (HB-609 add. 73): an out-of-range spelling does not shadow the val
 
 const viewOnceMsg = (media, id = 'm1') => ({
 	id,
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	viewOnce: 'v2',

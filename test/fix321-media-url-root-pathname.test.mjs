@@ -78,7 +78,13 @@ test('item 88: the inspector gives no ready verdict to a root url', () => {
 
 test('item 88 (parity): the caller-allowed url branch refuses a root pathname', async () => {
 	const { buildMessageProto } = await import('../dist/esm/services/message-proto.js')
-	const stickerContent = (url) => ({ sticker: { url, mimetype: 'image/webp', fileSha256: new Uint8Array(32).fill(7), mediaKey: new Uint8Array(32).fill(9), fileLength: 10 } })
+	// Batch 3.0.26 amendment (item 27, HB-878 add. 26): a
+	// caller-allowed url carries its directPath (the url's
+	// pathname) so the root-pathname verdicts below stay
+	// the ones under test.
+	const stickerContent = (url) => ({
+		sticker: { url, directPath: new URL(url).pathname, mimetype: 'image/webp', fileSha256: new Uint8Array(32).fill(7), mediaKey: new Uint8Array(32).fill(9), fileLength: 10 }
+	})
 	const options = { allowedMediaHosts: ['media.example.test'] }
 
 	assert.throws(() => buildMessageProto(stickerContent('https://media.example.test/'), options), hasCode('content/invalid-locator'))

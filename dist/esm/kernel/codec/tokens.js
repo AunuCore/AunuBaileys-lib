@@ -34,6 +34,24 @@ export const TAG = Object.freeze({
  * dictionaries below; these consts name them for the services
  * that build the stanzas.
  */
+/**
+ * HB-1052 addendum 2 / HB-1082: the member-tag and
+ * status-mention stanza meta wire names. The strings
+ * ride the dictionaries below where recorded ('appdata',
+ * 'meta' via literal encoding otherwise); these consts
+ * name them for the services that build the stanzas, so
+ * the send meta and the receive fan-out read one source.
+ */
+export const MEMBER_TAG_META_TAG = 'meta';
+export const MEMBER_TAG_REASON_ATTR = 'tag_reason';
+export const MEMBER_TAG_REASON_UPDATE = 'user_update';
+export const MEMBER_TAG_REASON_DELETE = 'user_delete';
+export const MEMBER_TAG_APPDATA_ATTR = 'appdata';
+export const MEMBER_TAG_APPDATA_VALUE = 'member_tag';
+export const STATUS_MENTION_META_TAG = 'meta';
+export const STATUS_MENTIONED_USERS_TAG = 'mentioned_users';
+export const STATUS_MENTION_ATTR = 'is_status_mention';
+export const GROUP_STATUS_MENTION_ATTR = 'is_group_status_mention';
 export const TC_TOKEN_WIRE_TAG = 'tctoken';
 export const TC_TOKEN_TYPE_TRUSTED_CONTACT = 'trusted_contact';
 export const TC_TOKEN_PRIVACY_XMLNS = 'privacy';

@@ -147,7 +147,7 @@ const node = (tag, attrs = {}, content) => {
 
 class MediaFakePort {
 	constructor() {
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -354,20 +354,20 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 		get: async () => undefined,
 		set: async () => {},
 		delete: async () => {},
-		list: async () => countedList('default:session:6281@s.whatsapp.net.0', counter)
+		list: async () => countedList('default:session:6281281@s.whatsapp.net.0', counter)
 	}
 	const auth = makeAuthStateFromStore(backend)
 	// Since HB-1015 addendum 36 the adapter enumeration
 	// deduplicates before counting and is bounded by the
 	// trim walk, so 60.000 copies of one key enumerate
 	// fine; the refusal lands one read past the walk.
-	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['6281@s.whatsapp.net.0'])
+	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['6281281@s.whatsapp.net.0'])
 	counter.reads = 0
 	const flooded = {
 		get: async () => undefined,
 		set: async () => {},
 		delete: async () => {},
-		list: async () => countedList('default:session:6281@s.whatsapp.net.0', counter, 1_000_005)
+		list: async () => countedList('default:session:6281281@s.whatsapp.net.0', counter, 1_000_005)
 	}
 	await assert.rejects(() => makeAuthStateFromStore(flooded).signalStore.sessionAddresses(), hasCode('auth-state/corrupt-record'))
 	assert.ok(counter.reads <= 1_000_001, `element reads ${counter.reads}`)
@@ -397,7 +397,7 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 		delete: async (key) => {
 			deletedKeys.push(key)
 		},
-		list: async () => countedList('default:session:6281@s.whatsapp.net.0', clearCounter)
+		list: async () => countedList('default:session:6281281@s.whatsapp.net.0', clearCounter)
 	}
 	const clearing = makeAuthStateFromStore(clearBackend)
 	await assert.rejects(() => clearing.clearAll(), hasCode('auth-state/corrupt-record'))
@@ -412,7 +412,7 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 		'default:pairing-window',
 		'default:pre-key-high-water',
 		'default:registration-id',
-		'default:session:6281@s.whatsapp.net.0'
+		'default:session:6281281@s.whatsapp.net.0'
 	])
 
 	const small = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
@@ -436,8 +436,8 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 	const pk = await alice.encryptForPeer('bob', new TextEncoder().encode('hello'))
 	await bob.decryptFromPeer('alice', pk.kind, pk.body)
 	const genuine = await bobStore.loadSession('alice.1')
-	await small.signalStore.saveSession('6281@s.whatsapp.net.0', genuine)
-	assert.deepEqual(await small.signalStore.sessionAddresses(), ['6281@s.whatsapp.net.0'])
+	await small.signalStore.saveSession('6281281@s.whatsapp.net.0', genuine)
+	assert.deepEqual(await small.signalStore.sessionAddresses(), ['6281281@s.whatsapp.net.0'])
 })
 
 // ---- HB-1004 addendum 76 -----------------------------------------------------

@@ -25,6 +25,7 @@ export declare class PrivacyService implements DomainService {
      */
     private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap>);
+    private lifecycleEpoch;
     start(): void;
     dispose(): void;
     fetchPrivacySettings(): Promise<Record<string, string>>;

@@ -412,7 +412,7 @@ test('HB-982 add. 34: companion hello, payload fields and client url are capped 
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	})
 	assert.throws(() => composeClientPayload(creds, { mcc: '9'.repeat(100_000) }), hasCode('session/bad-client-payload-options'))
 	assert.throws(() => composeClientPayload(creds, { device: 'd'.repeat(100_000) }), hasCode('session/bad-client-payload-options'))
@@ -623,6 +623,10 @@ test('HB-657 add. 3: devices and blocklist payloads are bound to their identitie
 	svc.start()
 	const inject = (stanza) => port.handlers.get('notification')?.(stanza)
 
+	// Batch 3.0.26 items 164/165: a device index past the
+	// uint16 wire range (:628003) names no device this
+	// protocol can represent (HB-795 addendum 46), so the
+	// sender's own device rides a representable index.
 	inject(
 		node('notification', { from: PEER, id: 'N1', type: 'devices' }, [
 			node('add', {}, [

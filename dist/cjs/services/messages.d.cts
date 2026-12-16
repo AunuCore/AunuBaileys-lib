@@ -56,6 +56,8 @@ export interface StoredMessage {
     peerDevices?: string[];
     ownDevices?: string[];
     statusAudience?: string[];
+    /** Status mentions of the original post (HB-1082), replayed so a re-send's stanza keeps its mentioned-users meta; the notices themselves fire only on the original post. */
+    statusMentions?: string[];
     /** Receive-side only: this record is the durable commit point of a bot-only msmsg stanza (HB-931 facet 2) — the stanza carries no store content of its own, so this marker record is what a post-restart redelivery is recognised by. */
     botMsmsg?: boolean;
     /** Receive-side only (HB-1038): the stanza carried a bot msmsg payload beside its ciphertext whose decryption has not succeeded yet (secret transiently absent or rotated). The delivery receipt is withheld while this stands, and a redelivery retries the payload instead of being swallowed by dedup. Cleared when the payload decrypts and is announced. */
@@ -138,6 +140,8 @@ export interface DeadLetterEntry {
     errorCode: string;
     attempts: number;
     at: number;
+    /** HB-676 addendum 149: the failure verdict warned the frame may still have been delivered (a handoff bound expiry) — a host resending from this entry must expect a possible duplicate at the peer. */
+    mayStillDeliver?: true;
 }
 export type MessagesEventMap = {
     'messages.upsert': {
@@ -483,6 +487,25 @@ export interface SendOptions {
      * refused — there is nobody to encrypt for.
      */
     statusAudience?: string[];
+    /**
+     * Caller-allowed media hosts beyond the built-in
+     * allowlist (HB-878 addendum 26): forwarded to the
+     * proto encoder so media uploaded to a custom host
+     * can be sent instead of refused as an invalid
+     * locator. At most 64 hostnames.
+     */
+    allowedMediaHosts?: readonly string[];
+    /**
+     * Status posts only (HB-1082): user and group
+     * addresses this status mentions. Mentioned users
+     * join the status audience; a mentioned group
+     * expands to its participants (the groupParticipants
+     * service option) for the audience. The status
+     * stanza carries the mentioned-users meta, and
+     * every mentioned target receives its own
+     * status-mention notice after the post lands.
+     */
+    statusMentions?: string[];
 }
 export interface MessagesServiceOptions {
     store?: MessageStore;
@@ -544,6 +567,16 @@ export interface MessagesServiceOptions {
      * single-device send, never a raw escape.
      */
     deviceRoster?: (jid: string) => string[] | undefined | Promise<string[] | undefined>;
+    /**
+     * Host-supplied group participant list (HB-1082):
+     * answers the member JIDs of one group, used to
+     * expand a mentioned group into a status post's
+     * audience and to address its status-mention
+     * notice. A failing or malformed answer expands
+     * to nobody; the mention itself still rides the
+     * status stanza's mentioned-users meta.
+     */
+    groupParticipants?: (groupJid: string) => string[] | undefined | Promise<string[] | undefined>;
 }
 /** Generate one message id: 16 random bytes as upper-case hex (this layer's own generator). */
 export declare const generateMessageId: () => string;
@@ -615,10 +648,13 @@ export declare class MessagesService implements DomainService {
     private readonly portQuery;
     /** Host device roster (HB-1057), snapshotted at construction like every other host callback. */
     private readonly deviceRosterFn;
+    private readonly groupParticipantsFn;
     /** Device rosters noted through noteDevices (HB-1057), keyed by canonical peer name; bounded oldest-first. */
     private readonly deviceRosters;
     /** Peer slots whose last bundle fetch failed, with the failure time (HB-1056): the fetch is not retried inside the TTL. */
     private readonly bundleFetchFailures;
+    /** The failure code behind each bundleFetchFailures TTL entry (HB-1056 addendum 3), so a suppressed fetch keeps its transient/permanent class. */
+    private readonly bundleFetchFailureCodes;
     /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
     private readonly portNoteAppStateSyncKeyShare;
     private readonly portNoteHistorySyncCommitted;
@@ -921,6 +957,15 @@ export declare class MessagesService implements DomainService {
      * swallowed by the dedup early-return. Same bound as the dedup map.
      */
     private readonly receipted;
+    /** Receipt handoffs in flight (HB-609 addendum 108): keys reserved by a sendReceipt whose handoff has not settled — a concurrent redelivery must not send a second receipt while the first is still unconfirmed. */
+    private readonly receiptedInFlight;
+    /** Hist-sync receipt handoffs in flight (HB-609 addendum 108), the histSyncReceipted twin of receiptedInFlight. */
+    private readonly histSyncReceiptedInFlight;
+    /** Retry stamps reserved by recovery receipts whose handoff has not settled (HB-609 addendum 108), counted beside the committed stamp so concurrent builds stamp distinct counts. */
+    private readonly retryStampsInFlight;
+    /** Load-phase recovery series that already dead-lettered at the re-send cap (HB-1038 addendum 10), so the cap verdict records once per message. */
+    private readonly recoveryReceiptExhaustedEvicted;
+    private readonly recoveryReceiptExhausted;
     /**
      * HB-1035 addendum 14 (facet 1): dedup keys whose hist_sync
      * receipt actually left — the HB-561 pattern for the second
@@ -1423,6 +1468,28 @@ export declare class MessagesService implements DomainService {
      */
     private rosterAnswer;
     /**
+     * The validated participants of one group (HB-1082),
+     * from the host's groupParticipants option: the same
+     * bounded, degrading discipline as the device
+     * roster — a failing, hanging or malformed answer
+     * expands to nobody, and only digit user addresses
+     * (never ourselves) survive validation.
+     */
+    private groupParticipantsOf;
+    /**
+     * The per-target status-mention notices (HB-1082):
+     * every mentioned user receives the notice 1:1 and
+     * every mentioned group receives it as a group send
+     * to its participants, each naming the landed
+     * status post's key. The notice content stamps its
+     * own messageSecret and the build attaches the
+     * is_status_mention / is_group_status_mention meta.
+     * Failures are isolated per target and announced on
+     * the fan-out event; the post itself already
+     * committed and never re-opens for a notice.
+     */
+    private sendStatusMentionNotices;
+    /**
      * The device JIDs one account's sends fan out to
      * (HB-1057): the send's explicit list when supplied
      * (refused structurally when it names another account),
@@ -1457,6 +1524,19 @@ export declare class MessagesService implements DomainService {
      * and announcing it on 'messages.bundle-fetch-failed'.
      */
     private fetchBundleForDevice;
+    /**
+     * The detailed fetch (HB-1056 addendum 3): the failure
+     * code travels with the miss, so the establishment
+     * caller can tell a transient transport failure (the
+     * iq never landed — a retry after reconnect heals it)
+     * from a permanent one (the server answered and no
+     * usable bundle exists). The TTL still suppresses the
+     * iq itself, but a TTL hit now answers with the code
+     * the suppressed fetch recorded instead of a bare
+     * miss the caller flattened into the permanent
+     * no-session verdict.
+     */
+    private fetchBundleForDeviceDetailed;
     /**
      * Establish a session from a fetched bundle (HB-1056):
      * fetch, process, report. 'unavailable' when the port
@@ -1605,6 +1685,19 @@ export declare class MessagesService implements DomainService {
      * recomputed at each check, never cached. A malformed identity
      * form never widens the set.
      */
+    /**
+     * The hosted/plain equivalents of one address
+     * (HB-737 addendum 9): a hosted account's JID and
+     * its plain twin name the same account, but every
+     * form set in this service treated them as
+     * strangers — a record committed under the hosted
+     * spelling was invisible to the plain spelling's
+     * guard, lookup, and ack verdicts. The user and
+     * device parts carry over verbatim; only the
+     * server swaps (hosted <-> s.whatsapp.net,
+     * hosted.lid <-> lid).
+     */
+    private hostedEquivalentForms;
     private addressFormsOf;
     /**
      * HB-914 addendum 3: every message key a key-bearing content
@@ -2371,6 +2464,9 @@ export declare class MessagesService implements DomainService {
     private retryStampOf;
     private setRetryStamp;
     private deleteRetryStamp;
+    /** Load-phase recovery cap verdict across both tiers (HB-1038 addendum 10). */
+    private recoveryReceiptExhaustedHas;
+    private recoveryReceiptExhaustedSet;
     /** Base-key snapshot across both tiers (HB-609 addendum 87). */
     private retryBaseKeySnapshotOf;
     private setRetryBaseKeySnapshot;
@@ -2402,7 +2498,23 @@ export declare class MessagesService implements DomainService {
      * (HB-614 addendum 7).
      */
     private tryConsumeBundleInjection;
-    /** Undo one retry-cap charge (HB-614 addendum 2): restore the count a receipt held before it was charged. */
+    /**
+     * Undo one retry-cap charge (HB-614 addendum 2): the
+     * handler charged exactly one unit, so the undo
+     * decrements the CURRENT count by one (floor 0)
+     * instead of restoring the pre-charge snapshot
+     * (HB-885 addendum 9). A hop abandonment breaks the
+     * chain serialisation: a redelivery handler can
+     * charge the same key while the abandoned handler is
+     * still in its slow phase, and the abandoned
+     * handler's blind snapshot restore erased that
+     * concurrent charge — six re-send frames escaped a
+     * five-unit cap. Decrementing only this handler's
+     * own unit keeps every concurrent charge standing,
+     * exactly like refundBundleInjection. The
+     * countBefore snapshot stays in the signature as
+     * the callers' record of the charge they made.
+     */
     private restoreRetryCount;
     /**
      * The registration id a retry receipt stamps as a bare
@@ -2608,14 +2720,47 @@ export declare class MessagesService implements DomainService {
     readMessages(chatId: string, ids: string[]): number | Promise<number>;
     /** Structured chat+id key for the ack-rejection tables (HB-1043), the retry-key discipline: a separator join would let one chat+id pair alias another. */
     private ackRejectionKey;
-    /** Parked ack rejection across both tiers (HB-1043 addendum 5). */
-    private pendingAckRejectionGet;
+    /**
+     * Parked ack rejections across both tiers (HB-1043
+     * addendum 5), per frame since addendum 36: the park
+     * held ONE rejection per chat+id, so a second frame's
+     * parked rejection overwrote the first frame's and
+     * that verdict vanished unsurfaced — while
+     * takePendingAckRejection was already built to
+     * surface several frames oldest-first. Each key now
+     * holds its parked rejections keyed by frame (a
+     * re-park of the same frame replaces its own slot),
+     * bounded to the newest frames.
+     */
+    private pendingAckRejectionList;
     private pendingAckRejectionSet;
     private pendingAckRejectionDelete;
+    /** Drop the parked rejections of one frame (or every frame at or below a bound), keeping the other frames parked. */
+    private pendingAckRejectionRemoveFrames;
     /** Surfaced-rejection frame mark across both tiers (HB-1043 addendum 5). */
     private surfacedAckRejectionGet;
     private surfacedAckRejectionSet;
     private surfacedAckRejectionDelete;
+    /**
+     * Whether a commit for this chat+id is in flight
+     * RIGHT NOW (HB-1043 addendum 33): the lookup's
+     * failure paths judge parking on a fresh read, not
+     * the snapshot taken before the store await — a
+     * commit that landed during the lookup consumed the
+     * park (or surfaced the rejection) at its commit
+     * point, and re-parking from the stale snapshot
+     * resurrected a verdict no commit point would ever
+     * consume again.
+     */
+    private commitInFlightNow;
+    /**
+     * Park a rejection under every lookup form that has
+     * not already surfaced this frame (HB-1043
+     * addendum 33): a form whose surfaced mark already
+     * names the frame must not regain a park the commit
+     * point would surface a second time.
+     */
+    private parkAckRejections;
     /** Distribution error-ack tombstone across both tiers (HB-1043 addendum 15). */
     private distributionAckRejectedHas;
     private distributionAckRejectedSet;

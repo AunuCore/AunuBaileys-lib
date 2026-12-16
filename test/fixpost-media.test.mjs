@@ -48,7 +48,7 @@ const makeMediaRig = () => {
 			return mediaConnResult(['media.example.test'])
 		},
 		onNode: () => () => {},
-		creds: () => ({ me: { id: '111@s.whatsapp.net' } })
+		creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 	}
 	const fetchFn = async (url) => {
 		fetched.push(url)
@@ -132,7 +132,7 @@ test('HB-522 addendum: controls — an allowlisted mediaHost is used and a plain
 			return mediaConnResult(['media.example.test'])
 		},
 		onNode: () => () => {},
-		creds: () => ({ me: { id: '111@s.whatsapp.net' } })
+		creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 	}
 	const media = new MediaService(port, undefined, { fetch: fetchFn })
 	// The stub body is too short to decrypt; the assertion is on the URL
@@ -161,7 +161,7 @@ const appKeys = {
 }
 const patchSpec = {
 	collection: 'regular_low',
-	index: ['222@s.whatsapp.net'],
+	index: ['628222@s.whatsapp.net'],
 	apiVersion: 3,
 	operation: 'SET',
 	actionField: 56,
@@ -285,7 +285,7 @@ test('HB-595: control — plain Mex variables still resolve with the payload', a
 			iqResult([node('result', {}, new TextEncoder().encode(JSON.stringify({ data: { myOp: { ok: true } } })))])
 	}
 	const svc = new MexTransportService(port)
-	assert.deepEqual(await svc.executeMexQuery({ jid: '123@s.whatsapp.net', limit: 10 }, '12345', 'myOp'), { ok: true })
+	assert.deepEqual(await svc.executeMexQuery({ jid: '628123@s.whatsapp.net', limit: 10 }, '12345', 'myOp'), { ok: true })
 })
 
 // ---- HB-596: an order without a price node is not a zero-total order --------
@@ -297,7 +297,7 @@ const makeBusinessPort = (responder) => ({
 		return responder(n)
 	},
 	onNode: () => () => {},
-	creds: () => ({ me: { id: '111@s.whatsapp.net' } })
+	creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 })
 
 test('HB-596: getOrderDetails rejects an order response with no <price> node', async () => {
@@ -327,7 +327,7 @@ const makeCallsRig = (reply) => {
 		},
 		sendNode: () => {},
 		onNode: () => () => {},
-		creds: () => ({ me: { id: '111@s.whatsapp.net' } })
+		creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 	}
 	const bus = { emit: (name, payload) => emitted.push({ name, payload }), on: () => () => {} }
 	return { calls: new CallsService(port, bus), emitted }
@@ -336,17 +336,17 @@ const makeCallsRig = (reply) => {
 test('HB-520 facet: rejectCall rejects a missing or non-iq response and emits nothing', async () => {
 	for (const reply of [undefined, node('call', { type: 'result' })]) {
 		const { calls, emitted } = makeCallsRig(reply)
-		await assert.rejects(() => calls.rejectCall('222@s.whatsapp.net', 'call-1'), isKernelWith('service/invalid-response'))
+		await assert.rejects(() => calls.rejectCall('628222@s.whatsapp.net', 'call-1'), isKernelWith('service/invalid-response'))
 		assert.equal(emitted.length, 0)
 	}
 })
 
 test('HB-520 facet: controls — a clean iq result resolves and emits, an iq error rejects', async () => {
 	const ok = makeCallsRig(iqResult([]))
-	await ok.calls.rejectCall('222@s.whatsapp.net', 'call-1')
+	await ok.calls.rejectCall('628222@s.whatsapp.net', 'call-1')
 	assert.equal(ok.emitted.length, 1)
 
 	const failing = makeCallsRig(node('iq', { type: 'error' }, [node('error', { code: '404', text: 'nope' })]))
-	await assert.rejects(() => failing.calls.rejectCall('222@s.whatsapp.net', 'call-1'), isKernelWith('iq/error'))
+	await assert.rejects(() => failing.calls.rejectCall('628222@s.whatsapp.net', 'call-1'), isKernelWith('iq/error'))
 	assert.equal(failing.emitted.length, 0)
 })

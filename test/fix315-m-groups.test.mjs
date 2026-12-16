@@ -52,7 +52,7 @@ test('HB-851 add. 3: whitespace-only subject/participant/invite code are refused
 	await assert.rejects(() => groups.acceptInvite(' '), hasCode('service/invalid-request'))
 	assert.equal(h.queries.length, 0, 'no stanza departed')
 	// Controls: the createGroup/community guards already refused.
-	await assert.rejects(() => groups.createGroup(' ', ['6281@s.whatsapp.net']), hasCode('service/invalid-request'))
+	await assert.rejects(() => groups.createGroup(' ', ['6281281@s.whatsapp.net']), hasCode('service/invalid-request'))
 	const communities = new CommunitiesService(h.port, h.bus)
 	await assert.rejects(
 		() => communities.communityUpdateSubject('111@g.us', ' '),
@@ -67,7 +67,7 @@ test('HB-849 add. 5: wrong-domain and multi-@ group/community ids are refused; b
 	await assert.rejects(() => groups.leaveGroup('123@g.us@evil.example'), hasCode('service/invalid-request'))
 	const communities = new CommunitiesService(h.port, h.bus)
 	await assert.rejects(
-		() => communities.communityUpdateSubject('6281@s.whatsapp.net', 'Hi'),
+		() => communities.communityUpdateSubject('6281281@s.whatsapp.net', 'Hi'),
 		hasCode('service/invalid-request')
 	)
 	assert.equal(h.queries.length, 0, 'no stanza departed')
@@ -85,7 +85,7 @@ test('HB-1018 add. 2: whitespace-only participant attributes name no participant
 	notifications.start()
 	await h.handlers.get('notification')({
 		tag: 'notification',
-		attrs: { from: '111@g.us', id: 'n1', type: 'w:gp2', participant: '6281@s.whatsapp.net' },
+		attrs: { from: '111@g.us', id: 'n1', type: 'w:gp2', participant: '6281281@s.whatsapp.net' },
 		content: [
 			{ tag: 'add', attrs: {}, content: [{ tag: 'participant', attrs: { jid: ' ' } }] },
 			{ tag: 'request', attrs: { jid: '  ' } }
@@ -99,18 +99,18 @@ test('HB-1018 add. 2: whitespace-only participant attributes name no participant
 		content: [
 			{ tag: 'participant', attrs: { jid: ' ' } },
 			{ tag: 'participant', attrs: { lid: ' ' } },
-			{ tag: 'participant', attrs: { jid: '6281@s.whatsapp.net' } }
+			{ tag: 'participant', attrs: { jid: '6281281@s.whatsapp.net' } }
 		]
 	})
 	assert.deepEqual(
 		meta.participants.map((participant) => participant.id),
-		['6281@s.whatsapp.net']
+		['6281281@s.whatsapp.net']
 	)
 	// Control: a real participant is still emitted.
 	await h.handlers.get('notification')({
 		tag: 'notification',
-		attrs: { from: '111@g.us', id: 'n2', type: 'w:gp2', participant: '6281@s.whatsapp.net' },
-		content: [{ tag: 'add', attrs: {}, content: [{ tag: 'participant', attrs: { jid: '6282@s.whatsapp.net' } }] }]
+		attrs: { from: '111@g.us', id: 'n2', type: 'w:gp2', participant: '6281281@s.whatsapp.net' },
+		content: [{ tag: 'add', attrs: {}, content: [{ tag: 'participant', attrs: { jid: '6282282@s.whatsapp.net' } }] }]
 	})
 	await tick()
 	assert.equal(events.length, 1)

@@ -224,7 +224,7 @@ test('communities: communityMetadata parses a full community node', async () => 
 	port.responder = () =>
 		iqResult([
 			communityNode({}, [
-				participantNode(USER_JID, { type: 'superadmin', phone_number: USER_JID, lid: '111@lid' }),
+				participantNode(USER_JID, { type: 'superadmin', phone_number: USER_JID, lid: '628111@lid' }),
 				participantNode('6281234567891@s.whatsapp.net'),
 				node('announcement'),
 				node('locked'),
@@ -248,7 +248,7 @@ test('communities: communityMetadata parses a full community node', async () => 
 	assert.equal(metadata.participants[0].id, USER_JID)
 	assert.equal(metadata.participants[0].admin, 'superadmin')
 	assert.equal(metadata.participants[0].phoneNumber, USER_JID)
-	assert.equal(metadata.participants[0].lid, '111@lid')
+	assert.equal(metadata.participants[0].lid, '628111@lid')
 	assert.equal(metadata.announce, true)
 	assert.equal(metadata.restrict, true)
 	assert.equal(metadata.joinApprovalMode, true)

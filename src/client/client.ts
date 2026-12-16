@@ -855,6 +855,70 @@ const MAX_ACK_BOUND_TIMERS = 1_000
  */
 const MAX_ACK_OVERFLOW_ENTRIES = 1_000
 /**
+ * HB-1035 addendum 42: ceiling on remembered app-state key
+ * requests. The set dedupes key-share fetches once per id per
+ * session (addendum 26), but it had no cap and survived
+ * transport closes, so server-named missing ids accumulated
+ * for the client's whole life. Past the ceiling the oldest
+ * mark evicts first (FIFO: the ids most likely already
+ * resolved or stale), and a transport close clears the set
+ * with the session it belonged to.
+ */
+const MAX_APP_STATE_KEY_REQUESTED = 256
+/**
+ * HB-891 addendum 8: ceiling on tracked sends registered at
+ * once (queued behind the dispatch chain plus the one
+ * dispatching). The chain above (SendQueue) and the transport
+ * buffer below are both capped; the client's own chain was
+ * not, so a slow-but-settling write accumulated one chain
+ * link per send without refusal. Past the ceiling a tracked
+ * send refuses queue-full before registering.
+ */
+const MAX_TRACKED_SEND_QUEUE = 1_000
+/**
+ * HB-795 addendum 64: ceilings on the onNode registry — the
+ * distinct stanza tags and the registrations per tag. The
+ * registry is host-driven and dispose returns it to zero,
+ * but invariant A bounds every collection during its life,
+ * not only at teardown. Repeat subscriptions of a registered
+ * handler (refcounted, addendum 49) do not count against the
+ * caps; only new tags/registrations refuse.
+ */
+const MAX_NODE_HANDLER_TAGS = 256
+const MAX_NODE_HANDLERS_PER_TAG = 256
+/** HB-676 addendum 152: ceiling on app-state/participating subscriber registrations. */
+const MAX_SESSION_SUBSCRIBERS = 256
+/**
+ * HB-561 addendum 2: ceiling on remembered receipt-handoff
+ * failures awaiting their stanza's ack decision. A failure
+ * is consumed by that decision (or cleared with the
+ * session), so the set only ever holds ids whose ack is
+ * still outstanding; past the ceiling the oldest evicts.
+ */
+const MAX_RECEIPT_HANDOFF_FAILURES = 1_000
+/** Longest announced presence name (the creds me.name bound, HB-914 addendum 11). */
+const MAX_PRESENCE_NAME_LENGTH = 1024
+const PRESENCE_NAME_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+/**
+ * HB-914 addendum 17: the announced-name verdict the presence
+ * service applies (addendum 11), shared by the client's own
+ * announce paths: the '@'-stripped form rides the stanza only
+ * when something remains inside the length cap and outside
+ * the forbidden class; anything else announces unnamed.
+ */
+const announcedPresenceNameOf = (name: unknown): string | undefined => {
+	if (typeof name !== 'string') {
+		return undefined
+	}
+
+	const stripped = name.replace(/@/g, '')
+	if (stripped.trim().length === 0 || stripped.length > MAX_PRESENCE_NAME_LENGTH || PRESENCE_NAME_FORBIDDEN.test(stripped)) {
+		return undefined
+	}
+
+	return stripped
+}
+/**
  * HB-895 addendum 9: bound on waiting for a host transport's
  * close() to settle on the failure-close path before the close
  * is driven synthetically — a close() that never settles and
@@ -1546,6 +1610,32 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 		return raw
 	}
 
+	// HB-729 addendum 44: this rebuild used to keep only the
+	// keys it knew and drop the rest in silence, so a seed
+	// carrying an unknown key (`mee`) reached the load path
+	// already laundered — normalizeCredentials never saw the
+	// key it exists to refuse, and the client re-paired over
+	// a registered identity. Unknown keys now ride the
+	// snapshot through to the load path, where the closed-key
+	// verdict refuses them exactly as it refuses a direct
+	// normalize. The forward is capped: one forwarded unknown
+	// already carries the verdict, and a hostile record must
+	// not turn the snapshot into an unbounded copy.
+	const forwardUnknownKeys = (record: object, known: ReadonlySet<string>, target: Record<string, unknown>): void => {
+		let forwarded = 0
+		for (const key of hostRead(() => Object.keys(record))) {
+			if (known.has(key)) {
+				continue
+			}
+
+			target[key] = hostRead(() => (record as Record<string, unknown>)[key])
+			forwarded += 1
+			if (forwarded >= 64) {
+				return
+			}
+		}
+	}
+	const PAIR_KEYS = new Set(['public', 'private'])
 	const copyMaterial = (value: unknown): unknown =>
 		hostRead(() => (isByteArray(value) && bundleByteLength(value) >= 0 ? Buffer.from(bundleIntrinsicSubarray(value, 0, bundleByteLength(value))) : value))
 	const copyPair = (pair: unknown): unknown => {
@@ -1556,7 +1646,9 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 		const record = pair as { public?: unknown; private?: unknown }
 		const publicMaterial = hostRead(() => record.public)
 		const privateMaterial = hostRead(() => record.private)
-		return { public: copyMaterial(publicMaterial), private: copyMaterial(privateMaterial) }
+		const copied: Record<string, unknown> = { public: copyMaterial(publicMaterial), private: copyMaterial(privateMaterial) }
+		forwardUnknownKeys(pair, PAIR_KEYS, copied)
+		return copied
 	}
 	const identityKey = hostRead(() => raw.identityKey)
 	const noiseKey = hostRead(() => raw.noiseKey)
@@ -1578,14 +1670,33 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 	// record objects after construction must not rewrite the
 	// credentials this client already accepted. Shapes stay
 	// unvalidated here; normalization judges them on load.
+	const APP_STATE_KEY_RECORD_KEYS = new Set(['keyId', 'keyData', 'fingerprint', 'timestamp'])
 	const copyAppStateSyncKeys = (value: unknown): unknown => {
 		if (!isArrayValue(value)) {
 			return value
 		}
 
-		return value.map((entry) => {
+		// HB-1004 addendum 319: the copy walked the array with
+		// a raw `.map` — the `length`/`map`/index reads
+		// themselves were unguarded, so an array whose index
+		// getter or shadowed `map` threw escaped createClient
+		// as a raw TypeError with no code. Walk indices
+		// manually through hostRead like normalizeAppStateSyncKeys
+		// does, and cap the walk: one record past the sync-key
+		// cap already carries the load path's refusal, so a
+		// lying length cannot stretch the copy.
+		const count: unknown = hostRead(() => value.length)
+		if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+			return value
+		}
+
+		const copied: unknown[] = []
+		const examined = Math.min(count, MAX_APP_STATE_SYNC_KEYS + 1)
+		for (let index = 0; index < examined; index += 1) {
+			const entry: unknown = hostRead(() => value[index])
 			if (!entry || typeof entry !== 'object') {
-				return entry
+				copied.push(entry)
+				continue
 			}
 
 			const record = entry as { keyId?: unknown; keyData?: unknown; fingerprint?: unknown; timestamp?: unknown }
@@ -1593,13 +1704,17 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 			const keyData = hostRead(() => record.keyData)
 			const fingerprint = hostRead(() => record.fingerprint)
 			const timestamp = hostRead(() => record.timestamp)
-			return {
+			const copiedRecord: Record<string, unknown> = {
 				keyId,
 				keyData,
 				...(fingerprint !== undefined ? { fingerprint } : {}),
 				...(timestamp !== undefined ? { timestamp } : {})
 			}
-		})
+			forwardUnknownKeys(entry, APP_STATE_KEY_RECORD_KEYS, copiedRecord)
+			copied.push(copiedRecord)
+		}
+
+		return copied
 	}
 	const copyAppStateCollections = (value: unknown): unknown => {
 		if (!value || typeof value !== 'object' || isArrayValue(value)) {
@@ -1628,7 +1743,9 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 				mapSnapshot = Object.fromEntries(mapEntries)
 			}
 
-			entries.push([name, { version, hash, indexValueMap: mapSnapshot }])
+			const copiedEntry: Record<string, unknown> = { version, hash, indexValueMap: mapSnapshot }
+			forwardUnknownKeys(entry, new Set(['version', 'hash', 'indexValueMap']), copiedEntry)
+			entries.push([name, copiedEntry])
 		}
 
 		return Object.fromEntries(entries)
@@ -1637,9 +1754,11 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 	if (me && typeof me === 'object') {
 		const meId = hostRead(() => me.id)
 		const meName = hostRead(() => me.name)
-		meSnapshot = { id: meId, ...(meName !== undefined ? { name: meName } : {}) }
+		const copiedMe: Record<string, unknown> = { id: meId, ...(meName !== undefined ? { name: meName } : {}) }
+		forwardUnknownKeys(me, new Set(['id', 'name']), copiedMe)
+		meSnapshot = copiedMe as RawCredentials['me']
 	}
-	return {
+	const snapshot: Record<string, unknown> = {
 		identityKey: copyPair(identityKey) as RawCredentials['identityKey'],
 		noiseKey: copyPair(noiseKey) as RawCredentials['noiseKey'],
 		registrationId,
@@ -1658,6 +1777,28 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 		...(appStateCollections !== undefined ? { appStateCollections: copyAppStateCollections(appStateCollections) as NonNullable<RawCredentials['appStateCollections']> } : {}),
 		...(companionEncStatic !== undefined ? { companionEncStatic } : {})
 	}
+	forwardUnknownKeys(
+		raw,
+		new Set([
+			'identityKey',
+			'noiseKey',
+			'registrationId',
+			'me',
+			'advSecretKey',
+			'accountDetails',
+			'pairingCode',
+			'pairingEphemeralKeyPair',
+			'pairingCodeRef',
+			'pairingCodeGeneratedAt',
+			'lastAccountSyncTimestamp',
+			'lastPropHash',
+			'appStateSyncKeys',
+			'appStateCollections',
+			'companionEncStatic'
+		]),
+		snapshot
+	)
+	return snapshot as unknown as RawCredentials
 }
 
 class ClientFacade implements Client, SessionPort {
@@ -1924,11 +2065,23 @@ class ClientFacade implements Client, SessionPort {
 	private appStateResyncInFlight: Promise<boolean> | undefined
 	private appStateResyncQueued = false
 	/** HB-1035 addendum 26: subscribers for app-state key requests (SessionPort.onAppStateKeyRequest). */
-	private readonly appStateKeyRequestHandlers = new Set<(keyIds: readonly Uint8Array[]) => void>()
+	/** HB-676 addendum 152: refcounted registrations — a repeat subscription holds one more reference and leaves only at its last unsubscribe, like onNode (HB-795 addendum 49). */
+	private readonly appStateKeyRequestHandlers = new Map<(keyIds: readonly Uint8Array[]) => void, { refs: number }>()
 	/** HB-1035 addenda 35/36: subscribers for core participating results (SessionPort.onParticipatingSync). */
-	private readonly participatingSyncHandlers = new Set<(sync: ParticipatingSync) => void>()
+	/** HB-676 addendum 152: refcounted registrations, mirroring appStateKeyRequestHandlers. */
+	private readonly participatingSyncHandlers = new Map<(sync: ParticipatingSync) => void, { refs: number }>()
 	/** HB-1035 addendum 26: keyIds (base64) already requested this session — one request per id until its share lands. */
 	private readonly appStateKeyRequested = new Set<string>()
+	/**
+	 * HB-561 addendum 2: message ids whose delivery-receipt
+	 * handoff failed on this session and whose stanza ack is
+	 * still outstanding. The ack decision consults this set:
+	 * a stanza whose receipt never left must not be acked,
+	 * or the server never redelivers and the receipt is lost
+	 * for good (the HB-561 redelivery premise never fires).
+	 * A successful receipt handoff for the id clears it.
+	 */
+	private readonly receiptHandoffFailed = new Set<string>()
 	/** HB-1035 addendum 14: bumped on close/end so a resync settling after its connection died persists and emits nothing. */
 	private appStateResyncGeneration = 0
 	/** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
@@ -2130,6 +2283,56 @@ class ClientFacade implements Client, SessionPort {
 				throw new ConfigError('bad-client-options', 'createClient signalProvider must be a signal provider object when supplied')
 			}
 
+			// HB-789 addendum 4: an object-shaped but dead
+			// provider ({}, a revoked Proxy) passed the shape
+			// check above and then failed every handshake as
+			// prekey-bundle-failed, burning the pairing budget
+			// to failed+cooldown on a configuration that can
+			// never connect. The provider's method surface is
+			// part of the construction contract, like the
+			// credsStore/transportFactory liveness verdicts
+			// beside it: every required method must read as a
+			// live function through hostRead (a revoked
+			// provider's reads throw into the same structured
+			// refusal), and the optional holder surface, when
+			// present, must be live too.
+			const SIGNAL_PROVIDER_METHODS = [
+				'identityKeyPair',
+				'registrationId',
+				'generatePreKeys',
+				'generateSignedPreKey',
+				'ownPreKeyBundle',
+				'processPeerBundle',
+				'resetPeer',
+				'peerSessionInfo',
+				'encryptForPeer',
+				'decryptFromPeer',
+				'createGroupSession',
+				'rotateGroupSession',
+				'processGroupDistribution',
+				'encryptForGroup',
+				'decryptFromGroup'
+			] as const
+			const providerRecord = signalProviderOption as unknown as Record<string, unknown>
+			const providerKind = hostRead(() => providerRecord['kind'])
+			if (typeof providerKind !== 'string' || providerKind.length === 0) {
+				throw new ConfigError('bad-client-options', 'createClient signalProvider must carry a kind string and the signal provider methods')
+			}
+
+			for (const method of SIGNAL_PROVIDER_METHODS) {
+				const slot = hostRead(() => providerRecord[method])
+				if (!isLiveFunction(slot)) {
+					throw new ConfigError('bad-client-options', `createClient signalProvider.${method} must be a function`, { method })
+				}
+			}
+
+			for (const method of ['loadGroupSenderKeyHolders', 'saveGroupSenderKeyHolders'] as const) {
+				const slot = hostRead(() => providerRecord[method])
+				if (slot !== undefined && !isLiveFunction(slot)) {
+					throw new ConfigError('bad-client-options', `createClient signalProvider.${method} must be a function when supplied`, { method })
+				}
+			}
+
 			this.signal = signalProviderOption
 			this.ownedSignalProvider = undefined
 		} else {
@@ -2238,7 +2441,17 @@ class ClientFacade implements Client, SessionPort {
 		this.credsLoadTimeoutMs = sanitizeBoundTimeoutMs(credsLoadTimeoutMsOption) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS
 		this.sendTimeoutMs = sanitizeBoundTimeoutMs(sendTimeoutMsOption) ?? DEFAULT_SEND_TIMEOUT_MS
 		this.keepAliveIntervalMs = sanitizeKeepAliveMs(keepAliveIntervalMsOption)
-		this.fireInitQueries = fireInitQueriesOption !== false
+		// HB-729 addendum 45: a non-boolean fireInitQueries
+		// ('false' from an env/JSON config, 0) used to coerce
+		// silently to true through the `!== false` read — the
+		// init queries fired anyway, the opposite of the
+		// host's intent. The boolean verdict is explicit,
+		// like reconnect.enabled beside it.
+		if (fireInitQueriesOption !== undefined && typeof fireInitQueriesOption !== 'boolean') {
+			throw new ConfigError('bad-client-options', `fireInitQueries must be a boolean, got ${typeof fireInitQueriesOption}`)
+		}
+
+		this.fireInitQueries = fireInitQueriesOption ?? true
 		this.signedPreKeyRotationMs = sanitizeRotationMs(signedPreKeyRotationMsOption)
 		this.prewarmDelayMs = sanitizePrewarmDelayMs(prewarmDelayMsOption)
 		this.flushTimeoutMs = sanitizeFlushTimeout(flushTimeoutMsOption)
@@ -2420,20 +2633,69 @@ class ClientFacade implements Client, SessionPort {
 		return this.currentCreds ? snapshotCredentials(this.currentCreds) : undefined
 	}
 
+	/**
+	 * HB-561 addendum 2: record one receipt handoff outcome
+	 * against its message id. A failure stands until the
+	 * stanza's ack decision consumes it (declining the ack
+	 * so the server redelivers and the receipt retries) or
+	 * a successful handoff for the id clears it; the set is
+	 * capped FIFO and cleared with the session.
+	 */
+	private noteReceiptHandoff(receiptId: string | undefined, handedOff: boolean): void {
+		if (receiptId === undefined) {
+			return
+		}
+
+		if (handedOff) {
+			this.receiptHandoffFailed.delete(receiptId)
+			return
+		}
+
+		if (this.receiptHandoffFailed.size >= MAX_RECEIPT_HANDOFF_FAILURES) {
+			const oldest = this.receiptHandoffFailed.values().next().value as string | undefined
+			if (oldest !== undefined) {
+				this.receiptHandoffFailed.delete(oldest)
+			}
+		}
+
+		this.receiptHandoffFailed.add(receiptId)
+	}
+
 	sendNode(node: BinaryNode): void {
+		// HB-561 addendum 2: a receipt stanza's handoff
+		// outcome is recorded by message id (see
+		// noteReceiptHandoff) — the ack decision for that
+		// message consults the record.
+		let receiptId: string | undefined
+		try {
+			receiptId = node.tag === 'receipt' && typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined
+		} catch {
+			receiptId = undefined
+		}
+
 		if (!this.isOpen || !this.cipher || !this.transport) {
+			this.noteReceiptHandoff(receiptId, false)
 			throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`)
 		}
 
 		if (this.sendPoisoned) {
+			this.noteReceiptHandoff(receiptId, false)
 			throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established')
 		}
 
 		const transport = this.transport
-		const bytes = encodeNode(node)
+		let bytes: Uint8Array
+		try {
+			bytes = encodeNode(node)
+		} catch (err) {
+			this.noteReceiptHandoff(receiptId, false)
+			throw err
+		}
+
 		try {
 			transport.send(frameMessage(this.cipher.encrypt(bytes)))
 		} catch (err) {
+			this.noteReceiptHandoff(receiptId, false)
 			// HB-891: the frame was encrypted — its nonce is spent —
 			// but the handoff threw, so the peer never receives it
 			// and its receive counter rejects every later frame on
@@ -2451,6 +2713,8 @@ class ClientFacade implements Client, SessionPort {
 			this.poisonAfterFailedSend(transport, failure)
 			throw failure
 		}
+
+		this.noteReceiptHandoff(receiptId, true)
 	}
 
 	async sendNodeTracked(node: BinaryNode): Promise<void> {
@@ -2460,6 +2724,18 @@ class ClientFacade implements Client, SessionPort {
 
 		if (this.sendPoisoned) {
 			throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established')
+		}
+
+		// HB-891 addendum 8: the tracked-send queue is
+		// capped before registration. A slow-but-settling
+		// write never trips the poison path, so without a
+		// depth verdict every call added a chain link and a
+		// pendingSends entry — memory and tail latency grew
+		// linearly with the caller's send rate. Past the
+		// ceiling the send refuses queue-full at once,
+		// before any chain state exists for it.
+		if (this.pendingSends.size >= MAX_TRACKED_SEND_QUEUE) {
+			throw new SessionError('send-queue-full', 'the tracked-send queue is full; the transport write is not keeping up')
 		}
 
 		// The send is registered until its write settles: a transport
@@ -2899,7 +3175,10 @@ class ClientFacade implements Client, SessionPort {
 			this.onTransportClosed(transport, { unexpected: true })
 		}
 		closeTimer = setTimeout(driveClose, TRANSPORT_CLOSE_BOUND_MS)
-		closeTimer.unref?.()
+		// HB-496 addendum 1: no unref — this timer holds the
+		// close path's completion; a plain host process whose
+		// only pending work is this close must not exit
+		// before the bound drives it.
 		void adoptThenable(result as PromiseLike<unknown>).then(driveClose, driveClose)
 	}
 
@@ -3140,8 +3419,35 @@ class ClientFacade implements Client, SessionPort {
 		// outside the timer domain is the same structured
 		// refusal as a bad handler, never a raw throw or a
 		// silently shortened ack wait.
+		// HB-729 addendum 39: the options value itself takes a
+		// record + closed-key verdict first — a typo'd
+		// `settleBoundMS` used to drop in silence (the ack
+		// bound the host meant to declare never armed), and a
+		// non-record options (a string) registered cleanly
+		// because its settleBoundMs read answered undefined.
 		let settleBoundMs: number | undefined
 		if (options !== undefined) {
+			if (options === null || typeof options !== 'object' || isArrayValue(options)) {
+				throw new SessionError('bad-node-handler', 'onNode options must be an options object when supplied')
+			}
+
+			let optionKeys: string[]
+			try {
+				optionKeys = Object.keys(options)
+			} catch {
+				throw new SessionError('bad-node-handler', 'onNode options could not be read (an accessor threw)')
+			}
+
+			if (optionKeys.length > 64) {
+				throw new SessionError('bad-node-handler', 'onNode options carry too many keys')
+			}
+
+			for (const key of optionKeys) {
+				if (key !== 'settleBoundMs') {
+					throw new SessionError('bad-node-handler', `onNode options received an unrecognised key: ${key}`, { key })
+				}
+			}
+
 			let declared: unknown
 			try {
 				declared = (options as { settleBoundMs?: unknown }).settleBoundMs
@@ -3160,8 +3466,19 @@ class ClientFacade implements Client, SessionPort {
 			}
 		}
 
+		// HB-795 addendum 64: the registry is capped — a new
+		// tag past the tag ceiling, or a new registration
+		// past the per-tag ceiling, refuses structured
+		// instead of growing the map without bound for the
+		// client's life. A repeat subscription of a
+		// registered handler is a refcount increment, not a
+		// new registration, and stays legal at the caps.
 		let set = this.nodeHandlers.get(tag)
 		if (!set) {
+			if (this.nodeHandlers.size >= MAX_NODE_HANDLER_TAGS) {
+				throw new SessionError('node-handler-limit', 'onNode tag registry is at its cap')
+			}
+
 			set = new Set()
 			this.nodeHandlers.set(tag, set)
 		}
@@ -3180,6 +3497,10 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		if (!registration) {
+			if (set.size >= MAX_NODE_HANDLERS_PER_TAG) {
+				throw new SessionError('node-handler-limit', 'onNode handler registry for this tag is at its cap')
+			}
+
 			registration = { handler, refs: 0 }
 			set.add(registration)
 		}
@@ -3252,7 +3573,10 @@ class ClientFacade implements Client, SessionPort {
 		job.timer = setTimeout(() => {
 			this.startPrewarmJob(job)
 		}, this.prewarmDelayMs)
-		job.timer.unref?.()
+		// HB-496 addendum 1: no unref — the job timer holds
+		// the prewarm() promise's settlement; unref'd, a
+		// plain host script awaiting prewarm() exited
+		// silently with the promise never settled.
 		return promise
 	}
 
@@ -3366,14 +3690,20 @@ class ClientFacade implements Client, SessionPort {
 
 	/**
 	 * HB-1035 addendum 13: (re)arm the single overflow timer
-	 * for the earliest outstanding overflow deadline. The
-	 * queue is insertion-ordered and deadlines are minted in
-	 * arrival order, so the first entry carries the earliest
-	 * deadline; the timer fires every entry due by then and
-	 * re-arms for the next. An entry whose handlers settle
-	 * first removes itself, which can leave the timer aimed
-	 * at a deadline no entry still holds — the firing then
-	 * finds nothing due and simply re-arms.
+	 * for the earliest outstanding overflow deadline; the
+	 * timer fires every entry due by then and re-arms for
+	 * the next. An entry whose handlers settle first removes
+	 * itself, which can leave the timer aimed at a deadline
+	 * no entry still holds — the firing then finds nothing
+	 * due and simply re-arms.
+	 * Addendum 41: the earliest deadline is scanned, not
+	 * assumed to be the first-inserted entry. Per-stanza
+	 * settle bounds (addendum 37) broke the old
+	 * insertion-order-equals-deadline-order assumption: a
+	 * short-bound stanza entering overflow behind a
+	 * long-bound one was acked at the long deadline, past
+	 * its own bound, exactly during the floods the overflow
+	 * path exists for.
 	 */
 	private armAckOverflowTimer(): void {
 		// HB-1035 addendum 19: an ended client arms no ack
@@ -3388,7 +3718,13 @@ class ClientFacade implements Client, SessionPort {
 			this.ackOverflowTimer = undefined
 		}
 
-		const earliest = this.ackOverflowEntries.values().next().value as { deadline: number; ackOnce: () => void } | undefined
+		let earliest: { deadline: number; ackOnce: () => void } | undefined
+		for (const entry of this.ackOverflowEntries) {
+			if (earliest === undefined || entry.deadline < earliest.deadline) {
+				earliest = entry
+			}
+		}
+
 		if (earliest === undefined) {
 			return
 		}
@@ -3507,7 +3843,8 @@ class ClientFacade implements Client, SessionPort {
 					let boundTimer: ReturnType<typeof setTimeout> | undefined
 					const bound = new Promise<void>((resolve) => {
 						boundTimer = setTimeout(resolve, this.credsLoadTimeoutMs)
-						boundTimer.unref?.()
+						// HB-496 addendum 1: ref'd — this bound
+						// holds end()'s settlement.
 					})
 					try {
 						// The save keeps the race's handlers, so a
@@ -3537,7 +3874,8 @@ class ClientFacade implements Client, SessionPort {
 			let boundTimer: ReturnType<typeof setTimeout> | undefined
 			const bound = new Promise<void>((resolve) => {
 				boundTimer = setTimeout(resolve, this.credsLoadTimeoutMs)
-				boundTimer.unref?.()
+				// HB-496 addendum 1: ref'd — this bound holds
+				// end()'s settlement.
 			})
 			try {
 				await Promise.race([this.pairingWindowWriteChain, bound])
@@ -4512,7 +4850,13 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		const name = this.currentCreds?.me?.name
-		const announced = typeof name === 'string' && name.length > 0 ? name.replace(/@/g, '') : ''
+		// HB-914 addendum 17: the announce path used to strip
+		// only '@' — a 5000-character or control-carrying
+		// creds name rode the presence stanza verbatim while
+		// PresenceService refused the same name. Both
+		// announce paths take the one announced-name verdict
+		// (length cap + forbidden class, HB-914 addendum 11).
+		const announced = announcedPresenceNameOf(name) ?? ''
 		try {
 			this.sendNode({
 				tag: 'presence',
@@ -4538,7 +4882,7 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		const name = this.currentCreds?.me?.name
-		const announced = typeof name === 'string' && name.length > 0 ? name.replace(/@/g, '') : ''
+		const announced = announcedPresenceNameOf(name) ?? ''
 		if (announced !== this.announcedPresenceName) {
 			this.sendPresenceAvailable()
 		}
@@ -5569,15 +5913,40 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('bad-node-handler', 'onAppStateKeyRequest requires a handler function')
 		}
 
-		this.appStateKeyRequestHandlers.add(handler)
+		// HB-676 addendum 152: the registry is refcounted —
+		// the plain Set let the first unsubscribe of a
+		// doubly-subscribed handler delete the registration
+		// the second handle still held. A repeat subscription
+		// holds one more reference; the registration leaves
+		// only at its last unsubscribe.
+		let registration = this.appStateKeyRequestHandlers.get(handler)
+		if (registration === undefined) {
+			if (this.appStateKeyRequestHandlers.size >= MAX_SESSION_SUBSCRIBERS) {
+				throw new SessionError('bad-node-handler', 'onAppStateKeyRequest registry is at its cap')
+			}
+
+			registration = { refs: 0 }
+			this.appStateKeyRequestHandlers.set(handler, registration)
+		}
+
+		registration.refs += 1
 		// A subscriber arriving after the registration resync
 		// already reported missing keys (the messages service
 		// starts after connect) must not wait for the next
 		// natural trigger: re-fire the resync so the fetch
 		// re-reports the gap to a live handler.
 		this.triggerAppStateResync()
+		let active = true
 		return () => {
-			this.appStateKeyRequestHandlers.delete(handler)
+			if (!active) {
+				return
+			}
+
+			active = false
+			registration.refs -= 1
+			if (registration.refs <= 0 && this.appStateKeyRequestHandlers.get(handler) === registration) {
+				this.appStateKeyRequestHandlers.delete(handler)
+			}
 		}
 	}
 
@@ -5601,6 +5970,20 @@ class ClientFacade implements Client, SessionPort {
 		for (const keyId of missingKeyIds) {
 			const mark = Buffer.from(keyId).toString('base64')
 			if (!this.appStateKeyRequested.has(mark) && fresh.length < 16) {
+				// HB-1035 addendum 42: the mark set is capped
+				// with FIFO eviction — server-named missing
+				// ids accumulated without bound for the
+				// client's whole life. An evicted id may be
+				// requested again by a later pass, which is
+				// the safe direction (a duplicate fetch, never
+				// a lost one).
+				if (this.appStateKeyRequested.size >= MAX_APP_STATE_KEY_REQUESTED) {
+					const oldest = this.appStateKeyRequested.values().next().value as string | undefined
+					if (oldest !== undefined) {
+						this.appStateKeyRequested.delete(oldest)
+					}
+				}
+
 				this.appStateKeyRequested.add(mark)
 				fresh.push(new Uint8Array(keyId))
 			}
@@ -5610,9 +5993,15 @@ class ClientFacade implements Client, SessionPort {
 			return
 		}
 
-		for (const handler of this.appStateKeyRequestHandlers) {
+		// HB-676 addendum 152: emit over a snapshot, hand
+		// every handler its own copy of the batch (the shared
+		// array let the first handler mutate what the second
+		// observed), and settle handler results — the bare
+		// try/catch contained only synchronous throws, so an
+		// async handler's rejection orphaned.
+		for (const handler of [...this.appStateKeyRequestHandlers.keys()]) {
 			try {
-				handler(fresh)
+				settleThenable(handler(fresh.map((keyId) => new Uint8Array(keyId))))
 			} catch {
 				// Contained: the next resync pass re-reports the
 				// gap only for ids not yet requested; a throwing
@@ -5636,9 +6025,32 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('bad-node-handler', 'onParticipatingSync requires a handler function')
 		}
 
-		this.participatingSyncHandlers.add(handler)
+		// HB-676 addendum 152: refcounted like
+		// onAppStateKeyRequest — the first unsubscribe of a
+		// doubly-subscribed handler must not delete the
+		// registration the second handle still holds.
+		let registration = this.participatingSyncHandlers.get(handler)
+		if (registration === undefined) {
+			if (this.participatingSyncHandlers.size >= MAX_SESSION_SUBSCRIBERS) {
+				throw new SessionError('bad-node-handler', 'onParticipatingSync registry is at its cap')
+			}
+
+			registration = { refs: 0 }
+			this.participatingSyncHandlers.set(handler, registration)
+		}
+
+		registration.refs += 1
+		let active = true
 		return () => {
-			this.participatingSyncHandlers.delete(handler)
+			if (!active) {
+				return
+			}
+
+			active = false
+			registration.refs -= 1
+			if (registration.refs <= 0 && this.participatingSyncHandlers.get(handler) === registration) {
+				this.participatingSyncHandlers.delete(handler)
+			}
 		}
 	}
 
@@ -5651,7 +6063,11 @@ class ClientFacade implements Client, SessionPort {
 	 * the session never breaks on a subscriber.
 	 */
 	private emitParticipatingSync(kind: ParticipatingSync['kind'], result: BinaryNode): void {
-		for (const handler of this.participatingSyncHandlers) {
+		// HB-676 addendum 152: snapshot iteration — an
+		// unsubscribe mid-emit must not skip the next
+		// subscriber (each handler already receives its own
+		// { kind, result } wrapper and a settled result).
+		for (const handler of [...this.participatingSyncHandlers.keys()]) {
 			try {
 				settleThenable(handler({ kind, result }))
 			} catch {
@@ -7239,7 +7655,10 @@ class ClientFacade implements Client, SessionPort {
 							)
 						)
 					}, this.credsLoadTimeoutMs)
-					timer.unref?.()
+					// HB-496 addendum 1: ref'd until the race
+					// settles (cleared in the finally below) —
+					// this timer is the only thing that can
+					// settle a save against a wedged store.
 				})
 			])
 		} finally {
@@ -7382,7 +7801,9 @@ class ClientFacade implements Client, SessionPort {
 				adoptThenable(promise),
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => reject(error), timeoutMs)
-					timer.unref?.()
+					// HB-496 addendum 1: ref'd until settle —
+					// the bound is what settles the caller's
+					// promise against a wedged port.
 				})
 			])
 		} finally {
@@ -7421,7 +7842,10 @@ class ClientFacade implements Client, SessionPort {
 							)
 						)
 					}, this.credsLoadTimeoutMs)
-					timer.unref?.()
+					// HB-496 addendum 1: ref'd until settle —
+					// unref'd, a plain host script awaiting
+					// connect() over a wedged store exited
+					// silently with no verdict at all.
 				})
 			])
 		} finally {
@@ -7522,7 +7946,8 @@ class ClientFacade implements Client, SessionPort {
 							)
 						)
 					}, this.credsLoadTimeoutMs)
-					timer.unref?.()
+					// HB-496 addendum 1: ref'd until settle,
+					// like every store race above.
 				})
 			])
 		} finally {
@@ -8185,6 +8610,12 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		const ackable = node.tag === 'message' || node.tag === 'notification' || node.tag === 'receipt'
+		// HB-1035 addendum 40: async continuations below name
+		// the tag through this local, never through `node` —
+		// a callback referencing node.tag retains the whole
+		// stanza for as long as the host roots the handler
+		// promise behind it.
+		const nodeTag = node.tag
 		const handlerSettlements: Promise<unknown>[] = []
 		// HB-1035 addendum 37: the ack bound for THIS stanza
 		// is the largest settle bound its settling handlers
@@ -8230,7 +8661,7 @@ class ClientFacade implements Client, SessionPort {
 							}
 						} else {
 							void settled.then(undefined, (err: unknown) => {
-								this.reportHandlerFailure(node.tag, err)
+								this.reportHandlerFailure(nodeTag, err)
 							})
 						}
 					}
@@ -8282,17 +8713,43 @@ class ClientFacade implements Client, SessionPort {
 				const generation = this.sessionGeneration
 				let bound: ReturnType<typeof setTimeout> | undefined
 				let overflowEntry: { deadline: number; ackOnce: () => void } | undefined
+				// HB-1035 addendum 40: the stanza rides a
+				// releasable holder, not the ackOnce closure
+				// directly. The per-settlement callbacks and
+				// the allSettled continuation reference ackOnce
+				// until the handler promise settles — with a
+				// host-rooted never-settling handler that
+				// chain retained one whole stanza per ackable
+				// stanza, unbounded, long after the ack went
+				// out and the timer left its registry. The
+				// holder empties at the ack decision, so what
+				// the chain retains afterwards is an empty
+				// closure, never the stanza.
+				// HB-561 addendum 2: the decision also consults
+				// the receipt-handoff record — a stanza whose
+				// delivery receipt failed to leave is declined
+				// here so the server redelivers and the
+				// receipt retries, instead of the ack sealing
+				// the loss.
+				let ackNode: BinaryNode | undefined = node
+				const stanzaId = typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined
 				const ackOnce = (): void => {
 					if (acked) {
 						return
 					}
 
 					acked = true
-					if (declineKnown || generation !== this.sessionGeneration) {
+					const target = ackNode
+					ackNode = undefined
+					if (declineKnown || generation !== this.sessionGeneration || target === undefined) {
 						return
 					}
 
-					this.sendStanzaAck(node)
+					if (stanzaId !== undefined && this.receiptHandoffFailed.delete(stanzaId)) {
+						return
+					}
+
+					this.sendStanzaAck(target)
 				}
 				const cancelBound = (): void => {
 					if (bound !== undefined) {
@@ -8320,14 +8777,16 @@ class ClientFacade implements Client, SessionPort {
 							if (value === ACK_DECLINED) {
 								declineKnown = true
 								acked = true
+								ackNode = undefined
 								cancelBound()
 							}
 						},
 						(err: unknown) => {
 							declineKnown = true
 							acked = true
+							ackNode = undefined
 							cancelBound()
-							this.reportHandlerFailure(node.tag, err)
+							this.reportHandlerFailure(nodeTag, err)
 						}
 					)
 				}
@@ -8364,9 +8823,13 @@ class ClientFacade implements Client, SessionPort {
 					} else if (this.ackOverflowEntries.size < MAX_ACK_OVERFLOW_ENTRIES) {
 						overflowEntry = { deadline: Date.now() + ackBoundMs, ackOnce }
 						this.ackOverflowEntries.add(overflowEntry)
-						if (this.ackOverflowTimer === undefined) {
-							this.armAckOverflowTimer()
-						}
+						// HB-1035 addendum 41: always re-arm —
+						// the new entry may carry an earlier
+						// deadline than the standing timer's
+						// target, and arming only into an
+						// idle slot acked it at the older
+						// entry's deadline instead.
+						this.armAckOverflowTimer()
 					} else {
 						// HB-1035 addendum 18: both registries
 						// are at their caps — ack immediately
@@ -8400,6 +8863,7 @@ class ClientFacade implements Client, SessionPort {
 						ackOnce()
 					} else {
 						acked = true
+						ackNode = undefined
 					}
 				})
 			}
@@ -8520,6 +8984,17 @@ class ClientFacade implements Client, SessionPort {
 		this.preOpenIbQueue = []
 		this.announcedPresenceName = undefined
 		this.appStateResyncGeneration += 1
+		// HB-1035 addendum 42: the key-request marks are
+		// scoped once-per-id-per-session (addendum 26), so
+		// they die with the session — a mark surviving the
+		// reconnect suppressed the next session's fetch for
+		// that id forever. Receipt-handoff failures are
+		// session-scoped the same way (HB-561 addendum 2):
+		// the dead session's ack decisions are already
+		// generation-guarded, and its failure marks must not
+		// decline the successor session's stanzas.
+		this.appStateKeyRequested.clear()
+		this.receiptHandoffFailed.clear()
 		const unexpected = info.unexpected || failureClose
 		this.isOpen = false
 		// HB-1023: the keepalive belongs to the connection that
@@ -8685,6 +9160,11 @@ class ClientFacade implements Client, SessionPort {
 		this.preOpenIbQueue = []
 		this.announcedPresenceName = undefined
 		this.appStateResyncGeneration += 1
+		// HB-1035 addendum 42 / HB-561 addendum 2: the
+		// session-scoped marks die with the failed attempt,
+		// like the close path clears them.
+		this.appStateKeyRequested.clear()
+		this.receiptHandoffFailed.clear()
 		// HB-721 add. 3: a failed attempt must not keep the version
 		// memo. onTransportClosed clears it on every drop, but a
 		// handshake failure WITHOUT a close (a silent server, a

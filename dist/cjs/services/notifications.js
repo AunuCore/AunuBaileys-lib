@@ -18,6 +18,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.NotificationsService = exports.lowPreKeyCountFromNotification = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
+const tokens_js_1 = require("../kernel/codec/tokens.js");
 const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
@@ -78,7 +79,10 @@ const GROUP_NOTIFICATION_CHILD_TAGS = new Set([
     'not_ephemeral',
     'member_add_mode',
     'membership_approval_mode',
-    'member_tag'
+    // HB-1052 addendum 2: the fan-out child name is the
+    // appdata value the send meta carries — one source
+    // (tokens.ts) for both sides of the member-tag flow.
+    tokens_js_1.MEMBER_TAG_APPDATA_VALUE
 ]);
 const ACCOUNT_SYNC_CHILD_TAGS = new Set(['collection', 'disappearing_mode', 'blocklist']);
 const NEWSLETTER_CHILD_TAGS = new Set(['reaction', 'view', 'participant', 'update']);
@@ -914,7 +918,20 @@ class NotificationsService {
         // omits the field. A bare username (no '@') is
         // not an address and keeps its text.
         const canonicalAuthor = canonicalUserAddressOf(author, ['user-pn', 'user-lid']);
-        const canonicalAuthorPn = canonicalUserAddressOf(authorPn, ['user-pn']);
+        // HB-849 addendum 31: the domain binding above let a
+        // PN form in the author's own PN class naming a
+        // different userpart ride the event — a ghost
+        // pairing naming someone else as the actor's phone
+        // form, which the roster/attribution parsers omit.
+        // A cross-class PN form is the legitimate LID
+        // pairing and stands.
+        const authorPnCandidate = canonicalUserAddressOf(authorPn, ['user-pn']);
+        const canonicalAuthorPn = authorPnCandidate !== undefined &&
+            canonicalAuthor !== undefined &&
+            (0, identity_js_1.classifyAddress)(canonicalAuthor) === 'user-pn' &&
+            authorPnCandidate.split('@')[0] !== canonicalAuthor.split('@')[0]
+            ? undefined
+            : authorPnCandidate;
         const canonicalAuthorUsername = isNonBlankId(authorUsername) && authorUsername.includes('@')
             ? canonicalUserAddressOf(authorUsername, ['user-pn', 'user-lid'])
             : isNonBlankId(authorUsername)
@@ -937,18 +954,24 @@ class NotificationsService {
         // Dedupe now spans the stanza's action children:
         // participant identities per action, and one emit
         // per distinct scalar statement (action + value).
-        const seenParticipantActions = new Map();
-        const seenGroupStatements = new Set();
-        const statementOnce = (key) => {
-            if (seenGroupStatements.has(key)) {
+        // HB-795 addendum 62: the stanza-wide seen-set
+        // swallowed a toggle back — announce true>false>true
+        // stopped at false, because the third statement
+        // equalled the first. Dedupe now tracks the LAST
+        // statement per slot: an exact repeat of the
+        // immediately preceding statement for that slot is
+        // the duplicate addenda 51/53 suppress, while a
+        // statement that differs from the slot's last one
+        // (including a return to an earlier value) emits.
+        const lastParticipantAction = new Map();
+        const lastGroupStatement = new Map();
+        const statementOnce = (slot, value) => {
+            if (lastGroupStatement.get(slot) === value) {
                 return false;
             }
-            seenGroupStatements.add(key);
+            lastGroupStatement.set(slot, value);
             return true;
         };
-        // HB-982 addendum 111: one examined budget for the
-        // whole stanza — the outer scan and every branch
-        // scan below spend it together, junk included.
         const budget = { remaining: MAX_ENTRY_EXAMINE };
         // HB-1004 addendum 97: iterateChildren reads each child's
         // tag exactly once; that pinned tag drives every branch
@@ -987,8 +1010,6 @@ class NotificationsService {
                 // same slot, so one person named by LID and by
                 // phone number in one stanza emits once.
                 const participants = [];
-                const seenIdentities = seenParticipantActions.get(childTag) ?? new Set();
-                seenParticipantActions.set(childTag, seenIdentities);
                 for (const { tag: entryTag, node: entry } of (0, iq_js_1.iterateChildren)(child)) {
                     if (!spendExamined(budget) || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
                         break;
@@ -997,9 +1018,9 @@ class NotificationsService {
                         continue;
                     }
                     const identities = participantIdentitiesOf(entry);
-                    if (identities !== undefined && !identities.some((identity) => seenIdentities.has(identity))) {
+                    if (identities !== undefined && !identities.some((identity) => lastParticipantAction.get(identity) === childTag)) {
                         for (const identity of identities) {
-                            seenIdentities.add(identity);
+                            lastParticipantAction.set(identity, childTag);
                         }
                         participants.push(identities[0]);
                     }
@@ -1019,8 +1040,6 @@ class NotificationsService {
                 // participant-action branch above.
                 // HB-795 addendum 48: same cross-form dedupe.
                 const participants = [];
-                const seenIdentities = seenParticipantActions.get('modify') ?? new Set();
-                seenParticipantActions.set('modify', seenIdentities);
                 for (const { tag: entryTag, node: entry } of (0, iq_js_1.iterateChildren)(child)) {
                     if (!spendExamined(budget) || participants.length >= Math.min(MAX_PARTICIPANTS, participantBudget)) {
                         break;
@@ -1029,9 +1048,9 @@ class NotificationsService {
                         continue;
                     }
                     const identities = participantIdentitiesOf(entry);
-                    if (identities !== undefined && !identities.some((identity) => seenIdentities.has(identity))) {
+                    if (identities !== undefined && !identities.some((identity) => lastParticipantAction.get(identity) === 'modify')) {
                         for (const identity of identities) {
-                            seenIdentities.add(identity);
+                            lastParticipantAction.set(identity, 'modify');
                         }
                         participants.push(identities[0]);
                     }
@@ -1089,7 +1108,7 @@ class NotificationsService {
                         const chatId = metadata.id;
                         const chatName = metadata.subject;
                         const chatCreation = metadata.creation;
-                        if (!statementOnce(JSON.stringify(['create', chatId]))) {
+                        if (!statementOnce('create', chatId)) {
                             break;
                         }
                         this.emitEvent('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] }, generation);
@@ -1112,7 +1131,7 @@ class NotificationsService {
             }
             else if (childTag === 'subject') {
                 const subject = (0, iq_js_1.attrOf)(child, 'subject');
-                if (isNonBlankText(subject) && statementOnce(JSON.stringify(['subject', subject]))) {
+                if (isNonBlankText(subject) && statementOnce('subject', subject)) {
                     this.emitEvent('groups.update', { groups: [{ id: from, subject, ...actorFields }] }, generation);
                 }
             }
@@ -1167,7 +1186,7 @@ class NotificationsService {
                 // deleted id. The delete states
                 // description: null, the merge's delete
                 // form, and wins over any body beside it.
-                if ((0, iq_js_1.attrOf)(child, 'delete') === 'true' && statementOnce(JSON.stringify(['description-delete', isNonBlankId(descriptionId) ? descriptionId : '']))) {
+                if ((0, iq_js_1.attrOf)(child, 'delete') === 'true' && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, 'delete')) {
                     this.emitEvent('groups.update', {
                         groups: [
                             {
@@ -1179,7 +1198,7 @@ class NotificationsService {
                         ]
                     }, generation);
                 }
-                else if (description !== undefined && statementOnce(JSON.stringify(['description', isNonBlankId(descriptionId) ? descriptionId : '', description]))) {
+                else if (description !== undefined && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, `set:${description}`)) {
                     this.emitEvent('groups.update', {
                         groups: [
                             {
@@ -1220,7 +1239,7 @@ class NotificationsService {
                         }
                     }
                 }
-                if (participant && statementOnce(JSON.stringify(['join-request', childTag, participant]))) {
+                if (participant && statementOnce(`join-request:${participant}`, childTag)) {
                     this.emitEvent('group.join-request', {
                         id: from,
                         participant,
@@ -1258,19 +1277,19 @@ class NotificationsService {
                 // from — present-but-malformed skips the
                 // emit, like the addendum 5 shapes above.
                 const usableCode = isNonBlankId(rawCode) && /^[A-Za-z0-9_-]+$/.test(rawCode) ? rawCode : undefined;
-                if (!codeUnreadable && (rawCode === undefined || usableCode !== undefined) && statementOnce(JSON.stringify(['invite', usableCode ?? '']))) {
+                if (!codeUnreadable && (rawCode === undefined || usableCode !== undefined) && statementOnce('invite', usableCode ?? '')) {
                     this.emitEvent('groups.update', {
                         groups: [{ id: from, inviteCode: usableCode ?? null, ...actorFields }]
                     }, generation);
                 }
             }
             else if (childTag === 'announcement' || childTag === 'not_announcement') {
-                if (statementOnce(childTag)) {
+                if (statementOnce('announce', childTag)) {
                     this.emitEvent('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] }, generation);
                 }
             }
             else if (childTag === 'locked' || childTag === 'unlocked') {
-                if (statementOnce(childTag)) {
+                if (statementOnce('restrict', childTag)) {
                     this.emitEvent('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] }, generation);
                 }
             }
@@ -1287,13 +1306,13 @@ class NotificationsService {
                     // HB-912 add. 3: above the 90-day server maximum is
                     // not a stated duration — the cache merge refuses
                     // it, so emitting it made event and cache disagree.
-                    if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && statementOnce(JSON.stringify(['ephemeral', duration]))) {
+                    if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && statementOnce('ephemeral', String(duration))) {
                         this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] }, generation);
                     }
                 }
             }
             else if (childTag === 'not_ephemeral') {
-                if (statementOnce('not_ephemeral')) {
+                if (statementOnce('ephemeral', 'off')) {
                     this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] }, generation);
                 }
             }
@@ -1305,7 +1324,7 @@ class NotificationsService {
                 // An unrecorded text is skipped, like the ephemeral
                 // branch above.
                 const mode = (0, iq_js_1.textOf)(child);
-                if ((mode === 'all_member_add' || mode === 'admin_add') && statementOnce(JSON.stringify(['member_add_mode', mode]))) {
+                if ((mode === 'all_member_add' || mode === 'admin_add') && statementOnce('member_add_mode', mode)) {
                     this.emitEvent('groups.update', {
                         groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin', ...actorFields }]
                     }, generation);
@@ -1335,11 +1354,11 @@ class NotificationsService {
                         break;
                     }
                 }
-                if ((state === 'on' || state === 'off') && statementOnce(JSON.stringify(['joinApprovalMode', state]))) {
+                if ((state === 'on' || state === 'off') && statementOnce('joinApprovalMode', state)) {
                     this.emitEvent('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] }, generation);
                 }
             }
-            else if (childTag === 'member_tag') {
+            else if (childTag === tokens_js_1.MEMBER_TAG_APPDATA_VALUE) {
                 // HB-682: same guard as the join-request branch — a tag
                 // update without a resolvable member names no one.
                 // HB-609 addendum 63: the first <participant>
@@ -1360,7 +1379,7 @@ class NotificationsService {
                     }
                 }
                 participant ??= (0, iq_js_1.participantIdOf)(child);
-                if (participant && statementOnce(JSON.stringify(['member-tag', participant]))) {
+                if (participant && statementOnce(`member-tag:${participant}`, 'tag')) {
                     this.emitEvent('group.member-tag.update', {
                         id: from,
                         participant
@@ -1379,11 +1398,12 @@ class NotificationsService {
         // fired the callback/emit twice. Deltas dedupe
         // within the stanza — first copy wins.
         const seenDirty = new Set();
-        const seenBlocklistDeltas = new Set();
         // HB-795 addendum 53: the disappearing-mode statement
         // also dedupes within the stanza — the same stated
         // duration and time twice is one statement.
-        const seenDisappearing = new Set();
+        // HB-795 addendum 62: last statement per slot, like the group branch.
+        let lastDisappearingKey;
+        const lastBlocklistAction = new Map();
         // HB-982 addendum 111: one examined budget for the
         // stanza — the outer scan and the blocklist item
         // scans spend it together.
@@ -1457,10 +1477,10 @@ class NotificationsService {
                     // dedupes within the stanza, first
                     // copy wins.
                     const disappearingKey = `${duration}\u0000${t}`;
-                    if (seenDisappearing.has(disappearingKey)) {
+                    if (lastDisappearingKey === disappearingKey) {
                         continue;
                     }
-                    seenDisappearing.add(disappearingKey);
+                    lastDisappearingKey = disappearingKey;
                     this.emitEvent('creds.update', { changed: ['defaultDisappearingMode'] }, generation);
                     this.invokeCallback(this.options.onDisappearingMode, generation, duration, t);
                 }
@@ -1517,11 +1537,10 @@ class NotificationsService {
                     // the same delta — key and emit carry
                     // the canonical spelling the binding
                     // above produced.
-                    const deltaKey = JSON.stringify([canonicalJid, action]);
-                    if (seenBlocklistDeltas.has(deltaKey)) {
+                    if (lastBlocklistAction.get(canonicalJid) === action) {
                         continue;
                     }
-                    seenBlocklistDeltas.add(deltaKey);
+                    lastBlocklistAction.set(canonicalJid, action);
                     itemBudget -= 1;
                     itemsEmitted += 1;
                     this.emitEvent('blocklist.update', {
@@ -1625,12 +1644,14 @@ class NotificationsService {
         // group branch dedupes per statement, this branch
         // did not. Each distinct stated fact emits once,
         // first copy wins.
-        const seenNewsletterStatements = new Set();
-        const statementOnce = (key) => {
-            if (seenNewsletterStatements.has(key)) {
+        // HB-795 addendum 62: last statement per slot, like
+        // the group branch — a toggle back emits.
+        const lastNewsletterStatement = new Map();
+        const statementOnce = (slot, value) => {
+            if (lastNewsletterStatement.get(slot) === value) {
                 return false;
             }
-            seenNewsletterStatements.add(key);
+            lastNewsletterStatement.set(slot, value);
             return true;
         };
         let childrenHandled = 0;
@@ -1677,7 +1698,7 @@ class NotificationsService {
                 if (!messageId && !code) {
                     continue;
                 }
-                if (!statementOnce(JSON.stringify(['reaction', messageId ?? '', code ?? '']))) {
+                if (!statementOnce(`reaction:${messageId ?? ''}`, code ?? '')) {
                     continue;
                 }
                 this.emitEvent('newsletter.reaction', {
@@ -1693,7 +1714,7 @@ class NotificationsService {
                 // is not a real non-negative number.
                 const countText = (0, iq_js_1.textOf)(child);
                 const count = countText !== undefined ? strictNonNegativeInt(countText) : undefined;
-                if (!statementOnce(JSON.stringify(['view', count ?? '']))) {
+                if (!statementOnce('view', String(count ?? ''))) {
                     continue;
                 }
                 this.emitEvent('newsletter.view', {
@@ -1744,7 +1765,7 @@ class NotificationsService {
                 if (!action && !user && !role) {
                     continue;
                 }
-                if (!statementOnce(JSON.stringify(['participant', action ?? '', user ?? '', role ?? '', author ?? '']))) {
+                if (!statementOnce(`participant:${user ?? ''}`, JSON.stringify([action ?? '', role ?? '', author ?? '']))) {
                     continue;
                 }
                 this.emitEvent('newsletter-participants.update', {
@@ -1795,7 +1816,7 @@ class NotificationsService {
                 // empty settings object would report a change that
                 // never happened.
                 if (Object.keys(settings).length > 0 &&
-                    statementOnce(JSON.stringify(['settings', settings['name'] ?? '', settings['description'] ?? '']))) {
+                    statementOnce('settings', JSON.stringify([settings['name'] ?? '', settings['description'] ?? '']))) {
                     this.emitEvent('newsletter-settings.update', { jid: from, settings }, generation);
                 }
             }

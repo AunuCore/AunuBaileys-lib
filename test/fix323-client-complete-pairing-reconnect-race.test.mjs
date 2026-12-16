@@ -237,7 +237,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -316,14 +316,14 @@ test('HB-750 add. 3: bookkeeping replacement during a reconnect promotion is not
 		const failure = await completion
 		assert.equal(failure, null, `the completion resolves against its own promoted registration, got ${failure?.code ?? failure}`)
 		assert.equal(client.session.state(), 'registered')
-		assert.equal(client.session.creds()?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(client.session.creds()?.me?.id, '6212345@s.whatsapp.net')
 		assert.ok(credsEvents.length >= 1, 'the creds event fires for the completed pairing')
 		const propsQueries = rig.receivedPlain.filter(
 			(node) => node.tag === 'iq' && Array.isArray(node.content) && node.content[0]?.tag === 'props'
 		)
 		assert.equal(propsQueries.length, 1, 'onRegistered launches the housekeeping once per connection')
 		const stored = await store.load()
-		assert.equal(stored?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(stored?.me?.id, '6212345@s.whatsapp.net')
 	} finally {
 		store.release()
 		await client.end().catch(() => {})
@@ -375,7 +375,7 @@ test('HB-750 add. 3 control: a completion without a drop resolves and registers'
 		await client.requestPairingCode('628123456789', 'ABCD1234')
 		await client.completePairing(registeredRaw())
 		assert.equal(client.session.state(), 'registered')
-		assert.equal(client.session.creds()?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(client.session.creds()?.me?.id, '6212345@s.whatsapp.net')
 	} finally {
 		await client.end().catch(() => {})
 	}

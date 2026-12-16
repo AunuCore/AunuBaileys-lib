@@ -29,7 +29,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -80,12 +80,12 @@ class FakePort {
 test('item 237: pending-invite userId binds canonical — ghost spellings omitted, device form canonicalises', () => {
 	const invites = parseNewsletterPendingInvites([
 		{ user_id: '00123@s.whatsapp.net', state: 'pending' },
-		{ user_id: '123:5@s.whatsapp.net', state: 'pending' },
-		{ user_id: '123@s.whatsapp.net', state: 'pending' },
+		{ user_id: '628123:5@s.whatsapp.net', state: 'pending' },
+		{ user_id: '628123@s.whatsapp.net', state: 'pending' },
 		{ user_id: `${'1'.repeat(33)}@s.whatsapp.net`, state: 'pending' }
 	])
 	const userIds = invites.map((invite) => invite.userId).filter((userId) => userId !== undefined)
-	assert.deepEqual(userIds, ['123@s.whatsapp.net'], 'one canonical person; leading-zero/device/>32-digit spellings surface no ghost userId')
+	assert.deepEqual(userIds, ['628123@s.whatsapp.net'], 'one canonical person; leading-zero/device/>32-digit spellings surface no ghost userId')
 	assert.equal(invites.length, 2, 'the ghost spellings collapse into the state-only entry instead of splitting dedupe')
 })
 
@@ -99,7 +99,9 @@ test('item 238: a blank thread name/description counts as absent and the flat va
 	assert.equal(metadata.name, 'Real Name')
 	assert.equal(metadata.description, 'Real description')
 	const blankOnly = parseNewsletterMetadata({ id: CHANNEL, name: '   ' })
-	assert.equal(blankOnly.name, '', 'a blank-only name surfaces as no name, not as spaces')
+	// Item 115: a nameless payload omits name — blank counts
+	// as absent (undefined), never as an empty string.
+	assert.equal(blankOnly.name, undefined, 'a blank-only name surfaces as no name, not as spaces')
 	assert.equal(blankOnly.description, undefined)
 })
 

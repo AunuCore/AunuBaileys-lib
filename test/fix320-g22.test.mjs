@@ -240,7 +240,7 @@ test('HB-1004 addendum 153: adapter saveRetiredSenderKeyIds throwing iterator is
 
 test('HB-1004 addendum 153: status extractor/fetch/discriminator hostile reads never escape raw', () => {
 	const evilMessage = evilGetter(
-		{ id: 'S1', from: '6281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } },
+		{ id: 'S1', from: '6281281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } },
 		'chatId',
 		'boom-chatid'
 	)
@@ -254,7 +254,7 @@ test('HB-1004 addendum 153: status extractor/fetch/discriminator hostile reads n
 		}
 	)
 	assert.equal(
-		extractStatusEntry({ id: 'S1', chatId: 'status@broadcast', from: '6281@s.whatsapp.net', timestamp: 5, content: evilContent }),
+		extractStatusEntry({ id: 'S1', chatId: 'status@broadcast', from: '6281281@s.whatsapp.net', timestamp: 5, content: evilContent }),
 		undefined
 	)
 	const store = makeStatusStore()
@@ -267,7 +267,7 @@ test('HB-1004 addendum 153: status extractor/fetch/discriminator hostile reads n
 	assert.deepEqual(store.fetchStatuses(evilBatch), [])
 	assert.deepEqual(store.fetchStatuses(null), [])
 	const evilEntry = new Proxy(
-		{ id: 'S1', author: '6281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } },
+		{ id: 'S1', author: '6281281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } },
 		{
 			has() {
 				throw new Error('boom-has')
@@ -276,10 +276,10 @@ test('HB-1004 addendum 153: status extractor/fetch/discriminator hostile reads n
 	)
 	throwsWithCode(() => store.saveStatus(evilEntry), 'runtime/status-invalid-entry')
 	assert.equal(
-		extractStatusEntry({ id: 'S1', chatId: 'status@broadcast', from: '6281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } })?.id,
+		extractStatusEntry({ id: 'S1', chatId: 'status@broadcast', from: '6281281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } })?.id,
 		'S1'
 	)
-	assert.equal(store.saveStatus({ id: 'S1', author: '6281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } })?.id, 'S1')
+	assert.equal(store.saveStatus({ id: 'S1', author: '6281281@s.whatsapp.net', timestamp: 5, content: { text: 'hi' } })?.id, 'S1')
 })
 
 test('HB-1004 addendum 153: version sanitize throwing iterator/length getter is version-invalid, plain versions compare', () => {
@@ -357,12 +357,12 @@ test('HB-795 addendum 30: snapshotCredentials refuses identity/noise and ephemer
 test('HB-1015 addendum 17: sessionAddresses/peerIdentityIds never surface an empty foreign suffix', async () => {
 	const backend = new MemoryAuthKeyValueStore()
 	await backend.set('default:session:', 'x')
-	await backend.set('default:session:6281@s.whatsapp.net.0', 'y')
+	await backend.set('default:session:6281281@s.whatsapp.net.0', 'y')
 	await backend.set('default:peer-identity:', 'z')
-	await backend.set('default:peer-identity:6281@s.whatsapp.net', 'w')
+	await backend.set('default:peer-identity:6281281@s.whatsapp.net', 'w')
 	const auth = makeAuthStateFromStore(backend)
-	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['6281@s.whatsapp.net.0'])
-	assert.deepEqual(await auth.signalStore.peerIdentityIds(), ['6281@s.whatsapp.net'])
+	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['6281281@s.whatsapp.net.0'])
+	assert.deepEqual(await auth.signalStore.peerIdentityIds(), ['6281281@s.whatsapp.net'])
 	await rejectsWithCode(() => auth.signalStore.removeSession(''), 'auth-state/invalid-id')
 	assert.deepEqual(await auth.signalStore.preKeyIds(), [])
 })
@@ -375,9 +375,9 @@ test('HB-818 addendum 1: deep/lone-surrogate content extracts to undefined and f
 		deep = { nested: deep }
 	}
 
-	const deepMessage = { id: 'S-deep', chatId: 'status@broadcast', from: '6281@s.whatsapp.net', timestamp: 5, content: deep }
-	const validMessage = { id: 'S-valid', chatId: 'status@broadcast', from: '6281@s.whatsapp.net', timestamp: 6, content: { text: 'ok' } }
-	const loneMessage = { id: 'S-lone', chatId: 'status@broadcast', from: '6281@s.whatsapp.net', timestamp: 5, content: { text: 'bad\ud800x' } }
+	const deepMessage = { id: 'S-deep', chatId: 'status@broadcast', from: '6281281@s.whatsapp.net', timestamp: 5, content: deep }
+	const validMessage = { id: 'S-valid', chatId: 'status@broadcast', from: '6281281@s.whatsapp.net', timestamp: 6, content: { text: 'ok' } }
+	const loneMessage = { id: 'S-lone', chatId: 'status@broadcast', from: '6281281@s.whatsapp.net', timestamp: 5, content: { text: 'bad\ud800x' } }
 	assert.equal(extractStatusEntry(deepMessage), undefined)
 	assert.equal(extractStatusEntry(loneMessage), undefined)
 	const store = makeStatusStore()
@@ -391,11 +391,11 @@ test('HB-818 addendum 1: deep/lone-surrogate content extracts to undefined and f
 	// same content — totality belongs to the extractor, and a
 	// per-message refusal in a fetch skips only that message.
 	throwsWithCode(
-		() => makeStatusStore().saveStatus({ id: 'S-deep', author: '6281@s.whatsapp.net', timestamp: 5, content: deep }),
+		() => makeStatusStore().saveStatus({ id: 'S-deep', author: '6281281@s.whatsapp.net', timestamp: 5, content: deep }),
 		'runtime/status-invalid-entry'
 	)
 	const store2 = makeStatusStore()
-	const saved2 = store2.fetchStatuses([{ id: 'S-direct-deep', author: '6281@s.whatsapp.net', timestamp: 5, content: deep }, validMessage])
+	const saved2 = store2.fetchStatuses([{ id: 'S-direct-deep', author: '6281281@s.whatsapp.net', timestamp: 5, content: deep }, validMessage])
 	assert.deepEqual(
 		saved2.map((entry) => entry.id),
 		['S-valid']

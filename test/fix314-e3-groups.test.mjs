@@ -42,7 +42,7 @@ class FakePort {
 	constructor(responder) {
 		this.queries = []
 		this.responder = responder
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -110,19 +110,19 @@ test('HB-1007 add. 1: community participant outcomes are filtered to the request
 	const bus = new TypedBus()
 	const events = []
 	bus.on('group-participants.update', (payload) => events.push(payload))
-	const entries = [node('participant', { jid: '6289@s.whatsapp.net' }), node('participant', { jid: '6281@s.whatsapp.net', error: '403' })]
+	const entries = [node('participant', { jid: '6286289@s.whatsapp.net' }), node('participant', { jid: '6281281@s.whatsapp.net', error: '403' })]
 	const port = new FakePort(() => iqResult([node('add', {}, entries)]))
 	const communities = new CommunitiesService(port, bus)
-	const outcomes = await communities.communityParticipantsUpdate('111@g.us', ['6281@s.whatsapp.net'], 'add')
-	assert.deepEqual(outcomes, [{ jid: '6281@s.whatsapp.net', status: '403' }])
+	const outcomes = await communities.communityParticipantsUpdate('111@g.us', ['6281281@s.whatsapp.net'], 'add')
+	assert.deepEqual(outcomes, [{ jid: '6281281@s.whatsapp.net', status: '403' }])
 	assert.equal(events.length, 0)
 	// Control: a requested applied outcome is returned and emitted.
-	const okPort = new FakePort(() => iqResult([node('add', {}, [node('participant', { jid: '6281@s.whatsapp.net' })])]))
+	const okPort = new FakePort(() => iqResult([node('add', {}, [node('participant', { jid: '6281281@s.whatsapp.net' })])]))
 	const ok = new CommunitiesService(okPort, bus)
-	assert.deepEqual(await ok.communityParticipantsUpdate('111@g.us', ['6281@s.whatsapp.net'], 'add'), [
-		{ jid: '6281@s.whatsapp.net', status: '200' }
+	assert.deepEqual(await ok.communityParticipantsUpdate('111@g.us', ['6281281@s.whatsapp.net'], 'add'), [
+		{ jid: '6281281@s.whatsapp.net', status: '200' }
 	])
-	assert.deepEqual(events[0].participants, ['6281@s.whatsapp.net'])
+	assert.deepEqual(events[0].participants, ['6281281@s.whatsapp.net'])
 })
 
 test('HB-1007 add. 1: community request-participant outcomes are filtered to the requested batch', async () => {
@@ -133,15 +133,15 @@ test('HB-1007 add. 1: community request-participant outcomes are filtered to the
 		iqResult([
 			node('membership_requests_action', {}, [
 				node('approve', {}, [
-					node('participant', { jid: '6289@s.whatsapp.net' }),
-					node('participant', { jid: '6281@s.whatsapp.net', error: '403' })
+					node('participant', { jid: '6286289@s.whatsapp.net' }),
+					node('participant', { jid: '6281281@s.whatsapp.net', error: '403' })
 				])
 			])
 		])
 	)
 	const communities = new CommunitiesService(port, bus)
-	const outcomes = await communities.communityRequestParticipantsUpdate('111@g.us', ['6281@s.whatsapp.net'], 'approve')
-	assert.deepEqual(outcomes, [{ jid: '6281@s.whatsapp.net', status: '403' }])
+	const outcomes = await communities.communityRequestParticipantsUpdate('111@g.us', ['6281281@s.whatsapp.net'], 'approve')
+	assert.deepEqual(outcomes, [{ jid: '6281281@s.whatsapp.net', status: '403' }])
 	assert.equal(events.length, 0)
 })
 
@@ -224,10 +224,10 @@ test('HB-1004 add. 49: a createGroup listener cannot poison the returned metadat
 	const bus = new TypedBus()
 	poisonUpsert(bus)
 	const port = new FakePort(() =>
-		iqResult([node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281@s.whatsapp.net' })])])
+		iqResult([node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281281@s.whatsapp.net' })])])
 	)
 	const groups = new GroupsService(port, bus)
-	const metadata = await groups.createGroup('Orig', ['6281@s.whatsapp.net'])
+	const metadata = await groups.createGroup('Orig', ['6281281@s.whatsapp.net'])
 	assert.equal(metadata.subject, 'Orig')
 	assert.equal(metadata.participants.length, 1)
 	const cached = await groups.getGroupMetadata('111@g.us')
@@ -240,7 +240,7 @@ test('HB-1004 add. 49: communityMetadata / communityCreate / communityCreateGrou
 	const bus = new TypedBus()
 	poisonUpsert(bus)
 	const metaPort = new FakePort(() =>
-		iqResult([node('community', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281@s.whatsapp.net' })])])
+		iqResult([node('community', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281281@s.whatsapp.net' })])])
 	)
 	const communities = new CommunitiesService(metaPort, bus)
 	const metadata = await communities.communityMetadata('111@g.us')
@@ -248,16 +248,16 @@ test('HB-1004 add. 49: communityMetadata / communityCreate / communityCreateGrou
 	assert.equal(metadata.participants.length, 1)
 
 	const createPort = new FakePort(() =>
-		iqResult([node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281@s.whatsapp.net' })])])
+		iqResult([node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281281@s.whatsapp.net' })])])
 	)
 	const created = await new CommunitiesService(createPort, bus).communityCreate('Orig')
 	assert.equal(created.subject, 'Orig')
 	assert.equal(created.participants.length, 1)
 
 	const subPort = new FakePort(() =>
-		iqResult([node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281@s.whatsapp.net' })])])
+		iqResult([node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281281@s.whatsapp.net' })])])
 	)
-	const sub = await new CommunitiesService(subPort, bus).communityCreateGroup('Orig', ['6281@s.whatsapp.net'], '222@g.us')
+	const sub = await new CommunitiesService(subPort, bus).communityCreateGroup('Orig', ['6281281@s.whatsapp.net'], '222@g.us')
 	assert.equal(sub.subject, 'Orig')
 	assert.equal(sub.participants.length, 1)
 })
@@ -271,7 +271,7 @@ test('HB-1004 add. 49: fetchAllParticipating listeners cannot poison the returne
 		}
 	})
 	const port = new FakePort(() =>
-		iqResult([node('groups', {}, [node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281@s.whatsapp.net' })])])])
+		iqResult([node('groups', {}, [node('group', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281281@s.whatsapp.net' })])])])
 	)
 	const groups = new GroupsService(port, bus)
 	const data = await groups.fetchAllParticipating()
@@ -294,7 +294,7 @@ test('HB-1004 add. 49: communityFetchAllParticipating listeners cannot poison th
 	const port = new FakePort(() =>
 		iqResult([
 			node('communities', {}, [
-				node('community', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281@s.whatsapp.net' })])
+				node('community', { id: '111', subject: 'Orig' }, [node('participant', { jid: '6281281@s.whatsapp.net' })])
 			])
 		])
 	)

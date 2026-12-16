@@ -24,7 +24,10 @@ const SELF = '628111@s.whatsapp.net'
 const B_JID = '628222@s.whatsapp.net'
 const GROUP = '120363000001@g.us'
 const TOKEN_BYTES = new Uint8Array([9, 8, 7, 6])
-const TOKEN_NODE = () => ({ tag: 'tctoken', attrs: { t: '1700000000' }, content: new Uint8Array(TOKEN_BYTES) })
+// HB-1069 addendum 5: the attach validator takes the load
+// guard's live window, so the fixture token carries a
+// current timestamp (a fixed 2023 stamp is expired).
+const TOKEN_NODE = () => ({ tag: 'tctoken', attrs: { t: `${Math.floor(Date.now() / 1000)}` }, content: new Uint8Array(TOKEN_BYTES) })
 
 const instantSleep = () => Promise.resolve()
 const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -170,7 +173,7 @@ test('item 90 wiring: a 1:1 send attaches the stored token and triggers issuance
 	assert.ok(stanza, 'the message stanza departed')
 	const tc = tcChildOf(stanza)
 	assert.ok(tc, 'the stanza carries a <tctoken> child')
-	assert.equal(tc.attrs.t, '1700000000')
+	assert.equal(tc.attrs.t, TOKEN_NODE().attrs.t)
 	assert.deepEqual([...tc.content], [...TOKEN_BYTES], 'the token bytes ride verbatim')
 	assert.deepEqual(port.issueCalls, [B_JID], 'issuance was triggered for the peer')
 	assert.deepEqual(port.buildCalls, [B_JID], 'the attach read named the peer')

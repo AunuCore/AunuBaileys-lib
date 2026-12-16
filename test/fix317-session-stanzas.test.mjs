@@ -26,7 +26,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -287,7 +287,7 @@ test('HB-1026: registered housekeeping sends unified session, passive, presence 
 		)
 		await pushNode(rig, { tag: 'success', attrs: { lid: '999888@lid', t: '1765000000' } })
 		await waitFor(
-			() => client.session.identity.lidFor('12345@s.whatsapp.net') === '999888@lid',
+			() => client.session.identity.lidFor('6212345@s.whatsapp.net') === '999888@lid',
 			'success LID recorded'
 		)
 	} finally {

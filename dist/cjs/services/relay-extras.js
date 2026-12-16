@@ -249,6 +249,15 @@ const reqFiniteInRange = (value, what, min, max, code) => {
 // ---- L: broadcast-list relay ------------------------------------------------------
 /** Local v3 bound on one broadcast relay fan-out (see the fragment entry). */
 exports.MAX_BROADCAST_JIDS = 256;
+/** The canonical spelling of a device address: leading zeros drop, the device suffix stays (HB-737 addendum 8). */
+const canonicalDeviceJid = (entry) => {
+    const parsed = (0, jid_js_1.parseJid)(entry);
+    if (parsed === undefined) {
+        return entry;
+    }
+    const user = parsed.user.replace(/^0+(?=\d)/, '');
+    return parsed.device === undefined ? `${user}@${parsed.server}` : `${user}:${parsed.device}@${parsed.server}`;
+};
 /**
  * HB-858 addendum 12: the canonical spelling of one broadcast
  * list address — device-stripped, with the digit user part
@@ -559,37 +568,74 @@ const isDigitDeviceAddress = (value) => {
  * is per device), deduplicated on the full device form.
  */
 const validateBroadcastListDevices = (input) => {
+    // HB-1004 addendum 307: the walk reads the caller's
+    // live list — a throwing length or element escaped
+    // raw, and a length answering small at the cap check
+    // then growing with the index walked without bound.
+    // Every read below runs under one guard, the sibling
+    // validateBroadcastJidList discipline: an unreadable
+    // list takes the same structured refusal as a
+    // malformed one.
+    try {
+        return validateBroadcastListDevicesInner(input);
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list device list could not be read (an accessor threw)');
+    }
+};
+exports.validateBroadcastListDevices = validateBroadcastListDevices;
+const validateBroadcastListDevicesInner = (input) => {
     if (!isArrayValue(input) || input.length === 0) {
         return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list distribution needs a non-empty array of member device JIDs');
     }
-    if (input.length > exports.MAX_BROADCAST_LIST_DEVICES) {
+    if (input.length > exports.MAX_BROADCAST_LIST_DEVICES * 64) {
         return serviceFail('broadcast-list-invalid-devices', `a broadcast-list distribution is capped at ${exports.MAX_BROADCAST_LIST_DEVICES} devices`, {
             count: input.length
         });
     }
+    // The snapshot walk validates and dedupes as it goes:
+    // the cap counts unique validated devices in-loop,
+    // and a separate examined budget (the sibling's
+    // MAX*64) bounds a lying iterator whose length
+    // answers small once and grows with the index.
     const devices = [];
     const seen = new Set();
-    for (let index = 0; index < input.length; index += 1) {
-        let entry;
-        try {
-            entry = input[index];
-        }
-        catch {
-            return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list device list could not be read (an accessor threw)');
+    let examined = 0;
+    for (const entry of input) {
+        examined += 1;
+        if (examined > exports.MAX_BROADCAST_LIST_DEVICES * 64) {
+            return serviceFail('broadcast-list-invalid-devices', `a broadcast-list distribution is capped at ${exports.MAX_BROADCAST_LIST_DEVICES} devices`, {
+                count: examined
+            });
         }
         if (typeof entry !== 'string' || entry.length === 0 || entry.length > 512 || !isDigitDeviceAddress(entry)) {
             return serviceFail('broadcast-list-invalid-devices', 'every broadcast-list member must be a user device address', {
-                index
+                index: examined - 1
             });
         }
-        if (!seen.has(entry)) {
-            seen.add(entry);
-            devices.push(entry);
+        // HB-737 addendum 8: the device spelling
+        // canonicalises like the broadcast list's own —
+        // a leading-zero device and its canonical form
+        // are one device, and the canonical spelling is
+        // what the distribution names. The device suffix
+        // stays: distribution is per device, so two
+        // devices of one user are two members.
+        const canonical = canonicalDeviceJid(entry);
+        if (!seen.has(canonical)) {
+            if (devices.length >= exports.MAX_BROADCAST_LIST_DEVICES) {
+                return serviceFail('broadcast-list-invalid-devices', `a broadcast-list distribution is capped at ${exports.MAX_BROADCAST_LIST_DEVICES} devices`, {
+                    count: devices.length + 1
+                });
+            }
+            seen.add(canonical);
+            devices.push(canonical);
         }
     }
     return devices;
 };
-exports.validateBroadcastListDevices = validateBroadcastListDevices;
 /** Validate one broadcast-list address and answer its canonical spelling. */
 const validateBroadcastListJid = (input) => {
     const [listJid] = (0, exports.validateBroadcastJidList)([input]);

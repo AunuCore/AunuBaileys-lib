@@ -49,7 +49,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -323,7 +323,7 @@ test('HB-1035 add. 23: an ack bound timer armed by a failed attempt never acks i
 		// fails and the attempt is cleaned up.
 		rig.onFinish = (transport) => {
 			if (rig.transports.length === 2) {
-				transport.sendNode({ tag: 'message', attrs: { id: 'M-CROSS', from: '12345@s.whatsapp.net', type: 'chat' }, content: [] })
+				transport.sendNode({ tag: 'message', attrs: { id: 'M-CROSS', from: '6212345@s.whatsapp.net', type: 'chat' }, content: [] })
 			}
 		}
 		rig.transports.at(-1).drop()
@@ -410,7 +410,7 @@ test('HB-1035 add. 24: the ack settle bound respects a decline already known syn
 			const deadline = Date.now() + 5000
 			for (;;) {
 				try {
-					rig.connections.at(-1).sendNode({ tag: 'message', attrs: { id, from: '12345@s.whatsapp.net', type: 'chat' }, content: [] })
+					rig.connections.at(-1).sendNode({ tag: 'message', attrs: { id, from: '6212345@s.whatsapp.net', type: 'chat' }, content: [] })
 					return
 				} catch (err) {
 					if (Date.now() > deadline) {

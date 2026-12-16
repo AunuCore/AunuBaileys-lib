@@ -559,6 +559,9 @@ test('HB-1043 add. 5 facet 3: a rejection flood cannot evict the surfaced mark i
 
 test('HB-1043 add. 6: a bare-spelling repeat ack finds the mark planted by the device ack', async () => {
 	const h = makeHarness()
+	// Batch 3.0.26 items 164/165: device suffixes name a
+	// keyable device (0..255); the old :628005 spelling is
+	// refused at the send gate before any ack can land.
 	const devicePeer = '628222:5@s.whatsapp.net'
 	const sent = await h.svc.send(devicePeer, { text: 'hello' }, { messageId: 'D1' })
 	assert.equal(sent.chatId, devicePeer, 'the commit lands under the device form')
@@ -714,7 +717,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -770,7 +773,7 @@ test('HB-1035 add. 13: stanzas past the ack-bound timer cap keep their deadline'
 				try {
 					rig.connections.at(-1).sendNode({
 						tag: 'message',
-						attrs: { id, from: '999@s.whatsapp.net', type: 'text' },
+						attrs: { id, from: '628999@s.whatsapp.net', type: 'text' },
 						content: []
 					})
 					return

@@ -58,7 +58,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -192,7 +192,7 @@ test('HB-591 add.2: onWhatsApp yields exactly one entry per human-formatted numb
 	const contacts = new ContactsService(port)
 	// Both numbers are answered exists:true under their normalised
 	// JIDs. Pre-fix the fallback computed the requested JID from the
-	// raw input ('62812 3456 7890@s.whatsapp.net'), matched nothing,
+	// raw input ('62812 3456 6287890@s.whatsapp.net'), matched nothing,
 	// and appended a second, contradictory, malformed entry per number.
 	const results = await contacts.onWhatsApp(['62812 3456 7890', '62899-888-777'])
 	assert.deepEqual(results, [
@@ -476,16 +476,16 @@ test('HB-713: account_sync blocklist items emit blocklist.update per item', asyn
 		'notification',
 		notif('N-AS-2', 's.whatsapp.net', 'account_sync', [
 			node('blocklist', {}, [
-				node('item', { jid: '999@s.whatsapp.net', action: 'block' }),
-				node('item', { jid: '888@s.whatsapp.net', action: 'unblock' }),
+				node('item', { jid: '628999@s.whatsapp.net', action: 'block' }),
+				node('item', { jid: '628888@s.whatsapp.net', action: 'unblock' }),
 				node('item', { action: 'block' })
 			])
 		])
 	)
 	await flush()
 	assert.deepEqual(events, [
-		{ name: 'blocklist.update', payload: { blocklist: ['999@s.whatsapp.net'], action: 'block' } },
-		{ name: 'blocklist.update', payload: { blocklist: ['888@s.whatsapp.net'], action: 'unblock' } }
+		{ name: 'blocklist.update', payload: { blocklist: ['628999@s.whatsapp.net'], action: 'block' } },
+		{ name: 'blocklist.update', payload: { blocklist: ['628888@s.whatsapp.net'], action: 'unblock' } }
 	])
 })
 
@@ -630,9 +630,9 @@ test('HB-686 control: sendPresenceUpdate with a known identity still sends and e
 	// HB-795 addendum 38 (G49): the self-echo now carries
 	// its state under the canonical id, like the inbound shape.
 	assert.equal(events.length, 1)
-	assert.equal(events[0].id, '111@s.whatsapp.net')
-	assert.equal(events[0].presences['111@s.whatsapp.net'].lastKnownPresence, 'available')
-	assert.equal(typeof events[0].presences['111@s.whatsapp.net'].lastSeen, 'number')
+	assert.equal(events[0].id, '628111@s.whatsapp.net')
+	assert.equal(events[0].presences['628111@s.whatsapp.net'].lastKnownPresence, 'available')
+	assert.equal(typeof events[0].presences['628111@s.whatsapp.net'].lastSeen, 'number')
 })
 
 // ---- HB-689: voip observer isolation ---------------------------------------------------

@@ -7,6 +7,7 @@
 // a composing chatstate with media="audio".
 
 import type { TypedBus } from '../bus/bus.js'
+import { classifyAddress } from '../identity/identity.js'
 import type { SessionPort } from '../client/client.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { parseJid } from '../kernel/codec/jid.js'
@@ -14,7 +15,7 @@ import { KernelError, safeStringify } from '../kernel/errors.js'
 import { TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js'
 import { intrinsicByteLength } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
-import { MAX_TC_TOKEN_BYTES, isTcTokenRegularUser } from './chats.js'
+import { MAX_TC_TOKEN_BYTES, isTcTokenRegularUser, isTcTokenTimestampLive } from './chats.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { isCleanIdentifier } from './iq.js'
@@ -34,6 +35,9 @@ const isNonBlankId = isCleanIdentifier
 
 /** HB-1069: bound on one tc-token attach read on the presence path — a token read that never settles must not park a presence send; expiry attaches nothing. */
 const TC_TOKEN_ATTACH_TIMEOUT_MS = 5_000
+
+/** HB-1043 addendum 29: bound on one presence port send — a host sendNode that never settles parked sendPresenceUpdate/presenceSubscribe forever, past dispose. Expiry is a may-still-deliver timeout verdict; the abandoned call stays subscribed through the race. */
+export const PRESENCE_SEND_TIMEOUT_MS = 30_000
 
 /**
  * HB-1069: validate one tc-token attach node at the
@@ -63,8 +67,12 @@ const validatePresenceTcTokenNode = (node: unknown): BinaryNode | undefined => {
 			return undefined
 		}
 
+		// HB-1069 addendum 5: the timestamp takes the load
+		// guard's domain — a far-future or expired token
+		// the store would never read back must not attach
+		// here either.
 		const timestamp = Number(t)
-		if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > 4_102_444_800) {
+		if (!isTcTokenTimestampLive(timestamp, Math.floor(Date.now() / 1000))) {
 			return undefined
 		}
 
@@ -191,7 +199,16 @@ const lastSeenMsOf = (last: unknown): number | null | undefined => {
 // the outbound target binding below already judge it.
 const isUserAddress = (jid: string): boolean => {
 	const parsed = parseJid(jid)
-	if (parsed === undefined || (parsed.server !== 's.whatsapp.net' && parsed.server !== 'lid')) {
+	// HB-752 addendum 5: the user class is judged by
+	// classifyAddress, not by the two plain server
+	// spellings — a hosted peer ('@hosted' / '@hosted.lid')
+	// is a user address the server-only check silently
+	// dropped (inbound presence/chatstate, group
+	// participants, outbound targets, and a hosted
+	// session identity all refused). The digit cap below
+	// is unchanged.
+	const kind = classifyAddress(jid)
+	if (parsed === undefined || (kind !== 'user-pn' && kind !== 'user-lid')) {
 		return false
 	}
 
@@ -256,7 +273,8 @@ const canonicalPresenceTarget = (jid: string, allowGroup: boolean): string => {
 
 	const segments = parsed.user.split('-')
 	const canonicalSegments = segments.map((segment) => (/^\d+$/.test(segment) ? segment.replace(/^0+(?=\d)/, '') : segment))
-	const isUser = parsed.server === 's.whatsapp.net' || parsed.server === 'lid'
+	// HB-752 addendum 5: same hosted-inclusive user class as isUserAddress.
+	const isUser = classifyAddress(jid) === 'user-pn' || classifyAddress(jid) === 'user-lid'
 	const isGroup = parsed.server === 'g.us'
 	if (
 		(!isUser && !(allowGroup && isGroup)) ||
@@ -521,6 +539,8 @@ export class PresenceService implements DomainService {
 	 * subscriptionGeneration.)
 	 */
 	private lifecycleEpoch = 0
+	/** HB-1043 addendum 29: dispose waiters for in-flight port sends — each send registers one and removes it as its race settles; dispose() fires and clears the set so a parked send settles with the disposed verdict instead of outliving the service. */
+	private readonly sendDisposeWaiters = new Set<() => void>()
 
 	private assertLive(): void {
 		if (this.disposedFlag) {
@@ -697,14 +717,49 @@ export class PresenceService implements DomainService {
 		// depart from the dead epoch.
 		this.assertLive()
 		this.assertEpoch(epochAtSend)
+		// HB-1043 addendum 29: the port await is bounded and
+		// dispose-settled — an async host sendNode that never
+		// settles used to park this send (and its caller)
+		// forever with no verdict, and dispose() did not
+		// settle it either. The race carries the send, the
+		// bound, and a per-send dispose waiter; the timer is
+		// owned here and cleared as the race settles.
+		let timer: ReturnType<typeof setTimeout> | undefined
+		let onDisposed: (() => void) | undefined
 		try {
-			await adoptThenable(this.portSendNode(node))
+			await Promise.race([
+				adoptThenable(this.portSendNode(node)),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(
+							new KernelError('service/send-timeout', `the session port did not settle a presence send within ${PRESENCE_SEND_TIMEOUT_MS} ms and may still deliver`, {
+								timeoutMs: PRESENCE_SEND_TIMEOUT_MS,
+								mayStillDeliver: true
+							})
+						)
+					}, PRESENCE_SEND_TIMEOUT_MS)
+				}),
+				new Promise<never>((_resolve, reject) => {
+					onDisposed = () => {
+						reject(new KernelError('service/disposed', 'the presence service was disposed', {}))
+					}
+					this.sendDisposeWaiters.add(onDisposed)
+				})
+			])
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
 			}
 
 			throw new KernelError('service/send-failed', 'the session port threw when a presence stanza was sent', {})
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+
+			if (onDisposed !== undefined) {
+				this.sendDisposeWaiters.delete(onDisposed)
+			}
 		}
 	}
 
@@ -888,6 +943,13 @@ export class PresenceService implements DomainService {
 	}
 
 	dispose(): void {
+		// HB-1043 addendum 29: settle parked port sends with
+		// the disposed verdict before releasing handles.
+		for (const waiter of this.sendDisposeWaiters) {
+			waiter()
+		}
+
+		this.sendDisposeWaiters.clear()
 		// HB-899 addendum 14: stop first — the generation
 		// move silences both handlers before any release
 		// runs, so a release that cannot land never leaves
@@ -1063,6 +1125,15 @@ export class PresenceService implements DomainService {
 		// HB-631 addendum 15: pin the outbound epoch.
 		const epochAtSend = this.lifecycleEpoch
 		if (type === 'available' || type === 'unavailable') {
+			// HB-729 addendum 41: available/unavailable are
+			// global stanzas with no target — a jid handed to
+			// this branch was silently ignored, so a host
+			// asking for targeted presence got a global
+			// announce and a success verdict. Refuse it.
+			if (jid !== undefined) {
+				throw new KernelError('service/invalid-request', `presence type "${type}" is a global presence and takes no target jid`, { type })
+			}
+
 			// HB-686: without a known session identity there is no id
 			// to attribute the self-echo to; sending anyway produced a
 			// phantom presence.update with an empty id. The chatstate

@@ -13,7 +13,7 @@ import test from 'node:test'
 import { ViewOnceDownloader } from '../dist/esm/services/view-once-download.js'
 
 const KEY = new Uint8Array(32).fill(7)
-const CHAT = '111@s.whatsapp.net'
+const CHAT = '628111@s.whatsapp.net'
 const directGood = () => ({
 	id: 'm1',
 	chatId: CHAT,

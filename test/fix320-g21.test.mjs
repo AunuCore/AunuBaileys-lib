@@ -221,17 +221,17 @@ test('HB-1004 add. 152: view-once content/media getters are structured (T12)', a
 	const dl = new ViewOnceDownloader(async () => new Uint8Array([1, 2, 3]))
 	const evilContent = {}
 	Object.defineProperty(evilContent, 'image', { get() { throw new Error('boom-image') } })
-	const r = await settle(() => dl.downloadViewOnce({ id: 'M1', chatId: '6281@s.whatsapp.net', from: '6281@s.whatsapp.net', fromMe: false, timestamp: 1, content: evilContent }))
+	const r = await settle(() => dl.downloadViewOnce({ id: 'M1', chatId: '6281281@s.whatsapp.net', from: '6281281@s.whatsapp.net', fromMe: false, timestamp: 1, content: evilContent }))
 	assert.equal(r.ok, false)
 	assert.notEqual(r.code, 'NONE')
 	await expectCode(
-		() => dl.downloadViewOnce({ id: 'M1', chatId: '6281@s.whatsapp.net', from: '6281@s.whatsapp.net', fromMe: false, timestamp: 1, content: { text: 'hi' } }),
+		() => dl.downloadViewOnce({ id: 'M1', chatId: '6281281@s.whatsapp.net', from: '6281281@s.whatsapp.net', fromMe: false, timestamp: 1, content: { text: 'hi' } }),
 		'runtime/view-once-no-media'
 	)
 	const evilMedia = { url: 'https://mmg.whatsapp.net/v/x', viewOnce: true }
 	Object.defineProperty(evilMedia, 'mediaKey', { get() { throw new Error('boom-key') } })
 	const r2 = await settle(() =>
-		dl.downloadViewOnce({ id: 'M2', chatId: '6281@s.whatsapp.net', from: '6281@s.whatsapp.net', fromMe: false, timestamp: 1, viewOnce: 'v2', content: { image: evilMedia } })
+		dl.downloadViewOnce({ id: 'M2', chatId: '6281281@s.whatsapp.net', from: '6281281@s.whatsapp.net', fromMe: false, timestamp: 1, viewOnce: 'v2', content: { image: evilMedia } })
 	)
 	assert.equal(r2.ok, false)
 	assert.equal(r2.code, 'runtime/view-once-key-missing')
@@ -239,12 +239,12 @@ test('HB-1004 add. 152: view-once content/media getters are structured (T12)', a
 
 test('HB-1004 add. 152: RecentMessageStore.remember getters are structured (T13/T13b)', async () => {
 	const store = new RecentMessageStore()
-	const evilMsg = { chatId: '6281@s.whatsapp.net', content: { text: 'x' } }
+	const evilMsg = { chatId: '6281281@s.whatsapp.net', content: { text: 'x' } }
 	Object.defineProperty(evilMsg, 'id', { get() { throw new Error('boom-id') } })
 	await expectCode(() => store.remember(evilMsg), 'runtime/recent-store-invalid-message')
-	await expectCode(() => store.remember({ id: '', chatId: '6281@s.whatsapp.net', content: { text: 'x' } }), 'runtime/recent-store-invalid-message')
+	await expectCode(() => store.remember({ id: '', chatId: '6281281@s.whatsapp.net', content: { text: 'x' } }), 'runtime/recent-store-invalid-message')
 	const proxyContent = new Proxy({ text: 'x' }, { ownKeys() { throw new Error('boom-ownkeys') } })
-	await expectCode(() => store.remember({ id: 'M9', chatId: '6281@s.whatsapp.net', content: proxyContent }), 'runtime/recent-store-invalid-message')
+	await expectCode(() => store.remember({ id: 'M9', chatId: '6281281@s.whatsapp.net', content: proxyContent }), 'runtime/recent-store-invalid-message')
 })
 
 test('HB-1004 add. 152: send gate refuses a length-lying mediaKey and a throwing key getter (T15/T15b)', async () => {
@@ -411,7 +411,7 @@ test('HB-1037 add. 1: webpCanvasSize refuses a duplicate VP8X behind an animated
 
 test('HB-1018 add. 80: view-once caption with C0/ESC controls is omitted, download stands (T12b)', async () => {
 	const dl = new ViewOnceDownloader(async () => new Uint8Array([1, 2, 3]))
-	const base = { chatId: '6281@s.whatsapp.net', from: '6281@s.whatsapp.net', fromMe: false, timestamp: 1, viewOnce: 'v2' }
+	const base = { chatId: '6281281@s.whatsapp.net', from: '6281281@s.whatsapp.net', fromMe: false, timestamp: 1, viewOnce: 'v2' }
 	const withCaption = (id, caption) => ({ ...base, id, content: { image: { mediaKey: new Uint8Array(32), url: 'https://mmg.whatsapp.net/v/x', caption, viewOnce: true } } })
 	const esc = await settle(() => dl.downloadViewOnce(withCaption('M2', 'hi\u001b[31mRED\u0000there')))
 	assert.equal(esc.ok, true)

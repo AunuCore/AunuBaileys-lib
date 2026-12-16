@@ -370,7 +370,7 @@ const appKeys = () => ({
 		patchMacKey: new Uint8Array(32).fill(6)
 	})
 })
-const patchSpec = { collection: 'regular_low', index: ['archive', '628@s.whatsapp.net'], apiVersion: 3, operation: 'SET', actionField: 1, actionInner: new Uint8Array([8, 1]) }
+const patchSpec = { collection: 'regular_low', index: ['archive', '628628@s.whatsapp.net'], apiVersion: 3, operation: 'SET', actionField: 1, actionInner: new Uint8Array([8, 1]) }
 
 test('HB-975 add. 37: array newsletter/appstate ports, forward sender and mex payload are refused or ignored', async () => {
 	throwsCode(
@@ -443,9 +443,9 @@ test('HB-975 add. 38: array voice engine, music options, photo key/options and t
 	throwsCode(() => buildMusicMessage({ title: 'lagu', url: 'https://example.test/x' }, arr({ allowedHosts: ['example.test'] })), 'content/sticker-invalid-input')
 
 	const photo = new PhotoReactions({ upload: async () => stickerDescriptor(), send: async () => {} })
-	await rejectsCode(() => photo.sendStickerReaction(arr({ chat: '628@s.whatsapp.net', id: 'm1' }), webpBytes()), 'runtime/photo-reaction-invalid-key')
+	await rejectsCode(() => photo.sendStickerReaction(arr({ chat: '628628@s.whatsapp.net', id: 'm1' }), webpBytes()), 'runtime/photo-reaction-invalid-key')
 	await rejectsCode(
-		() => photo.sendStickerReaction({ chat: '628@s.whatsapp.net', id: 'm1' }, webpBytes(), arr({ count: 2 })),
+		() => photo.sendStickerReaction({ chat: '628628@s.whatsapp.net', id: 'm1' }, webpBytes(), arr({ count: 2 })),
 		'runtime/photo-reaction-invalid-options'
 	)
 	photo.dispose()
@@ -464,7 +464,7 @@ test('HB-975 add. 38: array voice engine, music options, photo key/options and t
 		},
 		{ allow: () => true }
 	)
-	handler(arr({ key: { chat: '628@s.whatsapp.net', id: 'm1' }, emoji: '\u{1F600}', reactor: '628@s.whatsapp.net', timestampMs: Date.now() }))
+	handler(arr({ key: { chat: '628628@s.whatsapp.net', id: 'm1' }, emoji: '\u{1F600}', reactor: '628628@s.whatsapp.net', timestampMs: Date.now() }))
 	watcher.stop()
 	assert.equal(seen, undefined)
 })

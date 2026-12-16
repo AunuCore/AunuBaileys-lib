@@ -58,7 +58,7 @@ class MediaFakePort {
 	constructor(hosts = ['up.example.test'], auth = 'auth-token') {
 		this.hosts = hosts
 		this.auth = auth
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}

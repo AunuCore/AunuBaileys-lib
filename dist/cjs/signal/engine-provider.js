@@ -2328,6 +2328,15 @@ const assertSessionRecordShape = (record, id) => {
                 if (!isBytes(messageKey) || byteLengthOf(messageKey) !== 32) {
                     fail('a stored message key is not 32 bytes');
                 }
+                // HB-974 addendum 66: the slot is the message
+                // key itself — an all-zero slot derives its
+                // MAC/encryption keys from a public constant,
+                // so a forged body with a publicly computable
+                // MAC decrypted as genuine. Refuse it like
+                // the zero chain material above.
+                if (isAllZeroBytes(messageKey)) {
+                    fail('a stored message key is all zero');
+                }
             }
         }
         // HB-636 addendum 19: an entry holding a sending
@@ -2381,9 +2390,8 @@ const assertSessionRecordShape = (record, id) => {
  */
 const parseDistributionEnvelope = (bytes) => {
     // HB-982 addendum 23: refuse oversize envelopes before the
-    // decode + JSON.parse — unknown fields are ignored below, so a
-    // multi-megabyte pad field used to be parsed in full only to
-    // yield the same fixed-size state.
+    // decode + JSON.parse — a multi-megabyte pad field used to
+    // be parsed in full only to yield the same fixed-size state.
     if (byteLengthOf(bytes) > MAX_DISTRIBUTION_ENVELOPE_BYTES) {
         throw new errors_js_1.SignalError('invalid-distribution', 'group distribution message exceeds the envelope size cap');
     }
@@ -2396,6 +2404,20 @@ const parseDistributionEnvelope = (bytes) => {
     }
     if (!isRecord(parsed) || parsed['v'] !== 1) {
         throw new errors_js_1.SignalError('invalid-distribution', 'group distribution message has an unsupported shape or version');
+    }
+    // HB-982 addendum 148: the envelope field set is closed,
+    // like the group message envelope's. An unknown field —
+    // a smuggled signingPrivateKey, a future field an older
+    // receiver would silently ignore — is not a distribution
+    // this version can vouch for.
+    for (const envelopeKey of Object.keys(parsed)) {
+        if (envelopeKey !== 'v' &&
+            envelopeKey !== 'keyId' &&
+            envelopeKey !== 'iteration' &&
+            envelopeKey !== 'chainKey' &&
+            envelopeKey !== 'signingPublicKey') {
+            throw new errors_js_1.SignalError('invalid-distribution', 'group distribution message carries an unknown field');
+        }
     }
     if (!isIntegerInRange(parsed['keyId'], 0, 0xffffffff)) {
         throw new errors_js_1.SignalError('invalid-distribution', 'group distribution keyId is out of range');
@@ -2616,6 +2638,14 @@ const assertSenderKeyState = (state, stateKey) => {
         // key the first decrypt already spent.
         const validEntryIteration = entryIteration;
         const validEntryMessageKey = entryMessageKey;
+        // HB-974 addendum 66: the group slot is the message
+        // key itself — an all-zero slot decrypts under keys
+        // derived from a public constant (the signature still
+        // binds the sender, but the slot's own key must not
+        // be a constant anyone can derive).
+        if (isAllZeroBytes(validEntryMessageKey)) {
+            fail('a skipped message key is all zero');
+        }
         if (skippedIterations.has(validEntryIteration)) {
             fail('skippedMessageKeys holds two entries for one iteration');
         }
@@ -3081,6 +3111,25 @@ class EngineSignalProvider {
             throw new errors_js_1.SignalError('invalid-argument', 'EngineSignalProvider options must be an object', {
                 received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
             });
+        }
+        // HB-729 addendum 32: an unknown option key is a typo
+        // that silently dropped what it named — an
+        // `operationTimeoutMS` bound never applied, an
+        // `onStoreFailur` seam never fired. Refuse it like
+        // the store's own options boundary.
+        let optionKeys;
+        try {
+            optionKeys = Object.keys(options);
+        }
+        catch {
+            throw new errors_js_1.SignalError('invalid-argument', 'EngineSignalProvider options could not be read');
+        }
+        for (const optionKey of optionKeys) {
+            if (optionKey !== 'operationTimeoutMs' && optionKey !== 'onStoreFailure') {
+                throw new errors_js_1.SignalError('invalid-argument', `EngineSignalProvider options carry an unknown key "${optionKey}"`, {
+                    key: optionKey
+                });
+            }
         }
         // HB-975 addendum 24: the store is validated at the same
         // boundary — an array or null store used to construct
@@ -5446,6 +5495,27 @@ class EngineSignalProvider {
                 received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
             });
         }
+        // HB-729 addendum 33: an unknown option key is a typo
+        // that silently dropped what it named — a
+        // `rotateSignedPrekey` rotation never happened while
+        // the bundle reported no change. Refuse it.
+        let optionKeys;
+        try {
+            optionKeys = Object.keys(options);
+        }
+        catch {
+            throw new errors_js_1.SignalError('invalid-argument', 'ownPreKeyBundle: options could not be read');
+        }
+        for (const optionKey of optionKeys) {
+            if (optionKey !== 'oneTimeCount' &&
+                optionKey !== 'rotateSignedPreKey' &&
+                optionKey !== 'reuseUnconsumedOneTimeKey' &&
+                optionKey !== 'reusePeerId') {
+                throw new errors_js_1.SignalError('invalid-argument', `ownPreKeyBundle: options carry an unknown key "${optionKey}"`, {
+                    key: optionKey
+                });
+            }
+        }
         // HB-1004 addendum 122: a throwing options getter is the
         // structured invalid-argument verdict, never a raw escape.
         let snapshot;
@@ -5656,8 +5726,15 @@ class EngineSignalProvider {
                         preKeys = [snapshot];
                         // Refresh recency so an actively recovering
                         // peer is not the eviction victim.
-                        this.lastBundlePreKeyByPeer.delete(reuseSlot);
-                        this.lastBundlePreKeyByPeer.set(reuseSlot, reusableKeyId);
+                        // HB-1059 addendum 6: publication
+                        // bookkeeping only lands for a bundle
+                        // the caller actually receives — an
+                        // abandoned bundle was discarded by the
+                        // timeout race and handed nothing out.
+                        if (!this.operationAbandoned()) {
+                            this.lastBundlePreKeyByPeer.delete(reuseSlot);
+                            this.lastBundlePreKeyByPeer.set(reuseSlot, reusableKeyId);
+                        }
                     }
                 }
                 catch {
@@ -5682,14 +5759,24 @@ class EngineSignalProvider {
                 // These ids are about to be published in the returned
                 // bundle, so they join the issued set the public generator
                 // must never re-mint while they are live (HB-619).
-                if (startId + oneTimeCount - 1 > this.publishedPreKeyHighWater) {
-                    this.publishedPreKeyHighWater = startId + oneTimeCount - 1;
+                // HB-1059 addendum 6: an abandoned bundle publishes
+                // nothing — its ids stay unpublished inventory
+                // (the stored records and the in-memory mint mark
+                // still prevent any re-mint), so the published
+                // mark and its persistence wait for a bundle the
+                // caller receives.
+                if (!this.operationAbandoned()) {
+                    if (startId + oneTimeCount - 1 > this.publishedPreKeyHighWater) {
+                        this.publishedPreKeyHighWater = startId + oneTimeCount - 1;
+                    }
+                    await this.persistPreKeyHighWater();
                 }
-                await this.persistPreKeyHighWater();
                 // Only a flagged (recovery-receipt) mint is recorded
                 // for re-offer: a key an unflagged bundle published
                 // may already be in a peer's hands (HB-528 addendum).
-                if (oneTimeCount === 1 && reuseUnconsumedOneTimeKey && preKeys[0] !== undefined) {
+                // HB-1059 addendum 6: and only when the bundle
+                // reaches its caller (see above).
+                if (oneTimeCount === 1 && reuseUnconsumedOneTimeKey && preKeys[0] !== undefined && !this.operationAbandoned()) {
                     this.lastBundlePreKeyByPeer.delete(reuseSlot);
                     this.lastBundlePreKeyByPeer.set(reuseSlot, preKeys[0].keyId);
                     while (this.lastBundlePreKeyByPeer.size > 64) {
@@ -5715,7 +5802,14 @@ class EngineSignalProvider {
         // a recovery-receipt bundle hands the signed pre-key to
         // one peer, not to the server, so it must not clear the
         // unpublished-mint signal the upload path still needs.
-        if (!reuseUnconsumedOneTimeKey) {
+        // HB-1059 addendum 6: an abandoned bundle settles
+        // nothing either — the timeout race discarded it, so
+        // the rotation it persisted was never handed out;
+        // settling here reported signedPreKeyChanged=false
+        // forever after and the rotated key was never
+        // uploaded. Leaving the state unsettled makes the
+        // next bundle report the change.
+        if (!reuseUnconsumedOneTimeKey && !this.operationAbandoned()) {
             this.lastBundleSignedPreKey = { keyId: current.keyId, publicKey: new Uint8Array(current.keyPair.publicKey) };
             this.unpublishedSignedPreKeyMint = false;
         }
@@ -5752,6 +5846,20 @@ class EngineSignalProvider {
         const identityKey = read(() => candidate['identityKey'], 'identityKey');
         const signedRaw = read(() => candidate['signedPreKey'], 'signedPreKey');
         const oneTimeRaw = read(() => candidate['oneTimePreKey'], 'oneTimePreKey');
+        // HB-729 addendum 35: the bundle key set is closed —
+        // a typo'd `oneTimePrekey` used to read as an absent
+        // one-time pre-key, silently downgrading the session
+        // to SPK-only. An unknown key at any level of the
+        // bundle is refused, never dropped.
+        const assertBundleKeys = (record, allowed, what) => {
+            const keys = read(() => Object.keys(record), what);
+            for (const key of keys) {
+                if (!allowed.includes(key)) {
+                    fail(`${what} carries an unknown key`);
+                }
+            }
+        };
+        assertBundleKeys(candidate, ['registrationId', 'identityKey', 'signedPreKey', 'oneTimePreKey'], 'bundle');
         // HB-609 addendum 76: a bundle registrationId of 0 planted
         // a session whose stale-registration recovery could never
         // fire (0 reads as "unknown" downstream). The shared
@@ -5765,6 +5873,7 @@ class EngineSignalProvider {
         if (!isRecord(signedRaw))
             fail('signedPreKey must be an object');
         const signed = signedRaw;
+        assertBundleKeys(signed, ['keyId', 'publicKey', 'signature'], 'signedPreKey');
         const signedKeyId = read(() => signed['keyId'], 'signedPreKey.keyId');
         const signedPublicKey = read(() => signed['publicKey'], 'signedPreKey.publicKey');
         const signedSignature = read(() => signed['signature'], 'signedPreKey.signature');
@@ -5792,6 +5901,7 @@ class EngineSignalProvider {
             if (!isRecord(oneTimeRaw))
                 fail('oneTimePreKey must be an object');
             const oneTime = oneTimeRaw;
+            assertBundleKeys(oneTime, ['keyId', 'publicKey'], 'oneTimePreKey');
             const oneTimeKeyId = read(() => oneTime['keyId'], 'oneTimePreKey.keyId');
             const oneTimePublicKey = read(() => oneTime['publicKey'], 'oneTimePreKey.publicKey');
             // HB-870: a one-time pre-key id of 0 is invalid, not
@@ -6015,6 +6125,27 @@ class EngineSignalProvider {
                     continue;
                 }
                 if (indexInfo['closed'] !== -1) {
+                    // HB-905 addendum 6: a closed entry is
+                    // judged against the load guard's cheap
+                    // domain before the record may speak — a
+                    // closed entry with a registrationId
+                    // outside [1, MAX], a baseKeyType outside
+                    // {1, 2}, or an indexInfo.baseKey that is
+                    // not its canonical map key is a record
+                    // encrypt/decrypt refuse as
+                    // corrupt-session, yet the open entry
+                    // beside it was reported as live session
+                    // evidence.
+                    const closedBaseKeyType = indexInfo['baseKeyType'];
+                    if (!isIntegerInRange(session['registrationId'], 1, MAX_REGISTRATION_ID) ||
+                        (closedBaseKeyType !== 1 && closedBaseKeyType !== 2) ||
+                        indexInfo['baseKey'] !== baseKey ||
+                        baseKey.length !== 44 ||
+                        !BASE64_PATTERN.test(baseKey) ||
+                        !isPublicKey(new Uint8Array(Buffer.from(baseKey, 'base64'))) ||
+                        encodeBase64(new Uint8Array(Buffer.from(baseKey, 'base64'))) !== baseKey) {
+                        corruptEntry = true;
+                    }
                     continue;
                 }
                 openCount += 1;
@@ -6231,6 +6362,23 @@ class EngineSignalProvider {
                             closedOnly = false;
                             break;
                         }
+                        // HB-636 addendum 48: the closed-only
+                        // verdict also answers to the load
+                        // guard's cheap domain — a record whose
+                        // entries carry a registrationId outside
+                        // [1, MAX], a baseKeyType outside {1, 2},
+                        // or an indexInfo.baseKey that is not
+                        // its map key is corrupt-session at
+                        // load, and answering no-session here
+                        // sent the host down the rebuild path
+                        // instead of the purge path.
+                        const scanBaseKeyType = entry['indexInfo']['baseKeyType'];
+                        if (!isIntegerInRange(entry['registrationId'], 1, MAX_REGISTRATION_ID) ||
+                            (scanBaseKeyType !== 1 && scanBaseKeyType !== 2) ||
+                            entry['indexInfo']['baseKey'] !== entryKey) {
+                            closedOnly = false;
+                            break;
+                        }
                         const closed = entry['indexInfo']['closed'];
                         // HB-636 addendum 37: an open entry whose
                         // sending counter sits one step below the
@@ -6351,6 +6499,8 @@ class EngineSignalProvider {
         // the ratchet message's ephemeral key + counter, captured
         // while the mirror walks the body.
         let pkBaseKey;
+        let pkIdentityKey;
+        let pkInnerPreviousCounter;
         let msgEphemeralKey;
         let msgCounter;
         let msgPreviousCounter;
@@ -6764,9 +6914,11 @@ class EngineSignalProvider {
                     // message of a chain, the redelivery shape
                     // that arm exists for.
                     pkInnerCounter = innerFields.find((field) => field.field === 2)?.varint ?? 0n;
+                    pkInnerPreviousCounter = innerFields.find((field) => field.field === 3)?.varint ?? 0n;
                 }
             }
             pkBaseKey = fields.find((field) => field.field === 2)?.bytes;
+            pkIdentityKey = fields.find((field) => field.field === 3)?.bytes;
         }
         else {
             // On the ratchet path the engine checks the version
@@ -6825,7 +6977,25 @@ class EngineSignalProvider {
             msgCounter = msgFields.find((field) => field.field === 2)?.varint ?? 0n;
             msgPreviousCounter = msgFields.find((field) => field.field === 3)?.varint ?? 0n;
         }
-        await this.ensureIdentity();
+        const { identity } = await this.ensureIdentity();
+        // HB-570 addendum 6: the bundle path refuses our own
+        // identity key as a peer's (addendum 5); the pkmsg
+        // path had no mirror. An envelope whose field 3 IS
+        // our identity key — crafted by a process sharing
+        // our identity material — decrypted and committed
+        // our own key as the peer's TOFU pin, locking the
+        // genuine peer out as identity-changed. Refuse it
+        // before any session or pin state is touched; a
+        // companion device's identity differs bytewise, so
+        // legitimate companion sync is untouched.
+        if (kind === 'pkmsg' &&
+            pkIdentityKey !== undefined &&
+            byteLengthOf(pkIdentityKey) === byteLengthOf(identity.publicKey) &&
+            pkIdentityKey.every((byte, index) => byte === identity.publicKey[index])) {
+            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: pre-key envelope carries our own identity key', {
+                peerId
+            });
+        }
         const { name, address } = (0, exports.parsePeerId)(peerId);
         await this.commitOwedPeerIdentity(address);
         // Snapshot the stored session record before a ratchet-message
@@ -6969,31 +7139,45 @@ class EngineSignalProvider {
             // invalid-ciphertext before the guard could speak.
             // Any out-of-domain entry silences the whole
             // pre-check; the engine load classifies the record.
+            // HB-636 addenda 47/50/51 + HB-974 addendum 66: the
+            // silence domain is the load guard's domain in its
+            // stored spelling. Every unconditional refusal of
+            // assertSessionRecordShape — registrationId,
+            // baseKeyType, baseKey/map-key equality, closed
+            // flag, remote identity, root/ephemeral material
+            // (zero material included), ephemeral pair
+            // consistency, previousCounter, the pending block,
+            // chain typing/keying/counters/material, skipped
+            // slots (zero slots included), the current-chain
+            // binding, the sending-chain binding, and at most
+            // one open entry — silences the whole pre-check,
+            // so a record the load guard calls corrupt-session
+            // can never draw a throwing verdict here first.
+            // Stored key material is canonical base64; a value
+            // in any other spelling is a record the guard
+            // refuses, never one this pre-check may judge.
             let closedDomainValid = true;
             if (sessionsRaw !== undefined && sessionEntryCount <= MAX_SESSION_ENTRIES_PER_RECORD) {
+                const storedKeyBytes = (value, exactLength) => {
+                    if (typeof value !== 'string')
+                        return undefined;
+                    const bytes = Buffer.from(value, 'base64');
+                    return bytes.length === exactLength && bytes.toString('base64') === value ? new Uint8Array(bytes) : undefined;
+                };
+                const storedPublicKey = (value) => {
+                    const bytes = storedKeyBytes(value, 33);
+                    return bytes !== undefined && isPublicKey(bytes) ? bytes : undefined;
+                };
+                let silenceOpenEntries = 0;
                 for (const sessionKey in sessionsRaw) {
                     const entry = sessionsRaw[sessionKey];
-                    const closed = isRecord(entry) && isRecord(entry['indexInfo']) ? entry['indexInfo']['closed'] : undefined;
-                    if (!isValidClosedFlag(closed)) {
+                    if (!isRecord(entry) || !isRecord(entry['indexInfo'])) {
                         closedDomainValid = false;
                         break;
                     }
-                    // HB-636 addendum 46: the silence domain
-                    // still missed entry fields the load guard
-                    // refuses unconditionally — a registrationId
-                    // outside [1, MAX] (addenda 40/76), a
-                    // baseKeyType outside {1, 2} or a pending
-                    // pre-key block riding a not-ours entry
-                    // (addendum 41), and a missing currentRatchet
-                    // record. Each fed the throwing verdicts
-                    // below, answering invalid-ciphertext for a
-                    // record the load guard calls
-                    // corrupt-session, so the reset recovery
-                    // never fired. A valid closed flag already
-                    // proves the entry and its indexInfo are
-                    // records; the re-checks narrow for the
-                    // compiler.
-                    if (!isRecord(entry) || !isRecord(entry['indexInfo'])) {
+                    const indexInfo = entry['indexInfo'];
+                    const closed = indexInfo['closed'];
+                    if (!isValidClosedFlag(closed)) {
                         closedDomainValid = false;
                         break;
                     }
@@ -7001,7 +7185,7 @@ class EngineSignalProvider {
                         closedDomainValid = false;
                         break;
                     }
-                    const baseKeyType = entry['indexInfo']['baseKeyType'];
+                    const baseKeyType = indexInfo['baseKeyType'];
                     if (baseKeyType !== 1 && baseKeyType !== 2) {
                         closedDomainValid = false;
                         break;
@@ -7010,25 +7194,81 @@ class EngineSignalProvider {
                         closedDomainValid = false;
                         break;
                     }
+                    const baseKey = storedPublicKey(indexInfo['baseKey']);
+                    if (baseKey === undefined || indexInfo['baseKey'] !== sessionKey) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    if (storedPublicKey(indexInfo['remoteIdentityKey']) === undefined) {
+                        closedDomainValid = false;
+                        break;
+                    }
                     if (!isRecord(entry['currentRatchet'])) {
                         closedDomainValid = false;
                         break;
                     }
-                    // HB-636 addendum 42: the addendum 32 silence
-                    // covers only the closed flag — a chain
-                    // counter outside the load guard's wire
-                    // domain (counter -5) or chain material the
-                    // guard refuses still fed the verdicts below,
-                    // answering invalid-ciphertext (a permanent
-                    // ack-drop) for a record the load guard calls
-                    // corrupt-session. Any chain outside the
-                    // guard's counter/material domain silences
-                    // the whole pre-check the same way.
-                    const chainsRaw = isRecord(entry) ? entry['_chains'] : undefined;
+                    const ratchet = entry['currentRatchet'];
+                    const rootKey = storedKeyBytes(ratchet['rootKey'], 32);
+                    if (rootKey === undefined || isAllZeroBytes(rootKey)) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    if (!isRecord(ratchet['ephemeralKeyPair'])) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    const ephemeral = ratchet['ephemeralKeyPair'];
+                    const ephemeralPub = storedPublicKey(ephemeral['pubKey']);
+                    const ephemeralPriv = storedKeyBytes(ephemeral['privKey'], 32);
+                    if (ephemeralPub === undefined ||
+                        ephemeralPriv === undefined ||
+                        !(0, signal_store_js_1.isKeyPairConsistent)(ephemeralPub, ephemeralPriv)) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    if (!isWireCounter(ratchet['previousCounter'])) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    const pendingPreKey = entry['pendingPreKey'];
+                    if (pendingPreKey !== undefined) {
+                        if (!isRecord(pendingPreKey) ||
+                            storedPublicKey(pendingPreKey['baseKey']) === undefined ||
+                            pendingPreKey['baseKey'] !== indexInfo['baseKey'] ||
+                            !isIntegerInRange(pendingPreKey['signedKeyId'], 1, MAX_KEY_ID) ||
+                            (pendingPreKey['preKeyId'] !== undefined &&
+                                !isIntegerInRange(pendingPreKey['preKeyId'], 1, MAX_KEY_ID))) {
+                            closedDomainValid = false;
+                            break;
+                        }
+                    }
+                    const chainsRaw = entry['_chains'];
                     if (!isRecord(chainsRaw)) {
                         closedDomainValid = false;
                         break;
                     }
+                    let chainCount = 0;
+                    for (const chainKeyText in chainsRaw) {
+                        void chainKeyText;
+                        chainCount += 1;
+                        if (chainCount > MAX_CHAINS_PER_SESSION_ENTRY)
+                            break;
+                    }
+                    if (chainCount > MAX_CHAINS_PER_SESSION_ENTRY || (closed === -1 && chainCount === 0)) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    const lastRemote = ratchet['lastRemoteEphemeralKey'];
+                    const lastRemoteBytes = lastRemote === undefined || lastRemote === null ? undefined : storedPublicKey(lastRemote);
+                    if (lastRemote !== undefined && lastRemote !== null && lastRemoteBytes === undefined) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    let hasSendingChain = false;
+                    let hasAnySendingChain = false;
+                    let sendingChainKeyedByEphemeral = false;
+                    let hasCurrentReceivingChain = false;
+                    let currentReceivingChainHasMaterial = false;
                     let chainDomainValid = true;
                     for (const chainKeyText in chainsRaw) {
                         const chain = chainsRaw[chainKeyText];
@@ -7036,7 +7276,21 @@ class EngineSignalProvider {
                             chainDomainValid = false;
                             break;
                         }
-                        if (chain['chainType'] !== 1 && chain['chainType'] !== 2) {
+                        const chainType = chain['chainType'];
+                        if (chainType !== 1 && chainType !== 2) {
+                            chainDomainValid = false;
+                            break;
+                        }
+                        const chainKeyBytes = storedPublicKey(chainKeyText);
+                        if (chainKeyBytes === undefined) {
+                            chainDomainValid = false;
+                            break;
+                        }
+                        if (chainKeyText === ephemeral['pubKey'] && chainType !== 1) {
+                            chainDomainValid = false;
+                            break;
+                        }
+                        if (lastRemoteBytes !== undefined && chainKeyText === lastRemote && chainType !== 2) {
                             chainDomainValid = false;
                             break;
                         }
@@ -7044,47 +7298,38 @@ class EngineSignalProvider {
                             chainDomainValid = false;
                             break;
                         }
+                        const chainCounter = chain['chainKey']['counter'];
+                        if (chainType === 1 && closed === -1 && chainCounter >= MAX_WIRE_COUNTER) {
+                            chainDomainValid = false;
+                            break;
+                        }
                         const keyMaterial = chain['chainKey']['key'];
+                        let materialBytes;
                         if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
-                            // Stored material is the canonical
-                            // base64 spelling of 32 bytes; anything
-                            // else is a record the load guard
-                            // refuses, never a chain this pre-check
-                            // may draw a verdict from.
-                            if (typeof keyMaterial !== 'string' ||
-                                Buffer.from(keyMaterial, 'base64').length !== 32 ||
-                                Buffer.from(keyMaterial, 'base64').toString('base64') !== keyMaterial) {
+                            materialBytes = storedKeyBytes(keyMaterial, 32);
+                            if (materialBytes === undefined || isAllZeroBytes(materialBytes)) {
                                 chainDomainValid = false;
                                 break;
+                            }
+                        }
+                        if (lastRemoteBytes !== undefined && chainKeyText === lastRemote) {
+                            hasCurrentReceivingChain = true;
+                            currentReceivingChainHasMaterial = materialBytes !== undefined;
+                        }
+                        if (chainType === 1) {
+                            hasAnySendingChain = true;
+                            if (chainKeyText === ephemeral['pubKey']) {
+                                sendingChainKeyedByEphemeral = true;
+                                if (materialBytes !== undefined) {
+                                    hasSendingChain = true;
+                                }
                             }
                         }
                         if (!isRecord(chain['messageKeys'])) {
                             chainDomainValid = false;
                             break;
                         }
-                        // HB-636 addendum 45: the addendum 42
-                        // silence covers the chain counter and
-                        // material but not the skipped-key
-                        // slots — a slot value the load guard
-                        // refuses ('AA==', a partial-restore
-                        // residue), a slot key outside the
-                        // canonical decimal domain strictly
-                        // behind the counter (addenda 20/30),
-                        // or more slots than the load budget
-                        // still fed the throwing verdicts
-                        // below, answering invalid-ciphertext
-                        // (a permanent ack-drop) for a record
-                        // the load guard calls
-                        // corrupt-session. The slot domain is
-                        // the load guard's, in its stored
-                        // spelling: canonical base64 of 32
-                        // bytes under a canonical counter key
-                        // strictly behind the chain counter,
-                        // at most MAX_MESSAGE_KEYS_PER_CHAIN_LOAD
-                        // slots. Any violation silences the
-                        // whole pre-check the same way.
                         const slotsRaw = chain['messageKeys'];
-                        const chainCounter = chain['chainKey']['counter'];
                         let slotCount = 0;
                         for (const slotKey in slotsRaw) {
                             slotCount += 1;
@@ -7096,13 +7341,8 @@ class EngineSignalProvider {
                                 chainDomainValid = false;
                                 break;
                             }
-                            const slotValue = slotsRaw[slotKey];
-                            if (typeof slotValue !== 'string') {
-                                chainDomainValid = false;
-                                break;
-                            }
-                            const slotBytes = Buffer.from(slotValue, 'base64');
-                            if (slotBytes.length !== 32 || slotBytes.toString('base64') !== slotValue) {
+                            const slotBytes = storedKeyBytes(slotsRaw[slotKey], 32);
+                            if (slotBytes === undefined || isAllZeroBytes(slotBytes)) {
                                 chainDomainValid = false;
                                 break;
                             }
@@ -7114,58 +7354,30 @@ class EngineSignalProvider {
                         closedDomainValid = false;
                         break;
                     }
-                    // HB-636 addendum 46: the current-chain
-                    // half of the silence domain. The load
-                    // guard binds the OPEN entry's current
-                    // receiving chain (keyed by
-                    // lastRemoteEphemeralKey, addenda 38/39):
-                    // the named key must be a canonical
-                    // public key, the chain must exist
-                    // (unless a pending pre-key block marks
-                    // the honest awaiting-first-reply state),
-                    // must be marked receiving, and must hold
-                    // 32 bytes of material. The chain loop
-                    // above only refuses material that is
-                    // present-but-malformed, so an absent or
-                    // key=false current chain fed the J2 and
-                    // far-future verdicts. Closed entries
-                    // legitimately lose chain material at
-                    // ratchet steps and stay exempt, exactly
-                    // as at load.
-                    if (closed === -1 && isRecord(entry) && isRecord(entry['currentRatchet']) && isRecord(chainsRaw)) {
-                        const lastRemote = entry['currentRatchet']['lastRemoteEphemeralKey'];
-                        if (lastRemote !== undefined && lastRemote !== null) {
-                            const lastRemoteBytes = typeof lastRemote === 'string' ? Buffer.from(lastRemote, 'base64') : undefined;
-                            if (lastRemoteBytes === undefined ||
-                                lastRemoteBytes.toString('base64') !== lastRemote ||
-                                !isPublicKey(lastRemoteBytes)) {
-                                closedDomainValid = false;
-                                break;
-                            }
-                            const currentChain = chainsRaw[lastRemote];
-                            if (!isRecord(currentChain)) {
-                                if (entry['pendingPreKey'] === undefined) {
-                                    closedDomainValid = false;
-                                    break;
-                                }
-                            }
-                            else if (currentChain['chainType'] !== 2) {
-                                closedDomainValid = false;
-                                break;
-                            }
-                            else {
-                                const currentMaterial = isRecord(currentChain['chainKey'])
-                                    ? currentChain['chainKey']['key']
-                                    : undefined;
-                                if (typeof currentMaterial !== 'string' ||
-                                    Buffer.from(currentMaterial, 'base64').length !== 32 ||
-                                    Buffer.from(currentMaterial, 'base64').toString('base64') !== currentMaterial) {
-                                    closedDomainValid = false;
-                                    break;
-                                }
-                            }
+                    if (hasAnySendingChain && !sendingChainKeyedByEphemeral) {
+                        closedDomainValid = false;
+                        break;
+                    }
+                    if (lastRemote !== undefined && lastRemote !== null && closed === -1) {
+                        if (!hasCurrentReceivingChain && pendingPreKey === undefined) {
+                            closedDomainValid = false;
+                            break;
+                        }
+                        if (hasCurrentReceivingChain && !currentReceivingChainHasMaterial) {
+                            closedDomainValid = false;
+                            break;
                         }
                     }
+                    if (closed === -1) {
+                        silenceOpenEntries += 1;
+                        if (!hasSendingChain) {
+                            closedDomainValid = false;
+                            break;
+                        }
+                    }
+                }
+                if (silenceOpenEntries > 1) {
+                    closedDomainValid = false;
                 }
             }
             const sessions = sessionEntryCount > MAX_SESSION_ENTRIES_PER_RECORD || !closedDomainValid ? undefined : sessionsRaw;
@@ -7425,6 +7637,33 @@ class EngineSignalProvider {
                                 msgPruneEvicted = true;
                             }
                         }
+                        // HB-627 addendum 24: a counter past a
+                        // whole-chain tombstone's final counter
+                        // names a message the pruned chain could
+                        // never have carried — before the prune
+                        // the closed-chain veto above answered
+                        // it invalid-ciphertext, but with the
+                        // chain gone the engine's aggregate
+                        // no-match landed as a decrypt-failed
+                        // strike, so pruning flipped the same
+                        // impossible message from a validation
+                        // outcome into a strike. Reproduce the
+                        // veto from the tombstone. Counters the
+                        // tombstone covers (including the one
+                        // derivable counter past a material-
+                        // holding chain's end, recorded in its
+                        // ranges) keep the prune-evicted verdict
+                        // above; only counters beyond every
+                        // recorded range take the veto.
+                        if (tombstone !== undefined &&
+                            tombstone.wholeChain &&
+                            matchedCounter === undefined &&
+                            archivedMatchedCounter === undefined &&
+                            !sendingChainSeen &&
+                            !archivedSendingSeen &&
+                            msgCounter > BigInt(tombstone.evictedThrough)) {
+                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter runs past a closed receiving chain', { peerId });
+                        }
                     }
                     if (matchedCounter === undefined && !sendingChainSeen && msgCounter === 0n && freshPreviousMatches) {
                         msgChainFresh = true;
@@ -7472,30 +7711,116 @@ class EngineSignalProvider {
                     // entry holds the inner chain.
                     let innerArchivedChainSeen = false;
                     let innerArchivedSlotPresent = false;
+                    // HB-609 addendum 109: the inner counter
+                    // takes the ratchet arm's pre-engine
+                    // verdicts. A fabricated inner counter
+                    // past a closed receiving chain reached
+                    // the engine, whose buried 'Chain closed'
+                    // surfaced as decrypt-failed — three such
+                    // envelopes reset a healthy session. Track
+                    // the inner chain's counter/closed state
+                    // (and the previous-chain J2 facet) for
+                    // the open entry, with the archived mirror
+                    // speaking only when no open entry matched.
+                    let innerMatchedCounter;
+                    let innerMatchedClosed = false;
+                    let innerSendingSeen = false;
+                    let innerArchivedMatchedCounter;
+                    let innerArchivedMatchedClosed = false;
+                    let innerArchivedSendingSeen = false;
+                    let innerFreshPreviousMatches = false;
+                    let innerArchivedJ2Violation = false;
                     for (const session of Object.values(sessions)) {
                         if (!isRecord(session) || !isRecord(session['_chains']))
                             continue;
                         const sessionClosed = isRecord(session['indexInfo']) && isClosedFlag(session['indexInfo']['closed']);
                         const chain = session['_chains'][innerEphemeralId];
-                        if (!isRecord(chain) || chain['chainType'] !== 2 || !isRecord(chain['chainKey']))
-                            continue;
-                        const counter = chain['chainKey']['counter'];
-                        const slotPresent = typeof counter === 'number' &&
-                            Number.isInteger(counter) &&
-                            pkInnerCounter <= BigInt(counter) &&
-                            isRecord(chain['messageKeys']) &&
-                            typeof chain['messageKeys'][String(pkInnerCounter)] === 'string' &&
-                            chain['messageKeys'][String(pkInnerCounter)].length > 0;
-                        if (sessionClosed) {
-                            innerArchivedChainSeen = true;
-                            if (slotPresent) {
-                                innerArchivedSlotPresent = true;
+                        if (isRecord(chain) && isRecord(chain['chainKey'])) {
+                            const counter = chain['chainKey']['counter'];
+                            if (chain['chainType'] === 1) {
+                                if (sessionClosed) {
+                                    innerArchivedSendingSeen = true;
+                                }
+                                else {
+                                    innerSendingSeen = true;
+                                }
                             }
-                            continue;
+                            if (chain['chainType'] === 2 && typeof counter === 'number' && Number.isInteger(counter)) {
+                                const slotPresent = pkInnerCounter <= BigInt(counter) &&
+                                    isRecord(chain['messageKeys']) &&
+                                    typeof chain['messageKeys'][String(pkInnerCounter)] === 'string' &&
+                                    chain['messageKeys'][String(pkInnerCounter)].length > 0;
+                                if (sessionClosed) {
+                                    innerArchivedChainSeen = true;
+                                    innerArchivedMatchedCounter = counter;
+                                    innerArchivedMatchedClosed = chain['chainKey']['key'] === undefined;
+                                    if (slotPresent) {
+                                        innerArchivedSlotPresent = true;
+                                    }
+                                }
+                                else {
+                                    innerChainSeen = true;
+                                    innerMatchedCounter = counter;
+                                    innerMatchedClosed = chain['chainKey']['key'] === undefined;
+                                    if (slotPresent) {
+                                        msgSkippedSlotPresent = true;
+                                    }
+                                }
+                            }
                         }
-                        innerChainSeen = true;
-                        if (slotPresent) {
-                            msgSkippedSlotPresent = true;
+                        // The J2 facet for the inner message:
+                        // when its ephemeral opens a new chain,
+                        // the engine fills the previous chain
+                        // up to the inner previousCounter first.
+                        if (pkInnerPreviousCounter !== undefined &&
+                            !(isRecord(chain) && chain['chainType'] === 2) &&
+                            isRecord(session['currentRatchet']) &&
+                            typeof session['currentRatchet']['lastRemoteEphemeralKey'] === 'string') {
+                            const previousId = session['currentRatchet']['lastRemoteEphemeralKey'];
+                            const previousChain = session['_chains'][previousId];
+                            if (isRecord(previousChain) && previousChain['chainType'] === 2 && isRecord(previousChain['chainKey'])) {
+                                const previousCounterStored = previousChain['chainKey']['counter'];
+                                if (typeof previousCounterStored === 'number' && Number.isInteger(previousCounterStored)) {
+                                    if (sessionClosed) {
+                                        if ((previousChain['chainKey']['key'] === undefined &&
+                                            pkInnerPreviousCounter > BigInt(previousCounterStored)) ||
+                                            pkInnerPreviousCounter - BigInt(previousCounterStored) > 2000n) {
+                                            innerArchivedJ2Violation = true;
+                                        }
+                                    }
+                                    else {
+                                        if (BigInt(previousCounterStored) === pkInnerPreviousCounter) {
+                                            innerFreshPreviousMatches = true;
+                                        }
+                                        if (previousChain['chainKey']['key'] === undefined &&
+                                            pkInnerPreviousCounter > BigInt(previousCounterStored)) {
+                                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: previous counter runs past a closed receiving chain', { peerId });
+                                        }
+                                        if (pkInnerPreviousCounter - BigInt(previousCounterStored) > 2000n) {
+                                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: previous counter is more than 2000 messages ahead of the previous chain', { peerId });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (innerMatchedCounter === undefined && innerSendingSeen) {
+                        throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet message names our own sending chain', { peerId });
+                    }
+                    if (innerMatchedClosed && innerMatchedCounter !== undefined && pkInnerCounter > BigInt(innerMatchedCounter)) {
+                        throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter runs past a closed receiving chain', { peerId });
+                    }
+                    if (innerMatchedCounter === undefined && !innerSendingSeen) {
+                        if (innerArchivedJ2Violation && !innerFreshPreviousMatches) {
+                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: previous counter runs past a closed receiving chain', { peerId });
+                        }
+                        if (innerArchivedMatchedClosed &&
+                            innerArchivedMatchedCounter !== undefined &&
+                            pkInnerCounter > BigInt(innerArchivedMatchedCounter)) {
+                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter runs past a closed receiving chain', { peerId });
+                        }
+                        if (innerArchivedMatchedCounter === undefined && innerArchivedSendingSeen) {
+                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet message names our own sending chain', { peerId });
                         }
                     }
                     if (!innerChainSeen && innerArchivedSlotPresent) {
@@ -7513,6 +7838,18 @@ class EngineSignalProvider {
                                 (!innerChainSeen && !innerArchivedChainSeen && tombstone.wholeChain)) {
                                 msgPruneEvicted = true;
                             }
+                        }
+                        // HB-627 addendum 24, pre-key arm: the
+                        // whole-chain tombstone past-counter
+                        // veto, mirrored from the ratchet arm.
+                        if (tombstone !== undefined &&
+                            tombstone.wholeChain &&
+                            innerMatchedCounter === undefined &&
+                            innerArchivedMatchedCounter === undefined &&
+                            !innerSendingSeen &&
+                            !innerArchivedSendingSeen &&
+                            pkInnerCounter > BigInt(tombstone.evictedThrough)) {
+                            throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter runs past a closed receiving chain', { peerId });
                         }
                     }
                 }
@@ -10234,6 +10571,53 @@ class EngineSignalProvider {
      * genuine message unretryable.
      */
     async decryptWithSenderKeyState(state, saveStateKey, otherSlotKey, envelope, group, senderId) {
+        // HB-1059 addendum 7: snapshot the pre-decrypt state
+        // and register an abandon rollback before any save
+        // below can land. The checkpoints further down only
+        // refuse saves STARTED after abandonment; a save
+        // already in flight when the caller's wait expired
+        // landed with the chain advanced, the plaintext was
+        // discarded by the race, and the redelivery answered
+        // replayed-message — the group message lost
+        // permanently. The rollback restores both slots this
+        // decrypt may write (the winning slot, the duplicate
+        // slot it synchronises, and the corrupt-slot
+        // eviction save rides the same winning slot), on
+        // this operation's chain before the next operation
+        // reads either.
+        const copySenderKeyStateSnapshot = (source) => ({
+            keyId: source.keyId,
+            iteration: source.iteration,
+            chainKey: new Uint8Array(source.chainKey),
+            signingPublicKey: new Uint8Array(source.signingPublicKey),
+            ...(source.signingPrivateKey === undefined ? {} : { signingPrivateKey: new Uint8Array(source.signingPrivateKey) }),
+            skippedMessageKeys: source.skippedMessageKeys.map((entry) => ({
+                iteration: entry.iteration,
+                messageKey: new Uint8Array(entry.messageKey)
+            })),
+            ...(source.skippedEvictedThrough === undefined ? {} : { skippedEvictedThrough: source.skippedEvictedThrough }),
+            ...(source.skippedEvictedRanges === undefined
+                ? {}
+                : { skippedEvictedRanges: source.skippedEvictedRanges.map((range) => ({ from: range.from, through: range.through })) }),
+            ...(source.distributionMessage === undefined ? {} : { distributionMessage: new Uint8Array(source.distributionMessage) })
+        });
+        const stateSnapshot = copySenderKeyStateSnapshot(state);
+        let otherSnapshot;
+        try {
+            const otherPeek = await this.loadSenderKeyStatePeeked(otherSlotKey);
+            if (otherPeek.state && this.senderKeyChainsConsistent(otherPeek.state, state)) {
+                otherSnapshot = copySenderKeyStateSnapshot(otherPeek.state);
+            }
+        }
+        catch {
+            otherSnapshot = undefined;
+        }
+        this.chainContext.getStore()?.abandonRollbacks.push(async () => {
+            await this.store.saveSenderKeyState(saveStateKey, copySenderKeyStateSnapshot(stateSnapshot));
+            if (otherSnapshot !== undefined) {
+                await this.store.saveSenderKeyState(otherSlotKey, copySenderKeyStateSnapshot(otherSnapshot));
+            }
+        });
         try {
             const header = Buffer.alloc(8);
             header.writeUInt32BE(envelope.keyId, 0);

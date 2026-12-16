@@ -57,7 +57,7 @@ test('credentials normalize through the single boundary and snapshot-isolate', a
 		identityKey: { public: ID_PUB, private: ID_PRIV },
 		noiseKey: { public: NOISE_PUB, private: NOISE_PRIV },
 		registrationId: 42,
-		me: { id: '12345@s.whatsapp.net' }
+		me: { id: '6212345@s.whatsapp.net' }
 	}
 	const creds = normalizeCredentials(raw)
 	assert.equal(creds.registrationId, 42)

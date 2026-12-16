@@ -28,7 +28,7 @@ const rawBytes = () =>
 	)
 const base = (overrides = {}) => ({
 	id: 'RAW1',
-	chatId: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
 	from: '628222@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1_700_000_000,

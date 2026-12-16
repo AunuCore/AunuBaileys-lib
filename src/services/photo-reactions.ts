@@ -698,7 +698,12 @@ export class PhotoReactions {
 			fail('photo-reaction-invalid-options', 'PhotoReactions convertToSticker must be a function when supplied')
 		}
 
-		if (nowOption !== undefined && typeof nowOption !== 'function') {
+		// HB-1004 addendum 315: a revoked clock passed the
+		// typeof gate and failed inside BoundedMap with
+		// config/invalid-clock — the construction verdict
+		// takes the liveness probe the sibling ports take,
+		// so the failure is this surface's invalid-options.
+		if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
 			fail('photo-reaction-invalid-options', 'PhotoReactions now must be a function when supplied')
 		}
 
@@ -1558,7 +1563,14 @@ export class ReactionTapWatcher {
 		// out of the first tap event; validate it like the other
 		// options. A now that returns garbage is hardened at the
 		// call site (see safeNow).
-		if (nowOption !== undefined && typeof nowOption !== 'function') {
+		// HB-1004 addendum 315: a revoked clock passed the
+		// typeof gate and safeNow silently degraded to the
+		// wall clock, so the tap dedupe window stopped
+		// following the host clock. The liveness probe the
+		// allow port takes binds the clock too; a live
+		// clock that throws or leaves the domain keeps the
+		// safeNow call-site hardening.
+		if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher now must be a function when present')
 		}
 

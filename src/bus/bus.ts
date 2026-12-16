@@ -12,6 +12,19 @@ export type BusHandler<T> = (payload: T) => void | Promise<void>
 export type BusErrorHook<Events> = (error: unknown, event: keyof Events) => void
 
 /**
+ * HB-795 addendum 64: ceilings on the listener registry —
+ * distinct events, and registrations per event. The registry
+ * is host-driven and dispose() returns it to zero, but
+ * invariant A bounds every collection during its life, not
+ * only at teardown: 5,000 distinct events used to register
+ * without a refusal. A repeat subscription of a registered
+ * handler (refcounted, addendum 39) is not a new
+ * registration and stays legal at the caps.
+ */
+const MAX_BUS_EVENTS = 1_024
+const MAX_BUS_HANDLERS_PER_EVENT = 256
+
+/**
  * HB-1004 addendum 215: `typeof` alone answers 'function' for a
  * revoked callable Proxy, yet every call on it throws — the
  * verdict accepted a dead listener/hook as live, exactly what
@@ -109,6 +122,10 @@ export class TypedBus<Events extends Record<string, unknown>> {
 
 		let set = this.handlers.get(event)
 		if (!set) {
+			if (this.handlers.size >= MAX_BUS_EVENTS) {
+				throw new KernelError('bus/listener-limit', 'TypedBus event registry is at its cap')
+			}
+
 			set = new Set()
 			this.handlers.set(event, set)
 		}
@@ -135,6 +152,10 @@ export class TypedBus<Events extends Record<string, unknown>> {
 		}
 
 		if (!registration) {
+			if (set.size >= MAX_BUS_HANDLERS_PER_EVENT) {
+				throw new KernelError('bus/listener-limit', 'TypedBus handler registry for this event is at its cap')
+			}
+
 			registration = { handler: handler as BusHandler<never>, refs: 0 }
 			set.add(registration)
 		}

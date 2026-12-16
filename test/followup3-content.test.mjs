@@ -33,7 +33,7 @@ const deepStub = (depth) => {
 		stub = {
 			extendedText: {
 				text: `l${i}`,
-				quoted: { id: `q${i}`, chat: '1@s.whatsapp.net', sender: '2@s.whatsapp.net', stub }
+				quoted: { id: `q${i}`, chat: '628001@s.whatsapp.net', sender: '628002@s.whatsapp.net', stub }
 			}
 		}
 	}
@@ -71,7 +71,7 @@ test('rich depth: a quoted stub chain of 33 fails with the structured depth erro
 
 test('rich depth: a cyclic quoted stub fails structured, not with a raw stack overflow', () => {
 	const cyclic = { extendedText: { text: 'x' } }
-	cyclic.extendedText.quoted = { id: 'q', chat: '1@s.whatsapp.net', sender: '2@s.whatsapp.net', stub: cyclic }
+	cyclic.extendedText.quoted = { id: 'q', chat: '628001@s.whatsapp.net', sender: '628002@s.whatsapp.net', stub: cyclic }
 	assert.throws(() => buildMessageProto(cyclic), isContentError('content/depth-exceeded'))
 })
 
@@ -149,9 +149,9 @@ const deepStubBytes = (depth) => {
 	for (let i = 0; i < depth; i++) {
 		const ctx = new ProtoWriter()
 			.stringField(1, `q${i}`)
-			.stringField(2, '2@s.whatsapp.net')
+			.stringField(2, '628002@s.whatsapp.net')
 			.bytesField(3, stub)
-			.stringField(4, '1@s.whatsapp.net')
+			.stringField(4, '628001@s.whatsapp.net')
 			.finish()
 		const ext = new ProtoWriter().stringField(1, `l${i}`).bytesField(17, ctx).finish()
 		stub = new ProtoWriter().bytesField(6, ext).finish()

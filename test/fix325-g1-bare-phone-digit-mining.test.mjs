@@ -40,17 +40,17 @@ const addChild = (entries) => node('add', {}, entries.map((attrs) => node('parti
 
 test('item 105: letters in a bare phone_number mint no dedupe identity', async () => {
 	const { service, participants, emit } = makeNotifications()
-	await emit([addChild([{ jid: '999@lid', phone_number: 'abc628111def' }, { jid: '628111@s.whatsapp.net' }])])
+	await emit([addChild([{ jid: '628999@lid', phone_number: 'abc628111def' }, { jid: '628111@s.whatsapp.net' }])])
 	assert.equal(participants.length, 1)
-	assert.deepEqual(participants[0].participants, ['999@lid', '628111@s.whatsapp.net'], 'both participants emit — the mined identity suppresses nobody')
+	assert.deepEqual(participants[0].participants, ['628999@lid', '628111@s.whatsapp.net'], 'both participants emit — the mined identity suppresses nobody')
 	service.dispose()
 })
 
 test('item 105 control: a legitimate spaced pairing still dedupes cross-form', async () => {
 	const { service, participants, emit } = makeNotifications()
-	await emit([addChild([{ jid: '999@lid', phone_number: '+62 8111' }, { jid: '628111@s.whatsapp.net' }])])
+	await emit([addChild([{ jid: '628999@lid', phone_number: '+62 8111' }, { jid: '628111@s.whatsapp.net' }])])
 	assert.equal(participants.length, 1)
-	assert.deepEqual(participants[0].participants, ['999@lid'], 'one person in two forms emits once')
+	assert.deepEqual(participants[0].participants, ['628999@lid'], 'one person in two forms emits once')
 	service.dispose()
 })
 
@@ -61,7 +61,7 @@ test('item 105: wire contact text with letters earns no onWhatsApp credit', asyn
 		query: async () =>
 			node('iq', { type: 'result' }, [
 				node('usync', {}, [
-					node('list', {}, [node('user', { jid: '999@lid' }, [node('contact', { type: 'in' }, 'x628111y')])])
+					node('list', {}, [node('user', { jid: '628999@lid' }, [node('contact', { type: 'in' }, 'x628111y')])])
 				])
 			])
 	}
@@ -78,12 +78,12 @@ test('item 105 control: a formatted wire contact text still credits its number',
 		query: async () =>
 			node('iq', { type: 'result' }, [
 				node('usync', {}, [
-					node('list', {}, [node('user', { jid: '999@lid' }, [node('contact', { type: 'in' }, '+62 8111')])])
+					node('list', {}, [node('user', { jid: '628999@lid' }, [node('contact', { type: 'in' }, '+62 8111')])])
 				])
 			])
 	}
 	const contacts = new ContactsService(port, new TypedBus(), { applyPatch: async () => {} })
 	const results = await contacts.onWhatsApp(['628111'])
-	assert.deepEqual(results, [{ jid: '999@lid', exists: true }])
+	assert.deepEqual(results, [{ jid: '628999@lid', exists: true }])
 	contacts.dispose()
 })

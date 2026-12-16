@@ -1893,7 +1893,7 @@ const registeredCreds75 = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 const rigScript75 = (node) =>
@@ -1934,7 +1934,7 @@ test('HB-676 add. 75: then()-returning-rejected stays isolated at routeNode and 
 		})
 		try {
 			await client.connect()
-			await pushNode75(rig, { tag: 'message', attrs: { id: 'm75', from: '999@s.whatsapp.net', type: 'text' }, content: [] })
+			await pushNode75(rig, { tag: 'message', attrs: { id: 'm75', from: '628999@s.whatsapp.net', type: 'text' }, content: [] })
 			await settle(200)
 			assert.equal(handled, 1)
 		} finally {

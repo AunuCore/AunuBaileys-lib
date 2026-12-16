@@ -11,12 +11,15 @@
 // - a logged-out session is never reconnected;
 // - two sockets never run at once.
 //
-// NOT recorded, and therefore NOT invented here: the close code or
-// reason string that marks a logged-out session (this tree records
-// none). The manager therefore takes the logout signal through a
-// caller predicate port (`isLoggedOutClose`); without the predicate,
-// every unexpected close is reconnected and the recorded "never
-// reconnect a logged-out session" rule is the caller's to wire.
+// The tree DOES record the server close codes that revoke a
+// session itself (the client's HB-1053 terminal set: 401, 403,
+// 411, 440). HB-1053 addendum 4: the manager used to treat those
+// codes as transient unless the host wired a predicate, so a
+// revoked companion (440) ping-ponged against its replacement
+// forever — the ban-triggering pattern. The default logout
+// verdict is therefore the tree's terminal set; a host predicate
+// (`isLoggedOutClose`), when supplied, replaces that default
+// wholesale (the host's explicit decision outranks the default).
 //
 // The socket is a port (this tree's own contract): anything with an
 // event subscription for 'close' / 'connection', a connect() and an
@@ -44,7 +47,7 @@
 // pending waits. Malformed options fail with structured KernelErrors
 // whose code starts with 'runtime/'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createReconnectManager = exports.RECONNECT_ANTI_BAN_COOLDOWN_MS = exports.RECONNECT_ANTI_BAN_WINDOW_MS = exports.RECONNECT_ANTI_BAN_THRESHOLD = exports.RECONNECT_SLEEP_TIMEOUT_MS = exports.RECONNECT_END_TIMEOUT_MS = exports.RECONNECT_CONNECT_TIMEOUT_MS = exports.RECONNECT_VERSION_TIMEOUT_MS = exports.RECONNECT_MAX_DELAY_MS = exports.RECONNECT_BASE_DELAY_MS = void 0;
+exports.createReconnectManager = exports.RECONNECT_TERMINAL_CLOSE_CODES = exports.RECONNECT_ANTI_BAN_COOLDOWN_MS = exports.RECONNECT_ANTI_BAN_WINDOW_MS = exports.RECONNECT_ANTI_BAN_THRESHOLD = exports.RECONNECT_SLEEP_TIMEOUT_MS = exports.RECONNECT_END_TIMEOUT_MS = exports.RECONNECT_CONNECT_TIMEOUT_MS = exports.RECONNECT_VERSION_TIMEOUT_MS = exports.RECONNECT_MAX_DELAY_MS = exports.RECONNECT_BASE_DELAY_MS = void 0;
 const index_js_1 = require("../kernel/transport/index.js");
 const errors_js_1 = require("../kernel/errors.js");
 const thenable_js_1 = require("../kernel/thenable.js");
@@ -118,6 +121,20 @@ exports.RECONNECT_ANTI_BAN_THRESHOLD = 3;
 exports.RECONNECT_ANTI_BAN_WINDOW_MS = 600_000;
 /** Default cooldown waited out before reconnecting resumes (HB-992). */
 exports.RECONNECT_ANTI_BAN_COOLDOWN_MS = 900_000;
+/**
+ * HB-1053 addendum 4: server close codes that revoke the session
+ * itself (unauthorized, forbidden, session replaced, logged
+ * out) — the same terminal set the client's internal reconnect
+ * honours. Without a host `isLoggedOutClose` predicate these
+ * codes give up instead of reconnecting: a revoked session
+ * replayed forever is the companion-replacement ping-pong that
+ * draws bans.
+ */
+exports.RECONNECT_TERMINAL_CLOSE_CODES = new Set([401, 403, 411, 440]);
+/** HB-1053 addendum 5: pre-open 515 restarts exempt from the attempt budget in a row; past this the restart charges (mirrors the client's burst cap). */
+const MAX_RESTART_515_BURST = 3;
+/** HB-992 addendum 2: the epoch-ms domain the injected clock must answer inside (the JS Date range); anything outside is not a clock reading. */
+const MAX_EPOCH_MS = 8_640_000_000_000_000;
 const sanitizeAttempts = (value) => {
     if (value === undefined) {
         return undefined;
@@ -389,8 +406,10 @@ class ReconnectManagerImpl {
     attemptCount = 0;
     /** Failures since the last successful connect: the backoff exponent and the maxAttempts budget (HB-985). Total attempts stay in attemptCount. */
     consecutiveFailures = 0;
+    /** Consecutive pre-open 515 failures in the current burst (HB-1053 addendum 5); any other outcome resets it. */
+    restart515Burst = 0;
     antiBan;
-    /** Timestamps of recent dangerous closes, pruned to the policy window (HB-992). Bounded by the window. */
+    /** Timestamps of recent dangerous closes, pruned to the policy window and capped at the threshold (HB-992 + addendum 2); cleared once a cooldown settles the streak. */
     dangerousCloseTimes = [];
     waitingInfo;
     /** Consecutive injected-sleep waits that resolved without real time passing (HB-676 addendum 33 spin guard). */
@@ -519,7 +538,13 @@ class ReconnectManagerImpl {
     safeNow() {
         try {
             const value = this.options.now !== undefined ? this.options.now() : Date.now();
-            return typeof value === 'number' && Number.isFinite(value) ? value : Date.now();
+            // HB-992 addendum 2: finite alone is not a clock
+            // reading — a negative or far-future epoch poisoned
+            // the dangerous-close window arithmetic (entries
+            // never aged out, resumesAt landed outside the
+            // Date range). Only the epoch-ms domain counts;
+            // anything outside it falls back to the real clock.
+            return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now();
         }
         catch {
             return Date.now();
@@ -594,17 +619,50 @@ class ReconnectManagerImpl {
                 }
                 const info = outcome.closeInfo;
                 if (outcome.kind === 'connected' && info?.unexpected === false) {
-                    // A deliberate close is not a reconnect trigger:
-                    // the loop ends, the manager stays started.
+                    // A deliberate close is not a reconnect trigger.
+                    // HB-671 addendum 2: the loop used to end here
+                    // with no give-up and `running` still true — a
+                    // zombie manager whose next start() was refused
+                    // as already-started, observable only through
+                    // dispose(). Ending the run is a give-up like
+                    // every other terminal decision: onGiveUp
+                    // fires with the close code and `running`
+                    // reads false from here on.
+                    this.giveUp(info.code);
                     return;
                 }
                 // A close that accompanied a failed attempt may still
                 // carry the logout signal: a logged-out session is
                 // never reconnected, whichever surface reported the
                 // failure first. Logout outranks anti-ban waiting.
-                if (info !== undefined && this.options.isLoggedOutClose !== undefined && this.safeIsLoggedOut(info)) {
+                // HB-1053 addendum 4: without a host predicate the
+                // tree's terminal codes (401/403/411/440) are the
+                // logout verdict — a revoked session must not be
+                // replayed forever by default.
+                if (info !== undefined && this.isTerminalClose(info)) {
                     this.giveUp(info.code);
                     return;
+                }
+                // HB-1053 addendum 5: a 515 that lands before the
+                // socket opened is the same restart-required
+                // signal as one after open, but the failed
+                // outcome charged it to the attempt budget with
+                // full backoff while the post-open 515 reset the
+                // streak for free — a small-budget manager gave
+                // up on a healthy post-pairing restart purely
+                // on timing. Pre-open 515s inside the burst cap
+                // (the client's MAX_RESTART_515_BURST shape) do
+                // not raise the failure streak; past the cap
+                // they charge like any failure. Any other
+                // outcome breaks the burst.
+                if (outcome.kind === 'failed' && info?.code === 515) {
+                    this.restart515Burst += 1;
+                    if (this.restart515Burst <= MAX_RESTART_515_BURST) {
+                        this.consecutiveFailures = Math.max(0, this.consecutiveFailures - 1);
+                    }
+                }
+                else {
+                    this.restart515Burst = 0;
                 }
                 if (info !== undefined) {
                     const waited = await this.maybeAntiBanWait(info);
@@ -893,6 +951,19 @@ class ReconnectManagerImpl {
         }
     }
     /**
+     * The logout verdict for one close (HB-1053 addendum 4): a
+     * host predicate, when supplied, decides wholesale; without
+     * one the tree's terminal close codes decide, so a revoked
+     * session gives up by default instead of reconnecting
+     * forever.
+     */
+    isTerminalClose(info) {
+        if (this.options.isLoggedOutClose !== undefined) {
+            return this.safeIsLoggedOut(info);
+        }
+        return info.code !== undefined && exports.RECONNECT_TERMINAL_CLOSE_CODES.has(info.code);
+    }
+    /**
      * Anti-ban waiting (HB-992). A dangerous close is recorded; once
      * the streak inside the window reaches the threshold, the loop
      * waits the cooldown out IN PLACE — never throwing, never
@@ -911,8 +982,21 @@ class ReconnectManagerImpl {
             return undefined;
         }
         const now = this.safeNow();
-        this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => now - at < policy.windowMs);
+        // HB-992 addendum 2: an entry dated after `now` (the
+        // clock stepped backwards) can never age out under the
+        // plain window test — a frozen or rewound clock kept
+        // every entry forever and the array grew without
+        // bound, re-filtered quadratically. Future-dated
+        // entries are not inside any window ending now, so
+        // they prune with the expired ones; the push is then
+        // capped at the threshold (the streak only ever needs
+        // to prove it reached the threshold), keeping the
+        // collection bounded under every clock behaviour.
+        this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => at <= now && now - at < policy.windowMs);
         this.dangerousCloseTimes.push(now);
+        if (this.dangerousCloseTimes.length > policy.threshold) {
+            this.dangerousCloseTimes.splice(0, this.dangerousCloseTimes.length - policy.threshold);
+        }
         if (this.dangerousCloseTimes.length < policy.threshold) {
             return undefined;
         }
@@ -956,6 +1040,15 @@ class ReconnectManagerImpl {
             this.giveUp(info.code);
             return false;
         }
+        // HB-992 addendum 2: the cooldown is the streak's
+        // settlement — the dangerous closes that triggered it
+        // have been waited out, so the count starts fresh.
+        // Leaving the streak standing made the first dangerous
+        // close after a cooldown shorter than the window
+        // re-trigger a full cooldown on its own (an effective
+        // threshold of one), and under a frozen clock the
+        // count climbed past the threshold forever.
+        this.dangerousCloseTimes = [];
         return true;
     }
     /**

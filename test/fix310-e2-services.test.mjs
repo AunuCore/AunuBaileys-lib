@@ -67,7 +67,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -140,10 +140,10 @@ test('HB-934: control — a valid jid departs on the wire and emits blocklist.up
 	const events = []
 	bus.on('blocklist.update', (payload) => events.push(payload))
 	const contacts = new ContactsService(port, bus)
-	await contacts.updateBlockStatus('222@s.whatsapp.net', 'block')
+	await contacts.updateBlockStatus('628222@s.whatsapp.net', 'block')
 	assert.equal(port.queries.length, 1)
-	assert.equal(port.queries[0].content[0].attrs.jid, '222@s.whatsapp.net')
-	assert.deepEqual(events, [{ blocklist: ['222@s.whatsapp.net'], action: 'block' }])
+	assert.equal(port.queries[0].content[0].attrs.jid, '628222@s.whatsapp.net')
+	assert.deepEqual(events, [{ blocklist: ['628222@s.whatsapp.net'], action: 'block' }])
 })
 
 // ---- HB-935: removeContact jid guard + computePatch index validation ------------
@@ -163,7 +163,7 @@ test('HB-935: control — a valid jid sends the REMOVE patch', async () => {
 	port.responder = () => iqResult([])
 	const patcher = new AppStatePatcher(port, { keys: () => testKeys() })
 	const contacts = new ContactsService(port, undefined, patcher)
-	await contacts.removeContact('222@s.whatsapp.net')
+	await contacts.removeContact('628222@s.whatsapp.net')
 	assert.equal(port.queries.length, 1)
 	assert.equal(port.queries[0].attrs.xmlns, 'w:sync:app:state')
 })
@@ -180,7 +180,7 @@ test('HB-935: computePatch refuses a non-string index element for every patch ca
 	}
 	assert.throws(() => patcher.buildPatchNode(spec), hasCode('service/invalid-request'))
 	// Control: an all-string index builds fine.
-	const built = patcher.buildPatchNode({ ...spec, index: ['contact', '222@s.whatsapp.net'] })
+	const built = patcher.buildPatchNode({ ...spec, index: ['contact', '628222@s.whatsapp.net'] })
 	assert.equal(built.tag, 'iq')
 })
 
@@ -251,7 +251,7 @@ test('HB-941: updateCoverPhoto / removeCoverPhoto refuse a non-string or empty i
 	const port = new FakePort()
 	port.responder = () => iqResult([])
 	const business = new BusinessService(port)
-	const jid = '111@s.whatsapp.net'
+	const jid = '628111@s.whatsapp.net'
 	await assert.rejects(() => business.updateCoverPhoto(jid, 42), hasCode('service/invalid-request'))
 	await assert.rejects(() => business.updateCoverPhoto(jid, ''), hasCode('service/invalid-request'))
 	await assert.rejects(() => business.updateCoverPhoto(jid, null), hasCode('service/invalid-request'))
@@ -264,7 +264,7 @@ test('HB-941: control — valid ids depart on the wire', async () => {
 	const port = new FakePort()
 	port.responder = () => iqResult([])
 	const business = new BusinessService(port)
-	const jid = '111@s.whatsapp.net'
+	const jid = '628111@s.whatsapp.net'
 	await business.updateCoverPhoto(jid, '/mms/image/abc123')
 	assert.equal(port.queries[0].content[0].content[0].attrs.id, '/mms/image/abc123')
 	await business.removeCoverPhoto(jid, 'photo-9')

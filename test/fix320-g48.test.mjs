@@ -277,9 +277,16 @@ test('HB-966 addendum 3 (fix320-spk-mint-probe-cap): the bootstrap heal mints ab
 	// pre-key 2. The stale current read still names id 1, whose
 	// signature does not verify under A — the heal must mint
 	// above the live id 2, not over it.
-	await store.saveIdentity({ publicKey: idB.publicKey, privateKey: idB.privateKey, registrationId: regB })
+	// Batch 3.0.26 amendment (item 74, HB-729 add. 34): the
+	// identity record's key set is closed — registrationId
+	// is its own store slot, not an identity field the save
+	// may silently drop. Seed each registration id through
+	// its slot, exactly as the provider does.
+	await store.saveIdentity({ publicKey: idB.publicKey, privateKey: idB.privateKey })
+	await store.saveRegistrationId(regB)
 	await store.saveSignedPreKey({ keyId: 1, keyPair: spk1B.keyPair, signature: spk1B.signature })
-	await store.saveIdentity({ publicKey: idA.publicKey, privateKey: idA.privateKey, registrationId: regA })
+	await store.saveIdentity({ publicKey: idA.publicKey, privateKey: idA.privateKey })
+	await store.saveRegistrationId(regA)
 	await store.saveSignedPreKey({ keyId: 2, keyPair: spk2A.keyPair, signature: spk2A.signature })
 	const provider = new EngineSignalProvider(store)
 	await provider.identityKeyPair()
@@ -335,9 +342,9 @@ const fillNoEnumStore = async (highestId) => {
 	store.signedPreKeyIds = undefined
 	await store.saveIdentity({
 		publicKey: Uint8Array.from(idPair.pubKey),
-		privateKey: Uint8Array.from(idPair.privKey),
-		registrationId: 1234
+		privateKey: Uint8Array.from(idPair.privKey)
 	})
+	await store.saveRegistrationId(1234)
 	let highestPub
 	for (let i = 1; i <= highestId; i++) {
 		const signed = engine.keyhelper.generateSignedPreKey(idPair, i)

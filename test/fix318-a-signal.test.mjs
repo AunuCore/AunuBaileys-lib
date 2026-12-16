@@ -277,15 +277,17 @@ test('HB-625 add. 11: InMemorySignalStore enforces per-entry key/value caps befo
 	// distribution snapshot must also be a consistent envelope, so
 	// it is a genuine provider snapshot padded to exactly 4096 bytes
 	// (the old fill-byte snapshot is refused as garbage, not size).
+	// Batch 3.0.26 amendment (item 75, HB-982 add. 148): the
+	// envelope field set is closed, so the padding rides as
+	// JSON whitespace inside the object, not as an extra
+	// `pad` field the consistency guard now refuses.
 	await store.saveSession('a'.repeat(1024), SESSION_TEXT)
 	const donorStore = new InMemorySignalStore()
 	const donor = new EngineSignalProvider(donorStore)
 	await donor.createGroupSession('g')
 	const genuine = await donorStore.loadSenderKeyState('own:g')
-	const envelope = JSON.parse(new TextDecoder().decode(genuine.distributionMessage))
-	envelope.pad = ''
-	envelope.pad = 'x'.repeat(4096 - JSON.stringify(envelope).length)
-	const atCap = enc.encode(JSON.stringify(envelope))
+	const envelopeText = JSON.stringify(JSON.parse(new TextDecoder().decode(genuine.distributionMessage)))
+	const atCap = enc.encode(`${envelopeText.slice(0, -1)}${' '.repeat(4096 - envelopeText.length)}}`)
 	assert.equal(atCap.length, 4096)
 	await store.saveSenderKeyState('own:g', { ...genuine, distributionMessage: atCap })
 	assert.ok(await store.loadSenderKeyState('own:g'))

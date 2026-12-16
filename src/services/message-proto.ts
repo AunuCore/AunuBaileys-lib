@@ -823,6 +823,14 @@ interface Contextual {
 	channelStatusAttribution?: ChannelStatusAttributionInput
 	forwardedNewsletter?: ForwardedNewsletterInfo
 	/**
+	 * Paired-media marking (HB-1049 addendum 3): ContextInfo
+	 * field 59. The recorded motion-photo pair marks the
+	 * cover image MOTION_PHOTO_PARENT (5) and the motion
+	 * video MOTION_PHOTO_CHILD (6); only the recorded pair
+	 * values encode.
+	 */
+	pairedMediaType?: number
+	/**
 	 * Group status mark (D-2387-A, recorded fact): on the wire this
 	 * travels as the context flag `isGroupStatus` on the inner
 	 * message of a group send — a status/story posted directly
@@ -879,6 +887,8 @@ export interface ImageInput extends MediaInput {
 
 export interface VideoInput extends MediaInput {
 	seconds?: number
+	/** Motion-photo presentation offset in milliseconds (VideoMessage field 29, HB-1049 addendum 3): where the motion segment starts inside the paired video. */
+	motionPhotoPresentationOffsetMs?: number
 	/**
 	 * The media bytes themselves, when the caller holds them
 	 * (HB-1073): a local computation source only, never a
@@ -1407,6 +1417,26 @@ export interface ChatThemeWallpaperInput {
  * theme setting. The same builder serves generate and relay
  * (invariant D).
  */
+/**
+ * Status-mention notice (HB-1082): a protocol message of
+ * type STATUS_MENTION_MESSAGE (25) naming the status
+ * message key it mentions the recipient in. The donor
+ * envelope names (statusMentionMessage /
+ * groupStatusMentionMessage) are recorded in
+ * spec/content-catalog.md; their Message field numbers
+ * are recorded nowhere in this tree's sources, so the
+ * notice encodes as the bare protocol message — the
+ * recorded shape every other protocol arm here takes —
+ * and `group` selects the stanza meta the send path
+ * attaches (is_group_status_mention vs is_status_mention).
+ */
+export interface StatusMentionInput {
+	/** Key of the status message that mentions the recipient. */
+	key: MessageKeyInput
+	/** True when the notice targets a group (group status mention meta). */
+	group?: boolean
+}
+
 export interface ChatThemeInput {
 	settingTimestampMs?: number
 	clearTheme?: boolean
@@ -1504,6 +1534,7 @@ export type ContentInput =
 	| { disappearingSetting: DisappearingSettingInput }
 	| { limitSharing: LimitSharingInput }
 	| { memberLabel: MemberLabelInput }
+	| { statusMention: StatusMentionInput }
 	| { chatTheme: ChatThemeInput }
 	| { stickerAudio: StickerAudioInput }
 	| { stickerPack: StickerPackInput }
@@ -1554,6 +1585,7 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'disappearingSetting',
 	'limitSharing',
 	'memberLabel',
+	'statusMention',
 	'chatTheme',
 	'stickerAudio',
 	'stickerPack',
@@ -1893,7 +1925,18 @@ const buildChatThemeWallpaperBytes = (value: unknown): { field: number; bytes: U
 	}
 
 	// customImage
-	const inner = new ProtoWriter().stringField(1, reqString(wallpaper['directPath'], 'chatTheme.wallpaper.directPath'))
+	// HB-1018 addendum 111: the wallpaper directPath is a
+	// media download locator and takes the media core's
+	// locator domain — a traversal or relative path
+	// encoded verbatim into a proto no downloader would
+	// fetch (and a host honouring the raw path could be
+	// steered outside the media root).
+	const wallpaperDirectPath = reqString(wallpaper['directPath'], 'chatTheme.wallpaper.directPath')
+	if (!isValidMediaDirectPath(wallpaperDirectPath)) {
+		fail('invalid-locator', 'chatTheme.wallpaper.directPath must be a downloadable media direct path', { what: 'chatTheme.wallpaper.directPath' })
+	}
+
+	const inner = new ProtoWriter().stringField(1, wallpaperDirectPath)
 	const mediaKey = optBytes(wallpaper['mediaKey'], 'chatTheme.wallpaper.mediaKey', 32)
 	if (mediaKey !== undefined) {
 		inner.bytesField(2, mediaKey)
@@ -1978,6 +2021,7 @@ const parseChatThemeSetting = (bytes: Uint8Array): ChatThemeInput => {
 
 		const arm = readProtoFields(armBytes)
 		const wallpaper: ChatThemeWallpaperInput = { kind }
+		let armUsable = true
 		if (kind === 'default') {
 			const doodle = fBool(arm, 1)
 			if (doodle !== undefined) {
@@ -2027,23 +2071,38 @@ const parseChatThemeSetting = (bytes: Uint8Array): ChatThemeInput => {
 				wallpaper.dimLevel = dim
 			}
 		} else {
+			// HB-1018 addendum 111 / HB-982 addendum 153:
+			// the parse normalises the wallpaper locator
+			// and key material to the domains the encoder
+			// judges, the media core's discipline — an
+			// out-of-domain locator or a wrong-length key
+			// or hash reads as absent, so the theme message
+			// itself still relays instead of refusing whole
+			// (or spreading the traversal to the next peer).
 			const directPath = fString(arm, 1)
-			if (directPath !== undefined) {
+			if (directPath !== undefined && isValidMediaDirectPath(directPath)) {
 				wallpaper.directPath = directPath
+			} else {
+				// A custom-image arm without a usable locator
+				// cannot be re-encoded: the shared encoder
+				// requires the locator, so keeping the arm
+				// would make the whole theme refuse at relay.
+				// Drop the arm; the theme facts still relay.
+				armUsable = false
 			}
 
 			const mediaKey = fBytes(arm, 2)
-			if (mediaKey !== undefined) {
+			if (mediaKey !== undefined && trueByteLength(mediaKey) === 32) {
 				wallpaper.mediaKey = mediaKey
 			}
 
 			const fileEncSha256 = fBytes(arm, 3)
-			if (fileEncSha256 !== undefined) {
+			if (fileEncSha256 !== undefined && trueByteLength(fileEncSha256) === 32) {
 				wallpaper.fileEncSha256 = fileEncSha256
 			}
 
 			const fileSha256 = fBytes(arm, 4)
-			if (fileSha256 !== undefined) {
+			if (fileSha256 !== undefined && trueByteLength(fileSha256) === 32) {
 				wallpaper.fileSha256 = fileSha256
 			}
 
@@ -2053,7 +2112,10 @@ const parseChatThemeSetting = (bytes: Uint8Array): ChatThemeInput => {
 			}
 		}
 
-		parsed.wallpaper = wallpaper
+		if (armUsable) {
+			parsed.wallpaper = wallpaper
+		}
+
 		break
 	}
 
@@ -2184,6 +2246,7 @@ const validateQuoted = (value: unknown): QuotedRef => {
 }
 
 interface ContextPatch {
+	pairedMediaType?: number
 	mentions?: string[]
 	quoted?: QuotedRef
 	memberLabel?: MemberLabelInput
@@ -2218,8 +2281,12 @@ const validateMemberLabelInput = (value: unknown, what: string): MemberLabelInpu
 		result.labelTimestamp = labelTimestamp
 	}
 
-	if (optBool(record['showAdminBadge'], `${what}.showAdminBadge`) === true) {
-		result.showAdminBadge = true
+	// HB-1052 addendum 1: field 3 is an optional bool with
+	// presence — an explicit false (hide the badge) is a
+	// stated value distinct from absence, and round-trips.
+	const showAdminBadge = optBool(record['showAdminBadge'], `${what}.showAdminBadge`)
+	if (showAdminBadge !== undefined) {
+		result.showAdminBadge = showAdminBadge
 	}
 
 	return result
@@ -2232,8 +2299,8 @@ const buildMemberLabelBytes = (input: MemberLabelInput): Uint8Array => {
 		writer.varintField(2, BigInt(input.labelTimestamp))
 	}
 
-	if (input.showAdminBadge === true) {
-		writer.boolField(3, true)
+	if (input.showAdminBadge !== undefined) {
+		writer.boolField(3, input.showAdminBadge)
 	}
 
 	return writer.finish()
@@ -2259,8 +2326,9 @@ const parseMemberLabel = (bytes: Uint8Array): MemberLabelInput | undefined => {
 		parsed.labelTimestamp = labelTimestamp
 	}
 
-	if (fBool(fields, 3) === true) {
-		parsed.showAdminBadge = true
+	const showAdminBadge = fBool(fields, 3)
+	if (showAdminBadge !== undefined) {
+		parsed.showAdminBadge = showAdminBadge
 	}
 
 	return parsed
@@ -2491,7 +2559,20 @@ const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefine
 		any = true
 	}
 
+	if (patch.pairedMediaType !== undefined) {
+		writer.varintField(59, patch.pairedMediaType)
+		any = true
+	}
+
 	return any ? writer.finish() : undefined
+}
+
+const validatePairedMediaType = (value: unknown, what: string): number => {
+	if (value !== PAIRED_MEDIA_MOTION_PHOTO_PARENT && value !== PAIRED_MEDIA_MOTION_PHOTO_CHILD) {
+		fail('invalid-paired-media', `${what} must be a recorded paired-media type (motion-photo parent ${PAIRED_MEDIA_MOTION_PHOTO_PARENT} or child ${PAIRED_MEDIA_MOTION_PHOTO_CHILD})`, { what })
+	}
+
+	return value as number
 }
 
 const contextPatchOf = (input: Contextual, extra?: ContextPatch): ContextPatch => {
@@ -2522,6 +2603,10 @@ const contextPatchOf = (input: Contextual, extra?: ContextPatch): ContextPatch =
 
 	if ((input as Record<string, unknown>)['forwardedNewsletter'] !== undefined) {
 		patch.forwardedNewsletter = validateForwardedNewsletter((input as Record<string, unknown>)['forwardedNewsletter'])
+	}
+
+	if ((input as Record<string, unknown>)['pairedMediaType'] !== undefined) {
+		patch.pairedMediaType = validatePairedMediaType((input as Record<string, unknown>)['pairedMediaType'], 'pairedMediaType')
 	}
 
 	const spoiler = (input as Record<string, unknown>)['spoiler']
@@ -2699,6 +2784,16 @@ const parseContextInfo = (bytes: Uint8Array | undefined, depth = 0): ContextPatc
 		}
 	}
 
+	// HB-1049 addendum 3: ContextInfo field 59 carries
+	// the paired-media marking. Only the recorded
+	// motion-photo pair values surface; any other wire
+	// value reads as absent, the malformed-facet
+	// discipline above.
+	const pairedMediaType = fNum(fields, 59)
+	if (pairedMediaType === PAIRED_MEDIA_MOTION_PHOTO_PARENT || pairedMediaType === PAIRED_MEDIA_MOTION_PHOTO_CHILD) {
+		patch.pairedMediaType = pairedMediaType
+	}
+
 	const attributions: StatusAttributionInput[] = []
 	for (const entryBytes of fAllBytes(fields, 65)) {
 		if (attributions.length >= MAX_STATUS_ATTRIBUTIONS) {
@@ -2735,6 +2830,10 @@ const applyContext = <T extends Contextual>(target: T, patch: ContextPatch): T =
 
 	if (patch.memberLabel !== undefined) {
 		target.memberLabel = patch.memberLabel
+	}
+
+	if (patch.pairedMediaType !== undefined) {
+		target.pairedMediaType = patch.pairedMediaType
 	}
 
 	if (patch.statusAttributions !== undefined || patch.featureEligibilities !== undefined) {
@@ -3378,7 +3477,11 @@ const parseMessageKey = (bytes: Uint8Array): MessageKeyInput => {
 const MESSAGE_ASSOCIATION_TYPES_INTERNAL: Readonly<Record<string, number>> = {
 	STICKER_ANNOTATION: 11,
 	MOTION_PHOTO: 12,
-	POLL_ADD_OPTION: 20
+	POLL_ADD_OPTION: 20,
+	// HB-1049 addendum 3: the paired-media type 24 is
+	// named ORIGINAL_IMAGE_DUAL_UPLOAD in the recorded
+	// schema table (values 0-24).
+	ORIGINAL_IMAGE_DUAL_UPLOAD: 24
 }
 export const MESSAGE_ASSOCIATION_TYPES: Readonly<Record<string, number>> = Object.freeze({ ...MESSAGE_ASSOCIATION_TYPES_INTERNAL })
 
@@ -3390,13 +3493,21 @@ export interface MessageAssociationInput {
 	type: string | number
 	/** Key of the parent message this message associates to. */
 	parent: MessageKeyInput
+	/** Index of this message within the associated set (MessageAssociation field 3, HB-1049 addendum 3). */
+	messageIndex?: number
 }
 
 /** The recorded messageContextInfo.messageAssociation record shape. */
 export interface MessageAssociationRecord {
 	associationType: number
 	parentMessageKey: MessageKeyInput
+	/** Index within the associated set, when stated (field 3). */
+	messageIndex?: number
 }
+
+/** Recorded PairedMediaType values (ContextInfo field 59, HB-1049 addendum 3). */
+export const PAIRED_MEDIA_MOTION_PHOTO_PARENT = 5
+export const PAIRED_MEDIA_MOTION_PHOTO_CHILD = 6
 
 const normalizeAssociationType = (value: unknown, what: string): number => {
 	if (typeof value === 'number') {
@@ -3430,6 +3541,7 @@ export const validateMessageAssociation = (input: unknown, content?: ContentInpu
 	// bytes: the record surface is what this layer can
 	// honestly allocate (see buildMessageProto).
 	buildMessageKey(record['parent'], 'messageAssociation.parent')
+	const messageIndex = optCount(record['messageIndex'], 'messageAssociation.messageIndex')
 	const parent = record['parent'] as MessageKeyInput
 	if (content !== undefined && typeof content === 'object' && content !== null && 'album' in content) {
 		fail('invalid-association', 'a message association cannot name an album parent; album membership is its own parent mechanism', {})
@@ -3442,8 +3554,73 @@ export const validateMessageAssociation = (input: unknown, content?: ContentInpu
 			id: parent.id,
 			...(parent.fromMe !== undefined ? { fromMe: parent.fromMe } : {}),
 			...(parent.participant !== undefined ? { participant: parent.participant } : {})
-		}
+		},
+		...(messageIndex !== undefined ? { messageIndex } : {})
 	}
+}
+
+/**
+ * Encode one message association (HB-1049 addendum 3):
+ * MessageAssociation { associationType (1),
+ * parentMessageKey (2), messageIndex (3) }, carried at
+ * MessageContextInfo field 10. The field numbers are
+ * recorded in spec/content-catalog.md from the donor
+ * schema, corroborated by the recorded tag values.
+ */
+const buildMessageAssociationBytes = (record: MessageAssociationRecord): Uint8Array => {
+	const writer = new ProtoWriter()
+		.varintField(1, record.associationType)
+		.bytesField(2, buildMessageKey(record.parentMessageKey, 'messageAssociation.parent'))
+	if (record.messageIndex !== undefined) {
+		writer.varintField(3, BigInt(record.messageIndex))
+	}
+
+	return writer.finish()
+}
+
+/**
+ * Parse one message association submessage (HB-1049
+ * addendum 3). A malformed association reads as absent,
+ * never a throw on wire data: the type takes the
+ * recorded enum domain, the parent key must name a
+ * complete key, and the index takes the count domain.
+ */
+const parseMessageAssociationBytes = (bytes: Uint8Array): MessageAssociationRecord | undefined => {
+	let fields: ProtoField[]
+	try {
+		fields = readProtoFields(bytes)
+	} catch {
+		return undefined
+	}
+
+	const associationType = fNum(fields, 1)
+	if (associationType === undefined || associationType > 0x7fffffff) {
+		return undefined
+	}
+
+	const parentBytes = fBytes(fields, 2)
+	if (parentBytes === undefined) {
+		return undefined
+	}
+
+	let parent: MessageKeyInput
+	try {
+		parent = parseMessageKey(parentBytes)
+	} catch {
+		return undefined
+	}
+
+	if (parent.chat.length === 0 || parent.id.length === 0 || !isDigitChatAddress(parent.chat)) {
+		return undefined
+	}
+
+	const record: MessageAssociationRecord = { associationType, parentMessageKey: parent }
+	const messageIndex = fNum(fields, 3)
+	if (messageIndex !== undefined) {
+		record.messageIndex = messageIndex
+	}
+
+	return record
 }
 
 /**
@@ -3495,7 +3672,13 @@ export const parseMessageAssociationRecord = (record: unknown): MessageAssociati
 		parent.participant = parentRecord['participant'] as string
 	}
 
-	return { associationType: type as number, parentMessageKey: parent }
+	const recordResult: MessageAssociationRecord = { associationType: type as number, parentMessageKey: parent }
+	const messageIndex = associationRecord['messageIndex']
+	if (typeof messageIndex === 'number' && Number.isSafeInteger(messageIndex) && messageIndex >= 0) {
+		recordResult.messageIndex = messageIndex
+	}
+
+	return recordResult
 }
 
 /** One live-photo (motion photo) pairing (HB-1049 addendum 1). */
@@ -4063,6 +4246,16 @@ const writeMediaCore = (
 		fail('invalid-locator', 'media.url must be a downloadable media url', { what: 'media.url' })
 	}
 
+	// HB-878 addendum 26: a caller-allowed url standing
+	// alone (no directPath) encodes a proto this tree's
+	// own parse cannot relay — the parse drops a
+	// non-allowlist url, leaving an empty locator the
+	// relay encode refuses. The encoder never emits an
+	// unrelayable proto (invariant D): a caller-allowed
+	// locator must carry its directPath, which the parse
+	// derives a relayable url from.
+	const callerAllowedOnlyUrl = !isValidMediaDownloadUrl(url)
+
 	const mimetype = reqMediaMimetype(media.mimetype, kind)
 	const fileSha256 = reqBytes(media.fileSha256, 'media.fileSha256', 32)
 	const caption = optMediaText(media.caption, 'media.caption')
@@ -4080,6 +4273,10 @@ const writeMediaCore = (
 	const mediaKey = optBytes(media.mediaKey, 'media.mediaKey', 32)
 	const fileEncSha256 = optBytes(media.fileEncSha256, 'media.fileEncSha256', 32)
 	const directPath = optString(media.directPath, 'media.directPath')
+	if (callerAllowedOnlyUrl && directPath === undefined) {
+		fail('invalid-locator', 'a caller-allowed media.url must carry its directPath so the message stays relayable', { what: 'media.directPath' })
+	}
+
 	const mediaKeyTimestamp = optCount(media.mediaKeyTimestamp, 'media.mediaKeyTimestamp')
 	if (mediaKeyTimestamp !== undefined && mediaKeyTimestamp > MAX_EPOCH_SECONDS) {
 		fail('invalid-number', 'media.mediaKeyTimestamp must be epoch seconds within the 2100 ceiling', { what: 'media.mediaKeyTimestamp' })
@@ -4519,6 +4716,18 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			withContext(inner, 17, input, forwardPatch, depth)
 			if (optBool(input.viewOnce, 'video.viewOnce') === true) {
 				inner.boolField(20, true)
+			}
+
+			// HB-1049 addendum 3: the motion-photo offset
+			// rides VideoMessage field 29 under the
+			// pairing's offset domain.
+			const motionOffset = optCount(input.motionPhotoPresentationOffsetMs, 'video.motionPhotoPresentationOffsetMs')
+			if (motionOffset !== undefined) {
+				if (motionOffset > MAX_MOTION_PHOTO_OFFSET_MS) {
+					fail('invalid-association', 'video.motionPhotoPresentationOffsetMs must be a safe integer within the offset cap when supplied', { what: 'video.motionPhotoPresentationOffsetMs' })
+				}
+
+				inner.varintField(29, BigInt(motionOffset))
 			}
 
 			// HB-729 addendum 14: ptv was read raw — a truthy
@@ -5437,6 +5646,18 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			writer.bytesField(12, inner.finish())
 			return writer.finish()
 		}
+		case 'statusMention': {
+			const input = (content as { statusMention: StatusMentionInput }).statusMention
+			const record = reqRecord(input, 'statusMention')
+			// The group flag selects stanza meta, not proto
+			// bytes; it still takes the boolean verdict here.
+			optBool(record['group'], 'statusMention.group')
+			const inner = new ProtoWriter()
+				.bytesField(1, buildMessageKey(record['key'], 'statusMention.key'))
+				.varintField(2, 25)
+			writer.bytesField(12, inner.finish())
+			return writer.finish()
+		}
 		case 'stickerAudio': {
 			const input = (content as { stickerAudio: StickerAudioInput }).stickerAudio
 			const record = reqRecord(input, 'stickerAudio')
@@ -5528,7 +5749,13 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			for (const entry of stickersRaw as unknown[]) {
 				const sticker = reqRecord(entry, 'stickerPack.stickers[]')
 				const stickerWriter = new ProtoWriter()
-				const fileName = optString(sticker['fileName'], 'stickerPack.stickers[].fileName')
+				// HB-1018 addendum 110: a sticker file name is
+				// a media file name a host may store by — it
+				// takes the document plain-name domain, not a
+				// bare string.
+				const fileNameRaw = optString(sticker['fileName'], 'stickerPack.stickers[].fileName')
+				const fileName =
+					fileNameRaw === undefined ? undefined : reqMediaFileName(fileNameRaw, 'stickerPack.stickers[].fileName')
 				if (fileName !== undefined) {
 					stickerWriter.stringField(1, fileName)
 				}
@@ -5576,6 +5803,13 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			}
 
 			const fileLength = optCount(record['fileLength'], 'stickerPack.fileLength')
+			// HB-974 addendum 64: the pack fileLength names a
+			// downloadable blob and takes the media core's
+			// 1..1GiB domain.
+			if (fileLength !== undefined && (fileLength < 1 || fileLength > MAX_MEDIA_FILE_LENGTH)) {
+				fail('invalid-number', `stickerPack.fileLength must name a downloadable blob of 1 to ${MAX_MEDIA_FILE_LENGTH} bytes`, { what: 'stickerPack.fileLength' })
+			}
+
 			if (fileLength !== undefined) {
 				inner.varintField(5, BigInt(fileLength))
 			}
@@ -5585,13 +5819,16 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.bytesField(6, fileSha256)
 			}
 
-			const caption = optString(record['caption'], 'stickerPack.caption')
+			// HB-1018 addendum 110: pack caption and
+			// description are media display text and take
+			// the media-text domain (cap + control refusal).
+			const caption = optMediaText(record['caption'], 'stickerPack.caption')
 			if (caption !== undefined) {
 				inner.stringField(10, caption)
 			}
 
 			withContext(inner, 11, input, forwardPatch, depth)
-			const packDescription = optString(record['packDescription'], 'stickerPack.packDescription')
+			const packDescription = optMediaText(record['packDescription'], 'stickerPack.packDescription')
 			if (packDescription !== undefined) {
 				inner.stringField(12, packDescription)
 			}
@@ -5977,6 +6214,7 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
  * whole, because no part of them is a preview.
  */
 const STUB_DROPPED_KINDS: ReadonlySet<string> = new Set([
+	'statusMention',
 	'senderKeyDistribution',
 	'historySyncNotification',
 	'appStateSyncKeyShare',
@@ -6308,6 +6546,15 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			withContext(inner, 17, input, forwardPatch, depth)
 			if (optBool(input.viewOnce, 'video.viewOnce') === true) {
 				inner.boolField(20, true)
+			}
+
+			const motionOffset = optCount(input.motionPhotoPresentationOffsetMs, 'video.motionPhotoPresentationOffsetMs')
+			if (motionOffset !== undefined) {
+				if (motionOffset > MAX_MOTION_PHOTO_OFFSET_MS) {
+					fail('invalid-association', 'video.motionPhotoPresentationOffsetMs must be a safe integer within the offset cap when supplied', { what: 'video.motionPhotoPresentationOffsetMs' })
+				}
+
+				inner.varintField(29, BigInt(motionOffset))
 			}
 
 			writer.bytesField(optBool(input.ptv, 'video.ptv') === true ? 66 : 9, inner.finish())
@@ -6654,14 +6901,11 @@ export interface MessageBuildOptions {
 	 */
 	allowedMediaHosts?: readonly string[]
 	/**
-	 * Generic message association (HB-1049 addendum 1): the
-	 * recorded surface names messageContextInfo.messageAssociation
-	 * {associationType, parentMessageKey}, but no field number
-	 * for it (or its inner fields) is recorded in this tree's
-	 * sources, so the byte encoder refuses the facet by name
-	 * instead of inventing numbers — the forwarded-newsletter
-	 * precedent. The validated record surface is
-	 * validateMessageAssociation / parseMessageAssociationRecord.
+	 * Generic message association (HB-1049 addenda 1/3):
+	 * encoded at MessageContextInfo field 10 as
+	 * MessageAssociation {associationType (1),
+	 * parentMessageKey (2), messageIndex (3)} — the field
+	 * numbers recorded in spec/content-catalog.md.
 	 */
 	association?: MessageAssociationInput
 }
@@ -6768,16 +7012,14 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 	// accessor refuses here with a content/* code instead
 	// of escaping raw from whichever read came first.
 	content = pinContentForEncode(content, contentKindOf(content))
-	// HB-1049 addendum 1: the association is validated
-	// first (type table, parent-key verdict, album
-	// conflict), then refused by name — its context field
-	// numbers are recorded nowhere in this tree, and
-	// encoding invented numbers would put bytes on the
-	// wire no recorded shape justifies.
-	if (options.association !== undefined) {
-		validateMessageAssociation(options.association, content)
-		fail('association-wire-unrecorded', 'messageAssociation field numbers are not recorded in spec/content-catalog.md; the association surface is record-level until they are', {})
-	}
+	// HB-1049 addendum 3: the association's field numbers
+	// are recorded (MessageContextInfo field 10;
+	// MessageAssociation fields 1/2/3 — spec/content-
+	// catalog.md), so the validated association encodes
+	// into the message context below instead of refusing
+	// as wire-unrecorded.
+	const association =
+		options.association === undefined ? undefined : validateMessageAssociation(options.association, content)
 
 	// HB-878 addendum 10: snapshot the caller's extra media
 	// hosts once — hostname-shaped strings only, capped.
@@ -6815,10 +7057,14 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 	const secret = options.messageSecret === undefined ? undefined : reqBytes(options.messageSecret, 'messageSecret', 32)
 
 	const richTagCard = (content as { richTagCard?: RichTagCardInput }).richTagCard
-	if (secret !== undefined || options.aiLabel === true || richTagCard !== undefined) {
+	if (secret !== undefined || options.aiLabel === true || richTagCard !== undefined || association !== undefined) {
 		const contextInfo = new ProtoWriter()
 		if (secret !== undefined) {
 			contextInfo.bytesField(3, secret)
+		}
+
+		if (association !== undefined) {
+			contextInfo.bytesField(10, buildMessageAssociationBytes(association))
 		}
 
 		if (richTagCard !== undefined) {
@@ -6912,6 +7158,8 @@ export interface ParsedMessage {
 	forwardingScore?: number
 	/** The message arrived inside the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
 	ephemeral?: boolean
+	/** The message association the messageContextInfo carried (field 10, HB-1049 addendum 3), when well-formed. */
+	association?: MessageAssociationRecord
 }
 
 const parseInteractive = (bytes: Uint8Array, depth = 0): InteractiveInput | undefined => {
@@ -7298,6 +7546,11 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.viewOnce = true
 		}
 
+		const motionOffset = fNum(inner, 29)
+		if (motionOffset !== undefined && motionOffset <= MAX_MOTION_PHOTO_OFFSET_MS) {
+			parsed.motionPhotoPresentationOffsetMs = motionOffset
+		}
+
 		if (present(66) !== undefined) {
 			parsed.ptv = true
 		}
@@ -7527,6 +7780,21 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			}
 
 			result.content = { chatTheme: parseChatThemeSetting(themeBytes as Uint8Array) }
+			return result
+		}
+
+		if (type === 25) {
+			// Status-mention notice (HB-1082): field 1
+			// carries the status message key. A type 25
+			// without a complete key is an unknown shape,
+			// like the type 30 arm below.
+			const keyBytes = fBytes(inner, 1)
+			const key = keyBytes === undefined ? undefined : parseMessageKey(keyBytes)
+			if (key === undefined || key.chat.length === 0 || key.id.length === 0) {
+				fail('unknown-shape', 'protocol message type 25 (status mention) carried no complete status key')
+			}
+
+			result.content = { statusMention: { key: key as MessageKeyInput } }
 			return result
 		}
 
@@ -8322,7 +8590,12 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 				const entry: StickerPackInput['stickers'][number] = {}
 				const fileName = fString(stickerFields, 1)
 				if (fileName !== undefined) {
-					entry.fileName = fileName
+					// HB-1018 addendum 110: the parse side of
+					// the plain-name domain — a traversal or
+					// control-bearing wire name normalises
+					// like a document's, so the surfaced pack
+					// is storable and relayable.
+					entry.fileName = parseMediaFileName(fileName)
 				}
 
 				if (fBool(stickerFields, 2) === true) {
@@ -8341,23 +8614,30 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 				return entry
 			})
 		}
+		// HB-974 addendum 64 / HB-982 addendum 152 /
+		// HB-1018 addendum 110: the parse normalises the
+		// pack's blob facts to the encoder's domains — an
+		// out-of-domain fileLength, a wrong-length hash,
+		// or display text outside the media-text domain
+		// reads as absent, so the pack itself still relays
+		// instead of refusing whole at re-encode.
 		const fileLength = fNum(inner, 5)
-		if (fileLength !== undefined) {
+		if (fileLength !== undefined && fileLength >= 1 && fileLength <= MAX_MEDIA_FILE_LENGTH) {
 			parsed.fileLength = fileLength
 		}
 
 		const fileSha256 = fBytes(inner, 6)
-		if (fileSha256 !== undefined) {
+		if (fileSha256 !== undefined && trueByteLength(fileSha256) === 32) {
 			parsed.fileSha256 = fileSha256
 		}
 
 		const caption = fString(inner, 10)
-		if (caption !== undefined) {
+		if (caption !== undefined && mediaTextInDomain(caption)) {
 			parsed.caption = caption
 		}
 
 		const packDescription = fString(inner, 12)
-		if (packDescription !== undefined) {
+		if (packDescription !== undefined && mediaTextInDomain(packDescription)) {
 			parsed.packDescription = packDescription
 		}
 
@@ -8641,6 +8921,14 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 
 			if (parsedKind !== undefined && !SECRET_STAMPING_KINDS.has(parsedKind)) {
 				parsed.secureMetaServiceLabel = true
+			}
+		}
+
+		const associationBytes = fBytes(contextInfo, 10)
+		if (associationBytes !== undefined) {
+			const association = parseMessageAssociationBytes(associationBytes)
+			if (association !== undefined) {
+				parsed.association = association
 			}
 		}
 

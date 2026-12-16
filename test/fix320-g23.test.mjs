@@ -546,7 +546,7 @@ test('HB-982 addendum 76: the core ack refuses overlong ids and addresses instea
 			identityKey: { public: identity.publicKey, private: identity.privateKey },
 			noiseKey: { public: noise.publicKey, private: noise.privateKey },
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		keepAliveIntervalMs: 60000,
 		reconnect: { enabled: false }
@@ -571,10 +571,10 @@ test('HB-982 addendum 76: the core ack refuses overlong ids and addresses instea
 
 		await push({
 			tag: 'message',
-			attrs: { id: 'X'.repeat(5000), from: `${'9'.repeat(5000)}@g.us`, participant: '888@s.whatsapp.net', type: 'text' },
+			attrs: { id: 'X'.repeat(5000), from: `${'9'.repeat(5000)}@g.us`, participant: '628888@s.whatsapp.net', type: 'text' },
 			content: []
 		})
-		await push({ tag: 'message', attrs: { id: 'MSG1', from: '999@s.whatsapp.net', type: 'text' }, content: [] })
+		await push({ tag: 'message', attrs: { id: 'MSG1', from: '628999@s.whatsapp.net', type: 'text' }, content: [] })
 		await push({
 			tag: 'message',
 			attrs: { id: 'MSG2', from: '120363001@g.us', participant: `${'8'.repeat(5000)}@s.whatsapp.net`, type: 'text' },
@@ -593,7 +593,7 @@ test('HB-982 addendum 76: the core ack refuses overlong ids and addresses instea
 		const acks = rig.receivedNodes.filter((node) => node.tag === 'ack')
 		assert.equal(acks.length, 2, 'the overlong stanza draws no ack at all')
 		assert.equal(acks[0]?.attrs?.id, 'MSG1')
-		assert.equal(acks[0]?.attrs?.to, '999@s.whatsapp.net')
+		assert.equal(acks[0]?.attrs?.to, '628999@s.whatsapp.net')
 		assert.equal(acks[1]?.attrs?.id, 'MSG2')
 		assert.equal(acks[1]?.attrs?.to, '120363001@g.us')
 		assert.equal(acks[1]?.attrs?.participant, undefined, 'the overlong participant echo is omitted, not echoed')

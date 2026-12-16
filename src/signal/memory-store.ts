@@ -302,16 +302,29 @@ const reqPublicKey = (value: unknown, what: string): Uint8Array => {
 	return bytes
 }
 
-const copyPreKey = (record: PreKeyRecord): PreKeyRecord => {
+// HB-729 addendum 34: the save-side closed key sets for
+// identity/pre-key records — the copy rebuild below used
+// to drop an unknown key silently while the save
+// resolved, so the host believed the extra field landed.
+const IDENTITY_SAVE_KEYS: ReadonlySet<string> = new Set(['publicKey', 'privateKey'])
+const KEY_PAIR_SAVE_KEYS: ReadonlySet<string> = new Set(['publicKey', 'privateKey'])
+const PRE_KEY_SAVE_KEYS: ReadonlySet<string> = new Set(['keyId', 'keyPair'])
+const SIGNED_PRE_KEY_SAVE_KEYS: ReadonlySet<string> = new Set(['keyId', 'keyPair', 'signature'])
+
+const copyPreKey = (record: PreKeyRecord, signed = false): PreKeyRecord => {
 	// HB-1004 addendum 15: every field is read exactly once into a
 	// local. Re-reading `record.keyPair` for the guard, the public
 	// key and the private key let a changing getter store a
 	// mismatched pair (public from one pair, private from another).
+	if (record && typeof record === 'object' && !isArrayValue(record)) {
+		assertSaveRecordKeys(record, signed ? SIGNED_PRE_KEY_SAVE_KEYS : PRE_KEY_SAVE_KEYS, signed ? 'a signed pre-key record' : 'a pre-key record')
+	}
 	const keyId: unknown = hostRead(() => (record && typeof record === 'object' && !isArrayValue(record) ? record.keyId : undefined))
 	const keyPair: unknown = hostRead(() => (record && typeof record === 'object' && !isArrayValue(record) ? record.keyPair : undefined))
 	if (!keyPair || typeof keyPair !== 'object' || isArrayValue(keyPair)) {
 		throw new SignalError('invalid-record', 'a pre-key record needs a keyPair object')
 	}
+	assertSaveRecordKeys(keyPair, KEY_PAIR_SAVE_KEYS, 'a pre-key keyPair')
 	const publicKey: unknown = hostRead(() => (keyPair as { publicKey?: unknown }).publicKey)
 	const privateKey: unknown = hostRead(() => (keyPair as { privateKey?: unknown }).privateKey)
 
@@ -333,7 +346,7 @@ const copyPreKey = (record: PreKeyRecord): PreKeyRecord => {
 const copySignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecord => {
 	const signature: unknown = hostRead(() => (record && typeof record === 'object' && !isArrayValue(record) ? record.signature : undefined))
 	return {
-		...copyPreKey(record),
+		...copyPreKey(record, true),
 		signature: copy(reqBytes(signature, 'signed pre-key signature', 64))
 	}
 }
@@ -899,6 +912,7 @@ export class InMemorySignalStore implements SignalStore {
 		if (!identity || typeof identity !== 'object' || isArrayValue(identity)) {
 			throw new SignalError('invalid-record', 'an identity key pair must be an object')
 		}
+		assertSaveRecordKeys(identity, IDENTITY_SAVE_KEYS, 'an identity key pair')
 
 		// HB-1004 addendum 122: a throwing key getter is the
 		// invalid-record verdict, never a raw escape.

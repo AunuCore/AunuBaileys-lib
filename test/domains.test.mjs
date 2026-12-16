@@ -41,7 +41,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -100,14 +100,14 @@ const groupResponse = () =>
 			{
 				id: '12345@g.us',
 				subject: 'Test Group',
-				creator: '111@s.whatsapp.net',
+				creator: '628111@s.whatsapp.net',
 				creation: '1700000000',
 				size: '2'
 			},
 			[
 				node('announcement', {}),
-				node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
-				node('participant', { jid: '222@s.whatsapp.net' }),
+				node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
+				node('participant', { jid: '628222@s.whatsapp.net' }),
 				node('description', { id: 'desc1' }, [node('body', {}, new TextEncoder().encode('hello group'))]),
 				node('ephemeral', { expiration: '86400' })
 			]
@@ -121,7 +121,7 @@ test('groups: getGroupMetadata parses a sample response', async () => {
 	const meta = await groups.getGroupMetadata('12345@g.us')
 	assert.equal(meta.id, '12345@g.us')
 	assert.equal(meta.subject, 'Test Group')
-	assert.equal(meta.owner, '111@s.whatsapp.net')
+	assert.equal(meta.owner, '628111@s.whatsapp.net')
 	assert.equal(meta.creation, 1700000000)
 	assert.equal(meta.announce, true)
 	assert.equal(meta.restrict, false)
@@ -137,15 +137,15 @@ test('groups: participantsUpdate reflects per-participant status, including a 40
 	port.responder = () =>
 		iqResult([
 			node('add', {}, [
-				node('participant', { jid: '222@s.whatsapp.net' }),
-				node('participant', { jid: '333@s.whatsapp.net', error: '403' })
+				node('participant', { jid: '628222@s.whatsapp.net' }),
+				node('participant', { jid: '628333@s.whatsapp.net', error: '403' })
 			])
 		])
 	const groups = new GroupsService(port)
-	const outcomes = await groups.participantsUpdate('12345@g.us', ['222@s.whatsapp.net', '333@s.whatsapp.net'], 'add')
+	const outcomes = await groups.participantsUpdate('12345@g.us', ['628222@s.whatsapp.net', '628333@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [
-		{ jid: '222@s.whatsapp.net', status: '200' },
-		{ jid: '333@s.whatsapp.net', status: '403' }
+		{ jid: '628222@s.whatsapp.net', status: '200' },
+		{ jid: '628333@s.whatsapp.net', status: '403' }
 	])
 })
 
@@ -211,7 +211,7 @@ test('appstate: without keys the patcher throws requires-app-state-keys', async 
 	port.responder = () => iqResult([])
 	const chats = new ChatsService(port)
 	await assert.rejects(
-		() => chats.addToFavorites(['222@s.whatsapp.net']),
+		() => chats.addToFavorites(['628222@s.whatsapp.net']),
 		(err) => err.code === 'service/requires-app-state-keys'
 	)
 	assert.equal(port.queries.length, 0)
@@ -223,7 +223,7 @@ test('appstate: favorites add sends a SET patch, remove sends a REMOVE patch', a
 	const patcher = new AppStatePatcher(port, { keys: () => testKeys() })
 	const chats = new ChatsService(port, undefined, patcher)
 
-	await chats.addToFavorites(['222@s.whatsapp.net'])
+	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(port.queries.length, 1)
 	const addQuery = port.queries[0]
 	assert.equal(addQuery.attrs.xmlns, 'w:sync:app:state')
@@ -239,7 +239,7 @@ test('appstate: favorites add sends a SET patch, remove sends a REMOVE patch', a
 	assert.equal(addPatch.snapshotMac.length, 32)
 	assert.equal(addPatch.patchMac.length, 32)
 
-	await chats.removeFromFavorites(['222@s.whatsapp.net'])
+	await chats.removeFromFavorites(['628222@s.whatsapp.net'])
 	const removePatch = decodePatch(patchFromQuery(port.queries[1]).patchBytes)
 	assert.equal(removePatch.operation, 1) // REMOVE
 })
@@ -252,11 +252,11 @@ test('fix: a transport failure leaves the local version untouched; the next patc
 		throw new Error('transport down')
 	}
 
-	await assert.rejects(() => chats.addToFavorites(['222@s.whatsapp.net']), /transport down/)
+	await assert.rejects(() => chats.addToFavorites(['628222@s.whatsapp.net']), /transport down/)
 	assert.equal(patcher.collectionState('regular_low').version, 0)
 
 	port.responder = () => iqResult([])
-	await chats.addToFavorites(['222@s.whatsapp.net'])
+	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(patchFromQuery(port.queries[1]).collection.attrs.version, '0')
 	assert.equal(patcher.collectionState('regular_low').version, 1)
 })
@@ -268,13 +268,13 @@ test('fix: a server iq error leaves the local version untouched; the next patch 
 	port.responder = () => node('iq', { type: 'error' }, [node('error', { code: '500', text: 'boom' })])
 
 	await assert.rejects(
-		() => chats.addToFavorites(['222@s.whatsapp.net']),
+		() => chats.addToFavorites(['628222@s.whatsapp.net']),
 		(err) => err.code === 'iq/error'
 	)
 	assert.equal(patcher.collectionState('regular_low').version, 0)
 
 	port.responder = () => iqResult([])
-	await chats.addToFavorites(['222@s.whatsapp.net'])
+	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(patchFromQuery(port.queries[1]).collection.attrs.version, '0')
 	assert.equal(patcher.collectionState('regular_low').version, 1)
 })
@@ -304,8 +304,8 @@ test('fix: sequential successful patches advance the base version 0 then 1 (HB-5
 	port.responder = () => iqResult([])
 	const patcher = new AppStatePatcher(port, { keys: () => testKeys() })
 	const chats = new ChatsService(port, undefined, patcher)
-	await chats.addToFavorites(['222@s.whatsapp.net'])
-	await chats.addToFavorites(['333@s.whatsapp.net'])
+	await chats.addToFavorites(['628222@s.whatsapp.net'])
+	await chats.addToFavorites(['628333@s.whatsapp.net'])
 	assert.equal(patchFromQuery(port.queries[0]).collection.attrs.version, '0')
 	assert.equal(patchFromQuery(port.queries[1]).collection.attrs.version, '1')
 	assert.equal(patcher.collectionState('regular_low').version, 2)
@@ -316,12 +316,12 @@ test('fix: resyncCollection replaces local state; the next patch builds on the r
 	port.responder = () => iqResult([])
 	const patcher = new AppStatePatcher(port, { keys: () => testKeys() })
 	const chats = new ChatsService(port, undefined, patcher)
-	await chats.addToFavorites(['222@s.whatsapp.net'])
+	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(patcher.collectionState('regular_low').version, 1)
 
 	patcher.resyncCollection('regular_low', { version: 7, hash: new Uint8Array(128).fill(3), indexValueMap: new Map() })
 	assert.equal(patcher.collectionState('regular_low').version, 7)
-	await chats.addToFavorites(['333@s.whatsapp.net'])
+	await chats.addToFavorites(['628333@s.whatsapp.net'])
 	assert.equal(patchFromQuery(port.queries[1]).collection.attrs.version, '7')
 	assert.equal(patcher.collectionState('regular_low').version, 8)
 
@@ -380,7 +380,7 @@ test('chats: chatModify archive rides the same patch path', async () => {
 	port.responder = () => iqResult([])
 	const patcher = new AppStatePatcher(port, { keys: () => testKeys() })
 	const chats = new ChatsService(port, undefined, patcher)
-	await chats.chatModify('222@s.whatsapp.net', { archive: true })
+	await chats.chatModify('628222@s.whatsapp.net', { archive: true })
 	assert.equal(port.queries.length, 1)
 	assert.equal(port.queries[0].attrs.xmlns, 'w:sync:app:state')
 })
@@ -389,11 +389,11 @@ test('chats: direct-chat theme methods are explicit unsupported errors', async (
 	const port = new FakePort()
 	const chats = new ChatsService(port)
 	await assert.rejects(
-		() => chats.setDirectChatWallpaper('222@s.whatsapp.net'),
+		() => chats.setDirectChatWallpaper('628222@s.whatsapp.net'),
 		(err) => err.code === 'service/unsupported' && /direct-chat theme/.test(err.message)
 	)
 	await assert.rejects(
-		() => chats.setDirectChatColorScheme('222@s.whatsapp.net', 'scheme-1'),
+		() => chats.setDirectChatColorScheme('628222@s.whatsapp.net', 'scheme-1'),
 		(err) => err.code === 'service/unsupported'
 	)
 })
@@ -406,12 +406,12 @@ test('contacts: fetchStatus parses a usync status response', async () => {
 		iqResult([
 			node('usync', {}, [
 				node('list', {}, [
-					node('user', { jid: '222@s.whatsapp.net' }, [node('status', { t: '1700000000' }, 'busy right now')])
+					node('user', { jid: '628222@s.whatsapp.net' }, [node('status', { t: '1700000000' }, 'busy right now')])
 				])
 			])
 		])
 	const contacts = new ContactsService(port)
-	const status = await contacts.fetchStatus('222@s.whatsapp.net')
+	const status = await contacts.fetchStatus('628222@s.whatsapp.net')
 	assert.equal(status.status, 'busy right now')
 	assert.equal(status.setAt.getTime(), 1700000000000)
 })
@@ -422,16 +422,16 @@ test('contacts: onWhatsApp parses contact protocol results', async () => {
 		iqResult([
 			node('usync', {}, [
 				node('list', {}, [
-					node('user', { jid: '222@s.whatsapp.net' }, [node('contact', { type: 'in' })]),
-					node('user', { jid: '333@s.whatsapp.net' }, [node('contact', { type: 'out' })])
+					node('user', { jid: '628222@s.whatsapp.net' }, [node('contact', { type: 'in' })]),
+					node('user', { jid: '628333@s.whatsapp.net' }, [node('contact', { type: 'out' })])
 				])
 			])
 		])
 	const contacts = new ContactsService(port)
-	const results = await contacts.onWhatsApp(['222', '333'])
+	const results = await contacts.onWhatsApp(['628222', '628333'])
 	assert.deepEqual(results, [
-		{ jid: '222@s.whatsapp.net', exists: true },
-		{ jid: '333@s.whatsapp.net', exists: false }
+		{ jid: '628222@s.whatsapp.net', exists: true },
+		{ jid: '628333@s.whatsapp.net', exists: false }
 	])
 })
 
@@ -444,12 +444,12 @@ test('presence: global types send a presence node, chatstate types send a chatst
 	assert.equal(port.sent[0].tag, 'presence')
 	assert.equal(port.sent[0].attrs.type, 'available')
 
-	await presence.sendPresenceUpdate('composing', '222@s.whatsapp.net')
+	await presence.sendPresenceUpdate('composing', '628222@s.whatsapp.net')
 	assert.equal(port.sent[1].tag, 'chatstate')
-	assert.equal(port.sent[1].attrs.to, '222@s.whatsapp.net')
+	assert.equal(port.sent[1].attrs.to, '628222@s.whatsapp.net')
 	assert.equal(port.sent[1].content[0].tag, 'composing')
 
-	await presence.sendPresenceUpdate('recording', '222@s.whatsapp.net')
+	await presence.sendPresenceUpdate('recording', '628222@s.whatsapp.net')
 	assert.equal(port.sent[2].content[0].tag, 'composing')
 	assert.equal(port.sent[2].content[0].attrs.media, 'audio')
 
@@ -771,7 +771,7 @@ test('business: catalog parses products and the paging cursor', async () => {
 			])
 		])
 	const business = new BusinessService(port)
-	const catalog = await business.getCatalog('111@s.whatsapp.net')
+	const catalog = await business.getCatalog('628111@s.whatsapp.net')
 	assert.equal(catalog.products.length, 1)
 	assert.equal(catalog.products[0].name, 'Shoes')
 	assert.equal(catalog.products[0].price, 1500)
@@ -798,12 +798,12 @@ test('calls: rejectCall builds the recorded reject stanza', async () => {
 	const port = new FakePort()
 	port.responder = () => iqResult([])
 	const calls = new CallsService(port)
-	await calls.rejectCall('222@s.whatsapp.net', 'call-1')
+	await calls.rejectCall('628222@s.whatsapp.net', 'call-1')
 	const sent = port.queries[0]
 	assert.equal(sent.tag, 'call')
 	assert.equal(sent.content[0].tag, 'reject')
 	assert.equal(sent.content[0].attrs['call-id'], 'call-1')
-	assert.equal(sent.content[0].attrs['call-creator'], '222@s.whatsapp.net')
+	assert.equal(sent.content[0].attrs['call-creator'], '628222@s.whatsapp.net')
 })
 
 test('fix: rejectCall throws iq/error when the server rejects the call stanza (HB-520)', async () => {
@@ -811,7 +811,7 @@ test('fix: rejectCall throws iq/error when the server rejects the call stanza (H
 	port.responder = () => node('iq', { type: 'error' }, [node('error', { code: '404', text: 'not found' })])
 	const calls = new CallsService(port)
 	await assert.rejects(
-		() => calls.rejectCall('222@s.whatsapp.net', 'call-1'),
+		() => calls.rejectCall('628222@s.whatsapp.net', 'call-1'),
 		(err) => err.code === 'iq/error' && err.context.stanzaCode === '404'
 	)
 })
@@ -846,14 +846,14 @@ test('anti-tele: an offer is rejected and auto-replied once per cooldown window'
 		}
 	})
 
-	port.emitNode('call', callOffer('222@s.whatsapp.net', 'c1'))
+	port.emitNode('call', callOffer('628222@s.whatsapp.net', 'c1'))
 	await flush()
 	assert.equal(port.queries.length, 1)
-	assert.deepEqual(replies, [{ jid: '222@s.whatsapp.net', text: 'no calls please' }])
-	assert.deepEqual(events, [{ from: '222@s.whatsapp.net', callId: 'c1', video: false, replied: true }])
+	assert.deepEqual(replies, [{ jid: '628222@s.whatsapp.net', text: 'no calls please' }])
+	assert.deepEqual(events, [{ from: '628222@s.whatsapp.net', callId: 'c1', video: false, replied: true }])
 
 	// Second offer inside the cooldown: still rejected, no second reply.
-	port.emitNode('call', callOffer('222@s.whatsapp.net', 'c2'))
+	port.emitNode('call', callOffer('628222@s.whatsapp.net', 'c2'))
 	await flush()
 	assert.equal(port.queries.length, 2)
 	assert.equal(replies.length, 1)
@@ -861,7 +861,7 @@ test('anti-tele: an offer is rejected and auto-replied once per cooldown window'
 
 	// After the cooldown lapses the reply goes out again.
 	now += 61_000
-	port.emitNode('call', callOffer('222@s.whatsapp.net', 'c3'))
+	port.emitNode('call', callOffer('628222@s.whatsapp.net', 'c3'))
 	await flush()
 	assert.equal(replies.length, 2)
 	guard.dispose()
@@ -871,7 +871,7 @@ test('anti-tele: disabled guard does nothing; video offers are rejected when rej
 	const port = new FakePort()
 	port.responder = () => iqResult([])
 	const { guard } = makeGuard(port, { enabled: false })
-	port.emitNode('call', callOffer('222@s.whatsapp.net', 'c1'))
+	port.emitNode('call', callOffer('628222@s.whatsapp.net', 'c1'))
 	await flush()
 	assert.equal(port.queries.length, 0)
 	guard.dispose()
@@ -879,7 +879,7 @@ test('anti-tele: disabled guard does nothing; video offers are rejected when rej
 	const port2 = new FakePort()
 	port2.responder = () => iqResult([])
 	const second = makeGuard(port2, { rejectVideo: true })
-	port2.emitNode('call', callOffer('333@s.whatsapp.net', 'v1', true))
+	port2.emitNode('call', callOffer('628333@s.whatsapp.net', 'v1', true))
 	await flush()
 	assert.equal(port2.queries.length, 1)
 	assert.equal(second.events[0].video, true)
@@ -888,7 +888,7 @@ test('anti-tele: disabled guard does nothing; video offers are rejected when rej
 	const port3 = new FakePort()
 	port3.responder = () => iqResult([])
 	const third = makeGuard(port3, { rejectVideo: false })
-	port3.emitNode('call', callOffer('333@s.whatsapp.net', 'v2', true))
+	port3.emitNode('call', callOffer('628333@s.whatsapp.net', 'v2', true))
 	await flush()
 	assert.equal(port3.queries.length, 0)
 	third.guard.dispose()

@@ -67,7 +67,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -508,7 +508,7 @@ test('HB-1004 add. 174: throwing pair and provisional-marker getters on store ou
 	await assert.rejects(() => pairClient.connect(), hasCode('session/bad-credentials'))
 	await pairClient.end()
 
-	const marked = { identityKey: goodStoredPair(), noiseKey: goodStoredPair(), registrationId: 4242, me: { id: '12345@s.whatsapp.net' } }
+	const marked = { identityKey: goodStoredPair(), noiseKey: goodStoredPair(), registrationId: 4242, me: { id: '6212345@s.whatsapp.net' } }
 	Object.defineProperty(marked, 'pairingCode', {
 		get() {
 			throw new Error('hostile pairingCode getter')

@@ -58,7 +58,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -102,8 +102,8 @@ class FakePort {
 
 const groupResponse = () =>
 	iqResult([
-		node('group', { id: '12345@g.us', subject: 'Test Group', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+		node('group', { id: '12345@g.us', subject: 'Test Group', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 		])
 	])
 
@@ -234,7 +234,7 @@ test('HB-544: getCatalog skips a product node without an id and returns the rest
 	port.responder = () =>
 		iqResult([node('product_catalog', {}, [goodProduct('p1', 'One'), badProduct(), goodProduct('p2', 'Two')])])
 	const business = new BusinessService(port)
-	const catalog = await business.getCatalog('111@s.whatsapp.net')
+	const catalog = await business.getCatalog('628111@s.whatsapp.net')
 	assert.deepEqual(
 		catalog.products.map((product) => product.id),
 		['p1', 'p2'],
@@ -247,7 +247,7 @@ test('HB-544 control: getCatalog with only valid products returns all of them', 
 	port.responder = () =>
 		iqResult([node('product_catalog', {}, [goodProduct('p1', 'One'), goodProduct('p2', 'Two'), goodProduct('p3', 'Three')])])
 	const business = new BusinessService(port)
-	const catalog = await business.getCatalog('111@s.whatsapp.net')
+	const catalog = await business.getCatalog('628111@s.whatsapp.net')
 	assert.equal(catalog.products.length, 3)
 })
 
@@ -260,7 +260,7 @@ test('HB-544: getCollections skips a malformed product inside a collection and r
 			])
 		])
 	const business = new BusinessService(port)
-	const { collections } = await business.getCollections('111@s.whatsapp.net')
+	const { collections } = await business.getCollections('628111@s.whatsapp.net')
 	assert.equal(collections.length, 1)
 	assert.deepEqual(
 		collections[0].products.map((product) => product.id),
@@ -274,13 +274,13 @@ test('HB-545: participantsUpdate drops a jid-less response entry instead of fabr
 	const port = new FakePort()
 	port.responder = () =>
 		iqResult([
-			node('add', {}, [node('participant', { jid: '111@s.whatsapp.net', error: '403' }), node('participant', {})])
+			node('add', {}, [node('participant', { jid: '628111@s.whatsapp.net', error: '403' }), node('participant', {})])
 		])
 	const bus = new TypedBus()
 	const events = []
 	bus.on('group-participants.update', (payload) => events.push(payload))
 	const groups = new GroupsService(port, bus)
-	const outcomes = await groups.participantsUpdate('12345@g.us', ['111@s.whatsapp.net', '222@s.whatsapp.net'], 'add')
+	const outcomes = await groups.participantsUpdate('12345@g.us', ['628111@s.whatsapp.net', '628222@s.whatsapp.net'], 'add')
 	// 3.0.21 (G_groups): a requested participant the server did not
 	// name earns an explicit 'missing' outcome instead of vanishing
 	// — still no fabricated '200', and the jid-less entry itself
@@ -288,8 +288,8 @@ test('HB-545: participantsUpdate drops a jid-less response entry instead of fabr
 	assert.deepEqual(
 		outcomes,
 		[
-			{ jid: '111@s.whatsapp.net', status: '403' },
-			{ jid: '222@s.whatsapp.net', status: 'missing' }
+			{ jid: '628111@s.whatsapp.net', status: '403' },
+			{ jid: '628222@s.whatsapp.net', status: 'missing' }
 		],
 		'no fabricated status 200 may appear in the return value'
 	)

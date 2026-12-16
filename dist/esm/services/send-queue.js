@@ -31,7 +31,6 @@
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
 import { adoptThenable } from '../kernel/thenable.js';
-import { BoundedMap } from '../store/bounded-map.js';
 import { snapshotPlainValue } from './content.js';
 import { parseInteropJid } from './interop.js';
 const fail = (code, message, context) => {
@@ -85,6 +84,18 @@ const safeErrorMessage = (error) => {
 const MINUTE_MS = 60_000;
 /** HB-676 addendum 123: timed-out port calls retained per chat are capped — a port that never settles used to grow the zombie map without bound, one entry per chat forever. HB-676 addendum 138: the cap is enforced at the pump, never by eviction — evicting the oldest zombie dropped its chat's serial-slot guard while the call still ran, and the chat's next send started concurrently with it. At the cap the pump starts nothing new until a zombie settles, so a slot is released only by its own call's settle. */
 const MAX_ZOMBIES = 1_000;
+/**
+ * HB-858 addendum 17: live per-chat pacing stamps retained.
+ * The stamps used to sit in a one-tier BoundedMap whose
+ * eviction silently dropped a chat's stamp — the next send
+ * to that chat then skipped its per-chat gap entirely, so
+ * 1.000 other chats could evict one peer's anti-flood
+ * guard. The cap is now enforced the addendum-138 way,
+ * never by evicting a live stamp: stamps expire with their
+ * gap window, and while the map holds a full cap of live
+ * stamps a send to a new chat waits for the oldest stamp
+ * to expire instead of displacing it.
+ */
 const MAX_CHAT_TIMESTAMPS = 1_000;
 /** Chat-id length cap at the queue gate (HB-982 addendum 93), mirroring the send path's caller-string cap: an overlong chat id is no address the send port could ever accept. */
 const MAX_CHAT_ID_LENGTH = 256;
@@ -138,6 +149,16 @@ const isDigitChatAddress = (value) => {
  * leading-zero-normalised. Keyed on the raw string, the
  * bare and device forms of one peer held separate gaps and
  * the per-chat delay was evadable by spelling alone.
+ *
+ * HB-858 addendum 18: the server folds to its class's plain
+ * form — 'hosted' and 's.whatsapp.net' are one phone-number
+ * class, 'hosted.lid' and 'lid' one LID class, with no link
+ * needed to know it. The verbatim server let a hosted
+ * spelling walk past the serial slot (and the per-chat gap)
+ * its plain form held, so two sends to one peer ran
+ * concurrently. This is spelling normalisation, not
+ * identity canonicalisation: the LID↔PN link remains the
+ * host canonicalizer's business (addendum 11).
  */
 const pacingKeyOf = (chatId) => {
     const parsed = parseJid(chatId);
@@ -148,7 +169,8 @@ const pacingKeyOf = (chatId) => {
         .split('-')
         .map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
         .join('-');
-    return `${user}@${parsed.server}`;
+    const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
+    return `${user}@${server}`;
 };
 const MAX_TIMER_MS = 2_147_483_647;
 // HB-974 addendum 20: the queue sanitizers take the count
@@ -215,7 +237,8 @@ export class SendQueue {
     now;
     sleep;
     entries = [];
-    lastChatStartAt = new BoundedMap({ maxEntries: MAX_CHAT_TIMESTAMPS });
+    /** Per-chat last send-start stamps, pruned as their gap window expires (HB-858 addendum 17). */
+    lastChatStartAt = new Map();
     recentStarts = [];
     lastGlobalStartAt;
     running = false;
@@ -689,6 +712,14 @@ export class SendQueue {
                     // Addendum 15: the stamp reads the entry's
                     // revalidated key, the same one the final
                     // wait used.
+                    // HB-858 addendum 17: prune before the
+                    // stamp lands — the final wait already
+                    // guaranteed room for this key (a live
+                    // stamp of its own, or a slot freed by
+                    // expiry), and the prune keeps the map
+                    // at the cap without evicting a live
+                    // stamp.
+                    this.pruneChatStamps(startedAt);
                     this.lastChatStartAt.set(key, startedAt);
                     // Start times are recorded ONLY when a per-minute cap
                     // is configured (HB-610): the rolling window is the
@@ -741,6 +772,26 @@ export class SendQueue {
         }
     }
     /**
+     * HB-858 addendum 17: drop the pacing stamps whose gap
+     * window has fully elapsed — they impose no wait, so
+     * retaining them only holds cap slots. With no per-chat
+     * gap configured every stamp is already elapsed. A
+     * stamp in the future (a skewed injected clock) is
+     * live by the same arithmetic the wait applies, so it
+     * is kept until its window passes.
+     */
+    pruneChatStamps(now) {
+        if (this.perChatDelayMs <= 0) {
+            this.lastChatStartAt.clear();
+            return;
+        }
+        for (const [key, stamp] of this.lastChatStartAt) {
+            if (now - stamp >= this.perChatDelayMs) {
+                this.lastChatStartAt.delete(key);
+            }
+        }
+    }
+    /**
      * Wait until the global gap, the per-chat gap and the
      * per-minute cap all allow the next start. The per-chat
      * lookup reads the key the pump revalidates around the
@@ -769,9 +820,27 @@ export class SendQueue {
             if (this.lastGlobalStartAt !== undefined) {
                 waitMs = Math.max(waitMs, this.lastGlobalStartAt + this.minDelayMs - now);
             }
+            // HB-858 addendum 17: expired stamps leave
+            // first — a stamp older than its gap window
+            // imposes no wait and holds no slot. A live
+            // stamp is never evicted to make room: while
+            // the map sits at the cap, a chat with no
+            // stamp waits for the oldest live stamp to
+            // expire, so no peer's gap is dropped by
+            // another peer's traffic.
+            this.pruneChatStamps(now);
             const lastChat = this.lastChatStartAt.get(key);
             if (lastChat !== undefined) {
                 waitMs = Math.max(waitMs, lastChat + this.perChatDelayMs - now);
+            }
+            else if (this.perChatDelayMs > 0 && this.lastChatStartAt.size >= MAX_CHAT_TIMESTAMPS) {
+                let oldest = Number.POSITIVE_INFINITY;
+                for (const stamp of this.lastChatStartAt.values()) {
+                    if (stamp < oldest) {
+                        oldest = stamp;
+                    }
+                }
+                waitMs = Math.max(waitMs, oldest + this.perChatDelayMs - now);
             }
             if (this.maxPerMinute !== undefined) {
                 while (this.recentStarts.length > 0 && now - this.recentStarts[0] >= MINUTE_MS) {

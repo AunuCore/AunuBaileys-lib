@@ -618,6 +618,18 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes, med
     if (!(0, media_js_1.isAllowedMediaHost)(parsedUrl.hostname) && !(allowedUploadHosts ?? []).includes(parsedUrl.hostname)) {
         return invalid(`the sound sticker upload port answered a ${what} descriptor with a url outside the media host allowlist`);
     }
+    // HB-878 addendum 26: a caller-allowed url standing
+    // alone encodes a proto the parse cannot relay, so
+    // the encoder refuses it without its directPath. A
+    // url-only descriptor on a caller-named host derives
+    // that directPath from the pathname judged above —
+    // the same derivation the media upload response
+    // takes (HB-878 addendum 9) — instead of passing
+    // this guard and failing in the encoder after both
+    // uploads had landed.
+    if (!(0, media_js_1.isAllowedMediaHost)(parsedUrl.hostname) && descriptor.directPath === undefined) {
+        descriptor.directPath = parsedUrl.pathname;
+    }
     if (mediaKeyTimestamp !== undefined) {
         // HB-974 addendum 5: the timestamp takes the encoder's
         // count shape (a non-negative safe integer), as on

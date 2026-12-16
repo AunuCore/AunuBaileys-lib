@@ -2,11 +2,13 @@ import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
+import type { BinaryNode } from '../kernel/codec/index.js';
 import { type ContentInput, type ForwardedNewsletterInfo } from './message-proto.js';
 export type { ForwardedNewsletterInfo } from './message-proto.js';
 export interface NewsletterMetadata {
     id: string;
-    name: string;
+    /** Channel display name, when the payload states a usable one (HB-896 addendum 2: an absent or unbound name is omitted, never fabricated as ''). */
+    name?: string;
     description?: string;
     invite?: string;
     creationTime?: number;
@@ -83,14 +85,23 @@ export declare const normalizeForwardedNewsletterInfo: (info: ForwardedNewslette
  * this merge is the object-level surface.
  */
 export declare const buildForwardChannelContent: (content: ContentInput, info: ForwardedNewsletterInfo) => ContentInput;
-export declare const parseNewsletterMetadata: (raw: unknown) => NewsletterMetadata;
 /**
- * Normalise an insights answer (D-0671-D1): the payload is either an
- * array of `{ metric | metric_id | id, value }` entries or an object
- * carrying that array under `insights`. Anything else — and any
- * entry without a usable metric id or numeric value — is a
- * structured refusal, never a fabricated empty result.
+ * HB-1084: decode a binary (non-JSON) newsletter
+ * metadata payload — the WMex binary form a metadata
+ * answer can arrive in. The binary node encoding
+ * embeds its strings verbatim, so the decoder scans
+ * the payload recursively (bounded) for the channel
+ * identity: exactly one distinct 120363… channel id
+ * must be stated (the donor's recoverNewsletterId
+ * rule), a VERIFIED/UNVERIFIED token states the
+ * verification when exactly one is present, and a
+ * stated name attribute surfaces under the same
+ * display bound as the JSON parser. Zero or several
+ * channel ids refuse: guessing an identity would mint
+ * metadata for a channel the payload never named.
  */
+export declare const decodeBinaryNewsletterMetadata: (raw: unknown) => NewsletterMetadata;
+export declare const parseNewsletterMetadata: (raw: unknown) => NewsletterMetadata;
 export declare const parseNewsletterInsights: (raw: unknown) => NewsletterInsight[];
 /**
  * Normalise a pending-invites answer (D-0671-D1): the payload is
@@ -118,6 +129,23 @@ export declare const NEWSLETTER_BATCH_DEFAULT_DELAY_MS = 550;
  * answer, so a malformed entry is a structured refusal.
  */
 export declare const parseNewsletterSubscribedList: (raw: unknown) => NewsletterMetadata[];
+/**
+ * HB-1083: channel post mutation wire facts — the relay
+ * stanza for a newsletter post edit carries edit="3"
+ * and a revoke edit="8" (the reaction removal's "7" and
+ * the ordinary edit's "1" are different operations);
+ * the stanza is addressed under the ORIGINAL client
+ * message id; an edit carries the replacement as a
+ * protocol message (field 12: key 1, type 14, edited
+ * message 14 — the same recorded layout the rich edit
+ * builder writes); a revoke empties the plaintext.
+ */
+export declare const NEWSLETTER_POST_EDIT_ATTR = "3";
+export declare const NEWSLETTER_POST_REVOKE_ATTR = "8";
+/** Build the recorded channel post edit stanza (HB-1083): edit="3", addressed under the original post id, plaintext carrying the edited-message protocol payload. */
+export declare const buildNewsletterPostEditNode: (jid: string, id: string, content: ContentInput, type?: string) => BinaryNode;
+/** Build the recorded channel post revoke stanza (HB-1083): edit="8", addressed under the original post id, plaintext emptied. */
+export declare const buildNewsletterPostRevokeNode: (jid: string, id: string) => BinaryNode;
 export declare class NewsletterService implements DomainService {
     private readonly port;
     private readonly bus?;
@@ -142,6 +170,16 @@ export declare class NewsletterService implements DomainService {
      * emit slot threw raw after the write had landed.
      */
     private readonly busEmit;
+    /**
+     * HB-1004 addendum 314: the port.query slot, snapshotted
+     * and bound at construction for the direct message
+     * sends (reaction, post edit/revoke) — the constructor
+     * pinned the slot for the IqClient, but reactToMessage
+     * read `this.port.query` live again, so a port whose
+     * query slot flipped or was revoked after construction
+     * turned the reaction verdict into a raw rejection.
+     */
+    private readonly portQuery;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
@@ -190,7 +228,45 @@ export declare class NewsletterService implements DomainService {
     muteNewsletter(jid: string): Promise<void>;
     unmuteNewsletter(jid: string): Promise<void>;
     reactToMessage(jid: string, messageId: string, reaction?: string): Promise<void>;
+    /**
+     * HB-1083: edit one channel post — the edit="3"
+     * stanza under the original post id, ack-tracked
+     * like the reaction send (the server's error reply
+     * is not mistaken for success).
+     */
+    editNewsletterPost(jid: string, id: string, content: ContentInput, type?: string): Promise<void>;
+    /**
+     * HB-1083: revoke (delete) one channel post — the
+     * edit="8" stanza under the original post id with
+     * the plaintext emptied, ack-tracked like the edit.
+     */
+    deleteNewsletterPost(jid: string, id: string): Promise<void>;
+    /**
+     * HB-1004 addendum 314: run one direct message send on
+     * the construction-bound query slot — a host query
+     * throwing synchronously at call time takes the iq
+     * query verdict (the IqClient runQuery shape); a
+     * rejection of the returned promise is the query's own
+     * failure and travels as-is.
+     */
+    private queryMessage;
+    /** Parse the message refs of one message_updates answer (shared by fetchMessages and fetchUpdates). */
+    private parseMessageRefs;
     fetchMessages(jid: string, count: number): Promise<NewsletterMessageRef[]>;
+    /**
+     * HB-1084: paged incremental channel updates — the
+     * message_updates read with an `after` server-id
+     * cursor and/or a `since` epoch-seconds floor, so a
+     * host can page forward from the last ref it holds
+     * instead of refetching the newest page. Refs parse
+     * and dedupe exactly like fetchMessages; no view
+     * event is emitted (this is a sync read, not a view).
+     */
+    fetchUpdates(jid: string, options?: {
+        count?: number;
+        after?: string;
+        since?: number;
+    }): Promise<NewsletterMessageRef[]>;
     /**
      * Resolve a channel invite (a `whatsapp.com/channel/...` link or a
      * bare code) to the channel's JID (D-1504-A): an invite-keyed Mex

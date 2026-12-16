@@ -301,7 +301,7 @@ const makeMediaPort = (responder) => {
 			return 'registered'
 		},
 		creds() {
-			return { me: { id: '111@s.whatsapp.net' }, registrationId: 42 }
+			return { me: { id: '628111@s.whatsapp.net' }, registrationId: 42 }
 		},
 		get signal() {
 			return undefined

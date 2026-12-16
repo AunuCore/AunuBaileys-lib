@@ -20,13 +20,13 @@ const GOLDEN = [
 	},
 	{
 		name: 'JID pair attr value (nibble user + token server)',
-		node: { tag: 'a', attrs: { zz: '123@s.whatsapp.net' } },
-		bytes: [0, 248, 3, 252, 1, 97, 252, 2, 122, 122, 250, 255, 130, 18, 63, 3]
+		node: { tag: 'a', attrs: { zz: '628123@s.whatsapp.net' } },
+		bytes: [0, 248, 3, 252, 1, 97, 252, 2, 122, 122, 250, 255, 3, 98, 129, 35, 3]
 	},
 	{
 		name: 'AD JID attr value (device + LID domain type)',
-		node: { tag: 'a', attrs: { zz: '999:2@lid' } },
-		bytes: [0, 248, 3, 252, 1, 97, 252, 2, 122, 122, 247, 1, 2, 255, 130, 153, 159]
+		node: { tag: 'a', attrs: { zz: '628999:2@lid' } },
+		bytes: [0, 248, 3, 252, 1, 97, 252, 2, 122, 122, 247, 1, 2, 255, 3, 98, 137, 153]
 	},
 	{
 		name: 'binary content',
@@ -61,8 +61,8 @@ test('long string content uses BINARY_20 and round-trips as bytes', () => {
 
 const ROUND_TRIPS = [
 	{ tag: 'message', attrs: { id: 'ABC123', type: 'text' }, content: [{ tag: 'body', attrs: {} }] },
-	{ tag: 'iq', attrs: { to: '123@s.whatsapp.net', type: 'get', xmlns: 'w:p' }, content: [{ tag: 'ping', attrs: {} }] },
-	{ tag: 'presence', attrs: { from: '999:2@lid', type: 'available' } },
+	{ tag: 'iq', attrs: { to: '628123@s.whatsapp.net', type: 'get', xmlns: 'w:p' }, content: [{ tag: 'ping', attrs: {} }] },
+	{ tag: 'presence', attrs: { from: '628999:2@lid', type: 'available' } },
 	{ tag: 'x', attrs: { hex: 'DEADBEEF', num: '0812.34-56', empty: '' } },
 	{
 		tag: 'a',
@@ -110,7 +110,7 @@ test('decoder rejects nesting beyond the depth cap', () => {
 })
 
 test('decoder inflates a compressed frame', () => {
-	const node = { tag: 'a', attrs: { zz: '123@s.whatsapp.net' } }
+	const node = { tag: 'a', attrs: { zz: '628123@s.whatsapp.net' } }
 	const plain = encodeNode(node)
 	const compressed = new Uint8Array(deflateSync(plain.subarray(1)))
 	const frame = new Uint8Array(compressed.length + 1)

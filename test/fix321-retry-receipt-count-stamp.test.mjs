@@ -154,7 +154,17 @@ test('HB-609 add. 69: the stamp caps at 5 across a long load-phase series', asyn
 		await settle()
 	}
 
-	assert.deepEqual(retryStamps(s.port), ['1', '2', '3', '4', '5', '5', '5'], 'the stamp never passes the re-send bound')
+	// Batch 3.0.26 item 148 (HB-1038 addendum 10): the
+	// load-phase recovery series shares the re-send cap —
+	// at 5 the series stops issuing receipts and
+	// dead-letters ONCE instead of stamping 5 forever.
+	assert.deepEqual(retryStamps(s.port), ['1', '2', '3', '4', '5'], 'the stamp stops at the re-send bound')
+	assert.equal(s.service.deadLetters().length, 1, 'the capped series dead-letters exactly once')
+	assert.equal(s.service.deadLetters()[0].errorCode, 'messages/recovery-receipt-limit')
+	s.port.inject(encNode('S3'))
+	await settle()
+	assert.deepEqual(retryStamps(s.port), ['1', '2', '3', '4', '5'], 'no further receipt after the cap')
+	assert.equal(s.service.deadLetters().length, 1, 'the cap verdict does not re-record')
 	s.service.dispose()
 })
 

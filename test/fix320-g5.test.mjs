@@ -448,7 +448,9 @@ test('HB-1018 add. 61: lone-surrogate group and newsletter display text refused 
 			invite: `I${LONE}`
 		}
 	})
-	assert.equal(parsed.name, '')
+	// Item 115: a nameless payload omits name — the refused
+	// display text surfaces as absent (undefined), not ''.
+	assert.equal(parsed.name, undefined)
 	assert.equal(parsed.description, undefined)
 	assert.equal(parsed.invite, undefined)
 	assert.equal(parseNewsletterMetadata({ id: CH, name: `N ${EMOJI}` }).name, `N ${EMOJI}`)

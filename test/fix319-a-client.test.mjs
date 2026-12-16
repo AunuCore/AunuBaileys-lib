@@ -32,6 +32,8 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import test from 'node:test'
 
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
+
 import { createClient, fetchLatestWaWebVersion } from '../dist/esm/client/index.js'
 import { encodeNode } from '../dist/esm/kernel/codec/index.js'
 import {
@@ -102,7 +104,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -198,7 +200,7 @@ test('HB-1035 add. 1: message/notification/receipt are acked from the core, call
 		assert.equal(client.session.state(), 'registered')
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'MSG1', from: '999@s.whatsapp.net', participant: '888@s.whatsapp.net', type: 'text' },
+			attrs: { id: 'MSG1', from: '628999@s.whatsapp.net', participant: '628888@s.whatsapp.net', type: 'text' },
 			content: []
 		})
 		await pushNode(rig, {
@@ -208,15 +210,15 @@ test('HB-1035 add. 1: message/notification/receipt are acked from the core, call
 		})
 		await pushNode(rig, {
 			tag: 'receipt',
-			attrs: { id: 'REC1', from: '999@s.whatsapp.net', type: 'read' },
+			attrs: { id: 'REC1', from: '628999@s.whatsapp.net', type: 'read' },
 			content: []
 		})
 		await pushNode(rig, {
 			tag: 'call',
-			attrs: { id: 'CALL1', from: '999@s.whatsapp.net' },
+			attrs: { id: 'CALL1', from: '628999@s.whatsapp.net' },
 			content: []
 		})
-		await pushNode(rig, { tag: 'message', attrs: { from: '999@s.whatsapp.net' }, content: [] })
+		await pushNode(rig, { tag: 'message', attrs: { from: '628999@s.whatsapp.net' }, content: [] })
 		await waitFor(
 			() => rig.receivedNodes.filter((node) => node.tag === 'ack').length >= 3,
 			'three stanza acks'
@@ -228,10 +230,10 @@ test('HB-1035 add. 1: message/notification/receipt are acked from the core, call
 		assert.deepEqual(byClass.message, {
 			class: 'message',
 			id: 'MSG1',
-			to: '999@s.whatsapp.net',
-			participant: '888@s.whatsapp.net',
+			to: '628999@s.whatsapp.net',
+			participant: '628888@s.whatsapp.net',
 			type: 'text',
-			from: '12345@s.whatsapp.net'
+			from: '6212345@s.whatsapp.net'
 		})
 		assert.equal(byClass.notification.id, 'NOT1')
 		assert.equal(byClass.notification.to, '@s.whatsapp.net', 'HB-1035 addendum 32: the ack echoes the JID-pair-decoded server address')
@@ -252,7 +254,7 @@ test('HB-1035 add. 2: peer offline_preview draws no batch; server previews coale
 		// A peer-spoofed preview is not a server stanza: no batch.
 		await pushNode(rig, {
 			tag: 'ib',
-			attrs: { from: '999@s.whatsapp.net' },
+			attrs: { from: '628999@s.whatsapp.net' },
 			content: [{ tag: 'offline_preview', attrs: {} }]
 		})
 		await new Promise((resolve) => setTimeout(resolve, 120))
@@ -312,7 +314,7 @@ test('HB-1035 add. 2: core ack waits for async stanza handlers to settle', async
 		})
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'MSG-ASYNC', from: '999@s.whatsapp.net', type: 'text' },
+			attrs: { id: 'MSG-ASYNC', from: '628999@s.whatsapp.net', type: 'text' },
 			content: []
 		})
 		await new Promise((resolve) => setTimeout(resolve, 150))
@@ -341,8 +343,8 @@ test('HB-1032: peer-from pair-device/failure/success are ignored, bad QR refs fi
 	const closes = []
 	client.events.on('close', (info) => closes.push(info))
 	try {
-		await pushNode(rig, pairDeviceStanza('PEER1', ['peer-ref'], '999@s.whatsapp.net'))
-		await pushNode(rig, { tag: 'failure', attrs: { from: '999@s.whatsapp.net', reason: '401' } })
+		await pushNode(rig, pairDeviceStanza('PEER1', ['peer-ref'], '628999@s.whatsapp.net'))
+		await pushNode(rig, { tag: 'failure', attrs: { from: '628999@s.whatsapp.net', reason: '401' } })
 		await new Promise((resolve) => setTimeout(resolve, 150))
 		assert.equal(qrs.length, 0, 'no QR from a peer pair-device')
 		assert.equal(
@@ -782,14 +784,14 @@ test('HB-895 add. 8: malformed provider returns fail the upload structured, noth
 				return replyIq(node)
 			}
 		})
-		const signalProvider = {
-			kind: 'stub',
+		// HB-789 add. 4: full provider surface; the variant's malformed returns are the rig's.
+		const signalProvider = stubSignalProvider({
 			ownPreKeyBundle: async ({ oneTimeCount }) =>
 				oneTimeCount === 0 ? validBundle([]) : variant.bundle,
 			registrationId: variant.registrationIdImpl ?? (async () => variant.registrationId ?? 4242),
 			identityKeyPair: async () =>
 				'identity' in variant ? variant.identity : { publicKey: new Uint8Array(32).fill(9), privateKey: new Uint8Array(32) }
-		}
+		})
 		const client = createClient({
 			url: rig.url,
 			certRootPublicKey: rig.rootPublicKey,
@@ -842,8 +844,8 @@ test('HB-1018 add. 26: control bytes in me.id and pairingCode are refused at the
 		() => normalizeCredentials({ ...base(), pairingCode: 'ABCD\u007f1234' }),
 		(err) => err.code === 'session/bad-credentials'
 	)
-	const good = normalizeCredentials({ ...base(), me: { id: '123@s.whatsapp.net' }, pairingCode: 'ABCD1234' })
-	assert.equal(good.me.id, '123@s.whatsapp.net')
+	const good = normalizeCredentials({ ...base(), me: { id: '628123@s.whatsapp.net' }, pairingCode: 'ABCD1234' })
+	assert.equal(good.me.id, '628123@s.whatsapp.net')
 })
 
 // ------------------------------------------------------------- HB-1004 add. 69

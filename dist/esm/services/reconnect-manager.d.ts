@@ -15,6 +15,16 @@ export declare const RECONNECT_ANTI_BAN_THRESHOLD = 3;
 export declare const RECONNECT_ANTI_BAN_WINDOW_MS = 600000;
 /** Default cooldown waited out before reconnecting resumes (HB-992). */
 export declare const RECONNECT_ANTI_BAN_COOLDOWN_MS = 900000;
+/**
+ * HB-1053 addendum 4: server close codes that revoke the session
+ * itself (unauthorized, forbidden, session replaced, logged
+ * out) — the same terminal set the client's internal reconnect
+ * honours. Without a host `isLoggedOutClose` predicate these
+ * codes give up instead of reconnecting: a revoked session
+ * replayed forever is the companion-replacement ping-pong that
+ * draws bans.
+ */
+export declare const RECONNECT_TERMINAL_CLOSE_CODES: ReadonlySet<number>;
 export interface ReconnectCloseInfo {
     unexpected?: boolean;
     code?: number;
@@ -70,7 +80,7 @@ export interface ReconnectManagerOptions {
     versionProvider?: () => Promise<number[] | undefined> | number[] | undefined;
     /** Called once when the manager stops reconnecting for good: a logged-out close, or the attempt budget running out. Carries the last close/failure code when one is known. */
     onGiveUp?: (code?: number) => void;
-    /** Caller predicate marking a close as logged-out. The tree records no logout code, so this decision stays with the host. */
+    /** Caller predicate marking a close as logged-out. When supplied it replaces the default verdict (the tree's terminal close codes 401/403/411/440, HB-1053 addendum 4) wholesale. */
     isLoggedOutClose?: (info: ReconnectCloseInfo) => boolean;
     /** Optional attempt budget (local option, sanitised). Absent means the manager keeps retrying until dispose or a logged-out close. */
     maxAttempts?: number;

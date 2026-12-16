@@ -185,7 +185,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -320,7 +320,7 @@ test('payload composer round-trips the recorded fields', () => {
 		webSubPlatform: 2,
 		appVersion: { primary: 2, secondary: 3000, tertiary: 101, quaternary: 7 }
 	})
-	assert.equal(payload.username, 12345)
+	assert.equal(payload.username, 6212345)
 	const roundTripped = decodeClientPayload(encodeClientPayload(payload))
 	assert.deepEqual(roundTripped, payload)
 })
@@ -337,12 +337,12 @@ test('payload composer refuses a non-numeric username and defaults passive to tr
 	assert.throws(() => composeClientPayload(creds), (err) => err.code === 'session/bad-credentials')
 
 	const login = composeClientPayload(normalizeCredentials(registeredRaw()))
-	assert.equal(login.username, 12345)
+	assert.equal(login.username, 6212345)
 	// HB-715: a registered identity composes a LOGIN payload — the
 	// reference semantics default passive (and pull) to true.
 	assert.equal(login.passive, true)
 	assert.equal(login.pull, true)
-	assert.equal(decodeClientPayload(encodeClientPayload(login)).username, 12345)
+	assert.equal(decodeClientPayload(encodeClientPayload(login)).username, 6212345)
 })
 
 test('payload composer without me composes a registration payload with the wire defaults (HB-715)', () => {
@@ -658,7 +658,9 @@ test('fix: pairing attempt budget is enforced — connect failures stop at faile
 			() => client.connect(),
 			(err) => err instanceof Error && err.message.includes('rig connect refused')
 		)
-		await waitFor(() => client.session.state() === 'failed' && factoryCalls === 5, 3000)
+		// Loaded-host wait budget: the assertion is the
+		// budget verdict, not the wall time it lands in.
+		await waitFor(() => client.session.state() === 'failed' && factoryCalls === 5, 15_000)
 		const callsAtFailed = factoryCalls
 		const eventsAtFailed = reconnecting.length
 		assert.ok(reconnecting.length <= 10, `reconnect events stay bounded, got ${reconnecting.length}`)

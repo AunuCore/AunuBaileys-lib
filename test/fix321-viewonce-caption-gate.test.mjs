@@ -14,8 +14,8 @@ import { ViewOnceDownloader } from '../dist/esm/services/view-once-download.js'
 const KEY = new Uint8Array(32).fill(7)
 const voMsg = (caption) => ({
 	id: 'm1',
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	viewOnce: 'v2',

@@ -8,7 +8,7 @@
 // under thread_metadata) or a flat shape — and both are normalised
 // here; a payload matching neither is a structured error.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.NewsletterService = exports.parseNewsletterSubscribedList = exports.NEWSLETTER_BATCH_DEFAULT_DELAY_MS = exports.MAX_NEWSLETTER_BATCH = exports.parseNewsletterPendingInvites = exports.parseNewsletterInsights = exports.parseNewsletterMetadata = exports.buildForwardChannelContent = exports.normalizeForwardedNewsletterInfo = exports.extractNewsletterInviteCode = exports.MAX_NEWSLETTER_PICTURE_BYTES = void 0;
+exports.NewsletterService = exports.buildNewsletterPostRevokeNode = exports.buildNewsletterPostEditNode = exports.NEWSLETTER_POST_REVOKE_ATTR = exports.NEWSLETTER_POST_EDIT_ATTR = exports.parseNewsletterSubscribedList = exports.NEWSLETTER_BATCH_DEFAULT_DELAY_MS = exports.MAX_NEWSLETTER_BATCH = exports.parseNewsletterPendingInvites = exports.parseNewsletterInsights = exports.parseNewsletterMetadata = exports.decodeBinaryNewsletterMetadata = exports.buildForwardChannelContent = exports.normalizeForwardedNewsletterInfo = exports.extractNewsletterInviteCode = exports.MAX_NEWSLETTER_PICTURE_BYTES = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -16,6 +16,7 @@ const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const iq_js_1 = require("./iq.js");
 const media_js_1 = require("./media.js");
+const proto_js_1 = require("../kernel/session/proto.js");
 const message_proto_js_1 = require("./message-proto.js");
 /**
  * HB-1004 addendum 129: a foreign error's `code` read is guarded —
@@ -495,7 +496,105 @@ const RECORDED_MUTE_STATES = new Set(['ON', 'OFF']);
 const RECORDED_INVITE_STATES = new Set(['pending']);
 /** Message stanza types this tree records (the stanzaTypeFor set): a fetched ref's type outside it is omitted (HB-657 addendum 6). */
 const RECORDED_MESSAGE_REF_TYPES = new Set(['text', 'media', 'reaction', 'poll', 'event']);
+/**
+ * HB-1084: decode a binary (non-JSON) newsletter
+ * metadata payload — the WMex binary form a metadata
+ * answer can arrive in. The binary node encoding
+ * embeds its strings verbatim, so the decoder scans
+ * the payload recursively (bounded) for the channel
+ * identity: exactly one distinct 120363… channel id
+ * must be stated (the donor's recoverNewsletterId
+ * rule), a VERIFIED/UNVERIFIED token states the
+ * verification when exactly one is present, and a
+ * stated name attribute surfaces under the same
+ * display bound as the JSON parser. Zero or several
+ * channel ids refuse: guessing an identity would mint
+ * metadata for a channel the payload never named.
+ */
+const decodeBinaryNewsletterMetadata = (raw) => {
+    const fragments = [];
+    const names = [];
+    let examined = 0;
+    const walk = (value, depth) => {
+        examined += 1;
+        if (examined > 4096 || depth > 16) {
+            return;
+        }
+        if (typeof value === 'string') {
+            fragments.push(value.slice(0, 8192));
+            return;
+        }
+        if (value instanceof Uint8Array) {
+            try {
+                fragments.push(new TextDecoder('utf-8', { fatal: false }).decode(value.subarray(0, 65536)));
+            }
+            catch {
+                // An undecodable byte run states no identity.
+            }
+            return;
+        }
+        if (Array.isArray(value)) {
+            for (const entry of value.slice(0, 256)) {
+                walk(entry, depth + 1);
+            }
+            return;
+        }
+        if (isRecord(value)) {
+            let entries;
+            try {
+                entries = Object.entries(value).slice(0, 64);
+            }
+            catch {
+                return;
+            }
+            for (const [key, entry] of entries) {
+                if (key === 'name' && typeof entry === 'string') {
+                    names.push(entry);
+                }
+                walk(entry, depth + 1);
+            }
+        }
+    };
+    walk(raw, 0);
+    const channelIds = new Set();
+    for (const fragment of fragments) {
+        for (const match of fragment.matchAll(/120363\d{5,29}@newsletter/g)) {
+            channelIds.add(match[0]);
+        }
+        for (const match of fragment.matchAll(/(?<!\d)120363\d{5,29}(?!\d|@)/g)) {
+            channelIds.add(`${match[0]}@newsletter`);
+        }
+    }
+    const [onlyId] = [...channelIds];
+    if (channelIds.size !== 1 || onlyId === undefined) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'binary newsletter metadata payload did not state exactly one channel id', {
+            candidates: channelIds.size
+        });
+    }
+    const metadata = { id: onlyId };
+    const verifications = new Set();
+    for (const fragment of fragments) {
+        for (const match of fragment.matchAll(/\b(VERIFIED|UNVERIFIED)\b/g)) {
+            verifications.add(match[1]);
+        }
+    }
+    if (verifications.size === 1) {
+        metadata.verification = [...verifications][0];
+    }
+    const name = names.find((candidate) => candidate.trim().length > 0 && candidate.length <= MAX_NEWSLETTER_TEXT_LENGTH && !DISPLAY_TEXT_FORBIDDEN.test(candidate) && !(0, safe_render_js_1.hasLoneSurrogate)(candidate));
+    if (name !== undefined) {
+        metadata.name = name;
+    }
+    return metadata;
+};
+exports.decodeBinaryNewsletterMetadata = decodeBinaryNewsletterMetadata;
 const parseNewsletterMetadata = (raw) => {
+    // HB-1084: a binary payload (bytes, or a binary node)
+    // takes the binary decoder instead of the JSON
+    // record path.
+    if (raw instanceof Uint8Array || (isRecord(raw) && typeof raw.tag === 'string')) {
+        return (0, exports.decodeBinaryNewsletterMetadata)(raw);
+    }
     if (!isRecord(raw)) {
         throw new errors_js_1.KernelError('service/invalid-response', 'newsletter metadata payload was not an object', {});
     }
@@ -600,10 +699,16 @@ const parseNewsletterMetadata = (raw) => {
     const picture = (isRecord(threadPictureRaw) ? threadPictureRaw : undefined) ?? (isRecord(rawPictureRaw) ? rawPictureRaw : undefined);
     const subscribersRaw = threadSubscribers ?? rawSubscribers;
     const creationRaw = threadCreation ?? rawCreation;
-    const metadata = {
-        id,
-        name: displayTextValue(threadNameRaw) ?? displayTextValue(rawNameRaw) ?? ''
-    };
+    const metadata = { id };
+    // HB-896 addendum 2: name was always filled, with ''
+    // when the payload stated no usable name — a consumer
+    // could not tell a nameless channel from one the
+    // server named empty. Like description/invite, an
+    // absent or unbound name is omitted.
+    const name = displayTextValue(threadNameRaw) ?? displayTextValue(rawNameRaw);
+    if (name !== undefined) {
+        metadata.name = name;
+    }
     const description = displayTextValue(threadDescriptionRaw) ?? displayTextValue(rawDescriptionRaw);
     if (description !== undefined) {
         metadata.description = description;
@@ -717,6 +822,28 @@ const MAX_PENDING_INVITES = 1024;
  * entry without a usable metric id or numeric value — is a
  * structured refusal, never a fabricated empty result.
  */
+/**
+ * HB-1018 addendum 108: one metric-label domain for the
+ * request and the response — the request accepted
+ * internal-space labels the response parser then
+ * rejected whole. A metric label is trim-nonempty,
+ * within the request cap, and free of control, C1,
+ * bidi, zero-width, and lone-surrogate bytes; internal
+ * spaces stay legal on both sides.
+ * HB-896 addendum 2: the label is still an identifier
+ * (addendum 1), so punctuation outside the identifier
+ * set refuses — the addendum-108 domain let 'bad
+ * metric!' surface as a metric name. A label is
+ * letters/digits with internal spaces and the
+ * identifier punctuation '_', '-' and '.', never
+ * edged by a space.
+ */
+const isInsightMetricLabel = (value) => typeof value === 'string' &&
+    value.trim().length > 0 &&
+    value === value.trim() &&
+    value.length <= 256 &&
+    !(0, safe_render_js_1.hasLoneSurrogate)(value) &&
+    /^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(value);
 const parseNewsletterInsights = (raw) => {
     // HB-1004 addendum 60: snapshot raw.insights once — the guard
     // and the value used to be two reads a getter could flip.
@@ -762,7 +889,7 @@ const parseNewsletterInsights = (raw) => {
             // identifier binding every other id in this module
             // carries; the numeric form already takes its
             // non-negative safe-integer domain below.
-            const stringValue = (value) => ((0, iq_js_1.isCleanIdentifier)(value) ? value : undefined);
+            const stringValue = (value) => (isInsightMetricLabel(value) ? value : undefined);
             // HB-974 addendum 11: a numeric metric id in the
             // answer takes the request-side domain — a negative
             // or fractional number is not an id, and stringifying
@@ -942,6 +1069,59 @@ const parseNewsletterSubscribedList = (raw) => {
     return subscribed;
 };
 exports.parseNewsletterSubscribedList = parseNewsletterSubscribedList;
+/**
+ * HB-1083: channel post mutation wire facts — the relay
+ * stanza for a newsletter post edit carries edit="3"
+ * and a revoke edit="8" (the reaction removal's "7" and
+ * the ordinary edit's "1" are different operations);
+ * the stanza is addressed under the ORIGINAL client
+ * message id; an edit carries the replacement as a
+ * protocol message (field 12: key 1, type 14, edited
+ * message 14 — the same recorded layout the rich edit
+ * builder writes); a revoke empties the plaintext.
+ */
+exports.NEWSLETTER_POST_EDIT_ATTR = '3';
+exports.NEWSLETTER_POST_REVOKE_ATTR = '8';
+const buildNewsletterEditProto = (channelJid, id, content) => {
+    const key = new proto_js_1.ProtoWriter().stringField(1, channelJid).boolField(2, true).stringField(3, id);
+    const protocol = new proto_js_1.ProtoWriter().bytesField(1, key.finish()).varintField(2, 14).bytesField(14, (0, message_proto_js_1.buildMessageProto)(content));
+    return new proto_js_1.ProtoWriter().bytesField(12, protocol.finish()).finish();
+};
+/** Build the recorded channel post edit stanza (HB-1083): edit="3", addressed under the original post id, plaintext carrying the edited-message protocol payload. */
+const buildNewsletterPostEditNode = (jid, id, content, type) => {
+    const channelJid = canonicalNewsletterJid(jid, 'buildNewsletterPostEditNode requires a channel JID');
+    const postId = reqNonBlankId(id, 'buildNewsletterPostEditNode requires a non-empty string post id');
+    if (content === undefined || content === null) {
+        throw new errors_js_1.KernelError('service/invalid-request', 'buildNewsletterPostEditNode requires replacement content', {});
+    }
+    let stanzaType;
+    if (type !== undefined) {
+        stanzaType = reqNonBlankId(type, 'buildNewsletterPostEditNode type must be a non-empty string when present');
+    }
+    else if ((0, message_proto_js_1.contentKindOf)(content) === 'text') {
+        stanzaType = 'text';
+    }
+    else {
+        throw new errors_js_1.KernelError('service/invalid-request', `buildNewsletterPostEditNode content of kind "${(0, message_proto_js_1.contentKindOf)(content)}" needs an explicit stanza type (no per-kind mapping is invented)`, { kind: (0, message_proto_js_1.contentKindOf)(content) });
+    }
+    return {
+        tag: 'message',
+        attrs: { to: channelJid, id: postId, type: stanzaType, edit: exports.NEWSLETTER_POST_EDIT_ATTR },
+        content: [{ tag: 'plaintext', attrs: {}, content: buildNewsletterEditProto(channelJid, postId, content) }]
+    };
+};
+exports.buildNewsletterPostEditNode = buildNewsletterPostEditNode;
+/** Build the recorded channel post revoke stanza (HB-1083): edit="8", addressed under the original post id, plaintext emptied. */
+const buildNewsletterPostRevokeNode = (jid, id) => {
+    const channelJid = canonicalNewsletterJid(jid, 'buildNewsletterPostRevokeNode requires a channel JID');
+    const postId = reqNonBlankId(id, 'buildNewsletterPostRevokeNode requires a non-empty string post id');
+    return {
+        tag: 'message',
+        attrs: { to: channelJid, id: postId, edit: exports.NEWSLETTER_POST_REVOKE_ATTR },
+        content: [{ tag: 'plaintext', attrs: {}, content: new Uint8Array(0) }]
+    };
+};
+exports.buildNewsletterPostRevokeNode = buildNewsletterPostRevokeNode;
 class NewsletterService {
     port;
     bus;
@@ -971,6 +1151,16 @@ class NewsletterService {
      * emit slot threw raw after the write had landed.
      */
     busEmit;
+    /**
+     * HB-1004 addendum 314: the port.query slot, snapshotted
+     * and bound at construction for the direct message
+     * sends (reaction, post edit/revoke) — the constructor
+     * pinned the slot for the IqClient, but reactToMessage
+     * read `this.port.query` live again, so a port whose
+     * query slot flipped or was revoked after construction
+     * turned the reaction verdict into a raw rejection.
+     */
+    portQuery;
     constructor(port, bus) {
         this.port = port;
         this.bus = bus;
@@ -993,6 +1183,15 @@ class NewsletterService {
         }
         if (!isLiveFunction(querySlot)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'NewsletterService port.query must be a function', {});
+        }
+        // HB-1004 addendum 314: bind the pinned slot now (the
+        // IqClient shape) — the direct message sends run on
+        // this snapshot, never on a live re-read.
+        try {
+            this.portQuery = querySlot.bind(port);
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'NewsletterService port.query could not be bound', {});
         }
         // HB-975 addendum 25: an array bus with an emit property
         // is not an event bus.
@@ -1079,8 +1278,15 @@ class NewsletterService {
         // shape, so each recorded id is tried in order and the first
         // answer that parses wins. When every id fails, the LAST
         // failure is the one reported — it is the freshest evidence.
+        // HB-631 addendum 21: pin the lifecycle epoch — the
+        // rotation used to send the next query after a
+        // dispose landed mid-rotation.
+        const epochAtSend = this.lifecycleEpoch;
         let lastError;
         for (const queryId of METADATA_QUERY_ID_ROTATION) {
+            if (this.disposedFlag || !this.epochCurrent(epochAtSend)) {
+                throw new errors_js_1.KernelError('service/disposed', 'the newsletter service has been disposed', {});
+            }
             if (!QUERY_ID_SHAPE.test(queryId)) {
                 continue;
             }
@@ -1180,20 +1386,12 @@ class NewsletterService {
                     metricId = String(metric);
                 }
                 else if (
-                // A metric label may carry internal spaces (HB-1018
-                // add. 9 display-text shape); cap its length and refuse
-                // control bytes (HB-982 add. 17 / HB-1018 add. 24).
-                // HB-1018 addendum 105: the C0/DEL-only gate
-                // let bidi/C1/lone-surrogate labels depart
-                // while the response parser binds the same
-                // metric to the full clean alphabet. The
-                // request side takes the full alphabet too
-                // (internal spaces stay legal).
-                typeof metric === 'string' &&
-                    metric.trim().length > 0 &&
-                    metric.length <= 256 &&
-                    !(0, safe_render_js_1.hasLoneSurrogate)(metric) &&
-                    !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(metric)) {
+                // HB-1018 addendum 108: the request side takes
+                // the same metric-label domain the response
+                // parser binds (isInsightMetricLabel) —
+                // internal spaces stay legal; forbidden
+                // bytes refuse on both sides.
+                isInsightMetricLabel(metric)) {
                     metricId = metric;
                 }
                 else {
@@ -1742,7 +1940,7 @@ class NewsletterService {
         if (reaction !== undefined && (reaction.trim().length === 0 || reaction.length > MAX_NEWSLETTER_TEXT_LENGTH || DISPLAY_TEXT_FORBIDDEN.test(reaction))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'reactToMessage reaction must be display text within the length cap when present', {});
         }
-        const result = await (0, thenable_js_1.adoptThenable)(this.port.query({
+        const result = await this.queryMessage({
             tag: 'message',
             attrs: {
                 to: channelJid,
@@ -1751,7 +1949,7 @@ class NewsletterService {
                 ...(reaction ? {} : { edit: '7' })
             },
             content: [{ tag: 'reaction', attrs: reaction ? { code: reaction } : {} }]
-        }));
+        });
         // The reaction is a <message> stanza, not an iq, so the iq
         // shape check does not apply — but the server's error reply
         // must not be mistaken for success. assertIqOk is the same
@@ -1763,23 +1961,52 @@ class NewsletterService {
             ...(reaction ? { reaction } : {})
         }, epochAtSend);
     }
-    async fetchMessages(jid, count) {
+    /**
+     * HB-1083: edit one channel post — the edit="3"
+     * stanza under the original post id, ack-tracked
+     * like the reaction send (the server's error reply
+     * is not mistaken for success).
+     */
+    async editNewsletterPost(jid, id, content, type) {
         this.assertLive();
-        // HB-631 addendum 16: pin the lifecycle epoch.
-        const epochAtSend = this.lifecycleEpoch;
-        // HB-887: the jid went out verbatim as the query's `to` —
-        // the encoder drops a non-string attribute and forwards an
-        // empty string untouched, so a malformed address departed
-        // as an iq with no target (or an empty one) instead of
-        // failing at this boundary like the sibling channel
-        // operations.
-        const channelJid = canonicalNewsletterJid(jid, 'fetchMessages requires a channel JID');
-        const result = await this.iq.queryIq({
-            to: channelJid,
-            xmlns: 'newsletter',
-            type: 'get',
-            child: { tag: 'message_updates', attrs: { count: String((0, iq_js_1.sanitizeLimit)(count, 50, 500)) } }
-        });
+        const node = (0, exports.buildNewsletterPostEditNode)(jid, id, content, type);
+        const result = await this.queryMessage(node);
+        (0, iq_js_1.assertIqOk)(result, 'newsletter:post-edit');
+    }
+    /**
+     * HB-1083: revoke (delete) one channel post — the
+     * edit="8" stanza under the original post id with
+     * the plaintext emptied, ack-tracked like the edit.
+     */
+    async deleteNewsletterPost(jid, id) {
+        this.assertLive();
+        const node = (0, exports.buildNewsletterPostRevokeNode)(jid, id);
+        const result = await this.queryMessage(node);
+        (0, iq_js_1.assertIqOk)(result, 'newsletter:post-revoke');
+    }
+    /**
+     * HB-1004 addendum 314: run one direct message send on
+     * the construction-bound query slot — a host query
+     * throwing synchronously at call time takes the iq
+     * query verdict (the IqClient runQuery shape); a
+     * rejection of the returned promise is the query's own
+     * failure and travels as-is.
+     */
+    async queryMessage(node) {
+        let result;
+        try {
+            result = this.portQuery(node);
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            throw new errors_js_1.KernelError('iq/query-failed', 'the session port threw when a newsletter message was sent', {});
+        }
+        return (0, thenable_js_1.adoptThenable)(result);
+    }
+    /** Parse the message refs of one message_updates answer (shared by fetchMessages and fetchUpdates). */
+    parseMessageRefs(result) {
         const updates = (0, iq_js_1.childOf)(result, 'message_updates');
         if (!updates) {
             throw new errors_js_1.KernelError('service/invalid-response', 'newsletter fetch response carried no message_updates node', {});
@@ -1803,14 +2030,6 @@ class NewsletterService {
             if (examinedRefs > MAX_FETCHED_MESSAGE_REFS * 8) {
                 break;
             }
-            // HB-657 addendum 6: a ref is bound like every
-            // other identifier this module reports — each
-            // field must be a clean identifier or it is
-            // omitted, the type must be a recorded stanza
-            // type, and an entry stating no identity at all
-            // (a type alone names no message) is skipped
-            // instead of surfacing as an empty ref that
-            // inflates the view count below.
             const ref = {};
             const serverId = (0, iq_js_1.attrOf)(entry, 'server_id');
             if ((0, iq_js_1.isCleanIdentifier)(serverId)) {
@@ -1827,10 +2046,6 @@ class NewsletterService {
             if (ref.serverId === undefined && ref.id === undefined) {
                 continue;
             }
-            // HB-657 addendum 6: dedupe on the stated
-            // identity pair (serverId, id) — the same ref
-            // listed twice surfaces once, and the view
-            // count below counts only refs that survived.
             const refKey = JSON.stringify([ref.serverId ?? null, ref.id ?? null]);
             if (seenRefs.has(refKey)) {
                 continue;
@@ -1841,8 +2056,79 @@ class NewsletterService {
                 break;
             }
         }
+        return refs;
+    }
+    async fetchMessages(jid, count) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
+        // HB-887: the jid went out verbatim as the query's `to` —
+        // the encoder drops a non-string attribute and forwards an
+        // empty string untouched, so a malformed address departed
+        // as an iq with no target (or an empty one) instead of
+        // failing at this boundary like the sibling channel
+        // operations.
+        const channelJid = canonicalNewsletterJid(jid, 'fetchMessages requires a channel JID');
+        const result = await this.iq.queryIq({
+            to: channelJid,
+            xmlns: 'newsletter',
+            type: 'get',
+            child: { tag: 'message_updates', attrs: { count: String((0, iq_js_1.sanitizeLimit)(count, 50, 500)) } }
+        });
+        const refs = this.parseMessageRefs(result);
         this.emitEvent('newsletter.view', { jid: channelJid, count: refs.length }, epochAtSend);
         return refs;
+    }
+    /**
+     * HB-1084: paged incremental channel updates — the
+     * message_updates read with an `after` server-id
+     * cursor and/or a `since` epoch-seconds floor, so a
+     * host can page forward from the last ref it holds
+     * instead of refetching the newest page. Refs parse
+     * and dedupe exactly like fetchMessages; no view
+     * event is emitted (this is a sync read, not a view).
+     */
+    async fetchUpdates(jid, options = {}) {
+        this.assertLive();
+        const channelJid = canonicalNewsletterJid(jid, 'fetchUpdates requires a channel JID');
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchUpdates options must be an object when present', {});
+        }
+        let optionKeys;
+        let countRaw;
+        let afterRaw;
+        let sinceRaw;
+        try {
+            optionKeys = Object.keys(options);
+            countRaw = options.count;
+            afterRaw = options.after;
+            sinceRaw = options.since;
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchUpdates options could not be read (an accessor threw)', {});
+        }
+        for (const key of optionKeys) {
+            if (key !== 'count' && key !== 'after' && key !== 'since') {
+                throw new errors_js_1.KernelError('service/invalid-request', `fetchUpdates options received an unrecognised key: ${key.slice(0, 512)}`, {});
+            }
+        }
+        const attrs = { count: String((0, iq_js_1.sanitizeLimit)(countRaw, 50, 500)) };
+        if (afterRaw !== undefined) {
+            attrs['after'] = reqNonBlankId(afterRaw, 'fetchUpdates after must be a non-empty string server id when present');
+        }
+        if (sinceRaw !== undefined) {
+            if (typeof sinceRaw !== 'number' || !Number.isSafeInteger(sinceRaw) || sinceRaw < 0 || sinceRaw > 4_102_444_800) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'fetchUpdates since must be an epoch-seconds safe integer within the wire epoch domain when present', {});
+            }
+            attrs['since'] = String(sinceRaw);
+        }
+        const result = await this.iq.queryIq({
+            to: channelJid,
+            xmlns: 'newsletter',
+            type: 'get',
+            child: { tag: 'message_updates', attrs }
+        });
+        return this.parseMessageRefs(result);
     }
     /**
      * Resolve a channel invite (a `whatsapp.com/channel/...` link or a

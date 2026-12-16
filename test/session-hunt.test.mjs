@@ -525,10 +525,10 @@ const baseRawCreds = () => ({
 
 test('normalizeCredentials rejects a non-string me.name', () => {
 	assert.throws(
-		() => normalizeCredentials({ ...baseRawCreds(), me: { id: '12345@s.whatsapp.net', name: 42 } }),
+		() => normalizeCredentials({ ...baseRawCreds(), me: { id: '6212345@s.whatsapp.net', name: 42 } }),
 		isSessionError('session/bad-credentials')
 	)
-	const ok = normalizeCredentials({ ...baseRawCreds(), me: { id: '12345@s.whatsapp.net', name: 'Aunu' } })
+	const ok = normalizeCredentials({ ...baseRawCreds(), me: { id: '6212345@s.whatsapp.net', name: 'Aunu' } })
 	assert.equal(ok.me?.name, 'Aunu')
 })
 

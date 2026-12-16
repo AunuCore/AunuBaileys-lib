@@ -71,7 +71,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -143,7 +143,7 @@ test('HB-676 add. 101: routeNode adopts a flipping-then handler result through o
 		client.session.onNode('message', () => thenable)
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'M-FLIP', from: '12345@s.whatsapp.net', type: 'chat' },
+			attrs: { id: 'M-FLIP', from: '6212345@s.whatsapp.net', type: 'chat' },
 			content: []
 		})
 		await waitFor(() => ackFor(rig, 'M-FLIP'), 'the fulfilled handler draws its ack')
@@ -164,7 +164,7 @@ test('HB-676 add. 101: a flipping-then handler rejection declines the ack', asyn
 		client.session.onNode('message', () => thenable)
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'M-FLIP-REJECT', from: '12345@s.whatsapp.net', type: 'chat' },
+			attrs: { id: 'M-FLIP-REJECT', from: '6212345@s.whatsapp.net', type: 'chat' },
 			content: []
 		})
 		await waitFor(() => errors.length >= 1, 'the rejection surfaces')
@@ -324,7 +324,7 @@ test('HB-676 add. 101: syncPartialFrameSignal settles the hook result through on
 		assert.equal(client.session.state(), 'awaiting-scan')
 		const transport = holder.transport
 		transport.hookProbes.length = 0
-		transport.sendNode({ tag: 'presence', attrs: { from: '12345@s.whatsapp.net' } })
+		transport.sendNode({ tag: 'presence', attrs: { from: '6212345@s.whatsapp.net' } })
 		await waitFor(() => transport.hookProbes.length >= 1, 'the partial-frame hook runs')
 		await sleep(50)
 		for (const probe of transport.hookProbes) {

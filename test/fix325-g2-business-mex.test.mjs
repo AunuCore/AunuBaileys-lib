@@ -39,7 +39,7 @@ class FakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net' } }
+		return { me: { id: '628111@s.whatsapp.net' } }
 	}
 }
 

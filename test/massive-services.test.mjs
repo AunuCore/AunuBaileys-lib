@@ -168,7 +168,7 @@ class MediaFakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
+		return { me: { id: '628111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
 	}
 
 	get signal() {

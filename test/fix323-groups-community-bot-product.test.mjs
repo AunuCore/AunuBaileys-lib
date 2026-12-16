@@ -27,10 +27,10 @@ const groupWith = (children) => node('group', { id: '120363000000000002@g.us', s
 test('HB-914 add. 10: the community roster surfaces recorded bot_product values only', () => {
 	const metadata = parseCommunityNode(
 		communityWith([
-			node('participant', { jid: '111@s.whatsapp.net', bot_product: '1p_MetaAI' }),
-			node('participant', { jid: '222@s.whatsapp.net', bot_product: '3p_Agent' }),
-			node('participant', { jid: '333@s.whatsapp.net', bot_product: '9p_Unrecorded' }),
-			node('participant', { jid: '444@s.whatsapp.net' })
+			node('participant', { jid: '628111@s.whatsapp.net', bot_product: '1p_MetaAI' }),
+			node('participant', { jid: '628222@s.whatsapp.net', bot_product: '3p_Agent' }),
+			node('participant', { jid: '628333@s.whatsapp.net', bot_product: '9p_Unrecorded' }),
+			node('participant', { jid: '628444@s.whatsapp.net' })
 		])
 	)
 	assert.equal(metadata.participants[0].botProduct, '1p_MetaAI')
@@ -41,7 +41,7 @@ test('HB-914 add. 10: the community roster surfaces recorded bot_product values 
 
 test('HB-914 add. 10 control: the group roster surfaces the same values', () => {
 	const metadata = parseGroupNode(
-		groupWith([node('participant', { jid: '111@s.whatsapp.net', bot_product: '1p_MetaAI' })])
+		groupWith([node('participant', { jid: '628111@s.whatsapp.net', bot_product: '1p_MetaAI' })])
 	)
 	assert.equal(metadata.participants[0].botProduct, '1p_MetaAI')
 })
@@ -50,7 +50,7 @@ test('HB-914 add. 10: a cross-form community entry completes the bot verdict', (
 	const metadata = parseCommunityNode(
 		communityWith([
 			node('participant', { jid: '628111@s.whatsapp.net' }),
-			node('participant', { jid: '555@lid', phone_number: '628111', bot_product: '1p_MetaAI' })
+			node('participant', { jid: '628555@lid', phone_number: '628111', bot_product: '1p_MetaAI' })
 		])
 	)
 	assert.equal(metadata.participants.length, 1, 'the two forms are one participant')

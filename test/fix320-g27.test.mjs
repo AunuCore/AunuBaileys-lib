@@ -168,18 +168,18 @@ test('HB-849 add. 9: community roster identity fields carry canonical userparts'
 	// unchanged (HB-849 add. 16: a same-domain field naming
 	// a different userpart is omitted, asserted below).
 	const comm2 = parseCommunityNode(n('community', { id: '123@g.us', subject: 'C' }, [
-		n('participant', { jid: '123@lid', phone_number: '628111@s.whatsapp.net' }),
-		n('participant', { jid: '628222@s.whatsapp.net', lid: '456@lid' }),
+		n('participant', { jid: '628123@lid', phone_number: '628111@s.whatsapp.net' }),
+		n('participant', { jid: '628222@s.whatsapp.net', lid: '628456@lid' }),
 		n('parent', {})
 	]))
 	assert.equal(comm2.participants[0].phoneNumber, '628111@s.whatsapp.net')
-	assert.equal(comm2.participants[1].lid, '456@lid')
+	assert.equal(comm2.participants[1].lid, '628456@lid')
 	const comm3 = parseCommunityNode(n('community', { id: '123@g.us', subject: 'C' }, [
-		n('participant', { jid: '628222@s.whatsapp.net', phone_number: '628111@s.whatsapp.net', lid: '123@lid' }),
+		n('participant', { jid: '628222@s.whatsapp.net', phone_number: '628111@s.whatsapp.net', lid: '628123@lid' }),
 		n('parent', {})
 	]))
 	assert.equal(comm3.participants[0].phoneNumber, undefined, 'same-domain phone_number naming another userpart is omitted')
-	assert.equal(comm3.participants[0].lid, '123@lid')
+	assert.equal(comm3.participants[0].lid, '628123@lid')
 })
 
 test('HB-849 add. 9: notification actor, devices and newsletter identities are canonical', async () => {
@@ -192,6 +192,10 @@ test('HB-849 add. 9: notification actor, devices and newsletter identities are c
 	const groupUpdate = bus.emits.find(([event]) => event === 'groups.update')
 	assert.equal(groupUpdate[1].groups[0].author, undefined)
 	assert.equal(groupUpdate[1].groups[0].authorPn, '628111@s.whatsapp.net')
+	// Batch 3.0.26 items 164/165: a device index past the
+	// uint16 wire range (:628005) names no representable
+	// device (HB-795 addendum 46), so no update surfaces
+	// for it; the canonicalisation facet rides :5.
 	await feedNotif(port, n('notification', { from: '628111:5@s.whatsapp.net', id: 'n2', type: 'devices' }, [n('add', {}, [n('device', { jid: '628111:5@s.whatsapp.net' })])]))
 	assert.equal(deviceUpdates[0].user, '628111@s.whatsapp.net')
 	assert.deepEqual(deviceUpdates[0].devices, ['628111:5@s.whatsapp.net'])
@@ -430,8 +434,15 @@ test('HB-974 add. 25: app-state numeric fields refuse at the boundary without co
 	assert.equal(await codeOf(() => patcher.buildPatchNode(patchSpec({ actionField: 1.5 }))), 'service/invalid-request')
 	assert.equal(await codeOf(() => patcher.buildPatchNode(patchSpec({ collection: 'fresh_coll2', deviceIndex: -1 }))), 'service/invalid-request')
 	assert.equal(patcher.collectionState('fresh_coll2'), undefined)
-	// Controls: a valid spec builds; an explicit zero timestamp is a stamp.
-	assert.equal(await codeOf(() => patcher.buildPatchNode(patchSpec({ timestampMs: 0 }))), 'RESOLVED')
+	// Batch 3.0.26 items 83-85 (HB-974 addendum 61)
+	// supersede the zero-timestamp control: the receive
+	// side refuses a zero action timestamp, so the send
+	// domain is the receive domain (timestamp at least
+	// 1) — a zero stamp would build a patch no fetch can
+	// adopt whole.
+	assert.equal(await codeOf(() => patcher.buildPatchNode(patchSpec({ timestampMs: 0 }))), 'service/invalid-request')
+	// Control: the smallest in-domain stamp builds.
+	assert.equal(await codeOf(() => patcher.buildPatchNode(patchSpec({ timestampMs: 1 }))), 'RESOLVED')
 })
 
 // ---------- HB-593 addendum 3: version increment ceiling ----------

@@ -89,7 +89,7 @@ pohon):
 {
   "name": "call-reject-basic",
   "shape": "call reject stanza (recorded)",
-  "bytes": "00f8066406faec430311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d",
+  "bytes": "00f8066406faff036281110311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d",
   "notes": "Membuktikan bentuk reject tercatat tidak berubah oleh lapisan signaling baru: node yang dibangun VoipSignalingService/CallsService untuk masukan ini mengenkode ke byte yang identik."
 }
 ```

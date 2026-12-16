@@ -141,7 +141,7 @@ test('HB-753: BroadcastRelay rejects a wrong-typed legacyInteractive option stru
 // ---- HB-632 addendum 2: downloadViewOnce quoted validation -------------------------
 
 const voMessage = (content, viewOnce) => ({
-	chatId: '62812@s.whatsapp.net',
+	chatId: '6281212@s.whatsapp.net',
 	id: 'm1',
 	content,
 	...(viewOnce !== undefined ? { viewOnce } : {})

@@ -285,10 +285,21 @@ test('item 408: a stored sender-key state zeroed in the store is corrupt at decr
 	const first = await attempt(() => bob.decryptFromGroup(GROUP, B_ID, msgs[0]))
 	assert.ok(first.ok && includesText(first.value, 'c15 z0'), 'control: the genuine chain decrypts')
 	const key = await bobStateKey()
-	const state = await bobStore.loadSenderKeyState(key)
-	const { distributionMessage, ...rest } = state
-	await bobStore.saveSenderKeyState(key, { ...rest, chainKey: new Uint8Array(32) })
-	const zeroed = await attempt(() => bob.decryptFromGroup(GROUP, B_ID, msgs[1]))
+	// Batch 3.0.26 item 22 (HB-974 addendum 59): the save
+	// mirror now refuses the zeroed state this test used to
+	// plant through saveSenderKeyState, so the corruption is
+	// planted at the load boundary instead — a foreign
+	// writer's zeroed record, which is the threat model.
+	const zeroedStore = wrapStore(bobStore, {
+		loadSenderKeyState: async (stateKey) => {
+			const loaded = await bobStore.loadSenderKeyState(stateKey)
+			if (loaded === undefined || stateKey !== key) return loaded
+			const { distributionMessage, ...rest } = loaded
+			return { ...rest, chainKey: new Uint8Array(32) }
+		}
+	})
+	const bobZeroed = new EngineSignalProvider(zeroedStore)
+	const zeroed = await attempt(() => bobZeroed.decryptFromGroup(GROUP, B_ID, msgs[1]))
 	assert.equal(zeroed.code, 'signal/corrupt-sender-key-state')
 })
 

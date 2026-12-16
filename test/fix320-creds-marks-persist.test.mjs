@@ -23,7 +23,7 @@ const credsWithMarks = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' },
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' },
 		lastAccountSyncTimestamp: 1797084942,
 		lastPropHash: 'prop-hash-abc'
 	})
@@ -71,7 +71,7 @@ test('HB-1035 add. 7: absent marks stay absent (no fabricated defaults)', async 
 			identityKey: { public: identity.publicKey, private: identity.privateKey },
 			noiseKey: { public: noise.publicKey, private: noise.privateKey },
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net' }
+			me: { id: '6212345@s.whatsapp.net' }
 		})
 	)
 	const loaded = await store.load()

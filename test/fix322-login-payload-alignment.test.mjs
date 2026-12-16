@@ -48,7 +48,7 @@ const baseCreds = () => ({
 	registrationId: 4242
 })
 
-const registeredCreds = () => ({ ...baseCreds(), me: { id: '12345:7@s.whatsapp.net', name: 'Rig User' } })
+const registeredCreds = () => ({ ...baseCreds(), me: { id: '6212345:7@s.whatsapp.net', name: 'Rig User' } })
 
 const rigScript = (node) => {
 	if (node.tag === 'iq' && node.attrs?.id) {
@@ -104,7 +104,7 @@ test('HB-1035 add. 14: the login payload declares a full-sync companion (hybrid 
 		assert.equal(payload.connectType, 1)
 		assert.equal(payload.connectReason, 1)
 		assert.equal(payload.lidDbMigrated, false)
-		assert.equal(payload.username, 12345)
+		assert.equal(payload.username, 6212345)
 		assert.equal(payload.device, 7)
 		assert.equal(payload.devicePairingData, undefined, 'a login payload carries no pairing data')
 	} finally {

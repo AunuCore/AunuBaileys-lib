@@ -80,6 +80,14 @@ interface Contextual {
     channelStatusAttribution?: ChannelStatusAttributionInput;
     forwardedNewsletter?: ForwardedNewsletterInfo;
     /**
+     * Paired-media marking (HB-1049 addendum 3): ContextInfo
+     * field 59. The recorded motion-photo pair marks the
+     * cover image MOTION_PHOTO_PARENT (5) and the motion
+     * video MOTION_PHOTO_CHILD (6); only the recorded pair
+     * values encode.
+     */
+    pairedMediaType?: number;
+    /**
      * Group status mark (D-2387-A, recorded fact): on the wire this
      * travels as the context flag `isGroupStatus` on the inner
      * message of a group send — a status/story posted directly
@@ -132,6 +140,8 @@ export interface ImageInput extends MediaInput {
 }
 export interface VideoInput extends MediaInput {
     seconds?: number;
+    /** Motion-photo presentation offset in milliseconds (VideoMessage field 29, HB-1049 addendum 3): where the motion segment starts inside the paired video. */
+    motionPhotoPresentationOffsetMs?: number;
     /**
      * The media bytes themselves, when the caller holds them
      * (HB-1073): a local computation source only, never a
@@ -526,6 +536,25 @@ export interface ChatThemeWallpaperInput {
  * theme setting. The same builder serves generate and relay
  * (invariant D).
  */
+/**
+ * Status-mention notice (HB-1082): a protocol message of
+ * type STATUS_MENTION_MESSAGE (25) naming the status
+ * message key it mentions the recipient in. The donor
+ * envelope names (statusMentionMessage /
+ * groupStatusMentionMessage) are recorded in
+ * spec/content-catalog.md; their Message field numbers
+ * are recorded nowhere in this tree's sources, so the
+ * notice encodes as the bare protocol message — the
+ * recorded shape every other protocol arm here takes —
+ * and `group` selects the stanza meta the send path
+ * attaches (is_group_status_mention vs is_status_mention).
+ */
+export interface StatusMentionInput {
+    /** Key of the status message that mentions the recipient. */
+    key: MessageKeyInput;
+    /** True when the notice targets a group (group status mention meta). */
+    group?: boolean;
+}
 export interface ChatThemeInput {
     settingTimestampMs?: number;
     clearTheme?: boolean;
@@ -661,6 +690,8 @@ export type ContentInput = {
 } | {
     memberLabel: MemberLabelInput;
 } | {
+    statusMention: StatusMentionInput;
+} | {
     chatTheme: ChatThemeInput;
 } | {
     stickerAudio: StickerAudioInput;
@@ -722,12 +753,19 @@ export interface MessageAssociationInput {
     type: string | number;
     /** Key of the parent message this message associates to. */
     parent: MessageKeyInput;
+    /** Index of this message within the associated set (MessageAssociation field 3, HB-1049 addendum 3). */
+    messageIndex?: number;
 }
 /** The recorded messageContextInfo.messageAssociation record shape. */
 export interface MessageAssociationRecord {
     associationType: number;
     parentMessageKey: MessageKeyInput;
+    /** Index within the associated set, when stated (field 3). */
+    messageIndex?: number;
 }
+/** Recorded PairedMediaType values (ContextInfo field 59, HB-1049 addendum 3). */
+export declare const PAIRED_MEDIA_MOTION_PHOTO_PARENT = 5;
+export declare const PAIRED_MEDIA_MOTION_PHOTO_CHILD = 6;
 /**
  * Validate one generic message association (HB-1049
  * addendum 1): the type resolves through the recorded
@@ -834,14 +872,11 @@ export interface MessageBuildOptions {
      */
     allowedMediaHosts?: readonly string[];
     /**
-     * Generic message association (HB-1049 addendum 1): the
-     * recorded surface names messageContextInfo.messageAssociation
-     * {associationType, parentMessageKey}, but no field number
-     * for it (or its inner fields) is recorded in this tree's
-     * sources, so the byte encoder refuses the facet by name
-     * instead of inventing numbers — the forwarded-newsletter
-     * precedent. The validated record surface is
-     * validateMessageAssociation / parseMessageAssociationRecord.
+     * Generic message association (HB-1049 addenda 1/3):
+     * encoded at MessageContextInfo field 10 as
+     * MessageAssociation {associationType (1),
+     * parentMessageKey (2), messageIndex (3)} — the field
+     * numbers recorded in spec/content-catalog.md.
      */
     association?: MessageAssociationInput;
 }
@@ -908,6 +943,8 @@ export interface ParsedMessage {
     forwardingScore?: number;
     /** The message arrived inside the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
     ephemeral?: boolean;
+    /** The message association the messageContextInfo carried (field 10, HB-1049 addendum 3), when well-formed. */
+    association?: MessageAssociationRecord;
 }
 export declare const parseMessageProto: (bytes: Uint8Array, depth?: number) => ParsedMessage;
 export {};

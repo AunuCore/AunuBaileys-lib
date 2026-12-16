@@ -45,7 +45,7 @@ const rejectsCode = (code) => async (promise) => {
 	await assert.rejects(promise, isCode(code))
 }
 
-const ME = '111@s.whatsapp.net'
+const ME = '628111@s.whatsapp.net'
 const PEER = '628111@s.whatsapp.net'
 
 class FakePort {
@@ -107,7 +107,7 @@ const node = (tag, attrs = {}, content) => ({ tag, attrs, ...(content !== undefi
 
 // ---- D-1488-A: recorded reject shape ------------------------------------------------
 
-const REJECT_GOLDEN = '00f8066406faec430311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d'
+const REJECT_GOLDEN = '00f8066406faff036281110311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d'
 
 test('voip: reject node built by the signaling layer encodes to the recorded golden bytes', () => {
 	const service = new VoipSignalingService(new FakePort())

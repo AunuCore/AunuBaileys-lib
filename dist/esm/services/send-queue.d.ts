@@ -71,6 +71,7 @@ export declare class SendQueue {
     private readonly now;
     private readonly sleep;
     private readonly entries;
+    /** Per-chat last send-start stamps, pruned as their gap window expires (HB-858 addendum 17). */
     private readonly lastChatStartAt;
     private readonly recentStarts;
     private lastGlobalStartAt;
@@ -165,6 +166,16 @@ export declare class SendQueue {
      * the pattern content.ts already uses for its injected clock.
      */
     private safeNow;
+    /**
+     * HB-858 addendum 17: drop the pacing stamps whose gap
+     * window has fully elapsed — they impose no wait, so
+     * retaining them only holds cap slots. With no per-chat
+     * gap configured every stamp is already elapsed. A
+     * stamp in the future (a skewed injected clock) is
+     * live by the same arithmetic the wait applies, so it
+     * is kept until its window passes.
+     */
+    private pruneChatStamps;
     /**
      * Wait until the global gap, the per-chat gap and the
      * per-minute cap all allow the next start. The per-chat

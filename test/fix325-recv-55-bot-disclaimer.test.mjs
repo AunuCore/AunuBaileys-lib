@@ -44,11 +44,11 @@ test('HB-1067: encode refuses an over-cap disclaimer', () => {
 
 test('HB-1067 control: a card without the new fields stays byte-identical to the recorded vector', () => {
 	const bytes = buildMessageProto({
-		richTagCard: { text: 'Halo', modelNameOverride: 'AunuCore-1', invokerJid: '6281@s.whatsapp.net', caps: [6, 7] }
+		richTagCard: { text: 'Halo', modelNameOverride: 'AunuCore-1', invokerJid: '6281281@s.whatsapp.net', caps: [6, 7] }
 	})
 	const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 	assert.equal(
 		hex,
-		'c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a022b3a292a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607'
+		'c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a022e3a2c2a163632383132383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607'
 	)
 })

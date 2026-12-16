@@ -21,6 +21,7 @@
 
 import assert from 'node:assert/strict'
 import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
 import { generateKeyPairSync } from 'node:crypto'
 import test, { after } from 'node:test'
 
@@ -242,7 +243,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -580,7 +581,7 @@ test('HB-677 add.2: client end() does not return while an in-flight pairing-code
 		await store.save(normalizeCredentials(registeredRaw()))
 		await sleep(50)
 		const loaded = await store.load()
-		assert.equal(loaded.me?.id, '12345@s.whatsapp.net', 'successor credentials survive — no late rollback clobber')
+		assert.equal(loaded.me?.id, '6212345@s.whatsapp.net', 'successor credentials survive — no late rollback clobber')
 	} finally {
 		await client.end()
 	}
@@ -677,7 +678,8 @@ test('HB-748: a never-settling fetchLatestVersion degrades to the bundled floor 
 test('HB-767: a never-settling ownPreKeyBundle fails connect() with a structured timeout', async () => {
 	const rig = makeRig()
 	const { client } = makeClient(rig, {
-		signalProvider: { ownPreKeyBundle: () => new Promise(() => {}) },
+		// HB-789 add. 4: full provider surface; only the wedged bundle is the rig's.
+		signalProvider: stubSignalProvider({ ownPreKeyBundle: () => new Promise(() => {}) }),
 		connectTimeoutMs: 80,
 		reconnect: { enabled: false }
 	})
@@ -910,11 +912,11 @@ test('HB-750: a transport drop mid-save of completePairing does not discard the 
 		// the client had in fact registered via the reconnect.
 		await completion
 		assert.equal(client.session.state(), 'registered')
-		assert.equal(client.creds()?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(client.creds()?.me?.id, '6212345@s.whatsapp.net')
 		assert.ok(credsEvents.length >= 1, 'the creds event fires for the completed pairing')
 		assert.equal(await client.cancelPairingCode(), false, 'no pending pairing remains for the expiry to roll back')
 		const stored = await store.load()
-		assert.equal(stored?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(stored?.me?.id, '6212345@s.whatsapp.net')
 	} finally {
 		store.delayMs = 0
 		await client.end()
@@ -964,11 +966,11 @@ test('HB-750 addendum: a failed completePairing save followed by a drop — the 
 		const stored = await store.load()
 		assert.equal(
 			stored?.me?.id,
-			'12345@s.whatsapp.net',
+			'6212345@s.whatsapp.net',
 			'the promoted registration must be persisted — not the provisional placeholder that was in the store'
 		)
 		assert.ok(credsEvents.length >= 1, 'the creds event fires once the promotion persists the registration')
-		assert.equal(client.creds()?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(client.creds()?.me?.id, '6212345@s.whatsapp.net')
 	} finally {
 		await client.end()
 	}
@@ -998,9 +1000,9 @@ test('HB-750 add.2: the pending pairing is cleared before the completion save st
 		assert.equal(await client.cancelPairingCode(), false)
 		await completion
 		assert.equal(client.session.state(), 'registered')
-		assert.equal(client.creds()?.me?.id, '12345@s.whatsapp.net', 'the registered creds survive — no mid-save rollback')
+		assert.equal(client.creds()?.me?.id, '6212345@s.whatsapp.net', 'the registered creds survive — no mid-save rollback')
 		const stored = await store.load()
-		assert.equal(stored?.me?.id, '12345@s.whatsapp.net')
+		assert.equal(stored?.me?.id, '6212345@s.whatsapp.net')
 	} finally {
 		store.delayMs = 0
 		await client.end()

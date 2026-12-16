@@ -35,8 +35,8 @@ const iqResult = (content) => node('iq', { type: 'result' }, content)
 const GID = '12345@g.us'
 
 const groupNode = (subject) =>
-	node('group', { id: '12345', subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-		node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+	node('group', { id: '12345', subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+		node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 	])
 
 const deferred = () => {

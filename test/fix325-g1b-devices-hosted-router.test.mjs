@@ -45,8 +45,8 @@ test('item 265: a hosted PN peer device change reaches the callback', async () =
 
 test('item 265: a hosted-LID peer device change reaches the callback', async () => {
 	const { service, updates, emit } = makeNotifications()
-	await emit('999@hosted.lid', '999:2@hosted.lid')
-	assert.deepEqual(updates, [{ user: '999@hosted.lid', action: 'add', devices: ['999:2@hosted.lid'] }])
+	await emit('628999@hosted.lid', '628999:2@hosted.lid')
+	assert.deepEqual(updates, [{ user: '628999@hosted.lid', action: 'add', devices: ['628999:2@hosted.lid'] }])
 	service.dispose()
 })
 

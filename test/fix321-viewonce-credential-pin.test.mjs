@@ -14,7 +14,7 @@ import { ViewOnceDownloader } from '../dist/esm/services/view-once-download.js'
 
 const GOOD_KEY = new Uint8Array(32).fill(7)
 const BAD_KEY = new Uint8Array(16).fill(9)
-const CHAT = '111@s.whatsapp.net'
+const CHAT = '628111@s.whatsapp.net'
 
 test('item 24: a mediaKey flip after selection cannot defeat the pinned snapshot', async () => {
 	const calls = []

@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { resolveOutboundAddress, classifyAddress } from '../identity/identity.js';
 import { ConfigError, KernelError, safeStringify } from '../kernel/errors.js';
 import { parseJid } from '../kernel/codec/jid.js';
+import { GROUP_STATUS_MENTION_ATTR, MEMBER_TAG_APPDATA_ATTR, MEMBER_TAG_APPDATA_VALUE, MEMBER_TAG_META_TAG, MEMBER_TAG_REASON_ATTR, MEMBER_TAG_REASON_DELETE, MEMBER_TAG_REASON_UPDATE, STATUS_MENTIONED_USERS_TAG, STATUS_MENTION_ATTR, STATUS_MENTION_META_TAG } from '../kernel/codec/tokens.js';
 import { BoundedMap } from '../store/bounded-map.js';
 import { buildMessageProto, contentKindOf, parseMessageProto } from './message-proto.js';
 import { convertLegacyInteractive } from './native-flow.js';
@@ -246,7 +247,138 @@ export const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = 
  * kind (added after the pinning fix) diverged and retries re-stamped
  * a fresh secret per attempt under a pinned id.
  */
-export const kindStampsMessageSecret = (kind, secureMetaServiceLabel) => BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true || kind === 'richTagCard';
+export const kindStampsMessageSecret = (kind, secureMetaServiceLabel) => BIZ_REQUIRED_KINDS_INTERNAL.has(kind) ||
+    secureMetaServiceLabel === true ||
+    kind === 'richTagCard' ||
+    // HB-1082: the status-mention notice always carries a
+    // stamped messageSecret (the recorded notice shape),
+    // like the rich tag card's envelope stamp.
+    kind === 'statusMention';
+/**
+ * The kind a content value encodes as on the wire (HB-743
+ * addendum 2): a forward wrapper delegates to its inner
+ * shape, so obligations judged by kind — the <biz>
+ * companion, the secret stamp, PN-only addressing — must
+ * unwrap the forward chain (bounded, guarded reads) and
+ * judge the inner kind. An unreadable wrapper answers its
+ * raw kind and lets the encoder refuse it structurally.
+ */
+export const effectiveContentKindOf = (content) => {
+    let current = content;
+    for (let depth = 0; depth <= 32; depth += 1) {
+        if (current === null || typeof current !== 'object' || isArrayValue(current)) {
+            return contentKindOf(content);
+        }
+        const kind = contentKindOf(current);
+        if (kind !== 'forward') {
+            return kind;
+        }
+        let inner;
+        try {
+            const forward = current['forward'];
+            inner =
+                forward !== null && typeof forward === 'object' && !isArrayValue(forward)
+                    ? forward['content']
+                    : undefined;
+        }
+        catch {
+            return kind;
+        }
+        if (inner === undefined) {
+            return kind;
+        }
+        current = inner;
+    }
+    return 'forward';
+};
+/** True when building this content stamps a messageSecret, judged by its effective kind (HB-743 addendum 2) — the content-level form of kindStampsMessageSecret for send-side pinning. */
+export const contentStampsMessageSecret = (content, secureMetaServiceLabel) => {
+    try {
+        return kindStampsMessageSecret(effectiveContentKindOf(content), secureMetaServiceLabel);
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * The member-tag stanza meta (HB-1052 addendum 2):
+ * <meta tag_reason="user_update|user_delete"
+ * appdata="member_tag"/> — the node whose fan-out the
+ * receive side parses as the member_tag notification.
+ * An empty label is the deletion form.
+ */
+const unwrapForwardContent = (content) => {
+    try {
+        let current = content;
+        for (let depth = 0; depth <= 32; depth += 1) {
+            if (current === null || typeof current !== 'object' || isArrayValue(current)) {
+                return undefined;
+            }
+            if (contentKindOf(current) !== 'forward') {
+                return current;
+            }
+            current = current['forward']?.['content'];
+        }
+        return undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
+export const buildMemberLabelMetaNode = (content) => {
+    const unwrapped = unwrapForwardContent(content);
+    if (unwrapped === undefined || effectiveContentKindOf(unwrapped) !== 'memberLabel') {
+        return undefined;
+    }
+    let label;
+    try {
+        label = unwrapped['memberLabel']?.['label'];
+    }
+    catch {
+        return undefined;
+    }
+    return {
+        tag: MEMBER_TAG_META_TAG,
+        attrs: {
+            [MEMBER_TAG_REASON_ATTR]: label === '' ? MEMBER_TAG_REASON_DELETE : MEMBER_TAG_REASON_UPDATE,
+            [MEMBER_TAG_APPDATA_ATTR]: MEMBER_TAG_APPDATA_VALUE
+        },
+        content: []
+    };
+};
+/** The status-mention notice stanza meta (HB-1082): is_status_mention, or is_group_status_mention for a group target. */
+export const buildStatusMentionMetaNode = (group) => ({
+    tag: STATUS_MENTION_META_TAG,
+    attrs: { [group ? GROUP_STATUS_MENTION_ATTR : STATUS_MENTION_ATTR]: 'true' },
+    content: []
+});
+/**
+ * The mentioned-users meta the status relay carries
+ * (HB-1082): <meta><mentioned_users><to jid/>…</…></meta>
+ * naming the explicitly mentioned users and groups.
+ * Bounded and address-validated like every send gate:
+ * a mention names a user or group chat address.
+ */
+export const buildStatusMentionedUsersNode = (mentions) => {
+    if (!isArrayValue(mentions) || mentions.length === 0 || mentions.length > 256) {
+        throw new KernelError('content/invalid-status-mention', 'a status mention needs 1..256 mentioned addresses', {});
+    }
+    const seen = new Set();
+    const targets = [];
+    for (const mention of mentions) {
+        const kind = typeof mention === 'string' ? classifyAddress(mention) : 'other';
+        if (typeof mention !== 'string' ||
+            parseJid(mention) === undefined ||
+            (kind !== 'user-pn' && kind !== 'user-lid' && kind !== 'group')) {
+            throw new KernelError('content/invalid-status-mention', 'every status mention must name a user or group address', {});
+        }
+        if (!seen.has(mention)) {
+            seen.add(mention);
+            targets.push({ tag: 'to', attrs: { jid: mention }, content: [] });
+        }
+    }
+    return { tag: STATUS_MENTION_META_TAG, attrs: {}, content: [{ tag: STATUS_MENTIONED_USERS_TAG, attrs: {}, content: targets }] };
+};
 const validateSecret = (secret) => {
     // HB-1004 addendum 244: the shape probe is the guarded
     // isBytes — a bare instanceof throws afresh on a
@@ -293,6 +425,8 @@ export const buildOutgoing = (content, options = {}) => {
     let viewOnce;
     let aiLabel;
     let ephemeral;
+    let allowedMediaHosts;
+    let association;
     try {
         legacyInteractive = options.legacyInteractive;
         mentionReconciler = options.mentionReconciler;
@@ -303,6 +437,8 @@ export const buildOutgoing = (content, options = {}) => {
         viewOnce = options.viewOnce;
         aiLabel = options.aiLabel;
         ephemeral = options.ephemeral;
+        allowedMediaHosts = options.allowedMediaHosts;
+        association = options.association;
     }
     catch {
         throw new KernelError('content/invalid-options', 'buildOutgoing options could not be read (an accessor threw)', {});
@@ -344,7 +480,32 @@ export const buildOutgoing = (content, options = {}) => {
     }
     if (mentionReconciler !== undefined) {
         try {
-            effective = mentionReconciler.reconcile(effective, chatJid, mentionFormat ?? 'pn');
+            const reconciled = mentionReconciler.reconcile(effective, chatJid, mentionFormat ?? 'pn');
+            // HB-1004 addendum 308: a host reconciler answering
+            // a thenable (an async reconcile) used to become
+            // the effective content — contentKindOf refused
+            // it structurally instead of the documented
+            // fail-open, and the thenable's rejection was
+            // orphaned. Adopt the thenable so its rejection
+            // is observed, and treat any non-record answer
+            // as the reconciler fault fail-open covers: the
+            // message leaves as the caller supplied it.
+            let reconciledThenable = false;
+            try {
+                reconciledThenable =
+                    reconciled !== null &&
+                        (typeof reconciled === 'object' || typeof reconciled === 'function') &&
+                        typeof reconciled.then === 'function';
+            }
+            catch {
+                reconciledThenable = false;
+            }
+            if (reconciledThenable) {
+                settleThenable(reconciled);
+            }
+            else if (typeof reconciled === 'object' && reconciled !== null && !isArrayValue(reconciled)) {
+                effective = reconciled;
+            }
         }
         catch (error) {
             // HB-960 addendum 4: the structured invalid-format
@@ -359,7 +520,13 @@ export const buildOutgoing = (content, options = {}) => {
             // message leaves with its mentions as the caller supplied them.
         }
     }
-    const kind = contentKindOf(effective);
+    // HB-743 addendum 2: the biz/secret obligations follow
+    // the EFFECTIVE kind — a forward wrapper encodes its
+    // inner shape on the wire, so a forwarded interactive
+    // card owes the same <biz> companion and secret stamp
+    // the direct card owes. Judging the raw 'forward' kind
+    // shipped it without either.
+    const kind = effectiveContentKindOf(effective);
     const requiresBiz = BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true;
     let secret = suppliedSecret;
     if (secret !== undefined) {
@@ -369,12 +536,33 @@ export const buildOutgoing = (content, options = {}) => {
         secret = new Uint8Array(randomBytes(32));
     }
     const protoBytes = buildMessageProto(effective, {
+        ...(allowedMediaHosts !== undefined ? { allowedMediaHosts } : {}),
+        ...(association !== undefined ? { association } : {}),
         ...(secret !== undefined ? { messageSecret: secret } : {}),
         ...(viewOnce !== undefined ? { viewOnce } : {}),
         ...(aiLabel !== undefined ? { aiLabel: aiLabel } : {}),
         ...(ephemeral !== undefined ? { ephemeral: ephemeral } : {})
     });
     const result = { protoBytes, requiresBiz, effectiveContent: effective };
+    if (kind === 'memberLabel') {
+        const metaNode = buildMemberLabelMetaNode(effective);
+        if (metaNode !== undefined) {
+            result.metaNode = metaNode;
+        }
+    }
+    else if (kind === 'statusMention') {
+        const unwrapped = unwrapForwardContent(effective);
+        let group = false;
+        try {
+            group =
+                unwrapped !== undefined &&
+                    unwrapped['statusMention']?.['group'] === true;
+        }
+        catch {
+            group = false;
+        }
+        result.metaNode = buildStatusMentionMetaNode(group);
+    }
     if (secret !== undefined) {
         // HB-1004 add. 55: a copy, not the caller's live array —
         // mutating the supplied secret after the build used to
@@ -407,6 +595,8 @@ export const relayOutgoing = (existingProtoBytes, options = {}) => {
     let mentionReconcilerOpt;
     let chatJidOpt;
     let mentionFormatOpt;
+    let allowedMediaHostsOpt;
+    let associationOpt;
     try {
         secret = options.messageSecret ?? parsed.messageSecret;
         viewOnceOpt = options.viewOnce ?? parsed.viewOnce;
@@ -422,6 +612,8 @@ export const relayOutgoing = (existingProtoBytes, options = {}) => {
         mentionReconcilerOpt = options.mentionReconciler;
         chatJidOpt = options.chatJid;
         mentionFormatOpt = options.mentionFormat;
+        allowedMediaHostsOpt = options.allowedMediaHosts;
+        associationOpt = options.association;
     }
     catch {
         throw new KernelError('content/invalid-options', 'relayOutgoing options could not be read (an accessor threw)', {});
@@ -434,6 +626,23 @@ export const relayOutgoing = (existingProtoBytes, options = {}) => {
     }
     if (mentionFormatOpt !== undefined) {
         merged.mentionFormat = mentionFormatOpt;
+    }
+    if (allowedMediaHostsOpt !== undefined) {
+        merged.allowedMediaHosts = allowedMediaHostsOpt;
+    }
+    // HB-1049 addendum 3: the association rides the relay
+    // like the secret stamp — a caller-supplied one wins,
+    // else the parsed message's own association rebuilds,
+    // so a relayed motion-photo child keeps its parent.
+    if (associationOpt !== undefined) {
+        merged.association = associationOpt;
+    }
+    else if (parsed.association !== undefined) {
+        merged.association = {
+            type: parsed.association.associationType,
+            parent: parsed.association.parentMessageKey,
+            ...(parsed.association.messageIndex !== undefined ? { messageIndex: parsed.association.messageIndex } : {})
+        };
     }
     if (secret !== undefined) {
         merged.messageSecret = secret;
@@ -695,9 +904,15 @@ const MENTION_TEXT_FIELDS = {
     audio: ['caption'],
     document: ['caption'],
     sticker: ['caption'],
-    interactive: ['bodyText', 'headerTitle'],
-    buttons: ['contentText'],
-    list: ['description', 'title'],
+    // HB-740 addendum 1: every encoded display-text field
+    // of these kinds rides the scan — a field left out
+    // kept its old @digits while the list was rewritten,
+    // manufacturing the very mismatch reconciliation
+    // exists to remove. List sections/rows and carousel
+    // cards are reconciled by the nested passes below.
+    interactive: ['bodyText', 'headerTitle', 'headerSubtitle', 'footerText'],
+    buttons: ['contentText', 'footerText'],
+    list: ['description', 'title', 'footerText'],
     a2ui: ['text']
 };
 const reqIdentity = (identity) => {
@@ -759,7 +974,7 @@ const identityForm = (lookup, servers) => {
     }
     return `${parsed.user}@${parsed.server}`;
 };
-const reconcileOnce = (content, identity, format, depth = 0) => {
+const reconcileOnceInner = (content, identity, format, depth = 0) => {
     if (format === 'keep') {
         return { content, incomplete: false };
     }
@@ -796,6 +1011,54 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
     if (!isRecord(inner)) {
         return { content, incomplete: false };
     }
+    // HB-740 addendum 1: carousel cards reconcile in their
+    // own mention context — each card is an interactive
+    // input with its own text fields and mention list, so
+    // the pass recurses per card (bounded by the encoder's
+    // card cap and the reconcile depth cap) instead of
+    // leaving card text in the pre-reconciliation form
+    // while the outer list is rewritten.
+    let cardsRebuilt;
+    let cardsIncomplete = false;
+    if (kind === 'interactive' && depth < MAX_MENTION_RECONCILE_DEPTH) {
+        const cardsRaw = inner['cards'];
+        if (isArrayValue(cardsRaw)) {
+            const rebuiltCards = [];
+            let anyCardChanged = false;
+            let cardsExamined = 0;
+            let cardsAbandoned = false;
+            for (const card of cardsRaw) {
+                cardsExamined += 1;
+                if (cardsExamined > 256) {
+                    cardsAbandoned = true;
+                    break;
+                }
+                if (!isRecord(card)) {
+                    rebuiltCards.push(card);
+                    continue;
+                }
+                const cardOutcome = reconcileOnce({ interactive: card }, identity, format, depth + 1);
+                cardsIncomplete = cardsIncomplete || cardOutcome.incomplete;
+                const newCard = cardOutcome.content['interactive'];
+                if (newCard !== card) {
+                    anyCardChanged = true;
+                }
+                rebuiltCards.push(newCard);
+            }
+            if (anyCardChanged && !cardsAbandoned) {
+                cardsRebuilt = rebuiltCards;
+            }
+        }
+    }
+    const withRebuiltCards = (outcome) => {
+        if (cardsRebuilt === undefined) {
+            return { content: outcome.content, incomplete: outcome.incomplete || cardsIncomplete };
+        }
+        return {
+            content: { interactive: { ...inner, cards: cardsRebuilt } },
+            incomplete: outcome.incomplete || cardsIncomplete
+        };
+    };
     const mentionsRaw = inner['mentions'];
     // HB-982 addendum 21: snapshot at most cap+1 entries, one read
     // each, before any whole-list scan — every/filter over a
@@ -855,23 +1118,99 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
     // an explicit list.
     const foundDigits = [];
     const seenDigits = new Set();
+    const collectDigits = (text, into, seen) => {
+        for (const hit of text.matchAll(MENTION_TEXT_PATTERN)) {
+            const digits = hit[1];
+            if (digits !== undefined && !seen.has(digits)) {
+                seen.add(digits);
+                into.push(digits);
+                if (into.length >= MAX_RECONCILE_MENTIONS * 16) {
+                    break;
+                }
+            }
+        }
+    };
     for (const field of textFields) {
         const text = inner[field];
         if (typeof text === 'string') {
             pinnedTexts.set(field, text);
-            for (const hit of text.matchAll(MENTION_TEXT_PATTERN)) {
-                const digits = hit[1];
-                if (digits !== undefined && !seenDigits.has(digits)) {
-                    seenDigits.add(digits);
-                    foundDigits.push(digits);
-                    if (foundDigits.length >= MAX_RECONCILE_MENTIONS * 16) {
-                        break;
-                    }
-                }
-            }
+            collectDigits(text, foundDigits, seenDigits);
         }
         if (foundDigits.length >= MAX_RECONCILE_MENTIONS * 16) {
             break;
+        }
+    }
+    let pinnedSections;
+    let sectionsSnapshot;
+    if (kind === 'list') {
+        const sectionsRaw = inner['sections'];
+        if (isArrayValue(sectionsRaw)) {
+            const sectionDigits = [];
+            const sectionSeen = new Set(seenDigits);
+            const snapshot = [];
+            const pinned = [];
+            let sectionsComplete = true;
+            let sectionsExamined = 0;
+            let rowsExamined = 0;
+            for (const sectionEntry of sectionsRaw) {
+                sectionsExamined += 1;
+                if (sectionsExamined > 256) {
+                    sectionsComplete = false;
+                    break;
+                }
+                snapshot.push(sectionEntry);
+                if (!isRecord(sectionEntry)) {
+                    pinned.push(undefined);
+                    continue;
+                }
+                const pinnedSection = { rowsRaw: [], rows: [] };
+                const sectionTitle = sectionEntry['title'];
+                if (typeof sectionTitle === 'string') {
+                    pinnedSection.title = sectionTitle;
+                    collectDigits(sectionTitle, sectionDigits, sectionSeen);
+                }
+                const rowsRaw = sectionEntry['rows'];
+                if (isArrayValue(rowsRaw)) {
+                    for (const rowEntry of rowsRaw) {
+                        rowsExamined += 1;
+                        if (rowsExamined > 1024) {
+                            sectionsComplete = false;
+                            break;
+                        }
+                        pinnedSection.rowsRaw.push(rowEntry);
+                        if (!isRecord(rowEntry)) {
+                            pinnedSection.rows.push(undefined);
+                            continue;
+                        }
+                        const pinnedRow = {};
+                        const rowTitle = rowEntry['title'];
+                        if (typeof rowTitle === 'string') {
+                            pinnedRow.title = rowTitle;
+                            collectDigits(rowTitle, sectionDigits, sectionSeen);
+                        }
+                        const rowDescription = rowEntry['description'];
+                        if (typeof rowDescription === 'string') {
+                            pinnedRow.description = rowDescription;
+                            collectDigits(rowDescription, sectionDigits, sectionSeen);
+                        }
+                        pinnedSection.rows.push(pinnedRow);
+                    }
+                }
+                pinned.push(pinnedSection);
+                if (!sectionsComplete) {
+                    break;
+                }
+            }
+            if (sectionsComplete) {
+                pinnedSections = pinned;
+                sectionsSnapshot = snapshot;
+                for (const digits of sectionDigits) {
+                    if (!seenDigits.has(digits)) {
+                        seenDigits.add(digits);
+                        foundDigits.push(digits);
+                    }
+                }
+            }
         }
     }
     // The plain-text shape carries no mention list of its own:
@@ -879,7 +1218,7 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
     // shape stays a bare conversation). Only a host-supplied
     // flat list is reconciled (HB-1004 addendum 119).
     if (explicit.length === 0 && (foundDigits.length === 0 || kind === 'text')) {
-        return { content, incomplete: false };
+        return withRebuiltCards({ content, incomplete: false });
     }
     const persons = [];
     const personByKey = new Map();
@@ -1001,6 +1340,10 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
             }
         }
     }
+    const rewriteMentionText = (text) => text.replace(MENTION_TEXT_PATTERN, (whole, digits) => {
+        const mapped = digitMap.get(digits);
+        return mapped !== undefined && mapped !== digits ? `@${mapped}` : whole;
+    });
     let changed = false;
     const newInner = { ...inner };
     for (const field of textFields) {
@@ -1011,14 +1354,77 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
         // The pinned reading is the shipped text even when no
         // rewrite applies: the spread above re-read the getter.
         newInner[field] = text;
-        const rewritten = text.replace(MENTION_TEXT_PATTERN, (whole, digits) => {
-            const mapped = digitMap.get(digits);
-            return mapped !== undefined && mapped !== digits ? `@${mapped}` : whole;
-        });
+        const rewritten = rewriteMentionText(text);
         if (rewritten !== text) {
             newInner[field] = rewritten;
             changed = true;
         }
+    }
+    if (pinnedSections !== undefined && sectionsSnapshot !== undefined) {
+        const newSections = [];
+        let sectionsChanged = false;
+        for (let sectionIndex = 0; sectionIndex < sectionsSnapshot.length; sectionIndex += 1) {
+            const sectionEntry = sectionsSnapshot[sectionIndex];
+            const pinnedSection = pinnedSections[sectionIndex];
+            if (pinnedSection === undefined || !isRecord(sectionEntry)) {
+                newSections.push(sectionEntry);
+                continue;
+            }
+            const newSection = { ...sectionEntry };
+            let sectionChanged = false;
+            if (pinnedSection.title !== undefined) {
+                newSection['title'] = pinnedSection.title;
+                const rewrittenTitle = rewriteMentionText(pinnedSection.title);
+                if (rewrittenTitle !== pinnedSection.title) {
+                    newSection['title'] = rewrittenTitle;
+                    sectionChanged = true;
+                }
+            }
+            const newRows = [];
+            let rowsChanged = false;
+            for (let rowIndex = 0; rowIndex < pinnedSection.rowsRaw.length; rowIndex += 1) {
+                const rowEntry = pinnedSection.rowsRaw[rowIndex];
+                const pinnedRow = pinnedSection.rows[rowIndex];
+                if (pinnedRow === undefined || !isRecord(rowEntry)) {
+                    newRows.push(rowEntry);
+                    continue;
+                }
+                const newRow = { ...rowEntry };
+                let rowChanged = false;
+                if (pinnedRow.title !== undefined) {
+                    newRow['title'] = pinnedRow.title;
+                    const rewrittenRowTitle = rewriteMentionText(pinnedRow.title);
+                    if (rewrittenRowTitle !== pinnedRow.title) {
+                        newRow['title'] = rewrittenRowTitle;
+                        rowChanged = true;
+                    }
+                }
+                if (pinnedRow.description !== undefined) {
+                    newRow['description'] = pinnedRow.description;
+                    const rewrittenRowDescription = rewriteMentionText(pinnedRow.description);
+                    if (rewrittenRowDescription !== pinnedRow.description) {
+                        newRow['description'] = rewrittenRowDescription;
+                        rowChanged = true;
+                    }
+                }
+                newRows.push(rowChanged ? newRow : rowEntry);
+                rowsChanged = rowsChanged || rowChanged;
+            }
+            if (rowsChanged) {
+                newSection['rows'] = newRows;
+                sectionChanged = true;
+            }
+            newSections.push(sectionChanged ? newSection : sectionEntry);
+            sectionsChanged = sectionsChanged || sectionChanged;
+        }
+        if (sectionsChanged) {
+            newInner['sections'] = newSections;
+            changed = true;
+        }
+    }
+    if (cardsRebuilt !== undefined) {
+        newInner['cards'] = cardsRebuilt;
+        changed = true;
     }
     // A malformed list (non-string entries) is left untouched here; the
     // encoder rejects it structurally later. A clean or absent list is
@@ -1053,12 +1459,35 @@ const reconcileOnce = (content, identity, format, depth = 0) => {
         }
     }
     if (!changed) {
-        return { content, incomplete };
+        return { content, incomplete: incomplete || cardsIncomplete };
     }
     // The kind key was validated by contentKindOf above, and the rebuilt
     // inner record is re-validated by the encoder; the computed key needs
     // the double cast because no static union member matches it.
-    return { content: (kind === 'text' ? newInner : { [kind]: newInner }), incomplete };
+    return {
+        content: (kind === 'text' ? newInner : { [kind]: newInner }),
+        incomplete: incomplete || cardsIncomplete
+    };
+};
+/**
+ * HB-1004 addendum 308: the reconciliation walk reads host
+ * content directly, so a throwing accessor on that content
+ * escaped the public reconcileMentions export as the raw
+ * host error, with no code. Every non-structured fault of
+ * the walk takes the unreadable-content verdict here;
+ * buildOutgoing's fail-open catch still absorbs it (only
+ * the invalid-format verdict propagates there).
+ */
+const reconcileOnce = (content, identity, format, depth = 0) => {
+    try {
+        return reconcileOnceInner(content, identity, format, depth);
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        throw new KernelError('content/invalid-content', 'content could not be read during mention reconciliation (an accessor threw)', {});
+    }
 };
 /**
  * Single-pass PN<->LID mention reconciliation over one content value:
@@ -1100,6 +1529,22 @@ export class MentionReconciler {
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new ConfigError('invalid-mention-reconciler', 'MentionReconciler needs an options object with an identity map');
         }
+        // HB-729 addendum 43: an unknown option key was
+        // ignored silently, so a typo'd refresh key left
+        // group refresh silently absent. The option set is
+        // closed, like the tree's other option records.
+        let optionKeys;
+        try {
+            optionKeys = Object.keys(options);
+        }
+        catch {
+            throw new ConfigError('invalid-mention-reconciler', 'MentionReconciler options could not be read (an accessor threw)');
+        }
+        for (const key of optionKeys) {
+            if (key !== 'identity' && key !== 'refreshGroupParticipants' && key !== 'now') {
+                throw new ConfigError('invalid-mention-reconciler', `MentionReconciler does not accept the option "${key}"`);
+            }
+        }
         // Snapshot each option once: a getter-backed options object
         // must not validate one refresh callback and store another.
         let identity;
@@ -1114,10 +1559,25 @@ export class MentionReconciler {
             throw new ConfigError('invalid-mention-reconciler', 'MentionReconciler options could not be read (an accessor threw)');
         }
         this.identity = reqIdentity(identity);
-        if (refreshGroupParticipants !== undefined && typeof refreshGroupParticipants !== 'function') {
+        // HB-1004 addendum 316: the ports take the live
+        // verdict the media ports take — a revoked callable
+        // answered typeof 'function', construction accepted
+        // a dead port, and the failure only surfaced (or
+        // silently degraded) at first use.
+        const isLivePort = (value) => {
+            try {
+                Object.getPrototypeOf(value);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        };
+        if (refreshGroupParticipants !== undefined &&
+            (typeof refreshGroupParticipants !== 'function' || !isLivePort(refreshGroupParticipants))) {
             throw new ConfigError('invalid-mention-reconciler', 'refreshGroupParticipants must be a function when present');
         }
-        if (now !== undefined && typeof now !== 'function') {
+        if (now !== undefined && (typeof now !== 'function' || !isLivePort(now))) {
             throw new ConfigError('invalid-mention-reconciler', 'now must be a function when present');
         }
         if (refreshGroupParticipants !== undefined) {
@@ -1188,7 +1648,14 @@ export class MentionReconciler {
         catch {
             return Date.now();
         }
-        return Number.isFinite(value) ? value : Date.now();
+        // HB-974 addendum 65: a finite reading outside the
+        // epoch-ms domain is not a time — a far-future
+        // stamp stored in the throttle table made every
+        // later sane reading look throttled, killing group
+        // refresh until the stamp's year arrived. Outside
+        // the domain the wall clock answers, as for a
+        // non-finite reading.
+        return Number.isFinite(value) && value >= 0 && value <= 4_102_444_800_000 ? value : Date.now();
     }
     /** Drops the refresh throttle table; further reconcile() calls are refused. */
     dispose() {

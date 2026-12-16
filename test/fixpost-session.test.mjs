@@ -175,7 +175,7 @@ const registeredRaw = () => ({
 	identityKey: rawPair(),
 	noiseKey: rawPair(),
 	registrationId: 4242,
-	me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+	me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 })
 
 const makeClient = (rig, extra = {}) => {
@@ -594,7 +594,7 @@ test('fix SS-004: composeClientPayload rejects malformed host input with structu
 test('fix SS-004 control: composeClientPayload still composes valid input', () => {
 	const creds = normalizeCredentials(registeredRaw())
 	const payload = composeClientPayload(creds, { passive: true })
-	assert.equal(payload.username, 12345)
+	assert.equal(payload.username, 6212345)
 	assert.equal(payload.passive, true)
 	// HB-715: registered credentials compose a login payload, whose
 	// passive default is true (the pre-fix default false was part of

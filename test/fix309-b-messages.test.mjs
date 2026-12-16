@@ -440,6 +440,10 @@ test('HB-556 add. 5: the same id with different content across the two forms can
 // ---- HB-737 addendum 5 ---------------------------------------------------------
 
 const BARE = '628222222222@s.whatsapp.net'
+// Batch 3.0.26 items 164/165: the device suffix must name a
+// keyable device (0..255, HB-858 addendum 19) — the old
+// :628005 spelling is outside that domain and the send gate
+// refuses it before the duplicate guard this test exercises.
 const DEVICE = '628222222222:5@s.whatsapp.net'
 
 test('HB-737 add. 5 control: the same form refuses the same id with different content', async () => {
@@ -1260,7 +1264,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 

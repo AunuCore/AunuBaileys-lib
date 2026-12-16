@@ -75,6 +75,32 @@ const hostRead = (read, code) => {
     }
 };
 const MAX_VOTE_OPTIONS = 64;
+/** HB-982 addendum 151: identifier length cap, the clean-identifier bound every sibling surface carries. */
+const MAX_VOTE_ID_LENGTH = 256;
+/** HB-982 addendum 151: option-name length cap — a 5000-char option name rode to the port and the receipt whole. */
+const MAX_VOTE_OPTION_LENGTH = 1024;
+/**
+ * HB-729 addendum 38: options and vote inputs take a
+ * closed key set — a typo (`nwo`, `serverID`) used to
+ * pass silently and drop what it named, and an array
+ * passed as the options record. Unknown keys refuse.
+ */
+const rejectUnknownVoteKeys = (record, known, what, code) => {
+    let keys;
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        return fail(code, `${what} could not be read (an accessor threw)`);
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            fail(code, `${what} received an unrecognised key: ${key.slice(0, 512)}`);
+        }
+    }
+};
+const VOTE_OPTION_KEYS = new Set(['now']);
+const VOTE_INPUT_KEYS = new Set(['serverId', 'id', 'options']);
 /** HB-974 addendum 15: epoch-millisecond ceiling (year 2100) for the receipt clock. */
 const MAX_EPOCH_MS = 4_102_444_800_000;
 /**
@@ -87,13 +113,17 @@ const MAX_EPOCH_MS = 4_102_444_800_000;
 const reqNonBlank = (value, message) => {
     // HB-1018 addendum 52: control/C1/bidi/zero-width characters
     // are not option-name content either.
-    if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+    // HB-982 addendum 151: the option name takes the
+    // length cap too.
+    if (typeof value !== 'string' || value.length > MAX_VOTE_OPTION_LENGTH || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
         fail('newsletter-vote-invalid-input', message);
     }
     return value;
 };
 const reqNonBlankId = (value, message) => {
-    if (typeof value !== 'string' || value.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+    // HB-982 addendum 151: the identifier takes the
+    // clean-identifier length cap.
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_VOTE_ID_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
         fail('newsletter-vote-invalid-input', message);
     }
     return value;
@@ -154,6 +184,14 @@ export class NewsletterVotePoll {
         // a structured error (mirroring the HB-676 add. 11 guard
         // for injected sleep functions). A null `now` keeps the
         // HB-830 treatment (absent -> Date.now).
+        // HB-729 addendum 38: an array is not an options
+        // record, and unknown option keys refuse.
+        if (options !== undefined && options !== null) {
+            if (typeof options !== 'object' || isArrayValue(options)) {
+                fail('newsletter-vote-invalid-options', 'NewsletterVotePoll options must be an object when present');
+            }
+            rejectUnknownVoteKeys(options, VOTE_OPTION_KEYS, 'NewsletterVotePoll options', 'newsletter-vote-invalid-options');
+        }
         const now = hostRead(() => options?.now, 'newsletter-vote-invalid-options');
         if (now !== undefined && now !== null && typeof now !== 'function') {
             fail('newsletter-vote-invalid-options', 'NewsletterVotePoll now must be a function when supplied');
@@ -167,6 +205,7 @@ export class NewsletterVotePoll {
             fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object');
         }
         const record = input;
+        rejectUnknownVoteKeys(record, VOTE_INPUT_KEYS, 'newsletter poll vote input', 'newsletter-vote-invalid-input');
         const serverId = hostRead(() => record['serverId'], 'newsletter-vote-invalid-input');
         const id = hostRead(() => record['id'], 'newsletter-vote-invalid-input');
         if (serverId !== undefined) {

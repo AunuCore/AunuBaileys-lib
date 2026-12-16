@@ -334,11 +334,11 @@ export interface ClientConfigOptions {
     makeSignalRepository?: (auth: unknown) => unknown;
 }
 /** Options deliberately NOT carried into v3, each with its reason. */
-export declare const EXCLUDED_CONFIG_OPTIONS: readonly [{
-    readonly name: "mobile";
-    readonly reason: "the mobile API mode exists in the old type surface but the runtime rejects it; v3 does not carry dead options";
-}, {
-    readonly name: "forkCompatHelpers";
-    readonly reason: "fork-compatibility helper exports are not part of the v3 surface";
-}];
+export declare const EXCLUDED_CONFIG_OPTIONS: readonly [Readonly<{
+    name: "mobile";
+    reason: "the mobile API mode exists in the old type surface but the runtime rejects it; v3 does not carry dead options";
+}>, Readonly<{
+    name: "forkCompatHelpers";
+    reason: "fork-compatibility helper exports are not part of the v3 surface";
+}>];
 //# sourceMappingURL=events-config.d.ts.map

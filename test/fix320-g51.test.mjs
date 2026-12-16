@@ -61,7 +61,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' },
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' },
 		lastAccountSyncTimestamp: 111
 	}
 }
@@ -314,7 +314,7 @@ test('HB-924 addendum 2: snapshot equality covers every persisted field', async 
 		identityKey: pair(0x11),
 		noiseKey: pair(0x21),
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' },
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' },
 		advSecretKey: Buffer.alloc(32, 0x31),
 		accountDetails: Buffer.from([1, 2, 3]),
 		lastAccountSyncTimestamp: 111,
@@ -323,8 +323,8 @@ test('HB-924 addendum 2: snapshot equality covers every persisted field', async 
 	assert.equal(sameCredentialsSnapshot(base, snapshotCredentials(base)), true, 'identical snapshots compare equal')
 	const variants = {
 		registrationId: { ...base, registrationId: 4243 },
-		'me.id': { ...base, me: { id: '67890@s.whatsapp.net', name: 'Rig User' } },
-		'me.name': { ...base, me: { id: '12345@s.whatsapp.net', name: 'Other Name' } },
+		'me.id': { ...base, me: { id: '62867890@s.whatsapp.net', name: 'Rig User' } },
+		'me.name': { ...base, me: { id: '6212345@s.whatsapp.net', name: 'Other Name' } },
 		'me absent': { ...base, me: undefined },
 		advSecretKey: { ...base, advSecretKey: Buffer.alloc(32, 0x32) },
 		'advSecretKey absent': { ...base, advSecretKey: undefined },

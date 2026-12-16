@@ -27,7 +27,7 @@ const isInvalidRequest = hasCode('service/invalid-request')
 // ---- HB-823 add. 1: a non-promise download port -------------------------------------
 
 const voMessage = (content, viewOnce) => ({
-	chatId: '62812@s.whatsapp.net',
+	chatId: '6281212@s.whatsapp.net',
 	id: 'm1',
 	content,
 	...(viewOnce !== undefined ? { viewOnce } : {})

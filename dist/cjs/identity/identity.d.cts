@@ -107,6 +107,15 @@ export declare class IdentityMap {
     private linkChecked;
     lidFor(pnJid: string): string | undefined;
     pnFor(lidJid: string): string | undefined;
+    /**
+     * HB-556 addendum 7: the folded plain form of a
+     * same-class address — device-stripped, server folded
+     * to its class's plain spelling (canonicalKey). Only a
+     * decimal user part in the link domain answers; a
+     * malformed same-class spelling stays unknown, exactly
+     * as an unmapped cross-class address does.
+     */
+    private sameClassForm;
     get size(): number;
     clear(): void;
 }

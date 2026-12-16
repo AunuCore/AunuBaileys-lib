@@ -48,7 +48,7 @@ class FakePort {
 	constructor(responder) {
 		this.queries = []
 		this.responder = responder ?? null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -306,7 +306,7 @@ test('HB-714: a JSON upload response without direct_path/url propagates service/
 // ---- HB-632 addendum 1 ------------------------------------------------------
 
 const voMessage = (content, viewOnce) => ({
-	chatId: '62812@s.whatsapp.net',
+	chatId: '6281212@s.whatsapp.net',
 	id: 'm1',
 	content,
 	...(viewOnce !== undefined ? { viewOnce } : {})

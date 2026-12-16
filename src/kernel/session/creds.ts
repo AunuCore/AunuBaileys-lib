@@ -141,6 +141,17 @@ const isRegisteredIdentityId = (value: string): boolean => {
 		return false
 	}
 
+	// HB-974 addendum 60: a phone-domain user is a phone
+	// number — 6–15 digits, never zero-led. `0@…` and
+	// `5@…` used to normalize here and compose usernames
+	// 0 and 5 at the payload boundary, burning pairing
+	// budget on a login no server can accept. LID-domain
+	// users keep their own domain (the payload boundary
+	// refuses to compose a username from them).
+	if ((parsed.server === 's.whatsapp.net' || parsed.server === 'hosted') && !/^[1-9]\d{5,14}$/.test(parsed.user)) {
+		return false
+	}
+
 	return parsed.server === 's.whatsapp.net' || parsed.server === 'hosted' || parsed.server === 'lid' || parsed.server === 'hosted.lid'
 }
 
@@ -1683,6 +1694,20 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 			(!pairingEphemeralKeyPair || typeof pairingEphemeralKeyPair !== 'object' || isArrayValue(pairingEphemeralKeyPair))
 		) {
 			throw new SessionError('bad-credentials', 'credentials.pairingEphemeralKeyPair must be a key pair of 32-byte arrays')
+		}
+
+		// HB-975 addendum 72: the ephemeral pair takes the
+		// same closed key set as identity/noise above — its
+		// fields were read and rebuilt into the raw view, so
+		// an unknown key vanished here while
+		// snapshotCredentials and the adapter store refused
+		// the same object (invariant B verdict divergence).
+		if (pairingEphemeralKeyPair !== undefined) {
+			for (const pairKey of hostRead(() => Object.keys(pairingEphemeralKeyPair))) {
+				if (pairKey !== 'publicKey' && pairKey !== 'privateKey') {
+					throw new SessionError('bad-credentials', 'a credentials key pair carries an unknown key')
+				}
+			}
 		}
 
 		const ephemeralPublic = hostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined))

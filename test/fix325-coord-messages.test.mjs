@@ -554,34 +554,64 @@ test('HB-1043 add. 16 (item 254): a frame-0 ack rejection behind a failing looku
 
 test('HB-1043 add. 17 (item 255): a higher-frame park survives a commit point below its frame', async () => {
 	const inner = new MemoryMessageStore()
-	let failNextGet = false
+	let gateUpsert = false
+	let releaseUpsert
+	const upsertGate = new Promise((resolve) => {
+		releaseUpsert = resolve
+	})
+	let hideRecord = false
 	const store = {
-		upsert: (chatId, message) => inner.upsert(chatId, message),
-		get: (chatId, id) => {
-			if (failNextGet) {
-				failNextGet = false
-				throw new Error('store read failed')
+		upsert: async (chatId, message) => {
+			if (gateUpsert) {
+				await upsertGate
 			}
 
-			return inner.get(chatId, id)
+			return inner.upsert(chatId, message)
 		},
+		// While frame 2's commit is in flight the
+		// lookup cannot see a record for the ack, so
+		// the handler parks for the commit point.
+		get: (chatId, id) => (hideRecord ? undefined : inner.get(chatId, id)),
 		getInbound: (chatId, id) => inner.getInbound(chatId, id)
 	}
 	const s = makeService({ store })
 	try {
 		await s.service.send(PEER, { text: 'one' }, { messageId: 'F255' })
-		await s.service.send(PEER, { text: 'one' }, { messageId: 'F255' })
-		assert.equal(messageFramesTo(s.port, PEER).length, 2)
-		// Frame 2's error ack parks behind a failing lookup.
-		failNextGet = true
+		// Frame 2 flushes and its commit parks behind
+		// the gated upsert: the error ack arriving in
+		// that window parks at frame 2 (the
+		// commit-in-flight park; a failing lookup
+		// surfaces orphaned since HB-1043 addendum 37).
+		gateUpsert = true
+		hideRecord = true
+		const second = s.service.send(PEER, { text: 'one' }, { messageId: 'F255' }).then(
+			() => undefined,
+			(e) => e
+		)
+		await waitFor(() => messageFramesTo(s.port, PEER).length === 2, 'frame 2 flushed')
 		const [parked] = s.port.inject(ackError('F255', PEER, '463'))
 		await parked
 		assert.equal(s.ev.sendRejected.length, 0, 'the rejection is parked, not surfaced')
-		// Simulate the flush-count eviction reset: the count
-		// the next commit reads stands below the parked
-		// frame, so that commit point cannot surface it.
-		s.service['ackFlushCounts'].delete(JSON.stringify([PEER, 'F255']))
-		s.service['ackFlushCountsEvicted'].delete(JSON.stringify([PEER, 'F255']))
+		// Disposal lands inside the commit await: the
+		// commit point never consumes the park, and
+		// the park survives the restart.
+		s.service.dispose()
+		gateUpsert = false
+		hideRecord = false
+		releaseUpsert()
+		await second
+		s.service.start()
+		// Simulate the flush-count eviction reset: the
+		// count the next commit reads stands below
+		// the parked frame, so that commit point
+		// cannot surface it. Every address form's
+		// count goes (HB-737 addendum 9: the hosted
+		// twin carries one too).
+		for (const form of [PEER, '628222@hosted']) {
+			s.service['ackFlushCounts'].delete(JSON.stringify([form, 'F255']))
+			s.service['ackFlushCountsEvicted'].delete(JSON.stringify([form, 'F255']))
+		}
+
 		await s.service.send(PEER, { text: 'one' }, { messageId: 'F255' })
 		await sleep(30)
 		assert.equal(s.ev.sendRejected.length, 0, 'the frame-2 park survives the frame-1 commit point')
@@ -593,6 +623,8 @@ test('HB-1043 add. 17 (item 255): a higher-frame park survives a commit point be
 		assert.equal(s.ev.sendRejected[0].stanzaCode, '463')
 		assert.equal(s.service.deadLetters().length, 1)
 	} finally {
+		gateUpsert = false
+		releaseUpsert()
 		s.service.dispose()
 	}
 })

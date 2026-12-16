@@ -41,12 +41,12 @@ test('HB-1004 add.233: a patcher throwing a revoked proxy takes the provider-fai
 		}
 	}
 	const chats = new ChatsService(port(), undefined, patcher)
-	await assert.rejects(() => chats.chatModify('222@s.whatsapp.net', { archive: true }), hasCode('service/app-state-provider-failed'))
+	await assert.rejects(() => chats.chatModify('628222@s.whatsapp.net', { archive: true }), hasCode('service/app-state-provider-failed'))
 })
 
 test('HB-1004 add.233: a favorites element getter throwing a revoked proxy takes the invalid-request verdict', async () => {
 	const chats = new ChatsService(port())
-	const jids = new Proxy(['222@s.whatsapp.net'], {
+	const jids = new Proxy(['628222@s.whatsapp.net'], {
 		get(target, prop, receiver) {
 			if (prop === '0') {
 				throw revoked({})

@@ -526,10 +526,10 @@ test('D-1722-A: participant bot_product surfaces recorded values only', () => {
 	assert.equal(GROUP_BOT_PRODUCTS.length, 11)
 	const metadata = parseGroupNode(
 		groupNodeWith([
-			node('participant', { jid: '111@s.whatsapp.net', bot_product: '1p_MetaAI' }),
-			node('participant', { jid: '222@s.whatsapp.net', bot_product: '3p_Agent' }),
-			node('participant', { jid: '333@s.whatsapp.net', bot_product: '9p_Unrecorded' }),
-			node('participant', { jid: '444@s.whatsapp.net' })
+			node('participant', { jid: '628111@s.whatsapp.net', bot_product: '1p_MetaAI' }),
+			node('participant', { jid: '628222@s.whatsapp.net', bot_product: '3p_Agent' }),
+			node('participant', { jid: '628333@s.whatsapp.net', bot_product: '9p_Unrecorded' }),
+			node('participant', { jid: '628444@s.whatsapp.net' })
 		])
 	)
 	assert.equal(metadata.participants[0].botProduct, '1p_MetaAI')

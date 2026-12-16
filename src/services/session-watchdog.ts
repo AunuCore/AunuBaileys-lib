@@ -158,6 +158,17 @@ interface SharedWatchdogEpisode {
 	lastInboundAt: number
 	firedForEpisode: boolean
 	/**
+	 * HB-795 addendum 61: a check observed the session
+	 * disconnected (or unhealthy) since the stamp last
+	 * moved. The quiet clock must not charge offline time
+	 * against the session: the first connected check after
+	 * the outage re-anchors the stamp to its own now, so a
+	 * session that has only just reconnected is given a
+	 * full quiet window to receive traffic before any deaf
+	 * report can fire.
+	 */
+	disconnectedObserved: boolean
+	/**
 	 * HB-795 addendum 55: live watchdogs joined to this
 	 * episode. The episode outlived its last owner — a
 	 * watchdog created later over the same long-lived bus
@@ -211,6 +222,14 @@ const sharedEpisodeFor = (bus: object, create: () => SharedWatchdogEpisode): Sha
 			const episode = existing as SharedWatchdogEpisode
 			if (typeof episode.owners !== 'number' || !Number.isSafeInteger(episode.owners) || episode.owners < 0) {
 				episode.owners = 0
+			}
+
+			// HB-795 addendum 61: an episode minted by an
+			// older build carries no disconnect observation
+			// — normalise it to none observed, like the
+			// owner count above.
+			if (typeof episode.disconnectedObserved !== 'boolean') {
+				episode.disconnectedObserved = false
 			}
 
 			return episode
@@ -402,7 +421,7 @@ export class SessionWatchdogService implements DomainService {
 		// sibling watchdog over the same bus joins the
 		// episode already running (HB-795 add. 24).
 		this.episodeBus = bus as object
-		this.shared = sharedEpisodeFor(bus as object, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false, owners: 0 }))
+		this.shared = sharedEpisodeFor(bus as object, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false, disconnectedObserved: false, owners: 0 }))
 		// HB-795 addendum 55: join the episode as a counted
 		// owner (see SharedWatchdogEpisode.owners).
 		this.shared.owners += 1
@@ -457,6 +476,9 @@ export class SessionWatchdogService implements DomainService {
 		}
 
 		this.shared.lastInboundAt = this.safeNow()
+		// HB-795 addendum 61: inbound traffic is itself proof
+		// of connection — any disconnect observation is spent.
+		this.shared.disconnectedObserved = false
 		if (this.shared.firedForEpisode) {
 			// HB-698 addendum 29: close the episode BEFORE the
 			// emit — a handler calling markInbound (or
@@ -504,7 +526,28 @@ export class SessionWatchdogService implements DomainService {
 		}
 
 		if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
+			// HB-795 addendum 61: record the outage instead
+			// of merely returning — the stamp keeps ageing
+			// while offline, and without this observation
+			// the first check after reconnect charged the
+			// whole outage as quiet time and reported a
+			// just-reconnected healthy session deaf.
+			this.shared.disconnectedObserved = true
 			return false
+		}
+
+		// HB-795 addendum 61: the disconnected→connected
+		// transition re-anchors the episode at this check's
+		// now. The session gets a full quiet window from the
+		// reconnect; a deaf report can only fire for quiet
+		// time actually spent connected. The fired flag
+		// clears with the anchor — the reconnect opens a new
+		// episode, exactly as the invalid-stamp restart
+		// below does.
+		if (this.shared.disconnectedObserved) {
+			this.shared.disconnectedObserved = false
+			this.shared.lastInboundAt = this.safeNow()
+			this.shared.firedForEpisode = false
 		}
 
 		// HB-795 addendum 57: a stamp a sibling wrote from a

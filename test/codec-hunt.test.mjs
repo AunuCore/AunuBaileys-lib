@@ -89,14 +89,14 @@ test('encoder round-trips a device JID whose server has no domain mapping', () =
 })
 
 test('encoder round-trips a device index above the AD byte range instead of truncating it', () => {
-	const decoded = decodeNode(encodeNode({ tag: 'a', attrs: { j: '123:300@lid' } }))
-	assert.equal(decoded.attrs.j, '123:300@lid')
+	const decoded = decodeNode(encodeNode({ tag: 'a', attrs: { j: '628123:300@lid' } }))
+	assert.equal(decoded.attrs.j, '628123:300@lid')
 })
 
 test('encoder still uses the compact AD form for a mapped server and device', () => {
-	const encoded = encodeNode({ tag: 'a', attrs: { j: '999:2@lid' } })
+	const encoded = encodeNode({ tag: 'a', attrs: { j: '628999:2@lid' } })
 	assert.ok(encoded.includes(247), 'expected an AD_JID tag byte')
-	assert.equal(decodeNode(encoded).attrs.j, '999:2@lid')
+	assert.equal(decodeNode(encoded).attrs.j, '628999:2@lid')
 })
 
 // --- Encoder: input shape ----------------------------------------------------
@@ -150,8 +150,8 @@ test('formatJid rejects a device outside the uint16 wire range instead of string
 })
 
 test('parseJid rejects a device digit string too large to be a safe integer', () => {
-	assert.equal(parseJid('123:999999999999999999999@lid'), undefined)
-	assert.equal(isJid('123:999999999999999999999@lid'), false)
+	assert.equal(parseJid('628123:999999999999999999999@lid'), undefined)
+	assert.equal(isJid('628123:999999999999999999999@lid'), false)
 })
 
 // Guard (already correct before the hunt): predicates never throw on
@@ -160,7 +160,7 @@ test('guard: parseJid and isJid tolerate non-string and empty input', () => {
 	assert.equal(parseJid(null), undefined)
 	assert.equal(parseJid(''), undefined)
 	assert.equal(isJid(42), false)
-	assert.equal(isJid('123@s.whatsapp.net'), true)
+	assert.equal(isJid('628123@s.whatsapp.net'), true)
 })
 
 // --- BoundedMap ----------------------------------------------------------------

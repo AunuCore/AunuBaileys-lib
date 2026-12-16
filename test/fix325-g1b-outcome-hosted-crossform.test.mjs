@@ -33,9 +33,9 @@ test('item 266: a hosted PN answer earns the verdict for a plain PN request, nam
 })
 
 test('item 266: a hosted-LID answer earns the verdict for a plain LID request', async () => {
-	const groups = new GroupsService(makePort({ jid: '999@hosted.lid' }), new TypedBus())
-	const outcomes = await groups.participantsUpdate(GROUP, ['999@lid'], 'add')
-	assert.deepEqual(outcomes, [{ jid: '999@lid', status: '200' }])
+	const groups = new GroupsService(makePort({ jid: '628999@hosted.lid' }), new TypedBus())
+	const outcomes = await groups.participantsUpdate(GROUP, ['628999@lid'], 'add')
+	assert.deepEqual(outcomes, [{ jid: '628999@lid', status: '200' }])
 	groups.dispose()
 })
 

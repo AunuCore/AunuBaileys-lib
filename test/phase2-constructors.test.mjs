@@ -36,13 +36,15 @@ import {
 	MODERN_CONSTRUCTOR_DEFERRED_REASON
 } from '../dist/esm/services/modern-constructors.js'
 
+// HB-1082: status-mention left the deferred set — its wire
+// facts are recorded and its builder allocates (catalog
+// entry + golden vector in spec/content-catalog.md).
 const KINDS = [
 	'question',
 	'comment',
 	'poll-add-option',
 	'event-invite',
 	'scheduled-call',
-	'status-mention',
 	'question-answer',
 	'addYours',
 	'audience',
@@ -57,7 +59,6 @@ const VALID = {
 	'poll-add-option': () => buildPollAddOptionMessage({ pollKey: keyRef, options: ['Mungkin'] }),
 	'event-invite': () => buildEventInviteMessage({ eventName: 'Rapat rutin', invitees: ['628111@s.whatsapp.net'] }),
 	'scheduled-call': () => buildScheduledCallMessage({ startTime: 1893456000, mode: 'create', title: 'Panggilan tim' }),
-	'status-mention': () => buildStatusMentionMessage({ mentions: ['628111@s.whatsapp.net'], text: 'Halo' }),
 	'question-answer': () => buildStatusQuestionAnswerMessage({ answer: 'Jawabannya ya.' }),
 	addYours: () => buildStatusAddYoursMessage({ prompt: 'Tambahkan versimu' }),
 	audience: () => buildStatusAudienceMetadata({ participants: ['628111@s.whatsapp.net'] }),
@@ -84,7 +85,7 @@ const structured = (fn, code) => {
 
 // ---- registry: one deferred entry per constructor, never lumped ---------------
 
-test('modern constructors: registry lists exactly the ten scoped constructors, each deferred with the recon-1481 reason', () => {
+test('modern constructors: registry lists exactly the nine still-deferred constructors, each deferred with the recon-1481 reason', () => {
 	const list = listDeferredModernConstructors()
 	assert.deepEqual(
 		list.map((entry) => entry.kind),
@@ -101,6 +102,7 @@ test('modern constructors: registry lists exactly the ten scoped constructors, e
 		assert.equal(isDeferredModernConstructor(kind), true, kind)
 	}
 
+	assert.equal(isDeferredModernConstructor('status-mention'), false)
 	assert.equal(isDeferredModernConstructor('poll-creation'), false)
 	assert.equal(isDeferredModernConstructor(''), false)
 })
@@ -145,8 +147,10 @@ const INVALID_CASES = [
 	['scheduled-call: infinite startTime', () => buildScheduledCallMessage({ startTime: Number.POSITIVE_INFINITY })],
 	['scheduled-call: unknown mode', () => buildScheduledCallMessage({ startTime: 1893456000, mode: 'reschedule' })],
 	['scheduled-call: edit without callId', () => buildScheduledCallMessage({ startTime: 1893456000, mode: 'edit' })],
-	['status-mention: empty mentions', () => buildStatusMentionMessage({ mentions: [] })],
-	['status-mention: non-string mention', () => buildStatusMentionMessage({ mentions: [123] })],
+	['status-mention: empty mentions', () => buildStatusMentionMessage({ statusKey: keyRef, mentions: [] })],
+	['status-mention: non-string mention', () => buildStatusMentionMessage({ statusKey: keyRef, mentions: [123] })],
+	['status-mention: missing status key', () => buildStatusMentionMessage({ mentions: ['628111@s.whatsapp.net'] })],
+	['status-mention: ghost mention address', () => buildStatusMentionMessage({ statusKey: keyRef, mentions: ['abc@evil.example'] })],
 	['question-answer: empty answer', () => buildStatusQuestionAnswerMessage({ answer: '' })],
 	['addYours: missing prompt', () => buildStatusAddYoursMessage({})],
 	['audience: empty participants', () => buildStatusAudienceMetadata({ participants: [] })],
@@ -162,6 +166,20 @@ test('modern constructors: malformed input is rejected as content/modern-invalid
 	}
 })
 
+// ---- status-mention: allocated (HB-1082) --------------------------------------
+
+test('modern constructors: status-mention allocates the notice content and validated mentions', () => {
+	const built = buildStatusMentionMessage({
+		statusKey: { chat: 'status@broadcast', id: 'STATUS1', fromMe: true },
+		mentions: ['628111@s.whatsapp.net', '628111@s.whatsapp.net', '120363000000000002@g.us'],
+		group: true
+	})
+	assert.deepEqual(built.mentions, ['628111@s.whatsapp.net', '120363000000000002@g.us'])
+	assert.deepEqual(built.content, {
+		statusMention: { key: { chat: 'status@broadcast', id: 'STATUS1', fromMe: true }, group: true }
+	})
+})
+
 // ---- catalog fragment: entry before implementation, per constructor ------------
 
 test('modern constructors: catalog fragment carries one DEFERRED entry per constructor and no fabricated hex vector', () => {
@@ -170,6 +188,7 @@ test('modern constructors: catalog fragment carries one DEFERRED entry per const
 		assert.ok(fragment.includes(`(${kind})`), `fragment names the ${kind} constructor`)
 	}
 
+	assert.ok(fragment.includes('(status-mention)'), 'fragment names the allocated status-mention constructor')
 	const deferredMentions = fragment.match(/bentuk wire tak tercatat di recon-1481/g) ?? []
 	assert.ok(deferredMentions.length >= KINDS.length, `each entry states the deferred reason, got ${deferredMentions.length}`)
 	assert.ok(!/"bytes": "[0-9a-f]+"/.test(fragment), 'fragment must not fabricate a golden vector for unrecorded shapes')

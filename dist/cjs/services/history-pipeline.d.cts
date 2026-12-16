@@ -78,6 +78,24 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
     private recentPausedReported;
     private recentTimer;
     private disposed;
+    /**
+     * HB-1086: notifications are processed one at a time,
+     * in arrival order. handleNotification used to run
+     * concurrently with itself: two calls for one
+     * notification both passed the gates, downloaded the
+     * same blob, and emitted 'messaging-history.set'
+     * twice; two different chunks could emit out of order
+     * (a progress-100 chunk finishing first locked the
+     * episode complete, then the older chunk opened a new
+     * one and reported a false paused). The chain
+     * serializes processing; the in-flight map coalesces
+     * a duplicate of a notification still being processed
+     * onto the same verdict, with no second download or
+     * emit. Entries leave the map as their processing
+     * settles, so nothing accumulates.
+     */
+    private notificationChain;
+    private readonly notificationsInFlight;
     constructor(options: HistorySyncServiceOptions);
     /** Emit one history event through the bound snapshot, isolated (HB-1004 addendum 268). */
     private emitHistory;
@@ -90,8 +108,26 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
      * refused it. Download/decode failures propagate as structured
      * errors — the caller (the messages service) isolates them from
      * its receive pipeline.
+     *
+     * HB-1086: processing is serialized per instance and a
+     * duplicate of an in-flight notification coalesces onto
+     * the same verdict (see the chain fields) — the inner
+     * pipeline below therefore never runs concurrently with
+     * itself.
      */
     handleNotification(input: HistorySyncRouteInput): Promise<boolean>;
+    /**
+     * HB-1086: the identity a duplicate notification shares
+     * with the original — sync type plus every
+     * chunk-identifying field the notification carries. A
+     * notification with no chunk-identifying field (or one
+     * whose fields cannot be read) does not coalesce; it
+     * still serializes. Reads are guarded: a throwing
+     * accessor yields no key here and takes the inner
+     * pipeline's structured verdict there.
+     */
+    private notificationCoalesceKey;
+    private handleNotificationInner;
     /** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. Undefined only when dispose settled an in-flight download (HB-1043 addendum 25). */
     private fetchChunkBytes;
     /** The status tracker: exact recorded semantics, one verdict per sync episode. */

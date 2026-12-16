@@ -29,7 +29,7 @@ const port = {
 
 const spec = {
 	collection: 'regular_low',
-	index: ['222@s.whatsapp.net'],
+	index: ['628222@s.whatsapp.net'],
 	apiVersion: 3,
 	operation: 'SET',
 	actionField: 56,

@@ -56,12 +56,27 @@ test('HB-1025 add. 1: skipped messageKeys in one receiving chain are pruned to t
 	const entry = Object.values(record._sessions)[0]
 	const receiving = Object.values(entry._chains).find((chain) => chain.chainType === 2)
 	assert.ok(receiving, 'receiving chain exists')
-	const keyB64 = Buffer.alloc(32).toString('base64')
+	// Batch 3.0.26 amendment (items 145/22, HB-974 add. 66):
+	// an all-zero skipped slot is now refused at both the
+	// save and load boundaries, so the accumulation is
+	// planted at the load boundary (the fix325-coord15
+	// pattern) with in-domain non-zero keys — the prune
+	// substance (500 stored slots → highest 200 on the
+	// provider's next save) is unchanged.
+	const keyB64 = Buffer.alloc(32, 7).toString('base64')
 	receiving.chainKey.counter = 500
 	for (let counter = 0; counter < 500; counter++) receiving.messageKeys[String(counter)] = keyB64
-	await storeB.saveSession('111.1', JSON.stringify(record))
+	const planted = JSON.stringify(record)
+	const wrappedB = Object.create(storeB)
+	let plantedLive = true
+	wrappedB.loadSession = async (address) => (plantedLive && address === '111.1' ? planted : storeB.loadSession(address))
+	wrappedB.saveSession = async (address, text) => {
+		plantedLive = false
+		return storeB.saveSession(address, text)
+	}
+	const bPlanted = new EngineSignalProvider(wrappedB)
 	// Any save through the provider prunes.
-	await b.encryptForPeer('111', enc.encode('reply'))
+	await bPlanted.encryptForPeer('111', enc.encode('reply'))
 	const after = JSON.parse(await storeB.loadSession('111.1'))
 	const afterEntry = Object.values(after._sessions)[0]
 	const afterReceiving = Object.values(afterEntry._chains).find((chain) => chain.chainType === 2)

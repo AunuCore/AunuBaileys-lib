@@ -28,8 +28,8 @@ const JUNK_COUNT = 20_000
 const junk = (count) => Array.from({ length: count }, () => node('junk', {}))
 
 const groupNode = (id, subject) =>
-	node('group', { id, subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-		node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+	node('group', { id, subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+		node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 	])
 
 const groupsWith = (content) =>

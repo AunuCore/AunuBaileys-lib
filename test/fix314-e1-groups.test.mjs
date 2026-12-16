@@ -65,7 +65,7 @@ class FakePort {
 	constructor(responder) {
 		this.queries = []
 		this.responder = responder
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -157,11 +157,11 @@ test('HB-865 add. 3: community mutators emit and keep the group cache coherent',
 	const port = new FakePort((queriedNode) => {
 		const tag = childTag(queriedNode)
 		if (tag === 'query') {
-			return iqResult([groupNode('111@g.us', subject, ['6281@s.whatsapp.net'])])
+			return iqResult([groupNode('111@g.us', subject, ['6281281@s.whatsapp.net'])])
 		}
 
 		if (tag === 'add') {
-			return iqResult([node('add', {}, [node('participant', { jid: '6282@s.whatsapp.net' })])])
+			return iqResult([node('add', {}, [node('participant', { jid: '6282282@s.whatsapp.net' })])])
 		}
 
 		return iqResult([])
@@ -185,7 +185,7 @@ test('HB-865 add. 3: community mutators emit and keep the group cache coherent',
 	assert.equal(afterSubject.subject, 'New Subject')
 	assert.equal(metadataQueries(), 1, 'merged subject needs no refetch')
 
-	await communities.communityParticipantsUpdate('111', ['6282@s.whatsapp.net'], 'add')
+	await communities.communityParticipantsUpdate('111', ['6282282@s.whatsapp.net'], 'add')
 	assert.ok(events.some(([name]) => name === 'group-participants.update'))
 	await groups.getGroupMetadata('111')
 	assert.equal(metadataQueries(), 2, 'roster change drops the cached entry')
@@ -202,14 +202,14 @@ test('HB-1005: inviteExpiration must be a non-negative safe integer', async () =
 	const communities = new CommunitiesService(port)
 	for (const inviteExpiration of [-5, 1.5, 1e21]) {
 		await assert.rejects(
-			communities.communityAcceptInviteV4({ chat: '6281@s.whatsapp.net' }, { groupJid: '111@g.us', inviteCode: 'code', inviteExpiration }),
+			communities.communityAcceptInviteV4({ chat: '6281281@s.whatsapp.net' }, { groupJid: '111@g.us', inviteCode: 'code', inviteExpiration }),
 			hasCode('service/invalid-request')
 		)
 	}
 
 	assert.equal(port.queries.length, 0)
 	const from = await communities.communityAcceptInviteV4(
-		{ chat: '6281@s.whatsapp.net' },
+		{ chat: '6281281@s.whatsapp.net' },
 		{ groupJid: '111@g.us', inviteCode: 'code', inviteExpiration: 1893456000 }
 	)
 	assert.equal(from, '111@g.us')
@@ -233,8 +233,8 @@ test('HB-1007: unrequested participant outcomes earn no outcome and no emit', as
 	const port = new FakePort(() =>
 		iqResult([
 			node('add', {}, [
-				node('participant', { jid: '6289@s.whatsapp.net' }),
-				node('participant', { jid: '6281@s.whatsapp.net', error: '403' })
+				node('participant', { jid: '6286289@s.whatsapp.net' }),
+				node('participant', { jid: '6281281@s.whatsapp.net', error: '403' })
 			])
 		])
 	)
@@ -242,8 +242,8 @@ test('HB-1007: unrequested participant outcomes earn no outcome and no emit', as
 	const events = []
 	bus.on('group-participants.update', (payload) => events.push(payload))
 	const groups = new GroupsService(port, bus)
-	const outcomes = await groups.participantsUpdate('111@g.us', ['6281@s.whatsapp.net'], 'add')
-	assert.deepEqual(outcomes, [{ jid: '6281@s.whatsapp.net', status: '403' }])
+	const outcomes = await groups.participantsUpdate('111@g.us', ['6281281@s.whatsapp.net'], 'add')
+	assert.deepEqual(outcomes, [{ jid: '6281281@s.whatsapp.net', status: '403' }])
 	assert.equal(events.length, 0)
 })
 
@@ -391,19 +391,19 @@ test('HB-1004 add. 16: chatModify mute/star use the validated snapshot', async (
 	bus.on('chats.update', (payload) => events.push(payload))
 	const chats = new ChatsService(new FakePort(() => iqResult([])), bus, patcher)
 	const muteEnd = 1893456000
-	await chats.chatModify('6281@s.whatsapp.net', getterObject({ mute: flipping(muteEnd, null) }))
+	await chats.chatModify('6281281@s.whatsapp.net', getterObject({ mute: flipping(muteEnd, null) }))
 	assert.equal(events[0].chats[0].muteEnd, muteEnd)
 	assert.notDeepEqual([...patches[0].actionInner], [0x08, 0x00], 'mute-on was sent, not unmute')
 
 	const star = getterObject({ messageId: flipping('MSG1', ''), starred: () => true })
-	await chats.chatModify('6281@s.whatsapp.net', { star })
+	await chats.chatModify('6281281@s.whatsapp.net', { star })
 	assert.equal(patches[1].index[2], 'MSG1')
 })
 
 test('HB-1004 add. 16: communityAcceptInviteV4 uses the validated snapshot', async () => {
 	const port = new FakePort(() => iqResult([], { from: '111@g.us' }))
 	const communities = new CommunitiesService(port)
-	const key = getterObject({ chat: flipping('6281@s.whatsapp.net', '') })
+	const key = getterObject({ chat: flipping('6281281@s.whatsapp.net', '') })
 	const inviteMessage = getterObject({
 		groupJid: flipping('111@g.us', '999@g.us'),
 		inviteCode: flipping('code', ''),
@@ -413,7 +413,7 @@ test('HB-1004 add. 16: communityAcceptInviteV4 uses the validated snapshot', asy
 	assert.equal(port.queries[0].attrs.to, '111@g.us')
 	assert.equal(port.queries[0].content[0].attrs.code, 'code')
 	assert.equal(port.queries[0].content[0].attrs.expiration, '1893456000')
-	assert.equal(port.queries[0].content[0].attrs.admin, '6281@s.whatsapp.net')
+	assert.equal(port.queries[0].content[0].attrs.admin, '6281281@s.whatsapp.net')
 })
 
 test('HB-1004 add. 16: addOrEditContact uses the validated name snapshot', async () => {
@@ -424,7 +424,7 @@ test('HB-1004 add. 16: addOrEditContact uses the validated name snapshot', async
 	bus.on('contacts.upsert', (payload) => events.push(payload))
 	const contacts = new ContactsService(new FakePort(() => iqResult([])), bus, patcher)
 	const contact = getterObject({ fullName: flipping('Alice', ''), firstName: flipping('Al', '') })
-	await contacts.addOrEditContact('6281@s.whatsapp.net', contact)
+	await contacts.addOrEditContact('6281281@s.whatsapp.net', contact)
 	assert.equal(events[0].contacts[0].name, 'Alice')
 	assert.ok(Buffer.from(patches[0].actionInner).includes(Buffer.from('Alice')))
 })
@@ -435,13 +435,13 @@ test('HB-1004 add. 30: list element getters cannot flip between validation and w
 	// createGroup
 	const createPort = new FakePort(() => iqResult([groupNode('111@g.us', 'Group')]))
 	const groups = new GroupsService(createPort)
-	await groups.createGroup('Group', flippingElement('6281@s.whatsapp.net', ''))
-	assert.equal(createPort.queries[0].content[0].content[0].attrs.jid, '6281@s.whatsapp.net')
+	await groups.createGroup('Group', flippingElement('6281281@s.whatsapp.net', ''))
+	assert.equal(createPort.queries[0].content[0].content[0].attrs.jid, '6281281@s.whatsapp.net')
 
 	// participantsUpdate
-	const updatePort = new FakePort(() => iqResult([node('add', {}, [node('participant', { jid: '6281@s.whatsapp.net' })])]))
-	await new GroupsService(updatePort).participantsUpdate('111@g.us', flippingElement('6281@s.whatsapp.net', '999@s.whatsapp.net'), 'add')
-	assert.equal(updatePort.queries[0].content[0].content[0].attrs.jid, '6281@s.whatsapp.net')
+	const updatePort = new FakePort(() => iqResult([node('add', {}, [node('participant', { jid: '6281281@s.whatsapp.net' })])]))
+	await new GroupsService(updatePort).participantsUpdate('111@g.us', flippingElement('6281281@s.whatsapp.net', '628999@s.whatsapp.net'), 'add')
+	assert.equal(updatePort.queries[0].content[0].content[0].attrs.jid, '6281281@s.whatsapp.net')
 
 	// communityParticipantsUpdate + communityCreateGroup
 	const communityPort = new FakePort((queriedNode) => {
@@ -449,13 +449,13 @@ test('HB-1004 add. 30: list element getters cannot flip between validation and w
 			return iqResult([groupNode('222@g.us', 'Sub')])
 		}
 
-		return iqResult([node('add', {}, [node('participant', { jid: '6281@s.whatsapp.net' })])])
+		return iqResult([node('add', {}, [node('participant', { jid: '6281281@s.whatsapp.net' })])])
 	})
 	const communities = new CommunitiesService(communityPort)
-	await communities.communityParticipantsUpdate('111@g.us', flippingElement('6281@s.whatsapp.net', ''), 'add')
-	assert.equal(communityPort.queries[0].content[0].content[0].attrs.jid, '6281@s.whatsapp.net')
-	await communities.communityCreateGroup('Sub', flippingElement('6281@s.whatsapp.net', ''), '111@g.us')
-	assert.equal(communityPort.queries[1].content[0].content[0].attrs.jid, '6281@s.whatsapp.net')
+	await communities.communityParticipantsUpdate('111@g.us', flippingElement('6281281@s.whatsapp.net', ''), 'add')
+	assert.equal(communityPort.queries[0].content[0].content[0].attrs.jid, '6281281@s.whatsapp.net')
+	await communities.communityCreateGroup('Sub', flippingElement('6281281@s.whatsapp.net', ''), '111@g.us')
+	assert.equal(communityPort.queries[1].content[0].content[0].attrs.jid, '6281281@s.whatsapp.net')
 
 	// favorites
 	const patches = []
@@ -463,8 +463,8 @@ test('HB-1004 add. 30: list element getters cannot flip between validation and w
 	const emitted = []
 	bus.on('chats.update', (payload) => emitted.push(...payload.chats.map((chat) => chat.id)))
 	const chats = new ChatsService(new FakePort(() => iqResult([])), bus, { applyPatch: async (spec) => patches.push(spec) })
-	await chats.addToFavorites(flippingElement('6281@s.whatsapp.net', ''))
-	assert.deepEqual(emitted, ['6281@s.whatsapp.net'])
+	await chats.addToFavorites(flippingElement('6281281@s.whatsapp.net', ''))
+	assert.deepEqual(emitted, ['6281281@s.whatsapp.net'])
 
 	// onWhatsApp
 	const contactsPort = new FakePort((queriedNode) => {
@@ -523,7 +523,7 @@ test('HB-1004 add. 44: appstate spec and resync snapshot flipping getters once',
 	const port = new FakePort(() => iqResult([]))
 	const patcher = new AppStatePatcher(port, { keys: () => keys })
 
-	const index = flippingElement('archive', 42, ['6281@s.whatsapp.net'])
+	const index = flippingElement('archive', 42, ['6281281@s.whatsapp.net'])
 	const spec = getterObject({
 		collection: flipping('regular_low', 'regular_high'),
 		index: () => index,
@@ -551,7 +551,7 @@ test('HB-1004 add. 44: appstate spec and resync snapshot flipping getters once',
 	// The next patch folds over the adopted state without a raw RangeError.
 	const next = patcher.buildPatchNode({
 		collection: 'regular_low',
-		index: ['archive', '6281@s.whatsapp.net'],
+		index: ['archive', '6281281@s.whatsapp.net'],
 		apiVersion: 3,
 		operation: 'SET',
 		actionField: 17,

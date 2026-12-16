@@ -24,7 +24,7 @@ const testKeys = () => {
 
 const spec = (n) => ({
 	collection: 'regular_low',
-	index: [`222@s.whatsapp.net`, `MSG${n}`],
+	index: [`628222@s.whatsapp.net`, `MSG${n}`],
 	apiVersion: 3,
 	operation: 'SET',
 	actionField: 56,

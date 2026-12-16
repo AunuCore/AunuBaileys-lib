@@ -590,7 +590,7 @@ class FakeIqPort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -679,7 +679,17 @@ test('HB-974 add. 13: residual store numeric domains are capped (map cap, fracti
 	assert.equal(converted.appStateSyncVersions.length, 0, 'an out-of-domain version does not move, rounded or otherwise')
 	const goodDir = await mkdtemp(join(tmpdir(), 'fix320-g13-legacy-good-'))
 	await writeFile(join(goodDir, 'creds.json'), fixtureCreds)
-	await writeFile(join(goodDir, 'app-state-sync-version-critical_block.json'), '{"version":7}')
+	// HB-975 addendum 75 (batch 3.0.26): the version record
+	// crosses only inside the creds domain — hash and MAC
+	// map included — so the in-domain control carries them.
+	await writeFile(
+		join(goodDir, 'app-state-sync-version-critical_block.json'),
+		JSON.stringify({
+			version: 7,
+			hash: Buffer.alloc(128, 3).toString('base64'),
+			indexValueMap: { [Buffer.alloc(32, 4).toString('base64')]: Buffer.alloc(32, 5).toString('base64') }
+		})
+	)
 	const convertedGood = await convertLegacyAuthState(goodDir)
 	assert.equal(convertedGood.appStateSyncVersions[0]?.version, 7)
 })
@@ -749,12 +759,12 @@ test('HB-974 add. 17: a present-but-malformed participant error never fabricates
 	port.responder = () =>
 		iqResult([
 			iqNode('add', {}, [
-				iqNode('participant', { jid: '222@s.whatsapp.net', error: '' }),
-				iqNode('participant', { jid: '333@s.whatsapp.net', error: ' 403 ' }),
-				iqNode('participant', { jid: '444@s.whatsapp.net', error: 'bogus!' }),
-				iqNode('participant', { jid: '555@s.whatsapp.net', error: 'x'.repeat(5000) }),
-				iqNode('participant', { jid: '666@s.whatsapp.net' }),
-				iqNode('participant', { jid: '777@s.whatsapp.net', error: '403' })
+				iqNode('participant', { jid: '628222@s.whatsapp.net', error: '' }),
+				iqNode('participant', { jid: '628333@s.whatsapp.net', error: ' 403 ' }),
+				iqNode('participant', { jid: '628444@s.whatsapp.net', error: 'bogus!' }),
+				iqNode('participant', { jid: '628555@s.whatsapp.net', error: 'x'.repeat(5000) }),
+				iqNode('participant', { jid: '628666@s.whatsapp.net' }),
+				iqNode('participant', { jid: '628777@s.whatsapp.net', error: '403' })
 			])
 		])
 	const bus = new TypedBus()
@@ -763,22 +773,22 @@ test('HB-974 add. 17: a present-but-malformed participant error never fabricates
 	const groups = new GroupsService(port, bus)
 	const outcomes = await groups.participantsUpdate(
 		'12345@g.us',
-		['222@s.whatsapp.net', '333@s.whatsapp.net', '444@s.whatsapp.net', '555@s.whatsapp.net', '666@s.whatsapp.net', '777@s.whatsapp.net'],
+		['628222@s.whatsapp.net', '628333@s.whatsapp.net', '628444@s.whatsapp.net', '628555@s.whatsapp.net', '628666@s.whatsapp.net', '628777@s.whatsapp.net'],
 		'add'
 	)
 	// HB-852 add. 3: the malformed-status participants earn an
 	// explicit 'missing' outcome instead of vanishing — still
 	// never a fabricated '200'.
 	assert.deepEqual(outcomes, [
-		{ jid: '666@s.whatsapp.net', status: '200' },
-		{ jid: '777@s.whatsapp.net', status: '403' },
-		{ jid: '222@s.whatsapp.net', status: 'missing' },
-		{ jid: '333@s.whatsapp.net', status: 'missing' },
-		{ jid: '444@s.whatsapp.net', status: 'missing' },
-		{ jid: '555@s.whatsapp.net', status: 'missing' }
+		{ jid: '628666@s.whatsapp.net', status: '200' },
+		{ jid: '628777@s.whatsapp.net', status: '403' },
+		{ jid: '628222@s.whatsapp.net', status: 'missing' },
+		{ jid: '628333@s.whatsapp.net', status: 'missing' },
+		{ jid: '628444@s.whatsapp.net', status: 'missing' },
+		{ jid: '628555@s.whatsapp.net', status: 'missing' }
 	])
 	assert.equal(applied.length, 1)
-	assert.deepEqual(applied[0].participants, ['666@s.whatsapp.net'], 'only the truly applied participant is emitted')
+	assert.deepEqual(applied[0].participants, ['628666@s.whatsapp.net'], 'only the truly applied participant is emitted')
 })
 
 // ---- HB-974 addendum 18 -------------------------------------------------------

@@ -48,6 +48,10 @@ import { ViewOnceDownloader } from '../dist/esm/services/view-once-download.js'
 
 const SELF = '628111@s.whatsapp.net'
 const B_JID = '628222@s.whatsapp.net'
+// Batch 3.0.26 items 164/165: a device suffix names a keyable
+// device (0..255, HB-858 addendum 19) — the old :628005 /
+// :628002 spellings are refused at the receive binding before
+// the canonicalisation/record paths below can run.
 const B_DEVICE = '628222:5@s.whatsapp.net'
 const B_LID = '9988776655@lid'
 const C_JID = '628333@s.whatsapp.net'
@@ -607,16 +611,33 @@ test('HB-723 add. 8 controls: an absent type is delivery and a recorded type rid
 
 test('HB-723 add. 9: a device-form view-once notice emits and receipts under the canonical chat', async () => {
 	const { port, events, service } = makeService({ serviceOptions: { viewOnceResend: true } })
+	// Batch 3.0.26 item 39 (HB-723 addendum 11): the
+	// participant is bound to the chat like every other
+	// receipt surface — the old fixture named a third
+	// party (628333) on this 1:1 chat, a false
+	// attribution the bound now refuses. The participant
+	// rides another device of the chat peer, so the
+	// addendum-9 canonicalisation facet (device-form
+	// chat AND participant) stands.
 	port.inject({
 		tag: 'notification',
-		attrs: { type: 'view_once_unavailable_fanout', from: B_DEVICE, id: 'VO-9', participant: '628333:2@s.whatsapp.net' }
+		attrs: { type: 'view_once_unavailable_fanout', from: B_DEVICE, id: 'VO-9', participant: '628222:2@s.whatsapp.net' }
 	})
 	await waitFor(() => events.viewOnceUnavailable.length === 1, 'the notice surfaced')
-	assert.deepEqual(events.viewOnceUnavailable[0].key, { chatId: B_JID, id: 'VO-9', participant: C_JID })
+	assert.deepEqual(events.viewOnceUnavailable[0].key, { chatId: B_JID, id: 'VO-9', participant: B_JID })
 	const asks = retryReceipts(port)
 	assert.equal(asks.length, 1)
 	assert.equal(asks[0].attrs.to, B_JID, 'the retry ask addresses the chat, not one device')
-	assert.equal(asks[0].attrs.participant, C_JID)
+	assert.equal(asks[0].attrs.participant, B_JID)
+	// Addendum 11 pin: a third-party participant on the
+	// 1:1 chat emits nothing and draws no retry ask.
+	port.inject({
+		tag: 'notification',
+		attrs: { type: 'view_once_unavailable_fanout', from: B_DEVICE, id: 'VO-9B', participant: '628333:2@s.whatsapp.net' }
+	})
+	await settle(200)
+	assert.equal(events.viewOnceUnavailable.length, 1, 'the unbound participant notice is refused')
+	assert.equal(retryReceipts(port).length, 1)
 	service.dispose()
 })
 

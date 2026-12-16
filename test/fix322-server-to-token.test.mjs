@@ -75,7 +75,7 @@ test('HB-1035 add. 14: the real client ping frame is byte-identical to the healt
 			identityKey: rawPair(),
 			noiseKey: rawPair(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		keepAliveIntervalMs: 250,
 		reconnect: { enabled: false }

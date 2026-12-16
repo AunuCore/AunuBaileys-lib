@@ -40,7 +40,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 		this.signal = undefined
 		this.identity = new IdentityMap()
 	}
@@ -118,7 +118,7 @@ const mexResponder = (payloadByPath) => (queryNode) => {
 	return iqResult([node('result', {}, JSON.stringify({ data: payloadByPath[queryId] }))])
 }
 
-const CHAT = '222@s.whatsapp.net'
+const CHAT = '628222@s.whatsapp.net'
 const GROUP = '12345@g.us'
 const CHANNEL = '999@newsletter'
 
@@ -158,22 +158,22 @@ test('contacts.upsert fires after a successful contact patch', async () => {
 test('blocklist.set fires with the whole list from fetchBlocklist', async () => {
 	const port = new FakePort()
 	port.responder = () =>
-		iqResult([node('list', {}, [node('item', { jid: '333@s.whatsapp.net' }), node('item', { jid: '444@s.whatsapp.net' })])])
+		iqResult([node('list', {}, [node('item', { jid: '628333@s.whatsapp.net' }), node('item', { jid: '628444@s.whatsapp.net' })])])
 	const bus = new TypedBus()
 	const events = collect(bus, ['blocklist.set'])
 	const contacts = new ContactsService(port, bus)
 
 	const list = await contacts.fetchBlocklist()
-	assert.deepEqual(list, ['333@s.whatsapp.net', '444@s.whatsapp.net'])
-	assert.deepEqual(events, [{ name: 'blocklist.set', payload: { blocklist: ['333@s.whatsapp.net', '444@s.whatsapp.net'] } }])
+	assert.deepEqual(list, ['628333@s.whatsapp.net', '628444@s.whatsapp.net'])
+	assert.deepEqual(events, [{ name: 'blocklist.set', payload: { blocklist: ['628333@s.whatsapp.net', '628444@s.whatsapp.net'] } }])
 })
 
 // ---- groups -------------------------------------------------------------------
 
 const groupResponse = () =>
 	iqResult([
-		node('group', { id: GROUP, subject: 'Grup Baru', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+		node('group', { id: GROUP, subject: 'Grup Baru', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 		])
 	])
 
@@ -184,7 +184,7 @@ test('groups.upsert fires from createGroup with the parsed metadata', async () =
 	const events = collect(bus, ['groups.upsert'])
 	const groups = new GroupsService(port, bus)
 
-	const meta = await groups.createGroup('Grup Baru', ['111@s.whatsapp.net'])
+	const meta = await groups.createGroup('Grup Baru', ['628111@s.whatsapp.net'])
 	assert.equal(events.length, 1)
 	assert.equal(events[0].name, 'groups.upsert')
 	assert.equal(events[0].payload.groups[0].id, GROUP)
@@ -208,12 +208,12 @@ test('groups.update fires from updateSubject and settingUpdate', async () => {
 
 test('group-participants.update fires from participantsUpdate with server outcomes', async () => {
 	const port = new FakePort()
-	port.responder = () => iqResult([node('add', {}, [node('participant', { jid: CHAT }), node('participant', { jid: '333@s.whatsapp.net', error: '403' })])])
+	port.responder = () => iqResult([node('add', {}, [node('participant', { jid: CHAT }), node('participant', { jid: '628333@s.whatsapp.net', error: '403' })])])
 	const bus = new TypedBus()
 	const events = collect(bus, ['group-participants.update'])
 	const groups = new GroupsService(port, bus)
 
-	const outcomes = await groups.participantsUpdate(GROUP, [CHAT, '333@s.whatsapp.net'], 'add')
+	const outcomes = await groups.participantsUpdate(GROUP, [CHAT, '628333@s.whatsapp.net'], 'add')
 	assert.equal(outcomes[1].status, '403')
 	// HB-852 add. 2 (3.0.10): the event names only the participants
 	// the server applied — the 403-rejected jid stays in the

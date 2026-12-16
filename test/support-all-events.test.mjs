@@ -218,6 +218,14 @@ test('watchdog: no report while disconnected or unhealthy, and a throwing probe 
 	healthy = false
 	assert.equal(a.service.checkNow(), false, 'an unhealthy session is not reported deaf')
 	healthy = true
+	// HB-795 addendum 61: this rig DID observe an outage (the
+	// disconnected/unhealthy checks above), so the first
+	// connected+healthy check re-anchors the quiet clock
+	// instead of charging the offline hour as quiet time.
+	// Deaf fires only after a full quiet window spent
+	// connected.
+	assert.equal(a.service.checkNow(), false, 'the reconnect check re-anchors the quiet clock')
+	a.advance(11 * MINUTE)
 	assert.equal(a.service.checkNow(), true, 'connected + healthy + quiet reports deaf')
 	a.service.dispose()
 

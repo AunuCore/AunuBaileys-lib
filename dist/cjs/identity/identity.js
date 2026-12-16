@@ -305,6 +305,19 @@ class IdentityMap {
         return true;
     }
     lidFor(pnJid) {
+        // HB-556 addendum 7: an address already in LID form
+        // answers with its own folded form. Bookkeeping
+        // sets built from pnFor/lidFor alternates (the send
+        // lock forms) used to split on spelling alone: with
+        // no LID link learned, '123@hosted.lid' produced no
+        // alternate at all and took a disjoint lock from
+        // '123@lid', so two concurrent sends to one peer
+        // both departed. The hosted/plain fold is spelling
+        // normalisation within one class — it needs no
+        // link — so the same-class form is always known.
+        if ((0, exports.classifyAddress)(pnJid) === 'user-lid') {
+            return this.sameClassForm(pnJid);
+        }
         const pn = this.canonicalKey(pnJid);
         const pair = this.pairs.get(pn);
         if (pair === undefined) {
@@ -320,12 +333,36 @@ class IdentityMap {
         return pair.lidForm;
     }
     pnFor(lidJid) {
+        // HB-556 addendum 7: the phone-number mirror of
+        // lidFor's same-class answer — '123@hosted' answers
+        // '123@s.whatsapp.net' with no link learned, so
+        // lock/bookkeeping sets built from these alternates
+        // intersect across the hosted and plain spellings
+        // of one peer.
+        if ((0, exports.classifyAddress)(lidJid) === 'user-pn') {
+            return this.sameClassForm(lidJid);
+        }
         const lid = this.canonicalKey(lidJid);
         const pn = this.pnMappedTo(lid);
         if (pn === undefined) {
             return undefined;
         }
         return this.pairs.get(pn)?.pnForm;
+    }
+    /**
+     * HB-556 addendum 7: the folded plain form of a
+     * same-class address — device-stripped, server folded
+     * to its class's plain spelling (canonicalKey). Only a
+     * decimal user part in the link domain answers; a
+     * malformed same-class spelling stays unknown, exactly
+     * as an unmapped cross-class address does.
+     */
+    sameClassForm(jid) {
+        const parsed = (0, jid_js_1.parseJid)(jid);
+        if (!parsed || !USER_PART_PATTERN.test(parsed.user)) {
+            return undefined;
+        }
+        return this.canonicalKey(jid);
     }
     get size() {
         return this.pairs.size;

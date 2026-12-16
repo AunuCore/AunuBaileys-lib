@@ -84,7 +84,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -144,7 +144,7 @@ const testKeys = () => {
 	}
 }
 
-const JID = '222@s.whatsapp.net'
+const JID = '628222@s.whatsapp.net'
 const GID = '12345@g.us'
 const CHANNEL = '999@newsletter'
 
@@ -347,12 +347,12 @@ test('HB-982: communityParticipantsUpdate caps a 5000-entry response at 1024 out
 test('HB-982: control — a small response is parsed in full', async () => {
 	const port = new FakePort()
 	port.responder = () =>
-		iqResult([node('add', {}, [node('participant', { jid: JID }), node('participant', { jid: '333@s.whatsapp.net', error: '403' })])])
+		iqResult([node('add', {}, [node('participant', { jid: JID }), node('participant', { jid: '628333@s.whatsapp.net', error: '403' })])])
 	const groups = new GroupsService(port)
-	const outcomes = await groups.participantsUpdate(GID, [JID, '333@s.whatsapp.net'], 'add')
+	const outcomes = await groups.participantsUpdate(GID, [JID, '628333@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [
 		{ jid: JID, status: '200' },
-		{ jid: '333@s.whatsapp.net', status: '403' }
+		{ jid: '628333@s.whatsapp.net', status: '403' }
 	])
 	groups.dispose()
 })
@@ -540,8 +540,8 @@ class DeferredPort extends FakePort {
 }
 
 const groupNode = (subject) =>
-	node('group', { id: '12345', subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-		node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+	node('group', { id: '12345', subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+		node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 	])
 
 test('HB-795 add. 6: a bulk record the seq guard proves stale is not carried by the groups.update emit', async () => {

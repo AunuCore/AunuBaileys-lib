@@ -39,17 +39,17 @@ test('HB-573: deeply nested AD_JID user recursion is capped too', () => {
 // --- HB-574: leading-zero device must survive the round trip ----------------
 
 test('HB-574: JIDs with leading-zero devices round-trip byte-for-byte as strings', () => {
-	for (const jid of ['123:007@lid', '123:00@s.whatsapp.net', '123:01@lid', '999:0009@hosted']) {
+	for (const jid of ['628123:007@lid', '628123:00@s.whatsapp.net', '628123:01@lid', '628999:0009@hosted']) {
 		const decoded = decodeNode(encodeNode({ tag: 'a', attrs: { j: jid } }))
 		assert.equal(decoded.attrs.j, jid)
 	}
 })
 
 test('HB-574: canonical device form still uses the compact AD form and round-trips', () => {
-	assert.equal(parseJid('123:007@lid')?.device, 7)
-	const encoded = encodeNode({ tag: 'a', attrs: { j: '123:7@lid' } })
+	assert.equal(parseJid('628123:007@lid')?.device, 7)
+	const encoded = encodeNode({ tag: 'a', attrs: { j: '628123:7@lid' } })
 	assert.ok(encoded.includes(247))
-	assert.equal(decodeNode(encoded).attrs.j, '123:7@lid')
+	assert.equal(decodeNode(encoded).attrs.j, '628123:7@lid')
 })
 
 // --- HB-575: server-less INTEROP_JID in a non-final attribute position ------

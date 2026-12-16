@@ -539,7 +539,7 @@ test('HB-982 add. 25: a duplicate sticker flood is refused at the list cap', asy
 		upload: async (bytes) => ({ ...descriptor, fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()) }),
 		send: async () => {}
 	})
-	const key = { chat: '6281@s.whatsapp.net', id: 'm1' }
+	const key = { chat: '6281281@s.whatsapp.net', id: 'm1' }
 	// HB-1037 addendum 2 fixture amendment: a real VP8L container.
 	const webp = () => new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 

@@ -111,14 +111,14 @@ const userNode = (jid, children) => node('user', { jid }, children)
 
 test('HB-1007 add. 3: fetchStatus/business/sidelist/feature refuse another user, matching user parses', async () => {
 	const status = new ContactsService(
-		makePort(() => usyncIq([userNode('999@s.whatsapp.net', [node('status', { t: '1700000000' }, 'orang lain')])]))
+		makePort(() => usyncIq([userNode('628999@s.whatsapp.net', [node('status', { t: '1700000000' }, 'orang lain')])]))
 	)
 	await assert.rejects(() => status.fetchStatus(USER), hasCode('service/invalid-response'))
 
 	const business = new ContactsService(
 		makePort(() =>
 			usyncIq([
-				userNode('999@s.whatsapp.net', [
+				userNode('628999@s.whatsapp.net', [
 					node('business', {}, [node('verified_name', { level: 'high' }, 'Bisnis Lain')])
 				])
 			])
@@ -127,12 +127,12 @@ test('HB-1007 add. 3: fetchStatus/business/sidelist/feature refuse another user,
 	await assert.rejects(() => business.fetchBusinessInfo(USER), hasCode('service/invalid-response'))
 
 	const sidelist = new ContactsService(
-		makePort(() => usyncIq([userNode('999@lid', [node('sidelist', { type: 'contact' })])]))
+		makePort(() => usyncIq([userNode('628999@lid', [node('sidelist', { type: 'contact' })])]))
 	)
 	await assert.rejects(() => sidelist.fetchSidelistInfo('6281234567890@lid'), hasCode('service/invalid-response'))
 
 	const feature = new ContactsService(
-		makePort(() => usyncIq([userNode('999@s.whatsapp.net', [node('feature', {}, [node('document', { value: '1' })])])]))
+		makePort(() => usyncIq([userNode('628999@s.whatsapp.net', [node('feature', {}, [node('document', { value: '1' })])])]))
 	)
 	await assert.rejects(() => feature.fetchDeviceFeatures(USER), hasCode('service/invalid-response'))
 
@@ -147,7 +147,7 @@ test('HB-1007 add. 3: fetchStatus/business/sidelist/feature refuse another user,
 
 test('HB-1007 add. 3: onWhatsApp drops unrequested verdicts, requested number falls back unverified', async () => {
 	const contacts = new ContactsService(
-		makePort(() => usyncIq([userNode('999@s.whatsapp.net', [node('contact', { type: 'in' }, '+999')])]))
+		makePort(() => usyncIq([userNode('628999@s.whatsapp.net', [node('contact', { type: 'in' }, '+999')])]))
 	)
 	assert.deepEqual(await contacts.onWhatsApp(['6281234567890']), [{ jid: USER, exists: false, verified: false }])
 
@@ -168,7 +168,7 @@ test('HB-1018 add. 24: control-byte and internal-whitespace identifiers refused 
 	)
 	const meta = parseGroupNode(
 		node('group', { id: '120363000000000002', subject: 'S', creator: '6281\u0001@s.whatsapp.net' }, [
-			node('participant', { jid: '6281 11@s.whatsapp.net' }),
+			node('participant', { jid: '6281 628011@s.whatsapp.net' }),
 			node('participant', { jid: '6282\u007f@s.whatsapp.net' }),
 			node('participant', { jid: USER })
 		])

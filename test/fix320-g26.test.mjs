@@ -196,9 +196,29 @@ test('HB-982 add. 79: session pre-checks honour the size cap and examined budget
 		await codeOf(() => storeWith(buildRecord(3, true, 0)).decryptFromPeer('bob', 'msg', body)),
 		'signal/corrupt-session'
 	)
+	// Batch 3.0.26 amendment (HB-636 add. 48): the closed-only
+	// scan also answers to the load guard's cheap domain — a
+	// closed entry needs a registrationId in [1, MAX], a
+	// baseKeyType in {1, 2} and an indexInfo.baseKey naming
+	// its map key, or the record is corrupt-session, not
+	// no-session. The budget fixture therefore carries
+	// in-domain closed entries keyed by canonical public
+	// keys; the budget substance is unchanged.
+	const closedKey = (i) => {
+		const key = new Uint8Array(33).fill(7)
+		key[0] = 0x05
+		key[29] = (i >>> 16) & 0xff
+		key[30] = i & 0xff
+		key[31] = (i >>> 8) & 0xff
+		key[32] = 0x01
+		return Buffer.from(key).toString('base64')
+	}
 	const closedRecord = (n) => {
 		const sessions = {}
-		for (let i = 0; i < n; i++) sessions[`c${i}`] = { indexInfo: { closed: 1700000000000 } }
+		for (let i = 0; i < n; i++) {
+			const key = closedKey(i + 1)
+			sessions[key] = { registrationId: 7, indexInfo: { closed: 1700000000000, baseKey: key, baseKeyType: 1 } }
+		}
 		return JSON.stringify({ _sessions: sessions })
 	}
 	// Encrypt: 5000 all-closed entries used to answer no-session;
@@ -212,4 +232,11 @@ test('HB-982 add. 79: session pre-checks honour the size cap and examined budget
 		await codeOf(() => storeWith(closedRecord(3)).encryptForPeer('bob', new Uint8Array([1]))),
 		'signal/no-session'
 	)
+	// Control (add. 48 domain): a small all-closed record
+	// whose entries sit outside the closed domain answers
+	// corrupt-session, not the rebuild path's no-session.
+	const outOfDomain = JSON.stringify({
+		_sessions: { c0: { indexInfo: { closed: 1700000000000 } }, c1: { indexInfo: { closed: 1700000000000 } } }
+	})
+	assert.equal(await codeOf(() => storeWith(outOfDomain).encryptForPeer('bob', new Uint8Array([1]))), 'signal/corrupt-session')
 })

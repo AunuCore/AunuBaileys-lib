@@ -40,7 +40,7 @@ class FakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net' } }
+		return { me: { id: '628111@s.whatsapp.net' } }
 	}
 }
 
@@ -48,11 +48,11 @@ test('item 108: BusinessService refuses after dispose and recovers on start', as
 	const port = new FakePort()
 	const business = new BusinessService(port)
 	business.dispose()
-	await assert.rejects(() => business.getCatalog('111@s.whatsapp.net'), isDisposed)
-	await assert.rejects(() => business.removeCoverPhoto('111@s.whatsapp.net', 'pic-1'), isDisposed)
+	await assert.rejects(() => business.getCatalog('628111@s.whatsapp.net'), isDisposed)
+	await assert.rejects(() => business.removeCoverPhoto('628111@s.whatsapp.net', 'pic-1'), isDisposed)
 	assert.equal(port.queries.length, 0)
 	business.start()
-	await assert.rejects(() => business.getCatalog('111@s.whatsapp.net'), (err) => err?.code !== 'service/disposed')
+	await assert.rejects(() => business.getCatalog('628111@s.whatsapp.net'), (err) => err?.code !== 'service/disposed')
 })
 
 test('item 108: UsernameService refuses after dispose', async () => {

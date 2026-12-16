@@ -115,7 +115,7 @@ test('HB-625 add. 13: padded/internal-whitespace/control store keys are refused 
 	const valid = await freshState()
 	const peerKey = new Uint8Array(33).fill(1)
 	peerKey[0] = 0x05
-	for (const badKey of [' 6281@s.whatsapp.net.0 ', '6281 @s.whatsapp.net', '6281\u0001@s.whatsapp.net']) {
+	for (const badKey of [' 6281281@s.whatsapp.net.0 ', '6281 @s.whatsapp.net', '6281\u0001@s.whatsapp.net']) {
 		const memory = new InMemorySignalStore()
 		await assert.rejects(memory.saveSession(badKey, '{"x":1}'), hasCode('signal/invalid-record'))
 		await assert.rejects(memory.savePeerIdentity(badKey, peerKey), hasCode('signal/invalid-record'))
@@ -130,7 +130,7 @@ test('HB-625 add. 13: padded/internal-whitespace/control store keys are refused 
 	}
 
 	// Control: a canonical address saves.
-	await new InMemorySignalStore().saveSession('6281@s.whatsapp.net.0', await genuineSessionText())
+	await new InMemorySignalStore().saveSession('6281281@s.whatsapp.net.0', await genuineSessionText())
 })
 
 test('HB-625 add. 14: adapter enforces the 4096 distributionMessage cap like the memory store', async () => {
@@ -222,7 +222,7 @@ test('HB-982 add. 12: status copy depth, fetch batch, skipped/retired spread, an
 	for (let i = 0; i < 100_000; i += 1) deep = { nested: deep }
 	const status = makeStatusStore()
 	assert.throws(
-		() => status.saveStatus({ id: 's1', author: '6281@s.whatsapp.net', timestamp: 1, content: deep }),
+		() => status.saveStatus({ id: 's1', author: '6281281@s.whatsapp.net', timestamp: 1, content: deep }),
 		(err) => err && typeof err.code === 'string' && err.code.startsWith('runtime/')
 	)
 
@@ -230,7 +230,7 @@ test('HB-982 add. 12: status copy depth, fetch batch, skipped/retired spread, an
 	const batch = Array.from({ length: 50_000 }, (_, i) => ({
 		chatId: 'status@broadcast',
 		id: `s${i}`,
-		from: '6281@s.whatsapp.net',
+		from: '6281281@s.whatsapp.net',
 		timestamp: i,
 		content: { text: 'hi' }
 	}))
@@ -490,11 +490,11 @@ test('HB-982 add. 16: entry-key and session-value caps bind before trim scans th
 	// multi-megabyte whitespace string is refused by length first.
 	await assert.rejects(memory.saveSession(' '.repeat(5_000_000), '{"x":1}'), hasCode('signal/invalid-record'))
 	await assert.rejects(
-		memory.saveSession('6281@s.whatsapp.net.0', ' '.repeat(9 * 1024 * 1024)),
+		memory.saveSession('6281281@s.whatsapp.net.0', ' '.repeat(9 * 1024 * 1024)),
 		hasCode('signal/invalid-record')
 	)
 	const adapter = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	await assert.rejects(adapter.signalStore.saveSession(' '.repeat(5_000_000), '{"x":1}'), (err) => typeof err.code === 'string' && err.code.startsWith('auth-state/'))
 	// Control: canonical save still works.
-	await memory.saveSession('6281@s.whatsapp.net.0', await genuineSessionText())
+	await memory.saveSession('6281281@s.whatsapp.net.0', await genuineSessionText())
 })

@@ -206,7 +206,7 @@ const makeClient = (rig) =>
 			identityKey: rawPair(),
 			noiseKey: rawPair(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		reconnect: { enabled: false }
 	})

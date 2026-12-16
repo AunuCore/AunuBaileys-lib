@@ -48,7 +48,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -287,7 +287,7 @@ test('HB-587: a group chatstate is attributed to its participant, not the group'
 	const { port, events } = makePresence()
 	port.emitNode(
 		'chatstate',
-		node('chatstate', { from: GROUP, participant: '628999@s.whatsapp.net', to: '111@s.whatsapp.net' }, [node('composing', {})])
+		node('chatstate', { from: GROUP, participant: '628999@s.whatsapp.net', to: '628111@s.whatsapp.net' }, [node('composing', {})])
 	)
 	assert.equal(events.length, 1)
 	// HB-752 addendum 4: the chat slot names the group;
@@ -298,7 +298,7 @@ test('HB-587: a group chatstate is attributed to its participant, not the group'
 
 test('HB-587 control: a direct chatstate is still attributed to its sender', () => {
 	const { port, events } = makePresence()
-	port.emitNode('chatstate', node('chatstate', { from: '628222@s.whatsapp.net', to: '111@s.whatsapp.net' }, [node('composing', {})]))
+	port.emitNode('chatstate', node('chatstate', { from: '628222@s.whatsapp.net', to: '628111@s.whatsapp.net' }, [node('composing', {})]))
 	assert.equal(events.length, 1)
 	assert.equal(events[0].id, '628222@s.whatsapp.net')
 })

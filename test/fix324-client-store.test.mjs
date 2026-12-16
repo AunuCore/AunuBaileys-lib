@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import test, { after } from 'node:test'
 
-import { createClient, createConnectVersionResolver } from '../dist/esm/client/index.js'
+import { BUNDLED_WA_VERSION, createClient, createConnectVersionResolver } from '../dist/esm/client/index.js'
 import { generateX25519KeyPair } from '../dist/esm/kernel/session/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
@@ -100,8 +100,8 @@ test('HB-948 add. 6: a store mutating its retained save argument cannot rewrite 
 			fetchLatestVersion: async () => [2, 3000, 1056665813],
 			reconnect: { enabled: false }
 		})
-	const first = makeClient('11111@s.whatsapp.net')
-	const second = makeClient('22222@s.whatsapp.net')
+	const first = makeClient('6211111@s.whatsapp.net')
+	const second = makeClient('6222222@s.whatsapp.net')
 	try {
 		await first.connect()
 		const shareFirst = first.noteAppStateSyncKeyShare(keyShare(1)).catch(() => {})
@@ -109,11 +109,11 @@ test('HB-948 add. 6: a store mutating its retained save argument cannot rewrite 
 		await first.end().catch(() => {})
 		await second.connect()
 		await second.noteAppStateSyncKeyShare(keyShare(2))
-		await waitFor(() => store.saved?.me?.id === '22222@s.whatsapp.net', 'the second save lands')
+		await waitFor(() => store.saved?.me?.id === '6222222@s.whatsapp.net', 'the second save lands')
 		// The host store now mutates the argument it retained.
-		const retainedSecond = store.retained.find((creds) => creds.me?.id === '22222@s.whatsapp.net')
+		const retainedSecond = store.retained.find((creds) => creds.me?.id === '6222222@s.whatsapp.net')
 		assert.ok(retainedSecond, 'the store retained the second save argument')
-		retainedSecond.me.id = '99999@s.whatsapp.net'
+		retainedSecond.me.id = '6299999@s.whatsapp.net'
 		releaseGate()
 		await shareFirst
 		// The gated first save lands late and regresses the
@@ -121,7 +121,7 @@ test('HB-948 add. 6: a store mutating its retained save argument cannot rewrite 
 		// client's true snapshot, not the mutated argument.
 		await waitFor(() => store.saveCount >= 3, 'the regression repair saves')
 		await sleep(300)
-		assert.equal(store.saved?.me?.id, '22222@s.whatsapp.net', 'the repair persisted the true snapshot')
+		assert.equal(store.saved?.me?.id, '6222222@s.whatsapp.net', 'the repair persisted the true snapshot')
 	} finally {
 		releaseGate()
 		await first.end().catch(() => {})
@@ -161,15 +161,15 @@ test('HB-948 add. 7: ESM and CJS clients share one save chain over a frozen stor
 		fetchLatestVersion: async () => [2, 3000, 1056665813],
 		reconnect: { enabled: false }
 	})
-	const esmClient = createClient(options('11111@s.whatsapp.net'))
-	const cjsClient = createClientCjs(options('22222@s.whatsapp.net'))
+	const esmClient = createClient(options('6211111@s.whatsapp.net'))
+	const cjsClient = createClientCjs(options('6222222@s.whatsapp.net'))
 	try {
 		await esmClient.connect()
 		const shareEsm = esmClient.noteAppStateSyncKeyShare(keyShare(1)).catch(() => {})
 		await waitFor(() => backing.saveCount >= 1, 'the ESM save is gated in flight')
 		await cjsClient.connect()
 		await cjsClient.noteAppStateSyncKeyShare([...keyShare(2), ...keyShare(3)])
-		await waitFor(() => backing.saved?.me?.id === '22222@s.whatsapp.net', 'the CJS save lands')
+		await waitFor(() => backing.saved?.me?.id === '6222222@s.whatsapp.net', 'the CJS save lands')
 		// The ESM client ends while its save is still gated:
 		// a successor owns the store, so only the shared
 		// chain's regression repair may answer the late
@@ -183,7 +183,7 @@ test('HB-948 add. 7: ESM and CJS clients share one save chain over a frozen stor
 		// app-state keys) instead of leaving the ESM one.
 		await waitFor(() => backing.saveCount >= 3, 'the cross-copy repair saves')
 		await sleep(300)
-		assert.equal(backing.saved?.me?.id, '22222@s.whatsapp.net', 'the final snapshot is the CJS one')
+		assert.equal(backing.saved?.me?.id, '6222222@s.whatsapp.net', 'the final snapshot is the CJS one')
 		assert.equal(backing.saved?.appStateSyncKeys?.length, 2, 'the CJS key set survives')
 	} finally {
 		releaseGate()
@@ -194,7 +194,13 @@ test('HB-948 add. 7: ESM and CJS clients share one save chain over a frozen stor
 })
 
 test('HB-872 add. 1: version resolution degrades to the remembered floor, never below it', async () => {
-	const remembered = [2, 3000, 2000000000]
+	// HB-872 addendum 2 (batch 3.0.26 item 55): adoption is
+	// capped at the bundled revision + MAX_REVISION_ADVANCE
+	// (100_000_000) — the old 2000000000 fixture is now an
+	// implausible store value the resolver rightly refuses.
+	// The remembered floor sits halfway into the advance
+	// window: above the bundled floor, inside the cap.
+	const remembered = [2, 3000, BUNDLED_WA_VERSION[2] + 50_000_000]
 	let memory = JSON.stringify({ version: remembered })
 	const storage = {
 		read: async () => memory,
@@ -207,7 +213,8 @@ test('HB-872 add. 1: version resolution degrades to the remembered floor, never 
 	assert.deepEqual(malformed.lastKnown(), remembered)
 	const older = createConnectVersionResolver({ storage, fetchLatest: async () => [2, 3000, 100] })
 	assert.deepEqual(await older.resolve(), remembered, 'an older fetch verdict never lowers the floor')
-	const newer = createConnectVersionResolver({ storage, fetchLatest: async () => [2, 3000, 2000000001] })
-	assert.deepEqual(await newer.resolve(), [2, 3000, 2000000001], 'a newer fetch verdict still raises the floor')
-	assert.deepEqual(newer.lastKnown(), [2, 3000, 2000000001])
+	const raised = [2, 3000, remembered[2] + 1]
+	const newer = createConnectVersionResolver({ storage, fetchLatest: async () => raised })
+	assert.deepEqual(await newer.resolve(), raised, 'a newer fetch verdict still raises the floor')
+	assert.deepEqual(newer.lastKnown(), raised)
 })

@@ -4,10 +4,10 @@
 // (STICKER_ANNOTATION 11, MOTION_PHOTO 12, POLL_ADD_OPTION
 // 20), parent-key validation, the album-parent conflict
 // refusal, the live-photo MOTION_PHOTO pairing, and the
-// record-level parse. The context field numbers are not
-// recorded in this tree, so the byte encoder refuses the
-// facet by name (content/association-wire-unrecorded),
-// the forwarded-newsletter precedent. Fully offline.
+// record-level parse. Batch 3.0.26 (HB-1049 addendum 3)
+// recorded the context field numbers, so the byte encoder
+// now encodes the facet instead of refusing it as
+// wire-unrecorded. Fully offline.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -18,13 +18,17 @@ import {
 	buildLivePhotoPairing,
 	buildMessageProto,
 	parseMessageAssociationRecord,
+	parseMessageProto,
 	validateMessageAssociation
 } from '../dist/esm/services/message-proto.js'
 
 const PARENT = { chat: '628222@s.whatsapp.net', id: 'PARENT1', fromMe: true }
 
-test('the recorded type table carries the three named anchors', () => {
-	assert.deepEqual({ ...MESSAGE_ASSOCIATION_TYPES }, { STICKER_ANNOTATION: 11, MOTION_PHOTO: 12, POLL_ADD_OPTION: 20 })
+test('the recorded type table carries the named anchors', () => {
+	assert.deepEqual(
+		{ ...MESSAGE_ASSOCIATION_TYPES },
+		{ STICKER_ANNOTATION: 11, MOTION_PHOTO: 12, POLL_ADD_OPTION: 20, ORIGINAL_IMAGE_DUAL_UPLOAD: 24 }
+	)
 	assert.equal(PAIRED_MEDIA_ASSOCIATION_TYPE, 24)
 })
 
@@ -60,18 +64,16 @@ test('an association naming an album parent is refused', () => {
 	)
 })
 
-test('the byte encoder refuses the association facet by name, after validating it', () => {
-	assert.throws(
-		() => buildMessageProto({ text: 'anak' }, { association: { type: 'MOTION_PHOTO', parent: PARENT } }),
-		(e) => e.code === 'content/association-wire-unrecorded'
-	)
-	// An invalid association refuses with its own verdict first.
+test('the byte encoder encodes the association facet at the recorded field numbers (HB-1049 add.3)', () => {
+	const bytes = buildMessageProto({ text: 'anak' }, { association: { type: 'MOTION_PHOTO', parent: PARENT } })
+	assert.deepEqual(parseMessageProto(bytes).association, { associationType: 12, parentMessageKey: PARENT })
+	// An invalid association still refuses with its own verdict.
 	assert.throws(
 		() => buildMessageProto({ text: 'anak' }, { association: { type: 'NOPE', parent: PARENT } }),
 		(e) => e.code === 'content/invalid-association'
 	)
-	// Control: without the facet the same content builds.
-	assert.ok(buildMessageProto({ text: 'anak' }).length > 0)
+	// Control: without the facet the same content builds, with no association.
+	assert.equal(parseMessageProto(buildMessageProto({ text: 'anak' })).association, undefined)
 })
 
 test('the live-photo pairing associates the child as MOTION_PHOTO', () => {

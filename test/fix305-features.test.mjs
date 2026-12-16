@@ -122,9 +122,9 @@ class FakePort {
 
 const groupResponse = (id = '12345@g.us') =>
 	iqResult([
-		node('group', { id, subject: 'Test Group', creator: '111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
-			node('participant', { jid: '222@s.whatsapp.net' })
+		node('group', { id, subject: 'Test Group', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628222@s.whatsapp.net' })
 		])
 	])
 
@@ -153,7 +153,7 @@ test('D-1698-B: ChatsService.buildDirectChatThemeContent validates and the legac
 		(err) => err.code === 'content/invalid-chat-theme'
 	)
 	await assert.rejects(
-		() => chats.setDirectChatWallpaper('222@s.whatsapp.net'),
+		() => chats.setDirectChatWallpaper('628222@s.whatsapp.net'),
 		(err) => err.code === 'service/unsupported'
 	)
 })
@@ -447,13 +447,13 @@ test('D-1703-C: group metadata is cached, coalesced and invalidated by the servi
 	port.responder = (queried) => {
 		queries += 1
 		if (queried.content?.[0]?.tag === 'add') {
-			return iqResult([node('add', {}, [node('participant', { jid: '222@s.whatsapp.net' })])])
+			return iqResult([node('add', {}, [node('participant', { jid: '628222@s.whatsapp.net' })])])
 		}
 
 		return groupResponse(queried.attrs.to)
 	}
 	const before = queries
-	await groups.participantsUpdate('12345@g.us', ['222@s.whatsapp.net'], 'add')
+	await groups.participantsUpdate('12345@g.us', ['628222@s.whatsapp.net'], 'add')
 	await groups.getGroupMetadata('12345@g.us')
 	assert.ok(queries > before + 1, 'participantsUpdate invalidated the cached entry, so the next fetch queries again')
 	groups.dispose()
@@ -506,7 +506,7 @@ test('D-1704-K: a patch spec with deviceIndex stamps SyncdPatch field 8; without
 	const patcher = new AppStatePatcher(new FakePort(), { keys: () => testKeys() })
 	const spec = {
 		collection: 'regular_low',
-		index: ['archive', '222@s.whatsapp.net'],
+		index: ['archive', '628222@s.whatsapp.net'],
 		apiVersion: 3,
 		operation: 'SET',
 		actionField: 7,
@@ -526,15 +526,18 @@ test('D-1704-K: a patch spec with deviceIndex stamps SyncdPatch field 8; without
 // ---- D-1709-B: status store ---------------------------------------------------------------------------
 
 test('D-1709-B: status entries extract, save, list per author and fetch in bulk', () => {
+	// Batch 3.0.26 item 114 (HB-974 addendum 63) binds the
+	// status author to a digit user address — the fixture
+	// authors are digit user addresses now.
 	const store = makeStatusStore({ maxEntries: 2 })
 	const message = (id, from, timestamp) => ({ id, chatId: 'status@broadcast', from, fromMe: false, content: { text: `s-${id}` }, timestamp })
-	assert.equal(extractStatusEntry({ ...message('1', 'a@s.whatsapp.net', 100), chatId: '222@s.whatsapp.net' }), undefined)
-	assert.equal(store.saveStatus(message('1', 'a@s.whatsapp.net', 100)).author, 'a@s.whatsapp.net')
-	const saved = store.fetchStatuses([message('2', 'b@s.whatsapp.net', 300), message('3', 'a@s.whatsapp.net', 200), { ...message('4', 'a@s.whatsapp.net', 400), chatId: 'x@g.us' }])
+	assert.equal(extractStatusEntry({ ...message('1', '628111@s.whatsapp.net', 100), chatId: '628222@s.whatsapp.net' }), undefined)
+	assert.equal(store.saveStatus(message('1', '628111@s.whatsapp.net', 100)).author, '628111@s.whatsapp.net')
+	const saved = store.fetchStatuses([message('2', '628222@s.whatsapp.net', 300), message('3', '628111@s.whatsapp.net', 200), { ...message('4', '628111@s.whatsapp.net', 400), chatId: 'x@g.us' }])
 	assert.equal(saved.length, 2, 'the non-broadcast message is not a status entry')
 	assert.equal(store.size, 2, 'the store bound evicted the oldest entry')
 	assert.deepEqual(
-		store.getStatuses('a@s.whatsapp.net').map((entry) => entry.id),
+		store.getStatuses('628111@s.whatsapp.net').map((entry) => entry.id),
 		['3']
 	)
 	assert.deepEqual(

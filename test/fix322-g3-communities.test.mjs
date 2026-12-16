@@ -29,7 +29,7 @@ class FakePort {
 		this.responder = responder
 		this.queries = []
 		this.handlers = new Map()
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	async query(queriedNode) {
@@ -72,14 +72,14 @@ class FakePort {
 }
 
 const groupNode = (id, subject, children = []) =>
-	node('group', { id, subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-		node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
+	node('group', { id, subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+		node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
 		...children
 	])
 
 const communityNode = (id, subject, children = []) =>
-	node('community', { id, subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-		node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
+	node('community', { id, subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+		node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
 		...children
 	])
 
@@ -124,7 +124,7 @@ test('HB-591 add. 10: an unrecorded-type entry does not consume the verdict of a
 test('HB-1004 add. 201: a listener mutating the blocklist.set payload cannot rewrite the return value', async () => {
 	const bus = new TypedBus()
 	bus.on('blocklist.set', (payload) => {
-		payload.blocklist.push('999@s.whatsapp.net')
+		payload.blocklist.push('628999@s.whatsapp.net')
 		payload.blocklist.splice(0, 1)
 	})
 	const port = new FakePort(() => iqResult([node('list', {}, [node('item', { jid: '628111@s.whatsapp.net' })])]))
@@ -321,7 +321,7 @@ test('HB-982 add. 108: approval attrs are enumerated under a budget, not materia
 
 test('HB-1004 add. 202: the bulk community parse keys on the pinned id, not a flipped getter', async () => {
 	let idReads = 0
-	const flippingAttrs = { subject: 'Ay', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }
+	const flippingAttrs = { subject: 'Ay', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }
 	Object.defineProperty(flippingAttrs, 'id', {
 		enumerable: true,
 		get() {
@@ -329,7 +329,7 @@ test('HB-1004 add. 202: the bulk community parse keys on the pinned id, not a fl
 			return idReads === 1 ? '111' : '222'
 		}
 	})
-	const flipping = { tag: 'community', attrs: flippingAttrs, content: [node('participant', { jid: '111@s.whatsapp.net' })] }
+	const flipping = { tag: 'community', attrs: flippingAttrs, content: [node('participant', { jid: '628111@s.whatsapp.net' })] }
 	const port = new FakePort(() => iqResult([node('communities', {}, [flipping, communityNode('222', 'Bee')])]))
 	const data = await new CommunitiesService(port).communityFetchAllParticipating()
 	assert.deepEqual(Object.keys(data).sort(), ['111@g.us', '222@g.us'])

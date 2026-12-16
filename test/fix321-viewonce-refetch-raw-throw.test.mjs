@@ -14,7 +14,7 @@ import { KernelError } from '../dist/esm/kernel/errors.js'
 import { ViewOnceDownloader } from '../dist/esm/services/view-once-download.js'
 
 const KEY = new Uint8Array(32).fill(7)
-const CHAT = '111@s.whatsapp.net'
+const CHAT = '628111@s.whatsapp.net'
 const stubMsg = () => ({
 	id: 'm1',
 	chatId: CHAT,

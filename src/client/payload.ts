@@ -350,27 +350,27 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 	}
 
 	if (platform !== undefined) {
-		requireNonNegativeInt(platform, 'platform')
+		requireEnumCode(platform, 'platform', PLATFORM_CODES)
 	}
 
 	if (releaseChannel !== undefined) {
-		requireNonNegativeInt(releaseChannel, 'releaseChannel')
+		requireEnumCode(releaseChannel, 'releaseChannel', RELEASE_CHANNEL_CODES)
 	}
 
 	if (webSubPlatform !== undefined) {
-		requireNonNegativeInt(webSubPlatform, 'webSubPlatform')
+		requireEnumCode(webSubPlatform, 'webSubPlatform', WEB_SUB_PLATFORM_CODES)
 	}
 
 	if (connectType !== undefined) {
-		requireNonNegativeInt(connectType, 'connectType')
+		requireEnumCode(connectType, 'connectType', CONNECT_TYPE_CODES)
 	}
 
 	if (connectReason !== undefined) {
-		requireNonNegativeInt(connectReason, 'connectReason')
+		requireEnumCode(connectReason, 'connectReason', CONNECT_REASON_CODES)
 	}
 
 	if (devicePropsPlatformType !== undefined) {
-		requireNonNegativeInt(devicePropsPlatformType, 'devicePropsPlatformType')
+		requireEnumCode(devicePropsPlatformType, 'devicePropsPlatformType', DEVICE_PROPS_PLATFORM_TYPE_CODES)
 	}
 
 	if (mcc !== undefined) {
@@ -450,9 +450,37 @@ const requireVersionPart = (value: number, label: string): number => {
 	return value
 }
 
-const requireNonNegativeInt = (value: number, label: string): number => {
-	if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-		throw new SessionError('bad-client-payload-options', `${label} must be an integer in [0, 4294967295], got ${safeStringify(value)}`)
+/**
+ * HB-982 addendum 147: the payload's enum fields take their
+ * recorded wire domains, not the whole uint32 range — a
+ * webSubPlatform of 999 composed straight onto the wire,
+ * where the server meets a login payload carrying an enum
+ * value outside the donor table and rejects (or flags) the
+ * session for a reason the client cannot diagnose. Each
+ * field refuses values outside its explicit domain at the
+ * composition boundary. Domains are the recorded donor
+ * tables: webSubPlatform 0..4 (spec/noise-session.md
+ * Bagian 6), platform 0..14 (WEB = 14, HB-715),
+ * releaseChannel RELEASE/BETA/ALPHA, connectType
+ * UNKNOWN/WIFI_UNKNOWN/CELLULAR_UNKNOWN/WIFI/CELLULAR,
+ * connectReason UNKNOWN/USER_ACTIVATED/SCHEDULED/PUSH, and
+ * deviceProps platformType 0..21.
+ */
+const codeRange = (max: number): ReadonlySet<number> => new Set(Array.from({ length: max + 1 }, (_unused, index) => index))
+
+const PLATFORM_CODES = codeRange(14)
+const RELEASE_CHANNEL_CODES = codeRange(2)
+const WEB_SUB_PLATFORM_CODES = codeRange(4)
+const CONNECT_TYPE_CODES = codeRange(4)
+const CONNECT_REASON_CODES = codeRange(3)
+const DEVICE_PROPS_PLATFORM_TYPE_CODES = codeRange(21)
+
+const requireEnumCode = (value: number, label: string, domain: ReadonlySet<number>): number => {
+	if (!Number.isInteger(value) || !domain.has(value)) {
+		throw new SessionError(
+			'bad-client-payload-options',
+			`${label} must be one of the recorded wire codes [${[...domain].join(', ')}], got ${safeStringify(value)}`
+		)
 	}
 
 	return value
@@ -618,6 +646,24 @@ const numericUsername = (id: string): number | undefined => {
 		return undefined
 	}
 
+	// HB-974 addendum 60: the username is a PHONE number.
+	// A LID-domain me.id used to donate its LID digits as
+	// the login username (999888@lid composed username
+	// 999888), and a phone-domain user outside the E.164
+	// shape (6–15 digits, never zero-led: `0@` composed
+	// username 0, `5@` username 5) burned pairing budget
+	// on a payload no server can accept. Both refuse the
+	// compose with bad-credentials instead of riding to
+	// the wire.
+	const parsed = parseJid(id)
+	if (parsed === undefined || (parsed.server !== 's.whatsapp.net' && parsed.server !== 'hosted')) {
+		throw new SessionError('bad-credentials', 'credentials.me.id must be a phone-number identity to compose a login payload')
+	}
+
+	if (!/^[1-9]\d{5,14}$/.test(local)) {
+		throw new SessionError('bad-credentials', 'credentials.me.id user part must be a 6-15 digit phone number to compose a login payload')
+	}
+
 	// HB-974 addendum 24: a digit user that does not fit a
 	// safe integer cannot ride the payload as a username —
 	// omitting the field for a registered identity is the
@@ -642,9 +688,12 @@ const numericDevice = (id: string): number | undefined => {
 	// a uint16 — formatJid refuses a device above 65535,
 	// and composing one into the payload produced a login
 	// the wire form cannot represent.
+	// HB-974 addendum 60: device 0 is the primary phone
+	// itself — a companion payload never carries it, and
+	// `user:0@…` used to compose device 0 verbatim.
 	const value = Number(match[1])
-	if (!Number.isSafeInteger(value) || value > 0xffff) {
-		throw new SessionError('bad-credentials', 'credentials.me.id device part must be within the uint16 wire range 0..65535')
+	if (!Number.isSafeInteger(value) || value < 1 || value > 0xffff) {
+		throw new SessionError('bad-credentials', 'credentials.me.id device part must be within the companion wire range 1..65535')
 	}
 
 	return value
@@ -714,7 +763,7 @@ const composeDeviceProps = (opts: ClientPayloadOptions, syncFullHistory: boolean
 		version: { ...DEVICE_PROPS_VERSION },
 		platformType:
 			devicePropsPlatformType !== undefined
-				? requireNonNegativeInt(devicePropsPlatformType, 'devicePropsPlatformType')
+				? requireEnumCode(devicePropsPlatformType, 'devicePropsPlatformType', DEVICE_PROPS_PLATFORM_TYPE_CODES)
 				: DEFAULT_DEVICE_PROPS_PLATFORM_TYPE,
 		// HB-1035 addendum 14: requireFullSync follows
 		// syncFullHistory unless pinned — a full-sync companion
@@ -797,6 +846,15 @@ export const composeClientPayload = (
 			// leading-zero user part composed username 123
 			// for an identity normalizeCredentials refuses.
 			!/^(?:0|[1-9]\d*)$/.test(parsedMeId.user) ||
+			// HB-974 addendum 60: a phone-domain user binds
+			// to the E.164 shape at this boundary too —
+			// `0@…` and `5@…` composed usernames 0 and 5
+			// and burned pairing budget on payloads no
+			// server accepts, instead of the
+			// bad-credentials refusal the creds boundary
+			// gives the same identity.
+			((parsedMeId.server === 's.whatsapp.net' || parsedMeId.server === 'hosted') &&
+				!/^[1-9]\d{5,14}$/.test(parsedMeId.user)) ||
 			// HB-974 addendum 24: the numeric domain binds at
 			// this boundary like the creds boundary — a
 			// device above the uint16 wire range or a user
@@ -862,7 +920,7 @@ export const composeClientPayload = (
 
 	const appVersion = resolveAppVersion(opts)
 	const userAgent: NonNullable<ClientPayloadData['userAgent']> = {
-		platform: opts.platform !== undefined ? requireNonNegativeInt(opts.platform, 'platform') : DEFAULT_PLATFORM,
+		platform: opts.platform !== undefined ? requireEnumCode(opts.platform, 'platform', PLATFORM_CODES) : DEFAULT_PLATFORM,
 		appVersion,
 		mcc: opts.mcc !== undefined ? requireStringField(opts.mcc, 'mcc') : '000',
 		mnc: opts.mnc !== undefined ? requireStringField(opts.mnc, 'mnc') : '000',
@@ -870,7 +928,7 @@ export const composeClientPayload = (
 		device: opts.device !== undefined ? requireStringField(opts.device, 'device') : 'Desktop',
 		osBuildNumber: opts.osBuildNumber !== undefined ? requireStringField(opts.osBuildNumber, 'osBuildNumber') : '0.1',
 		releaseChannel:
-			opts.releaseChannel !== undefined ? requireNonNegativeInt(opts.releaseChannel, 'releaseChannel') : DEFAULT_RELEASE_CHANNEL,
+			opts.releaseChannel !== undefined ? requireEnumCode(opts.releaseChannel, 'releaseChannel', RELEASE_CHANNEL_CODES) : DEFAULT_RELEASE_CHANNEL,
 		localeLanguageIso6391:
 			opts.localeLanguageIso6391 !== undefined ? requireStringField(opts.localeLanguageIso6391, 'localeLanguageIso6391') : 'en'
 	}
@@ -906,11 +964,11 @@ export const composeClientPayload = (
 			// requireFullSync at pairing below.
 			webSubPlatform:
 				opts.webSubPlatform !== undefined
-					? requireNonNegativeInt(opts.webSubPlatform, 'webSubPlatform')
+					? requireEnumCode(opts.webSubPlatform, 'webSubPlatform', WEB_SUB_PLATFORM_CODES)
 					: WEB_SUB_PLATFORM_WEB_BROWSER
 		},
-		connectType: opts.connectType !== undefined ? requireNonNegativeInt(opts.connectType, 'connectType') : DEFAULT_CONNECT_TYPE,
-		connectReason: opts.connectReason !== undefined ? requireNonNegativeInt(opts.connectReason, 'connectReason') : DEFAULT_CONNECT_REASON
+		connectType: opts.connectType !== undefined ? requireEnumCode(opts.connectType, 'connectType', CONNECT_TYPE_CODES) : DEFAULT_CONNECT_TYPE,
+		connectReason: opts.connectReason !== undefined ? requireEnumCode(opts.connectReason, 'connectReason', CONNECT_REASON_CODES) : DEFAULT_CONNECT_REASON
 	}
 
 	if (registeredMe) {

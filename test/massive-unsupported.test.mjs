@@ -68,9 +68,9 @@ test('interop: parseInteropJid parses the recorded string form', () => {
 		device: 7
 	})
 	// The wire form may carry a readable server other than the default.
-	assert.deepEqual(parseInteropJid('0-999@s.whatsapp.net'), {
+	assert.deepEqual(parseInteropJid('0-628999@s.whatsapp.net'), {
 		integrator: 0,
-		user: '999',
+		user: '628999',
 		server: 's.whatsapp.net'
 	})
 	assert.equal(parseInteropJid('65535-1@interop')?.integrator, 65535)

@@ -68,14 +68,18 @@ exports.SERVICE_EVENT_NAMES = Object.freeze([
     'session.watchdog'
 ]);
 /** Options deliberately NOT carried into v3, each with its reason. */
-exports.EXCLUDED_CONFIG_OPTIONS = [
-    {
+// HB-988 addendum 8: the exported table and its entries
+// are frozen — a host could append a fake exclusion or
+// rewrite a reason, and the export then promised a
+// config surface the runtime never judged.
+exports.EXCLUDED_CONFIG_OPTIONS = Object.freeze([
+    Object.freeze({
         name: 'mobile',
         reason: 'the mobile API mode exists in the old type surface but the runtime rejects it; v3 does not carry dead options'
-    },
-    {
+    }),
+    Object.freeze({
         name: 'forkCompatHelpers',
         reason: 'fork-compatibility helper exports are not part of the v3 surface'
-    }
-];
+    })
+]);
 //# sourceMappingURL=events-config.js.map

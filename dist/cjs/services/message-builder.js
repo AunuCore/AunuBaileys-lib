@@ -206,6 +206,29 @@ const isDigitChatTarget = (value) => {
             return false;
     }
 };
+/**
+ * HB-737 addendum 8: the canonical spelling of a builder
+ * send target — leading zeros drop from each digit
+ * segment (the read path's canonicalReadChatId spelling),
+ * the device suffix stays. The verbatim spelling used to
+ * reach the sender port, so one peer held two identities
+ * across the builder and send paths.
+ */
+const canonicalChatTarget = (value) => {
+    const interop = (0, interop_js_1.parseInteropJid)(value);
+    if (interop !== undefined) {
+        return `${interop.integrator}-${interop.user.replace(/^0+(?=\d)/, '')}@${interop.server}`;
+    }
+    const parsed = (0, jid_js_1.parseJid)(value);
+    if (parsed === undefined) {
+        return value;
+    }
+    const user = parsed.user
+        .split('-')
+        .map((segment) => segment.replace(/^0+(?=\d)/, ''))
+        .join('-');
+    return parsed.device === undefined ? `${user}@${parsed.server}` : `${user}:${parsed.device}@${parsed.server}`;
+};
 const reqJid = (value) => {
     // HB-1018 add. 6: a whitespace-bearing target (' @lid')
     // passed the includes('@') check and was handed to the
@@ -218,7 +241,7 @@ const reqJid = (value) => {
     if (typeof value !== 'string' || value.length === 0 || value.length > MAX_BUILDER_LABEL_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value) || !value.includes('@') || !isDigitChatTarget(value)) {
         fail('builder-invalid-input', 'send target must be a chat address in a known domain with a digit user part', { what: 'jid' });
     }
-    return value;
+    return canonicalChatTarget(value);
 };
 const sendVia = async (sender, jidInput, built, options) => {
     const jid = reqJid(jidInput);

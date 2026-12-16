@@ -25,6 +25,13 @@ const MAX_TIMER_MS = 2_147_483_647;
  */
 const MAX_INBOUND_MESSAGE_BYTES = 16 * 1024 * 1024;
 /**
+ * HB-527 addendum 5: the session layer's frame cap, mirrored
+ * for the frame-progress tracker — a header declaring more
+ * than this is the reassembler's fatal frame-too-large
+ * verdict, and the tracker stops judging that stream.
+ */
+const FRAME_PROGRESS_MAX_FRAME_BYTES = 10 * 1024 * 1024;
+/**
  * HB-982 addendum 131: largest queued outbound backlog tolerated
  * before a send refuses. A peer that stops reading used to grow
  * the socket's send buffer without bound — memory proportional
@@ -189,6 +196,22 @@ const isByteArray = (value) => {
         return false;
     }
 };
+// HB-1004 addendum 318: byte lengths at this boundary are
+// measured through the intrinsic TypedArray getter, never
+// the shadowable `byteLength` property — a Buffer carrying
+// an own-property byteLength of 0 read as empty to the
+// send-buffer cap while the socket queued its real bytes.
+// An unmeasurable (Proxy-wrapped) view measures -1 and the
+// cap refuses it fail-closed below.
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
+const intrinsicByteLength = (bytes) => {
+    try {
+        return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+    }
+    catch {
+        return -1;
+    }
+};
 /** Every error leaving this transport is a TransportError; raw socket errors never cross the boundary. */
 const wrapSocketError = (error, code, context) => {
     // HB-1004 addendum 111: a socket error whose message getter
@@ -262,6 +285,26 @@ export class WsTransport {
     connectTimer;
     keepAliveTimer;
     partialFrameTimer;
+    /**
+     * HB-527 addendum 5: inbound frame-progress tracking for
+     * the partial-frame deadline. The deadline's contract is
+     * "no completed frame for the budget", but the only
+     * signal crossing from the framing layer was a boolean
+     * "a partial frame is pending" — on a pipelined stream
+     * that boolean never falls (every completion leaves a
+     * partial tail), so the timer armed on the first partial
+     * fired 30 s later against a healthy, actively-completing
+     * stream. The transport therefore watches frame
+     * boundaries itself (3-byte length prefix + body, the
+     * session framing): a completion re-anchors the deadline,
+     * while drip-fed partial bytes earn no credit — the
+     * anti-drip property HB-527 addendum 1 established.
+     * The tracker holds at most a 3-byte header and a byte
+     * countdown; it never buffers frame bodies.
+     */
+    frameHeaderBytes = [];
+    frameBodyRemaining = 0;
+    frameTrackerBroken = false;
     reconnectTimer;
     dataHandlers = new Set();
     closeHandlers = new Set();
@@ -613,6 +656,11 @@ export class WsTransport {
                 }
                 settled = true;
                 this.clearConnectTimer();
+                // HB-527 addendum 5: a fresh socket generation
+                // starts a fresh frame stream — the progress
+                // tracker must not carry the dead generation's
+                // partial frame into it.
+                this.resetFrameTracker();
                 this._state = 'open';
                 this.lastActivityAt = Date.now();
                 this.reconnectTimer?.reset();
@@ -631,6 +679,14 @@ export class WsTransport {
                 this.lastActivityAt = Date.now();
                 const bytes = toBytes(data);
                 if (bytes) {
+                    // HB-527 addendum 5: frame completions
+                    // re-anchor the partial-frame deadline
+                    // (see the tracker fields) — tracked
+                    // before the handlers run, so the
+                    // framing layer's own signal below
+                    // observes the already re-anchored
+                    // timer.
+                    this.trackInboundFrameProgress(bytes);
                     for (const handler of [...this.dataHandlers]) {
                         if (this.disposed) {
                             break;
@@ -715,11 +771,19 @@ export class WsTransport {
      * grows memory while every tracked send hangs.
      */
     assertSendBufferRoom(socket, data) {
+        // HB-1004 addendum 318: the data length is judged by
+        // the intrinsic getter, and an unmeasurable view
+        // fails closed — the raw `data.byteLength` read let
+        // a shadowed 0 pass the cap while the socket queued
+        // the view's real bytes, and the fail-open catch
+        // waved through anything whose measurement threw.
+        const dataLength = intrinsicByteLength(data);
+        if (dataLength < 0) {
+            throw new TransportError('bad-data', 'send data could not be measured (not a genuine byte view)');
+        }
         let buffered = 0;
-        let dataLength = 0;
         try {
             buffered = socket.bufferedAmount;
-            dataLength = data.byteLength;
         }
         catch {
             return;
@@ -1010,13 +1074,27 @@ export class WsTransport {
      * timer is already armed does not extend the deadline, so a
      * drip-feed of further partial chunks cannot evade it; reporting
      * `false` (the frame completed or was dropped) disarms it.
+     *
+     * HB-527 addendum 5: a caller that knows a frame just
+     * completed while a partial tail remains may say so with
+     * `frameCompleted` — the deadline re-anchors on the
+     * completion, exactly as the reassembler's own deadline
+     * does. The in-tree caller reports the boolean alone; the
+     * transport's own frame-progress tracker supplies the
+     * completion signal for it.
      */
-    notePartialFramePending(pending) {
+    notePartialFramePending(pending, frameCompleted = false) {
         // HB-729 addendum 7: only the boolean true arms the stall
         // timer — a truthy non-boolean ('false' from an untyped
         // host) armed it exactly like a real partial frame.
         if (pending !== true) {
             this.clearPartialFrameTimer();
+            // HB-527 addendum 5: no partial frame is pending —
+            // the framing layer either sits at a frame
+            // boundary (the tracker already agrees) or
+            // dropped its buffer (the tracker must not judge
+            // the next stream by the dropped one's shape).
+            this.resetFrameTracker();
             return;
         }
         // HB-527 addendum 3: the stall timer is bound to the
@@ -1026,9 +1104,24 @@ export class WsTransport {
         // the captured socket — a timer armed for generation N
         // used to kill the healthy generation N+1 connection.
         const socket = this.socket;
-        if (this.disposed || this.partialFrameTimer !== undefined || !socket) {
+        if (this.disposed || !socket) {
             return;
         }
+        if (this.partialFrameTimer !== undefined) {
+            // HB-527 addendum 5: only a completion moves an
+            // armed deadline; a bare re-report of "still
+            // pending" does not, so drip-fed partial chunks
+            // cannot evade it.
+            if (frameCompleted === true) {
+                this.armPartialFrameTimer(socket);
+            }
+            return;
+        }
+        this.armPartialFrameTimer(socket);
+    }
+    /** Arm (or re-arm) the partial-frame stall timer for one socket generation (HB-527 addenda 3/5). */
+    armPartialFrameTimer(socket) {
+        this.clearPartialFrameTimer();
         const timeoutMs = positiveMsOr(this.options.partialFrameTimeoutMs, 30_000);
         this.partialFrameTimer = setTimeout(() => {
             this.partialFrameTimer = undefined;
@@ -1044,6 +1137,68 @@ export class WsTransport {
             }
         }, timeoutMs);
         this.partialFrameTimer.unref?.();
+    }
+    resetFrameTracker() {
+        this.frameHeaderBytes = [];
+        this.frameBodyRemaining = 0;
+        this.frameTrackerBroken = false;
+    }
+    /**
+     * HB-527 addendum 5: watch inbound bytes for frame
+     * completions (3-byte big-endian length prefix + body).
+     * A completion re-anchors an armed partial-frame
+     * deadline; partial bytes earn nothing. A zero-length
+     * header earns no completion credit either, mirroring
+     * the reassembler's HB-1023 rule, and an oversize header
+     * stops the tracker — the reassembler fails that stream
+     * fatally on its own verdict.
+     */
+    trackInboundFrameProgress(bytes) {
+        if (this.frameTrackerBroken) {
+            return;
+        }
+        const length = intrinsicByteLength(bytes);
+        if (length < 0) {
+            this.frameTrackerBroken = true;
+            return;
+        }
+        let offset = 0;
+        while (offset < length) {
+            if (this.frameBodyRemaining > 0) {
+                const take = Math.min(this.frameBodyRemaining, length - offset);
+                this.frameBodyRemaining -= take;
+                offset += take;
+                if (this.frameBodyRemaining === 0) {
+                    this.noteFrameCompleted();
+                }
+                continue;
+            }
+            while (this.frameHeaderBytes.length < 3 && offset < length) {
+                this.frameHeaderBytes.push(bytes[offset]);
+                offset += 1;
+            }
+            if (this.frameHeaderBytes.length < 3) {
+                break;
+            }
+            const size = (this.frameHeaderBytes[0] << 16) | (this.frameHeaderBytes[1] << 8) | this.frameHeaderBytes[2];
+            this.frameHeaderBytes = [];
+            if (size === 0) {
+                continue;
+            }
+            if (size > FRAME_PROGRESS_MAX_FRAME_BYTES) {
+                this.frameTrackerBroken = true;
+                return;
+            }
+            this.frameBodyRemaining = size;
+        }
+    }
+    /** HB-527 addendum 5: one inbound frame completed — an armed stall deadline re-anchors on the completion. */
+    noteFrameCompleted() {
+        const socket = this.socket;
+        if (this.disposed || !socket || this.partialFrameTimer === undefined) {
+            return;
+        }
+        this.armPartialFrameTimer(socket);
     }
     startKeepAlive() {
         // Clamped to the 32-bit timer range (HB-542): an unclamped

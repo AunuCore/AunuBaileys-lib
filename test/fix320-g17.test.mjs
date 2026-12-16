@@ -427,8 +427,10 @@ test('HB-729 add. 11: chatModify delete/clear false are recognised no-ops; unkno
 test('HB-507 add. 2: status-store content keeps an own __proto__ key', () => {
 	const store = makeStatusStore()
 	const content = JSON.parse('{"__proto__":{"polluted":1},"text":"hi"}')
-	store.saveStatus({ id: 'm1', author: 'a1', timestamp: 1, content })
-	const [entry] = store.getStatuses('a1')
+	// Batch 3.0.26 amendment (item 114, HB-974 add. 63):
+	// the author is a digit user address.
+	store.saveStatus({ id: 'm1', author: '628111@s.whatsapp.net', timestamp: 1, content })
+	const [entry] = store.getStatuses('628111@s.whatsapp.net')
 	assert.ok(Object.prototype.hasOwnProperty.call(entry.content, '__proto__'))
 	assert.deepEqual(Object.keys(entry.content).sort(), ['__proto__', 'text'])
 	assert.equal({}.polluted, undefined)
@@ -840,6 +842,9 @@ test('HB-627 add. 6: dedup keys carry the device-stripped sender form', async ()
 			throw new SignalError('signal/decrypt-failed', 'consumed')
 		}
 	})
+	// Batch 3.0.26 items 164/165: the device suffix names a
+	// keyable device (0..255); :628005 is refused at the
+	// participant binding before dedup can key on it.
 	s.port.inject(encNode({ from: GROUP, participant: '628222:5@s.whatsapp.net', id: 'F1' }, 'skmsg'))
 	await settle()
 	s.port.inject(encNode({ from: GROUP, participant: PEER, id: 'F1' }, 'skmsg'))

@@ -33,7 +33,7 @@ class FakePort {
 	constructor() {
 		this.sent = []
 		this.handlers = new Map()
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {

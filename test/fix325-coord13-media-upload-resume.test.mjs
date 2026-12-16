@@ -47,7 +47,7 @@ const mediaConnResult = (hosts) =>
 class FakePort {
 	constructor(responder) {
 		this.responder = responder
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}

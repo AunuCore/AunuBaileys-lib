@@ -82,7 +82,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = responder
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -141,7 +141,7 @@ const keyMaterial = () => ({
 })
 const patchSpec = (overrides = {}) => ({
 	collection: 'regular_low',
-	index: ['archive', '111@s.whatsapp.net'],
+	index: ['archive', '628111@s.whatsapp.net'],
 	apiVersion: 3,
 	operation: 'SET',
 	actionField: 17,
@@ -211,7 +211,7 @@ test('HB-1004 add. 7: mutating notification options after construction changes n
 		'notification',
 		notif('n1', 's.whatsapp.net', 'account_sync', [
 			node('collection', { type: 'dirty', name: 'regular_low' }),
-			node('blocklist', {}, [node('item', { jid: '999@s.whatsapp.net', action: 'block' })])
+			node('blocklist', {}, [node('item', { jid: '628999@s.whatsapp.net', action: 'block' })])
 		])
 	)
 	await flush()
@@ -239,13 +239,13 @@ test('HB-676 add. 27: rejecting async callbacks never become unhandled rejection
 			notif('n1', 's.whatsapp.net', 'account_sync', [
 				node('collection', { type: 'dirty', name: 'regular_low' }),
 				node('disappearing_mode', { duration: '86400', t: '1700000000' }),
-				node('blocklist', {}, [node('item', { jid: '999@s.whatsapp.net', action: 'block' })])
+				node('blocklist', {}, [node('item', { jid: '628999@s.whatsapp.net', action: 'block' })])
 			])
 		)
 		port.emitNode('notification', notif('n2', 's.whatsapp.net', 'server_sync', [node('collection', { name: 'regular_high' })]))
 		port.emitNode(
 			'notification',
-			notif('n3', '999@s.whatsapp.net', 'devices', [node('add', {}, [node('device', { jid: '999:1@s.whatsapp.net' })])])
+			notif('n3', '628999@s.whatsapp.net', 'devices', [node('add', {}, [node('device', { jid: '628999:1@s.whatsapp.net' })])])
 		)
 		port.emitNode('notification', notif('n4', 's.whatsapp.net', 'encrypt', [node('count', { value: '2' })]))
 		await flush()
@@ -268,7 +268,7 @@ test('HB-657 add. 1: non-group notifications from the wrong sender fabricate not
 		onAppStateDirty: (name) => dirty.push(name),
 		onDevicesUpdate: (update) => devices.push(update)
 	})
-	const user = '999@s.whatsapp.net'
+	const user = '628999@s.whatsapp.net'
 	port.emitNode('notification', notif('a', user, 'account_sync', [node('collection', { type: 'dirty', name: 'regular_low' })]))
 	port.emitNode('notification', notif('b', user, 'server_sync', [node('collection', { name: 'regular_low' })]))
 	port.emitNode(
@@ -278,7 +278,7 @@ test('HB-657 add. 1: non-group notifications from the wrong sender fabricate not
 		])
 	)
 	port.emitNode('notification', notif('d', user, 'newsletter', [node('reaction', { message_id: 'm1' }, [node('reaction', { code: 'x' })])]))
-	port.emitNode('notification', notif('e', '123@g.us', 'devices', [node('add', {}, [node('device', { jid: '123:1@s.whatsapp.net' })])]))
+	port.emitNode('notification', notif('e', '123@g.us', 'devices', [node('add', {}, [node('device', { jid: '628123:1@s.whatsapp.net' })])]))
 	port.emitNode('notification', notif('f', 's.whatsapp.net', 'picture', [node('set', { id: 'pic1' })]))
 	await flush()
 	assert.deepEqual(dirty, [])
@@ -322,7 +322,7 @@ test('HB-631 add. 2: a patch queued at dispose refuses instead of sending from r
 		return node('iq', { type: 'result' })
 	})
 	const first = patcher.applyPatch(patchSpec())
-	const second = patcher.applyPatch(patchSpec({ index: ['pin_v1', '111@s.whatsapp.net'] }))
+	const second = patcher.applyPatch(patchSpec({ index: ['pin_v1', '628111@s.whatsapp.net'] }))
 	await flush()
 	assert.equal(port.queries.length, 1)
 	patcher.dispose()
@@ -390,12 +390,12 @@ test('HB-1004 add. 32 (residue): spec.index element and spec.operation getters a
 	const { port, patcher } = makePatcher()
 	const element = getter(['archive', 42])
 	const operation = getter(['SET', 'REMOVE'])
-	await patcher.applyPatch(patchSpec({ index: ['archive', element.value === 'archive' ? '111@s.whatsapp.net' : element.value], operation: operation.value }))
+	await patcher.applyPatch(patchSpec({ index: ['archive', element.value === 'archive' ? '628111@s.whatsapp.net' : element.value], operation: operation.value }))
 	assert.equal(port.queries.length, 1)
 	assert.equal(patcher.collectionState('regular_low').indexValueMap.size, 1)
 	// Direct getter forms: element flips to 42 on a second read,
 	// operation flips to REMOVE; the snapshot must keep the first.
-	const element2 = getter(['111@s.whatsapp.net', 42])
+	const element2 = getter(['628111@s.whatsapp.net', 42])
 	const index = ['archive']
 	Object.defineProperty(index, '1', { get: () => element2.value, enumerable: true })
 	index.length = 2
@@ -428,30 +428,30 @@ const usernameReply = (entries) =>
 
 test('HB-591 add. 9: duplicated <user> entries answer first-wins on both surfaces', async () => {
 	const entries = [
-		['111@s.whatsapp.net', 'first.name'],
-		['111@s.whatsapp.net', 'second.name']
+		['628111@s.whatsapp.net', 'first.name'],
+		['628111@s.whatsapp.net', 'second.name']
 	]
-	assert.deepEqual(parseUsernameList(usernameReply(entries).content[0].content[0]), [{ jid: '111@s.whatsapp.net', username: 'first.name' }])
+	assert.deepEqual(parseUsernameList(usernameReply(entries).content[0].content[0]), [{ jid: '628111@s.whatsapp.net', username: 'first.name' }])
 	const port = new FakePort(() => usernameReply(entries))
 	const service = new UsernameService(port)
-	assert.deepEqual(await service.queryUsernames(['111@s.whatsapp.net']), [{ jid: '111@s.whatsapp.net', username: 'first.name' }])
-	assert.deepEqual(await service.queryUsername('111@s.whatsapp.net'), { jid: '111@s.whatsapp.net', username: 'first.name' })
+	assert.deepEqual(await service.queryUsernames(['628111@s.whatsapp.net']), [{ jid: '628111@s.whatsapp.net', username: 'first.name' }])
+	assert.deepEqual(await service.queryUsername('628111@s.whatsapp.net'), { jid: '628111@s.whatsapp.net', username: 'first.name' })
 })
 
 test('HB-997: null options and bad sidGenerator refuse structured', async () => {
-	const port = new FakePort(() => usernameReply([['111@s.whatsapp.net', 'alice']]))
+	const port = new FakePort(() => usernameReply([['628111@s.whatsapp.net', 'alice']]))
 	assert.throws(() => new UsernameService(port, null), hasCode('username/invalid-input'))
 	assert.throws(() => new UsernameService(port, 42), hasCode('username/invalid-input'))
 	assert.throws(() => new UsernameService(port, { sidGenerator: 42 }), hasCode('username/invalid-input'))
-	assert.throws(() => buildUsernameQueryNode(['111@s.whatsapp.net'], null), hasCode('username/invalid-input'))
+	assert.throws(() => buildUsernameQueryNode(['628111@s.whatsapp.net'], null), hasCode('username/invalid-input'))
 	const throwing = new UsernameService(port, {
 		sidGenerator: () => {
 			throw new Error('host boom')
 		}
 	})
-	await assert.rejects(throwing.queryUsername('111@s.whatsapp.net'), hasCode('username/sid-generator-failed'))
+	await assert.rejects(throwing.queryUsername('628111@s.whatsapp.net'), hasCode('username/sid-generator-failed'))
 	const ok = new UsernameService(port, { sidGenerator: () => 'fixed-sid' })
-	assert.deepEqual(await ok.queryUsername('111@s.whatsapp.net'), { jid: '111@s.whatsapp.net', username: 'alice' })
+	assert.deepEqual(await ok.queryUsername('628111@s.whatsapp.net'), { jid: '628111@s.whatsapp.net', username: 'alice' })
 })
 
 // ---- HB-963 add. 1 / HB-1004 add. 20 / add. 30 residue -------------------------
@@ -496,7 +496,7 @@ test('HB-1004 add. 20: batch options getters are read once', async () => {
 })
 
 test('HB-1004 add. 20: forwarded-info getter fields are read once', () => {
-	const jidFlip = getter(['111@newsletter', '999@s.whatsapp.net'])
+	const jidFlip = getter(['111@newsletter', '628999@s.whatsapp.net'])
 	const typeFlip = getter(['text', 42])
 	const info = { newsletterName: 'Chan' }
 	Object.defineProperty(info, 'newsletterJid', { get: () => jidFlip.value, enumerable: true })
@@ -508,7 +508,7 @@ test('HB-1004 add. 20: forwarded-info getter fields are read once', () => {
 
 test('HB-1004 add. 30 (residue): batch element getters cannot retarget a follow', async () => {
 	const { port, service } = makeNewsletter()
-	const flip = getter(['222@newsletter', '999@s.whatsapp.net'])
+	const flip = getter(['222@newsletter', '628999@s.whatsapp.net'])
 	const jids = ['111@newsletter']
 	Object.defineProperty(jids, '1', { get: () => flip.value, enumerable: true })
 	jids.length = 2
@@ -520,7 +520,7 @@ test('HB-1004 add. 30 (residue): batch element getters cannot retarget a follow'
 	const pending = service.newsletterBatchAction('follow', live, {
 		delayMs: 1,
 		sleep: async () => {
-			live[1] = '999@s.whatsapp.net'
+			live[1] = '628999@s.whatsapp.net'
 		}
 	})
 	await pending
@@ -550,7 +550,7 @@ test('HB-1004 add. 12 (residue): StatusStore maxEntries getter is read once', ()
 	for (let index = 0; index < 10; index++) {
 		store.saveStatus({
 			id: `s${index}`,
-			author: '111@s.whatsapp.net',
+			author: '628111@s.whatsapp.net',
 			timestamp: index,
 			content: { text: 'x' }
 		})
@@ -626,7 +626,7 @@ test('HB-1004 add. 37: a flipping presence identity emits no empty-id update', a
 	const bus = new TypedBus()
 	const events = []
 	bus.on('presence.update', (payload) => events.push(payload))
-	const idFlip = getter(['628@s.whatsapp.net', ''])
+	const idFlip = getter(['628628@s.whatsapp.net', ''])
 	const me = { name: 'Tester' }
 	Object.defineProperty(me, 'id', { get: () => idFlip.value, enumerable: true })
 	port.me = me
@@ -635,8 +635,8 @@ test('HB-1004 add. 37: a flipping presence identity emits no empty-id update', a
 	// HB-795 addendum 38 (G49): the self-echo now carries
 	// its state under the canonical id, like the inbound shape.
 	assert.equal(events.length, 1)
-	assert.equal(events[0].id, '628@s.whatsapp.net')
-	assert.equal(events[0].presences['628@s.whatsapp.net'].lastKnownPresence, 'available')
-	assert.equal(typeof events[0].presences['628@s.whatsapp.net'].lastSeen, 'number')
+	assert.equal(events[0].id, '628628@s.whatsapp.net')
+	assert.equal(events[0].presences['628628@s.whatsapp.net'].lastKnownPresence, 'available')
+	assert.equal(typeof events[0].presences['628628@s.whatsapp.net'].lastSeen, 'number')
 	assert.equal(port.sent.length, 1)
 })

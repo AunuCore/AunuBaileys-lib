@@ -59,7 +59,7 @@ class FakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
+		return { me: { id: '628111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
 	}
 
 	get signal() {
@@ -187,7 +187,7 @@ test('join-request and member-tag children emit their declared events', async ()
 test('chat notification emits chats.update; account_sync dirty mark reaches the callback', async () => {
 	const dirty = []
 	const { port, events } = makeService({ onAppStateDirty: (collection) => dirty.push(collection) })
-	port.emitNode('notification', node('notification', { from: '222@s.whatsapp.net', id: 'N-chat', type: 'w:chat' }))
+	port.emitNode('notification', node('notification', { from: '628222@s.whatsapp.net', id: 'N-chat', type: 'w:chat' }))
 	port.emitNode(
 		'notification',
 		node('notification', { from: '@s.whatsapp.net', id: 'N-sync', type: 'account_sync' }, [
@@ -196,7 +196,7 @@ test('chat notification emits chats.update; account_sync dirty mark reaches the 
 		])
 	)
 	await flush()
-	assert.deepEqual(events, [{ name: 'chats.update', payload: { chats: [{ id: '222@s.whatsapp.net' }] } }])
+	assert.deepEqual(events, [{ name: 'chats.update', payload: { chats: [{ id: '628222@s.whatsapp.net' }] } }])
 	assert.deepEqual(dirty, ['regular'])
 	assert.equal(acksOf(port).length, 0, 'no service ack; the core owns it')
 })

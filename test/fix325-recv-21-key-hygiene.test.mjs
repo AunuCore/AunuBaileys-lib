@@ -29,7 +29,7 @@ const reactionProto = (keyFields) => {
 
 test('HB-1034 add. 3: a reaction key with a whitespace chat parses with the chat emptied', () => {
 	const bytes = reactionProto([
-		[1, '628 222@s.whatsapp.net'],
+		[1, '628 628222@s.whatsapp.net'],
 		[3, 'MSG1']
 	])
 	const parsed = parseMessageProto(bytes)
@@ -51,7 +51,7 @@ test('HB-1034 add. 3: a malformed participant is dropped, not carried', () => {
 	const bytes = reactionProto([
 		[1, PEER],
 		[3, 'MSG1'],
-		[4, '628\t222@s.whatsapp.net']
+		[4, '628\t628222@s.whatsapp.net']
 	])
 	const parsed = parseMessageProto(bytes)
 	// Batch 3.0.25 amendment (HB-1034 add. 2): a stated but
@@ -64,7 +64,7 @@ test('HB-1034 add. 3: a malformed participant is dropped, not carried', () => {
 
 test('HB-1034 add. 3: encode refuses a malformed key chat', () => {
 	assert.throws(
-		() => buildMessageProto({ reaction: { key: { chat: '628 222@s.whatsapp.net', id: 'MSG1', fromMe: false }, text: '👍' } }),
+		() => buildMessageProto({ reaction: { key: { chat: '628 628222@s.whatsapp.net', id: 'MSG1', fromMe: false }, text: '👍' } }),
 		(error) => error?.code === 'content/invalid-message-key'
 	)
 })

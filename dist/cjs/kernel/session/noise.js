@@ -180,8 +180,22 @@ exports.PINNED_CERT_ROOT = Object.freeze({
 exports.MAX_FRAME_SIZE = 10 * 1024 * 1024;
 /** HB-1023 addendum 1: zero-length headers tolerated in a row before the stream counts as broken framing. */
 const MAX_CONSECUTIVE_ZERO_HEADERS = 8;
+/**
+ * HB-515 addendum 1: largest frame count one push() may
+ * complete. The byte caps bound bytes, not frame count or
+ * CPU: a single 16 MiB message tiled with [0, 0, 1, X]
+ * patterns completed ~4 million one-byte frames in one
+ * push, allocating every one before the client loop could
+ * stop at the first decryption failure. A genuine peer
+ * never pipelines anywhere near this many frames into one
+ * transport chunk; past the cap the stream is a framing
+ * failure, like the zero-header bound above.
+ */
+const MAX_FRAMES_PER_PUSH = 1024;
 /** HB-974 addendum 53: epoch-seconds ceiling (year 2100) for the certificate verification clock. */
 const MAX_CERT_EPOCH_SECONDS = 4_102_444_800;
+/** HB-1085: clock-skew tolerance on the certificate notBefore edge, in seconds. */
+const CERT_NOT_BEFORE_SKEW_SECONDS = 300;
 const MAX_WIRE_LENGTH = 0xffffff;
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -407,6 +421,18 @@ class FrameReassembler {
             this.drop(3);
             frames.push(this.take(size));
             this.zeroHeaders = 0;
+            // HB-515 addendum 1: bound the frames one push
+            // completes (see MAX_FRAMES_PER_PUSH). Fatal,
+            // like the oversize header: the buffer is
+            // dropped so the failure cannot re-fire against
+            // the same bytes on every later push.
+            if (frames.length > MAX_FRAMES_PER_PUSH) {
+                this.clearBuffer();
+                throw new errors_js_1.SessionError('bad-frame', `incoming stream completed more than ${MAX_FRAMES_PER_PUSH} frames in one push`, {
+                    fatal: true,
+                    frames: frames.length
+                });
+            }
         }
         this.updatePartialDeadline(frames.length > 0);
         return frames;
@@ -838,6 +864,19 @@ const verifyCertChain = (chain, rootPublicKey, rootSerial, nowSeconds = Math.flo
             expected: rootSerial,
             actual: intermediateDetails.issuerSerial
         });
+    }
+    // HB-1085: the validity window has two edges. Only
+    // notAfter was enforced, so a root-signed certificate
+    // whose validity starts in the future verified as
+    // current. A small clock-skew tolerance keeps a
+    // just-issued certificate acceptable on a client whose
+    // clock runs slightly behind the issuer's; anything
+    // further out is not yet valid.
+    if (leafDetails.notBefore !== undefined && leafDetails.notBefore > now + CERT_NOT_BEFORE_SKEW_SECONDS) {
+        throw new errors_js_1.SessionError('cert-not-yet-valid', 'noise leaf certificate is not yet valid', { notBefore: leafDetails.notBefore, now });
+    }
+    if (intermediateDetails.notBefore !== undefined && intermediateDetails.notBefore > now + CERT_NOT_BEFORE_SKEW_SECONDS) {
+        throw new errors_js_1.SessionError('cert-not-yet-valid', 'noise intermediate certificate is not yet valid', { notBefore: intermediateDetails.notBefore, now });
     }
     if (leafDetails.notAfter <= now) {
         throw new errors_js_1.SessionError('cert-expired', 'noise leaf certificate has expired', { expires: leafDetails.notAfter, now });

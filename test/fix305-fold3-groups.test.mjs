@@ -72,9 +72,9 @@ class FakePort {
 // it to '12345@g.us'.
 const groupResponse = (subject = 'Original') =>
 	iqResult([
-		node('group', { id: '12345', subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
-			node('participant', { jid: '222@s.whatsapp.net' })
+		node('group', { id: '12345', subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628222@s.whatsapp.net' })
 		])
 	])
 
@@ -133,7 +133,7 @@ test('HB-794: mutating a returned metadata does not poison the cache', async () 
 
 	const first = await groups.getGroupMetadata('12345@g.us')
 	first.subject = 'MUTATED'
-	first.participants.push({ id: '999@s.whatsapp.net' })
+	first.participants.push({ id: '628999@s.whatsapp.net' })
 	first.participants[0].admin = 'MUTATED'
 
 	const second = await groups.getGroupMetadata('12345@g.us')

@@ -181,6 +181,20 @@ export declare class PairingCodeManager {
      * credentials in a shared store. dispose() awaits this set to
      * quiescence, mirroring how it already awaits the in-flight
      * request's rollback (HB-731).
+     *
+     * HB-948 addendum 9: retention is capped. A save whose
+     * host never settles used to stay tracked forever,
+     * holding its full credentials snapshot (private keys
+     * included) in the repair closure — repeated requests
+     * against a dead store grew the set without bound, and
+     * dispose() paid one save budget per retained save in
+     * sequence. Only the newest saves need repair tracking
+     * (the chain serializes writes, so the newest save's
+     * late-settle repair is the one that converges the
+     * store); past the cap the oldest tracked save is
+     * released — its snapshot reference drops and its late
+     * settlement repairs nothing. The map value is that
+     * release.
      */
     private readonly savesInFlight;
     constructor(options: PairingCodeManagerOptions);

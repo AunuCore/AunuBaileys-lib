@@ -67,7 +67,7 @@ class FakePort {
 		this.queries = []
 		this.responder = responder
 		this.handler = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -129,14 +129,14 @@ test('HB-795 add. 8 control: distinct community ids both land', async () => {
 
 test('HB-795 add. 9: duplicated roster entries keep the first copy and its admin flag', () => {
 	const meta = parseGroupNode(
-		groupNode('111@g.us', 'S', [{ jid: '628@s.whatsapp.net', type: 'admin' }, { jid: '628@s.whatsapp.net' }, { jid: '629@s.whatsapp.net' }])
+		groupNode('111@g.us', 'S', [{ jid: '628628@s.whatsapp.net', type: 'admin' }, { jid: '628628@s.whatsapp.net' }, { jid: '628629@s.whatsapp.net' }])
 	)
 	assert.equal(meta.participants.length, 2)
 	assert.equal(meta.participants[0].admin, 'admin')
 	const community = parseCommunityNode(
 		node('community', { id: '111@g.us', subject: 'S' }, [
-			node('participant', { jid: '628@s.whatsapp.net' }),
-			node('participant', { jid: '628@s.whatsapp.net', type: 'admin' })
+			node('participant', { jid: '628628@s.whatsapp.net' }),
+			node('participant', { jid: '628628@s.whatsapp.net', type: 'admin' })
 		])
 	)
 	assert.equal(community.participants.length, 1)
@@ -172,18 +172,18 @@ test('HB-795 add. 9: duplicated notification participants and devices emit once'
 	const svc = new NotificationsService(port, bus, { onDevicesUpdate: (u) => deviceEvents.push(u) })
 	svc.start()
 	port.handler(
-		node('notification', { from: '111@g.us', id: 'n2', type: 'w:gp2', participant: '628@s.whatsapp.net' }, [
-			node('add', {}, [node('participant', { jid: '629@s.whatsapp.net' }), node('participant', { jid: '629@s.whatsapp.net' })])
+		node('notification', { from: '111@g.us', id: 'n2', type: 'w:gp2', participant: '628628@s.whatsapp.net' }, [
+			node('add', {}, [node('participant', { jid: '628629@s.whatsapp.net' }), node('participant', { jid: '628629@s.whatsapp.net' })])
 		])
 	)
 	port.handler(
-		node('notification', { from: '628@s.whatsapp.net', id: 'n3', type: 'devices' }, [
-			node('add', {}, [node('device', { jid: '628:1@s.whatsapp.net' }), node('device', { jid: '628:1@s.whatsapp.net' })])
+		node('notification', { from: '628628@s.whatsapp.net', id: 'n3', type: 'devices' }, [
+			node('add', {}, [node('device', { jid: '628628:1@s.whatsapp.net' }), node('device', { jid: '628628:1@s.whatsapp.net' })])
 		])
 	)
 	await tick(10)
-	assert.deepEqual(participantEvents[0].participants, ['629@s.whatsapp.net'])
-	assert.deepEqual(deviceEvents[0].devices, ['628:1@s.whatsapp.net'])
+	assert.deepEqual(participantEvents[0].participants, ['628629@s.whatsapp.net'])
+	assert.deepEqual(deviceEvents[0].devices, ['628628:1@s.whatsapp.net'])
 	svc.dispose()
 })
 
@@ -271,16 +271,16 @@ test('HB-795 add. 11 control: distinct handlers both run, and one unsubscribe re
 
 test('HB-795 add. 12: createGroup sends a duplicated participant once', async () => {
 	const port = new FakePort(() => iq([groupNode('999@g.us')]))
-	await new GroupsService(port).createGroup('S', ['628@s.whatsapp.net', '628@s.whatsapp.net', '629@s.whatsapp.net'])
+	await new GroupsService(port).createGroup('S', ['628628@s.whatsapp.net', '628628@s.whatsapp.net', '628629@s.whatsapp.net'])
 	assert.deepEqual(
 		port.queries.at(-1).content[0].content.map((p) => p.attrs.jid),
-		['628@s.whatsapp.net', '629@s.whatsapp.net']
+		['628628@s.whatsapp.net', '628629@s.whatsapp.net']
 	)
 })
 
 test('HB-795 add. 12: participantsUpdate sends and answers a duplicated participant once', async () => {
 	const port = outcomePort()
-	const out = await new GroupsService(port).participantsUpdate('111@g.us', ['628@s.whatsapp.net', '628@s.whatsapp.net'], 'add')
+	const out = await new GroupsService(port).participantsUpdate('111@g.us', ['628628@s.whatsapp.net', '628628@s.whatsapp.net'], 'add')
 	assert.equal(port.queries.at(-1).content[0].content.length, 1)
 	assert.equal(out.length, 1)
 })
@@ -295,11 +295,11 @@ test('HB-795 add. 12: favorites patch and emit a duplicated chat once', async ()
 	const bus = new TypedBus()
 	const emits = []
 	bus.on('chats.update', (e) => emits.push(e))
-	await new ChatsService(new FakePort(), bus, patcher).addToFavorites(['628@s.whatsapp.net', '628@s.whatsapp.net'])
+	await new ChatsService(new FakePort(), bus, patcher).addToFavorites(['628628@s.whatsapp.net', '628628@s.whatsapp.net'])
 	assert.equal(patches.length, 1)
 	assert.deepEqual(
 		emits.at(-1).chats.map((c) => c.id),
-		['628@s.whatsapp.net']
+		['628628@s.whatsapp.net']
 	)
 	bus.dispose()
 })
@@ -343,8 +343,8 @@ test('HB-795 add. 13: sticker EXIF emojis dedupe on write and on read', () => {
 test('HB-795 add. 13: a duplicated placeholder-resend entry counts once in the remembered total', () => {
 	const voMessage = () => ({
 		id: 'm1',
-		chatId: '628@s.whatsapp.net',
-		from: '628@s.whatsapp.net',
+		chatId: '628628@s.whatsapp.net',
+		from: '628628@s.whatsapp.net',
 		fromMe: false,
 		timestamp: 1,
 		viewOnce: 'v2',
@@ -358,14 +358,14 @@ test('HB-795 add. 13: a duplicated placeholder-resend entry counts once in the r
 // ---- HB-795 add. 14 ------------------------------------------------------------
 
 test('HB-795 add. 14: a duplicated status in one fetch batch is saved and reported once', () => {
-	const msg = () => ({ id: 's1', chatId: 'status@broadcast', from: '628@s.whatsapp.net', fromMe: false, timestamp: 1000, content: { text: 'hi' } })
+	const msg = () => ({ id: 's1', chatId: 'status@broadcast', from: '628628@s.whatsapp.net', fromMe: false, timestamp: 1000, content: { text: 'hi' } })
 	const store = makeStatusStore()
 	const saved = store.fetchStatuses([msg(), msg(), msg()])
 	assert.equal(saved.length, 1)
 	assert.equal(store.size, 1)
 	assert.equal(store.getStatuses().length, 1)
 	const direct = makeStatusStore()
-	const entry = { id: 's1', author: '628@s.whatsapp.net', timestamp: 1000, content: { text: 'hi' } }
+	const entry = { id: 's1', author: '628628@s.whatsapp.net', timestamp: 1000, content: { text: 'hi' } }
 	assert.equal(direct.fetchStatuses([entry, { ...entry }]).length, 1)
 })
 
@@ -580,13 +580,13 @@ test('HB-795 add. 18: a reseed sweep removes each duplicated address and pin onc
 
 test('HB-795 add. 19: community create/update send a duplicated participant once', async () => {
 	const port = new FakePort(() => iq([groupNode('999@g.us')]))
-	await new CommunitiesService(port).communityCreateGroup('S', ['628@s.whatsapp.net', '628@s.whatsapp.net', '629@s.whatsapp.net'], '111@g.us')
+	await new CommunitiesService(port).communityCreateGroup('S', ['628628@s.whatsapp.net', '628628@s.whatsapp.net', '628629@s.whatsapp.net'], '111@g.us')
 	assert.deepEqual(
 		port.queries.at(-1).content[0].content.filter((c) => c.tag === 'participant').map((c) => c.attrs.jid),
-		['628@s.whatsapp.net', '629@s.whatsapp.net']
+		['628628@s.whatsapp.net', '628629@s.whatsapp.net']
 	)
 	const outPort = outcomePort()
-	const out = await new CommunitiesService(outPort).communityParticipantsUpdate('111@g.us', ['628@s.whatsapp.net', '628@s.whatsapp.net'], 'add')
+	const out = await new CommunitiesService(outPort).communityParticipantsUpdate('111@g.us', ['628628@s.whatsapp.net', '628628@s.whatsapp.net'], 'add')
 	assert.equal(outPort.queries.at(-1).content[0].content.length, 1)
 	assert.equal(out.length, 1)
 })
@@ -648,13 +648,13 @@ test('HB-795 add. 20: a photo descriptor naming one mention twice sends it once'
 		...extra
 	})
 	const photo = new PhotoReactions({
-		upload: async (bytes) => descriptor(bytes, { mentions: ['628@s.whatsapp.net', '628@s.whatsapp.net', '629@s.whatsapp.net'] }),
+		upload: async (bytes) => descriptor(bytes, { mentions: ['628628@s.whatsapp.net', '628628@s.whatsapp.net', '628629@s.whatsapp.net'] }),
 		send: async (chat, content) => {
 			sent = content
 		}
 	})
-	await photo.sendStickerReaction({ chat: '628@s.whatsapp.net', id: 'm1' }, webp())
-	assert.deepEqual(sent.sticker.mentions, ['628@s.whatsapp.net', '629@s.whatsapp.net'])
+	await photo.sendStickerReaction({ chat: '628628@s.whatsapp.net', id: 'm1' }, webp())
+	assert.deepEqual(sent.sticker.mentions, ['628628@s.whatsapp.net', '628629@s.whatsapp.net'])
 })
 
 // ---- HB-795 add. 21 ------------------------------------------------------------
@@ -676,7 +676,7 @@ test('HB-795 add. 22: duplicated history collections surface once per identity',
 	const conv = () => ({
 		id: PEER,
 		name: 'Peer',
-		lidJid: '111@lid',
+		lidJid: '628111@lid',
 		pnJid: PEER,
 		messages: [
 			{ message: { key: { remoteJid: PEER, id: 'H1', fromMe: false }, message: { conversation: 'hi' } } },
@@ -689,8 +689,8 @@ test('HB-795 add. 22: duplicated history collections surface once per identity',
 		conversations: [conv(), conv()],
 		pastParticipants: [past, past, past],
 		phoneNumberToLidMappings: [
-			{ lidJid: '111@lid', pnJid: PEER },
-			{ lidJid: '111@lid', pnJid: PEER }
+			{ lidJid: '628111@lid', pnJid: PEER },
+			{ lidJid: '628111@lid', pnJid: PEER }
 		]
 	})
 	assert.equal(out.chats.length, 1)

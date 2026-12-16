@@ -196,7 +196,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = responder ?? null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -249,8 +249,8 @@ const GROUP = '120363012345678901@g.us'
 const CHANNEL = '123@newsletter'
 
 const groupNode = (subject, extraAttrs = {}) =>
-	node('group', { id: '12345', subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1', ...extraAttrs }, [
-		node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+	node('group', { id: '12345', subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1', ...extraAttrs }, [
+		node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 	])
 
 // ---- HB-888 add. 1 ----------------------------------------------------------
@@ -329,9 +329,9 @@ test('HB-897: parseGroupNode omits a garbage creation stamp instead of fabricati
 test('HB-897: parseGroupNode omits a garbage ephemeral expiration instead of fabricating "ephemeral off"', () => {
 	const withEphemeral = node(
 		'group',
-		{ id: '12345', subject: 'Grup', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' },
+		{ id: '12345', subject: 'Grup', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' },
 		[
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
 			node('ephemeral', { expiration: 'zzz' })
 		]
 	)
@@ -341,9 +341,9 @@ test('HB-897: parseGroupNode omits a garbage ephemeral expiration instead of fab
 test('HB-897: parseGroupNode yields no key material when the key attributes do not parse', () => {
 	const withKeys = node(
 		'group',
-		{ id: '12345', subject: 'Grup', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' },
+		{ id: '12345', subject: 'Grup', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' },
 		[
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
 			node('encryption_keys', {}, [
 				node('group_encryption_key', { key_id: 'abc', key_update_time: '1700000100' }, new Uint8Array([1, 2, 3, 4]))
 			])
@@ -353,9 +353,9 @@ test('HB-897: parseGroupNode yields no key material when the key attributes do n
 
 	const badTime = node(
 		'group',
-		{ id: '12345', subject: 'Grup', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' },
+		{ id: '12345', subject: 'Grup', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' },
 		[
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
 			node('encryption_keys', {}, [
 				node('group_encryption_key', { key_id: '7', key_update_time: 'zzz' }, new Uint8Array([1, 2, 3, 4]))
 			])
@@ -367,9 +367,9 @@ test('HB-897: parseGroupNode yields no key material when the key attributes do n
 test('HB-897 control: valid group timestamps and key attributes still parse', () => {
 	const withKeys = node(
 		'group',
-		{ id: '12345', subject: 'Grup', creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' },
+		{ id: '12345', subject: 'Grup', creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' },
 		[
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
 			node('ephemeral', { expiration: '86400' }),
 			node('encryption_keys', {}, [
 				node('group_encryption_key', { key_id: '7', key_update_time: '1700000100' }, new Uint8Array([1, 2, 3, 4]))
@@ -770,7 +770,7 @@ test('HB-912: a full groups.update record never merges over a newer cached entry
 	// A full record (fetchAllParticipating's own emit shape) carrying
 	// older data must not merge — the cache-write path owns it.
 	bus.emit('groups.update', {
-		groups: [{ id: GID, subject: 'OLD', participants: [{ id: '111@s.whatsapp.net' }], announce: false, restrict: false, joinApprovalMode: false, memberAddMode: 'admin', isCommunity: false }]
+		groups: [{ id: GID, subject: 'OLD', participants: [{ id: '628111@s.whatsapp.net' }], announce: false, restrict: false, joinApprovalMode: false, memberAddMode: 'admin', isCommunity: false }]
 	})
 	await flush()
 
@@ -783,12 +783,12 @@ test('HB-912: a full groups.update record never merges over a newer cached entry
 // ---- HB-912 add. 1 ----------------------------------------------------------
 
 const rosterGroupNode = (subject, participants) =>
-	node('group', { id: '120363012345678901', subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: String(participants.length) }, participants.map((jid) => node('participant', { jid, type: 'admin' })))
+	node('group', { id: '120363012345678901', subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: String(participants.length) }, participants.map((jid) => node('participant', { jid, type: 'admin' })))
 
 test('HB-912 add. 1: an inbound w:gp2 add notification drops the cached roster so the next read refetches', async () => {
 	const rosters = [
-		['111@s.whatsapp.net', '222@s.whatsapp.net'],
-		['111@s.whatsapp.net', '222@s.whatsapp.net', '333@s.whatsapp.net']
+		['628111@s.whatsapp.net', '628222@s.whatsapp.net'],
+		['628111@s.whatsapp.net', '628222@s.whatsapp.net', '628333@s.whatsapp.net']
 	]
 	let fetch = 0
 	const groupPort = new FakePort(() => {
@@ -807,19 +807,19 @@ test('HB-912 add. 1: an inbound w:gp2 add notification drops the cached roster s
 	const seeded = await groups.getGroupMetadata(GROUP)
 	assert.deepEqual(
 		seeded.participants.map((participant) => participant.id),
-		['111@s.whatsapp.net', '222@s.whatsapp.net']
+		['628111@s.whatsapp.net', '628222@s.whatsapp.net']
 	)
 	assert.equal(seeded.size, 2)
 	assert.equal(groupPort.queries.length, 1)
 
-	notificationsPort.emitNode('notification', gp2([node('add', {}, [node('participant', { jid: '333@s.whatsapp.net' })])]))
+	notificationsPort.emitNode('notification', gp2([node('add', {}, [node('participant', { jid: '628333@s.whatsapp.net' })])]))
 	await flush()
 
 	const cached = await groups.getGroupMetadata(GROUP)
 	assert.equal(groupPort.queries.length, 2, 'the add notification invalidated the cache, so the next read refetched')
 	assert.deepEqual(
 		cached.participants.map((participant) => participant.id),
-		['111@s.whatsapp.net', '222@s.whatsapp.net', '333@s.whatsapp.net'],
+		['628111@s.whatsapp.net', '628222@s.whatsapp.net', '628333@s.whatsapp.net'],
 		'the refetched roster carries the added participant'
 	)
 	assert.equal(cached.size, 3)
@@ -829,8 +829,8 @@ test('HB-912 add. 1: an inbound w:gp2 add notification drops the cached roster s
 
 test('HB-912 add. 1: an inbound w:gp2 remove notification drops the cached roster so the next read refetches', async () => {
 	const rosters = [
-		['111@s.whatsapp.net', '222@s.whatsapp.net', '333@s.whatsapp.net'],
-		['111@s.whatsapp.net', '333@s.whatsapp.net']
+		['628111@s.whatsapp.net', '628222@s.whatsapp.net', '628333@s.whatsapp.net'],
+		['628111@s.whatsapp.net', '628333@s.whatsapp.net']
 	]
 	let fetch = 0
 	const groupPort = new FakePort(() => {
@@ -848,14 +848,14 @@ test('HB-912 add. 1: an inbound w:gp2 remove notification drops the cached roste
 	assert.equal(seeded.size, 3)
 	assert.equal(groupPort.queries.length, 1)
 
-	notificationsPort.emitNode('notification', gp2([node('remove', {}, [node('participant', { jid: '222@s.whatsapp.net' })])]))
+	notificationsPort.emitNode('notification', gp2([node('remove', {}, [node('participant', { jid: '628222@s.whatsapp.net' })])]))
 	await flush()
 
 	const cached = await groups.getGroupMetadata(GROUP)
 	assert.equal(groupPort.queries.length, 2, 'the remove notification invalidated the cache, so the next read refetched')
 	assert.deepEqual(
 		cached.participants.map((participant) => participant.id),
-		['111@s.whatsapp.net', '333@s.whatsapp.net'],
+		['628111@s.whatsapp.net', '628333@s.whatsapp.net'],
 		'the refetched roster no longer carries the removed participant'
 	)
 	assert.equal(cached.size, 2)
@@ -864,7 +864,7 @@ test('HB-912 add. 1: an inbound w:gp2 remove notification drops the cached roste
 })
 
 test('HB-912 add. 1 control: a participant update for another group leaves this group cached, and a subject merge still needs no refetch', async () => {
-	const groupPort = new FakePort(() => iqResult([rosterGroupNode('Old Subject', ['111@s.whatsapp.net', '222@s.whatsapp.net'])]))
+	const groupPort = new FakePort(() => iqResult([rosterGroupNode('Old Subject', ['628111@s.whatsapp.net', '628222@s.whatsapp.net'])]))
 	const bus = new TypedBus()
 	const groups = new GroupsService(groupPort, bus)
 	const notificationsPort = new FakePort()
@@ -878,7 +878,7 @@ test('HB-912 add. 1 control: a participant update for another group leaves this 
 	// A participant change in a different group must not invalidate
 	// this group's entry.
 	const otherGp2 = node('notification', { from: '99999@g.us', id: 'G2', t: '1793000000', type: 'w:gp2', participant: '628111@s.whatsapp.net' }, [
-		node('add', {}, [node('participant', { jid: '444@s.whatsapp.net' })])
+		node('add', {}, [node('participant', { jid: '628444@s.whatsapp.net' })])
 	])
 	notificationsPort.emitNode('notification', otherGp2)
 	await flush()
@@ -1106,7 +1106,7 @@ test('HB-903 control: a valid descriptor still throws the same pinned error', ()
 	const descriptor = buildHistorySyncOnDemandRequest({
 		chatJid: '628111@s.whatsapp.net',
 		onDemandMsgCount: 10,
-		accountLid: '12345@lid',
+		accountLid: '6212345@lid',
 		oldestMsgId: 'ABCDEF',
 		oldestMsgTimestampMs: 1700000000000,
 		oldestMsgFromMe: false
@@ -1320,7 +1320,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 

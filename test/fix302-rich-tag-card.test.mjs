@@ -16,23 +16,23 @@ import { buildOutgoing, relayOutgoing } from '../dist/esm/services/content.js'
 import { buildMessageProto, contentKindOf, parseMessageProto } from '../dist/esm/services/message-proto.js'
 
 const REFERENCE_HEX =
-	'9a022b3a292a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607' +
+	'9a022e3a2c2a163632383132383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607' +
 	'c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f74980404'
 const GOLDEN_HEX =
 	'c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f74980404' +
-	'9a022b3a292a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607'
+	'9a022e3a2c2a163632383132383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607'
 
 const SPEC = {
 	text: 'Halo',
 	modelNameOverride: 'AunuCore-1',
-	invokerJid: '6281@s.whatsapp.net',
+	invokerJid: '6281281@s.whatsapp.net',
 	caps: ['RICH_RESPONSE_TABLE', 'RICH_RESPONSE_CODE']
 }
 
 const PARSED_CARD = {
 	text: 'Halo',
 	botJid: '0@bot',
-	invokerJid: '6281@s.whatsapp.net',
+	invokerJid: '6281281@s.whatsapp.net',
 	modelNameOverride: 'AunuCore-1',
 	caps: [6, 7]
 }
@@ -116,7 +116,7 @@ test('HB-604: the kind is address-agnostic — a LID address is neither rewritte
 	const lid = '100000000000001@lid'
 	assert.deepEqual(resolveOutboundAddress({ address: lid, contentKind: 'richTagCard' }), { address: lid, rewritten: false })
 	assert.deepEqual(
-		resolveOutboundAddress({ address: lid, contentKind: 'richTagCard', alternateAddress: '6281@s.whatsapp.net' }),
+		resolveOutboundAddress({ address: lid, contentKind: 'richTagCard', alternateAddress: '6281281@s.whatsapp.net' }),
 		{ address: lid, rewritten: false },
 		'even with a PN alternate known, the card keeps the LID address'
 	)

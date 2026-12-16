@@ -210,7 +210,7 @@ const baseResult = () => ({
 	],
 	appStateSyncKeys: [],
 	appStateSyncVersions: [],
-	lidMappings: [{ pnJid: '111@s.whatsapp.net', lidJid: '999@lid' }],
+	lidMappings: [{ pnJid: '628111@s.whatsapp.net', lidJid: '628999@lid' }],
 	report: []
 })
 
@@ -266,16 +266,16 @@ test('HB-975 add. 10 control: a well-formed result still applies and links', asy
 	const targets = recordingTargets()
 	const summary = await applyMigration(baseResult(), targets)
 	assert.deepEqual(summary, { preKeys: 1, signedPreKey: true, sessions: 1, peerIdentities: 1, senderKeys: 1, lidMappings: 1 })
-	assert.equal(targets.identityMap.lidFor('111@s.whatsapp.net'), '999@lid')
+	assert.equal(targets.identityMap.lidFor('628111@s.whatsapp.net'), '628999@lid')
 })
 
 test('HB-975 add. 10: malformed lid pairs are refused before any write', async () => {
 	const cases = [
-		['non-numeric pn user', { pnJid: 'abc@s.whatsapp.net', lidJid: '999@lid' }],
-		['swapped sides', { pnJid: '999@lid', lidJid: '111@s.whatsapp.net' }],
-		['33-digit pn user', { pnJid: `${'1'.repeat(33)}@s.whatsapp.net`, lidJid: '999@lid' }],
-		['33-digit lid user', { pnJid: '111@s.whatsapp.net', lidJid: `${'9'.repeat(33)}@lid` }],
-		['non-numeric lid user', { pnJid: '111@s.whatsapp.net', lidJid: 'xyz@lid' }]
+		['non-numeric pn user', { pnJid: 'abc@s.whatsapp.net', lidJid: '628999@lid' }],
+		['swapped sides', { pnJid: '628999@lid', lidJid: '628111@s.whatsapp.net' }],
+		['33-digit pn user', { pnJid: `${'1'.repeat(33)}@s.whatsapp.net`, lidJid: '628999@lid' }],
+		['33-digit lid user', { pnJid: '628111@s.whatsapp.net', lidJid: `${'9'.repeat(33)}@lid` }],
+		['non-numeric lid user', { pnJid: '628111@s.whatsapp.net', lidJid: 'xyz@lid' }]
 	]
 	for (const [label, mapping] of cases) {
 		const result = baseResult()

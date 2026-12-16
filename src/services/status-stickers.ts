@@ -542,6 +542,27 @@ const validateMusicTrack = (value: unknown, kind: StickerConstructorKind, what: 
 
 // ---- builders: validate, then deferred refusal, per constructor ---------------------
 
+/**
+ * HB-729 addendum 40: the music options take a closed
+ * key set — a typo (`allowedHost`) used to pass
+ * silently, so the host allowlist never applied and
+ * the deferred verdict replaced the host refusal.
+ */
+const rejectUnknownMusicOptionKeys = (options: MusicMessageOptions, kind: StickerConstructorKind): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(options as Record<string, unknown>)
+	} catch {
+		return fail('sticker-invalid-input', 'music options could not be read (an accessor threw)', { constructor: kind, what: 'options' })
+	}
+
+	for (const key of keys) {
+		if (key !== 'allowedHosts') {
+			fail('sticker-invalid-input', `music options received an unrecognised key: ${key.slice(0, 512)}`, { constructor: kind, what: 'options' })
+		}
+	}
+}
+
 export const buildMusicMessage = (input: MusicTrackInput, options: MusicMessageOptions = {}): never => {
 	const kind: StickerConstructorKind = 'music-message'
 	// HB-817: the options argument is validated at the boundary —
@@ -550,6 +571,8 @@ export const buildMusicMessage = (input: MusicTrackInput, options: MusicMessageO
 	if (options === null || typeof options !== 'object' || isArrayValue(options)) {
 		fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' })
 	}
+
+	rejectUnknownMusicOptionKeys(options, kind)
 
 	validateMusicTrack(input, kind, 'music', field(options as Record<string, unknown>, 'allowedHosts', kind, 'options.allowedHosts') as readonly string[] | undefined)
 	return deferred(kind)
@@ -561,6 +584,8 @@ export const buildMusicSticker = (input: MusicStickerInput, options: MusicMessag
 	if (options === null || typeof options !== 'object' || isArrayValue(options)) {
 		fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' })
 	}
+
+	rejectUnknownMusicOptionKeys(options, kind)
 
 	const record = reqRecord(input, kind, 'musicSticker')
 	reqText(field(record, 'stickerRef', kind, 'musicSticker.stickerRef'), kind, 'musicSticker.stickerRef', true)

@@ -51,6 +51,7 @@
 // Each test fails when its fix is neutralized (toggle-verified).
 import assert from 'node:assert/strict'
 import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
 import { after, test } from 'node:test'
 
 import { createClient } from '../dist/esm/client/index.js'
@@ -120,7 +121,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -466,11 +467,12 @@ test('HB-895 add. 1: a structured TransportError rejection from transport.connec
 
 test('HB-895 add. 1: a synchronously-throwing handshake ownPreKeyBundle() surfaces as session/prekey-bundle-failed', async () => {
 	const rig = makeRig()
-	const provider = {
+	// HB-789 add. 4: full provider surface; the sync throw is the rig's.
+	const provider = stubSignalProvider({
 		ownPreKeyBundle() {
 			throw new Error('boom-sync-bundle')
 		}
-	}
+	})
 	const { client } = makeClient(rig, { signalProvider: provider, reconnect: { enabled: false } })
 	await assert.rejects(
 		client.connect(),
@@ -490,11 +492,12 @@ test('HB-895 add. 1: a synchronously-throwing pre-key ownPreKeyBundle() reports 
 
 		return undefined
 	}
-	const provider = {
+	// HB-789 add. 4: full provider surface; the sync throw is the rig's.
+	const provider = stubSignalProvider({
 		ownPreKeyBundle() {
 			throw new Error('boom-sync-bundle')
 		}
-	}
+	})
 	const { client } = makeClient(rig, { signalProvider: provider, initialCreds: registeredRaw() })
 	const uploads = []
 	client.events.on('prekeys.upload', (payload) => uploads.push(payload))

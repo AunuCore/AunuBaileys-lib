@@ -35,7 +35,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -139,18 +139,18 @@ test('HB-1018 add. 12: blank string payload fields are refused structured', () =
 
 test('HB-1018 add. 12: blank me.id is refused like the creds boundary, blank me.name counts as no name', () => {
 	const creds = registeredCreds()
-	for (const id of [' ', '', '12 345@s.whatsapp.net']) {
+	for (const id of [' ', '', '12 628345@s.whatsapp.net']) {
 		assert.throws(
 			() => composeClientPayload({ ...creds, me: { id, name: 'Rig' } }, {}),
 			(err) => err.code === 'session/bad-credentials',
 			JSON.stringify(id)
 		)
 	}
-	const blankName = composeClientPayload({ ...creds, me: { id: '12345@s.whatsapp.net', name: ' ' } }, {})
-	assert.equal(blankName.username, 12345)
+	const blankName = composeClientPayload({ ...creds, me: { id: '6212345@s.whatsapp.net', name: ' ' } }, {})
+	assert.equal(blankName.username, 6212345)
 	assert.equal(blankName.pushName, undefined)
 	// An explicit pushName still wins over a blank stored name.
-	const named = composeClientPayload({ ...creds, me: { id: '12345@s.whatsapp.net', name: '' } }, { pushName: 'Rig' })
+	const named = composeClientPayload({ ...creds, me: { id: '6212345@s.whatsapp.net', name: '' } }, { pushName: 'Rig' })
 	assert.equal(named.pushName, 'Rig')
 })
 

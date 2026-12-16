@@ -210,9 +210,9 @@ test('HB-1018 add. 35: EXIF reader drops control-bearing fields and caps emojis 
 
 test('HB-1018 add. 36: C0/DEL rich keys and blank/control poll fields are refused', async () => {
 	const text = [{ kind: 'text', text: 'hi' }]
-	throwsCode(() => buildRichEdit({ chat: '6281@s.whatsapp.net', id: 'a\u0001b' }, text), 'content/rich-invalid-key')
-	throwsCode(() => buildRichEdit({ chat: '6281@s.whatsapp.net', id: 'ABC', participant: 'a\u007fb' }, text), 'content/rich-invalid-key')
-	assert.ok(buildRichEdit({ chat: '6281@s.whatsapp.net', id: 'ABC' }, text))
+	throwsCode(() => buildRichEdit({ chat: '6281281@s.whatsapp.net', id: 'a\u0001b' }, text), 'content/rich-invalid-key')
+	throwsCode(() => buildRichEdit({ chat: '6281281@s.whatsapp.net', id: 'ABC', participant: 'a\u007fb' }, text), 'content/rich-invalid-key')
+	assert.ok(buildRichEdit({ chat: '6281281@s.whatsapp.net', id: 'ABC' }, text))
 
 	const sent = []
 	const polls = new PollManager({
@@ -272,7 +272,7 @@ test('HB-1018 add. 54: lone-surrogate signal identifiers are refused, valid pair
 // ---- HB-1018 add. 38/55: shared focus-4 predicate --------------------------------------
 
 test('HB-1018 add. 38: isCleanIdentifier refuses C1/bidi/zero-width', () => {
-	for (const bad of [`628111${C1}@s.whatsapp.net`, `628111${BIDI}@s.whatsapp.net`, `628111${ZW}@s.whatsapp.net`, `628111\u2066@s.whatsapp.net`]) {
+	for (const bad of [`628111${C1}@s.whatsapp.net`, `628111${BIDI}@s.whatsapp.net`, `628111${ZW}@s.whatsapp.net`, `628111\u0082066@s.whatsapp.net`]) {
 		assert.equal(isCleanIdentifier(bad), false, JSON.stringify(bad))
 	}
 
@@ -417,7 +417,7 @@ test('HB-1018 add. 48: C1/bidi/zero-width status id/author are refused on both p
 		undefined
 	)
 	assert.equal(
-		extractStatusEntry({ chatId: 'status@broadcast', id: 'M1', from: `628111\u2066@s.whatsapp.net`, timestamp: 1, content }),
+		extractStatusEntry({ chatId: 'status@broadcast', id: 'M1', from: `628111\u0082066@s.whatsapp.net`, timestamp: 1, content }),
 		undefined
 	)
 	assert.ok(store.saveStatus({ id: 'M1', author: '628111@s.whatsapp.net', timestamp: 1, content }))

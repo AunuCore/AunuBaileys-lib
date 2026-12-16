@@ -552,7 +552,7 @@ test('HB-1007 addendum 9: fetchStatus accepts bare and device spellings of the r
 
 test('HB-1007 addendum 9: fetchStatus picks the requested user behind a stranger', async () => {
 	const svc = new ContactsService(
-		statusPort([statusUser('999@s.whatsapp.net', 'stranger'), statusUser('628111@s.whatsapp.net', 'mine')]),
+		statusPort([statusUser('628999@s.whatsapp.net', 'stranger'), statusUser('628111@s.whatsapp.net', 'mine')]),
 		makeBus()
 	)
 	const result = await svc.fetchStatus('628111@s.whatsapp.net')
@@ -560,7 +560,7 @@ test('HB-1007 addendum 9: fetchStatus picks the requested user behind a stranger
 })
 
 test('HB-1007 addendum 9: fetchStatus still refuses a strangers-only answer', async () => {
-	const svc = new ContactsService(statusPort([statusUser('999@s.whatsapp.net', 'stranger')]), makeBus())
+	const svc = new ContactsService(statusPort([statusUser('628999@s.whatsapp.net', 'stranger')]), makeBus())
 	await expectCode(() => svc.fetchStatus('628111@s.whatsapp.net'), 'service/invalid-response')
 })
 

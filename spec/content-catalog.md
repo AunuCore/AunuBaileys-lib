@@ -740,8 +740,8 @@ Vektor:
 {
   "name": "rich-tag-card-basic",
   "shape": "Kartu tag kaya AI",
-  "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a022b3a292a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607",
-  "notes": "Kartu teks 'Halo', modelNameOverride 'AunuCore-1', invokerJid '6281@s.whatsapp.net', caps RICH_RESPONSE_TABLE (6) + RICH_RESPONSE_CODE (7). Diturunkan dari encode referensi bentuk tercatat (encoder proto referensi menghasilkan byte yang sama persis dengan urutan field tingkat-atas 35 lalu 104; vektor ini memakai urutan kanonik pohon: konten dulu, info konteks terakhir — kedua urutan ter-parse menjadi kartu yang sama, terbukti di tes)."
+  "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a022e3a2c2a163632383132383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607",
+  "notes": "Kartu teks 'Halo', modelNameOverride 'AunuCore-1', invokerJid '6281281@s.whatsapp.net', caps RICH_RESPONSE_TABLE (6) + RICH_RESPONSE_CODE (7). Diturunkan dari encode referensi bentuk tercatat (encoder proto referensi menghasilkan byte yang sama persis dengan urutan field tingkat-atas 35 lalu 104; vektor ini memakai urutan kanonik pohon: konten dulu, info konteks terakhir — kedua urutan ter-parse menjadi kartu yang sama, terbukti di tes)."
 }
 ```
 
@@ -749,7 +749,7 @@ Vektor:
 {
   "name": "rich-tag-card-botmeta",
   "shape": "Kartu tag kaya AI",
-  "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a025e3a5c2a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d315a00d2012433663963316532612d303030302d343030302d383030302d303030303030303030303031fa020d0a0b6772656574696e672d7631",
+  "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a02613a5f2a163632383132383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d315a00d2012433663963316532612d303030302d343030302d383030302d303030303030303030303031fa020d0a0b6772656574696e672d7631",
   "notes": "Kartu teks 'Halo' dengan botMetadata lengkap: invokerJid 5, modelNameOverride 10.3, messageDisclaimerText 11 = '' (5a00 — stempel kosong tercatat), botResponseId 26 = '3f9c1e2a-0000-4000-8000-000000000001', promptTemplateMetadata 47 (tag fa02) dengan promptKey 1 = 'greeting-v1'. Decode mengembalikan kelima field tag persis (HB-1065/HB-1067/HB-1068)."
 }
 ```
@@ -761,12 +761,12 @@ Vektor:
 | Nama bentuk | Pembangun primitif kaya |
 | Kunci konten publik | (bukan kunci konten baru) — fungsi pembangun `compileRichMessage` / `buildRichMessage` / `buildRichEdit` / `parseRichEdit` di lapisan layanan, menghasilkan kunci `aiRichResponse` yang sudah ada |
 | Bentuk proto | Sama persis dengan Respons kaya AI (field 97): sub-pesan teks dapat berulang — primitif teks pertama menjadi sub-pesan utama, primitif teks berikutnya menjadi sub-pesan lanjutan dengan urutan terjaga. Alur edit: pesan protokol (field 12) berisi key pesan sasaran (field 1, tata letak key baku), type 14 (edit pesan, dari enum type protokol yang sama dengan type 11 berbagi nomor dan type 27 limit sharing), dan pesan hasil edit tertanam utuh (field 14) |
-| Aturan generate | Daftar primitif 1..64 entri, divalidasi bentuknya per primitif di batas (string wajib tidak kosong, rentang sitasi/entitas adalah integer aman di dalam teks pemiliknya, angka disanitasi) — masukan rusak ditolak dengan error terstruktur `content/rich-*`, bukan throw mentah. Primitif yang BELUM punya bentuk sub-pesan tercatat di katalog ini (code, table, html, image, imageV2, hscroll, sources, tip, suggestions, footer, footerAction, serta faset sitasi dan entitas inline pada primitif teks) divalidasi penuh lalu dilaporkan per-primitif pada daftar `deferred` hasil — tidak di-encode dengan field karangan dan tidak dibuang senyap. Daftar tanpa satu pun primitif yang dapat di-encode ditolak terstruktur (`content/rich-no-encodable-primitive`) |
+| Aturan generate | Daftar primitif 1..64 entri, divalidasi bentuknya per primitif di batas (string wajib tidak kosong, rentang sitasi/entitas adalah integer aman di dalam teks pemiliknya, angka disanitasi) — masukan rusak ditolak dengan error terstruktur `content/rich-*`, bukan throw mentah. Keluarga widget 3P (HB-1066 addendum 1) ter-encode sebagai muatan JSON unified-response: faset widgetHeader (GenAI3PExtWidgetStandardHeader), widgetCalendar (GenAI3PExtCalendarEventList dengan events + cta berlabel-saja), widgetCta (GenAI3PExtWidgetCTA dengan kind/state), dan widgetToast (GenAI3PExtWidgetToast) berkelompok di bawah view model GenAISingleLayoutViewModel, GenAIHScrollLayoutViewModel, atau GenAIActionRowLayoutViewModel; satu grup membawa paling banyak satu faset per jenis, dan CTA ber-kind/state adalah faset widgetCta mandiri sedangkan CTA berlabel-saja adalah ctaLabel kalender. Primitif yang BELUM punya bentuk sub-pesan tercatat di katalog ini (code, table, html, image, imageV2, hscroll, sources, tip, suggestions, footer, footerAction, serta faset sitasi dan entitas inline pada primitif teks) divalidasi penuh lalu dilaporkan per-primitif pada daftar `deferred` hasil — tidak di-encode dengan field karangan dan tidak dibuang senyap. Daftar tanpa satu pun primitif yang dapat di-encode ditolak terstruktur (`content/rich-no-encodable-primitive`) |
 | Syarat relay | Node `<biz>`: tidak. Stempel: tidak. Keluaran pembangun adalah konten `aiRichResponse` biasa, sehingga jalur generate dan relay tetap satu fungsi encode/decode yang sama (paritas invarian D) |
 | Syarat kutipan dan sebutan | contextInfo baku lewat bentuk `aiRichResponse` |
 | Peringatan render | Primitif pada daftar `deferred` tidak terkirim sama sekali pada versi ini — pemanggil yang mengabaikan daftar `deferred` kehilangan primitif itu secara eksplisit, bukan secara senyap dari sisi library |
 | Aturan pengalamatan | Mengikuti mode chat |
-| Status vektor | Terverifikasi — vektor `rich-builder-text-basic`, `rich-builder-multi-text`, `rich-builder-edit-basic` |
+| Status vektor | Terverifikasi — vektor `rich-builder-text-basic`, `rich-builder-multi-text`, `rich-builder-edit-basic`, `rich-builder-3p-widget-basic` |
 
 Vektor:
 
@@ -794,6 +794,15 @@ Vektor:
   "shape": "Pembangun primitif kaya",
   "bytes": "624b0a220a1536323831313140732e77686174736170702e6e657410011a074d53474b455931100e72238a06200801121c08021a1852696e676b6173616e20686173696c20756e74756b6d752e",
   "notes": "Edit tertunda atas key uji tetap (chat 628111@s.whatsapp.net, id MSGKEY1, fromMe true): pesan protokol type 14 dengan pesan kaya hasil edit tertanam utuh pada field 14 — byte tertanamnya persis vektor ai-rich-basic."
+}
+```
+
+```json
+{
+  "name": "rich-builder-3p-widget-basic",
+  "shape": "Pembangun primitif kaya",
+  "bytes": "8a06d5030801120d08021a0952696e676b6173616e1ac1030abe037b22766965774d6f64656c73223a5b7b2274797065223a2247656e414953696e676c654c61796f7574566965774d6f64656c222c227072696d697469766573223a5b7b2274797065223a2247656e414933504578745769646765745072696d6974697665222c22686561646572223a7b2274797065223a2247656e414933504578745769646765745374616e64617264486561646572222c227469746c65223a224a616477616c2070656b616e20696e69222c227375627469746c65223a2241756e75436f7265227d2c22746f617374223a7b2274797065223a2247656e41493350457874576964676574546f617374222c2274657874223a2254657273696d70616e227d2c22626f6479223a7b2274797065223a2247656e4149335045787443616c656e6461724576656e744c697374222c226576656e7473223a5b7b227469746c65223a2252696c697320332e302e3236222c2273746172744d73223a313730303030303030303030302c22656e644d73223a313730303030333630303030307d5d2c22637461223a7b2274797065223a2247656e41493350457874576964676574435441222c226c6162656c223a22496b7574227d7d7d5d7d5d7d",
+  "notes": "Satu primitif teks ('Ringkasan') plus faset widget berurutan (header 'Jadwal pekan ini'/'AunuCore', kalender satu event 'Rilis 3.0.26' 1700000000000..1700003600000 dengan ctaLabel 'Ikut', toast 'Tersimpan') terkompilasi menjadi satu GenAISingleLayoutViewModel berisi satu GenAI3PExtWidgetPrimitive pada muatan unified-response; decode proto mengembalikan data JSON yang sama persis dan parseRich3pWidgetData mengembalikan ketiga fasetnya (HB-1066 addendum 1)."
 }
 ```
 
@@ -1746,14 +1755,25 @@ Vektor (masukan tetap key `{ chat: '628111@s.whatsapp.net', fromMe: true, id: 'C
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | status mention message |
-| Kunci konten publik | (belum ada — DEFERRED). Sebutan pada contextInfo pesan biasa (field sebutan baku) adalah mekanisme lain yang sudah tercatat; bentuk status ini terpisah dan tidak tercatat |
-| Bentuk proto | TIDAK TERCATAT di recon-1481 |
-| Aturan generate | Masukan deskriptif tervalidasi: `mentions` larik 1..64 string tidak kosong wajib; `text` opsional string tidak kosong. Sesudah validasi: ditolak DEFERRED |
-| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
-| Syarat kutipan dan sebutan | Tidak tercatat untuk bentuk status ini |
-| Peringatan render | Tidak tercatat |
-| Aturan pengalamatan | Tidak tercatat |
-| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+| Kunci konten publik | `statusMention` (`{ key, group? }`) + `buildStatusMentionMessage` (`src/services/modern-constructors.ts`) + meta stanza `buildStatusMentionMetaNode` / `buildStatusMentionedUsersNode` (`src/services/content.ts`). Sebutan pada contextInfo pesan biasa adalah mekanisme lain yang sudah tercatat |
+| Bentuk proto | Pesan protokol (field 12): key pesan status (field 1, tata letak key baku), type 25 (STATUS_MENTION_MESSAGE, tercatat dari bukti donor run-2935). Pemberitahuan selalu membawa stempel messageSecret (MessageContextInfo field 35 field 3). Nama amplop donor `statusMentionMessage`/`groupStatusMentionMessage` (bentuk future-proof `{message}`) tercatat, tetapi nomor field Message-nya TIDAK tercatat di sumber pohon ini — pemberitahuan terenkode sebagai pesan protokol telanjang, bentuk tercatat yang sama dengan lengan protokol lain di lapisan ini; penerimaan server live belum terverifikasi |
+| Aturan generate | `key` wajib kunci lengkap (penjaga `buildMessageKey` bersama); `group` boolean bila dinyatakan (memilih meta stanza, bukan byte proto). Konstruktor: `statusKey` lengkap + `mentions` 1..64 alamat pengguna/grup (didedupe urutan pemanggil) |
+| Syarat relay | Parse type 25 tanpa kunci status lengkap = `content/unknown-shape`. Relay membangun ulang pemberitahuan + stempel rahasia; penanda grup tidak terbawa byte proto (amplop tak tercatat nomornya) sehingga relay pemberitahuan grup memakai meta pengguna — batas tercatat |
+| Syarat kutipan dan sebutan | Pemberitahuan bukan pratinjau kutipan (kind terbuang dari stub). Relay statusnya sendiri membawa meta `<mentioned_users><to jid/></mentioned_users>` dan daftar penerima status hasil ekspansi peserta grup; pemberitahuan per target membawa meta `is_status_mention="true"` (grup: `is_group_status_mention="true"`) |
+| Peringatan render | Tanpa meta stanza pemberitahuan tidak dirender sebagai sebutan; jalur kirim wajib memasang `metaNode` hasil build |
+| Aturan pengalamatan | Status ter-relay ke `status@broadcast`; pemberitahuan ter-relay per target sebutan (pengguna atau grup) |
+| Status vektor | Terverifikasi — vektor `status-mention-notice` di bawah |
+
+Vektor:
+
+```json
+{
+  "name": "status-mention-notice",
+  "shape": "status mention message",
+  "bytes": "62260a220a1536323832323240732e77686174736170702e6e657410011a07535441545553311019",
+  "notes": "Pesan protokol (field 12): key STATUS1 dari 628222@s.whatsapp.net (fromMe), type 25. Build lewat buildOutgoing menambahkan stempel messageSecret dan metaNode is_status_mention. Round-trip parseMessageProto mengembalikan kunci yang sama."
+}
+```
 
 #### Konstruktor jawaban pertanyaan status (question-answer)
 
@@ -2737,7 +2757,7 @@ lulus uji di `test/phase2-voip.test.mjs`.
 | Aturan pengalamatan | `to` = jid pemanggil; `call-creator` = jid pemanggil |
 | Status vektor | Terverifikasi — vektor `call-reject-basic` |
 
-Vektor (jid diri tetap 111@s.whatsapp.net, pemanggil tetap
+Vektor (jid diri tetap 628111@s.whatsapp.net, pemanggil tetap
 628111@s.whatsapp.net, call-id tetap 'call-1'; hex = encodeNode codec
 pohon):
 
@@ -2745,7 +2765,7 @@ pohon):
 {
   "name": "call-reject-basic",
   "shape": "call reject stanza (recorded)",
-  "bytes": "00f8066406faec430311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d",
+  "bytes": "00f8066406faff036281110311faff0362811103f801f807ed0068fc0663616c6c2d3147faff0362811103412d",
   "notes": "Membuktikan bentuk reject tercatat tidak berubah oleh lapisan signaling baru: node yang dibangun VoipSignalingService/CallsService untuk masukan ini mengenkode ke byte yang identik."
 }
 ```
@@ -3718,17 +3738,38 @@ Vektor:
 }
 ```
 
-## Asosiasi pesan generik + live-photo MOTION_PHOTO (HB-1049 addendum 1)
+## Asosiasi pesan generik + live-photo MOTION_PHOTO (HB-1049 addenda 1+3)
 
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | Asosiasi pesan generik (`messageAssociation`) dan pasangan live-photo |
-| Kunci publik | `validateMessageAssociation` / `parseMessageAssociationRecord` / `buildLivePhotoPairing` / opsi `association` pada `buildMessageProto` (`src/services/message-proto.ts`) |
-| Bentuk tercatat | `messageContextInfo.messageAssociation {associationType, parentMessageKey}`. Nilai enum tercatat: STICKER_ANNOTATION 11, MOTION_PHOTO 12, POLL_ADD_OPTION 20; faset paired-media induk memakai type 24 (nama tidak tercatat). Live-photo bentuk native: cover JPEG sebagai induk, video anak berasosiasi MOTION_PHOTO ke kunci induk, `motionPhotoPresentationOffsetMs` opsional |
-| Aturan generate | Tipe wajib nama tercatat atau nilai enum mentah 0..2^31-1; kunci induk mengambil vonis kunci pesan penuh; asosiasi yang menamai induk album ditolak (`content/invalid-association`) — keanggotaan album adalah mekanisme induknya sendiri. Offset live-photo integer aman 0..3600000 |
-| Batas jujur | Nomor field messageAssociation di dalam messageContextInfo dan nomor sub-field-nya TIDAK tercatat di pohon ini — enkode byte = PARTIAL / wire-unrecorded; `buildMessageProto` atas opsi association memvalidasi lalu menolak `content/association-wire-unrecorded` (preseden forwarded-newsletter). Kontainer motion_jpeg (segmen APP1 XMP + MP4 tempel) hanya tercatat nama segmennya; byte paketnya tidak dikarang |
-| Syarat relay | Tidak berlaku sampai nomor field tercatat; permukaan record-level parse/generate teralokasi |
-| Status vektor | Terverifikasi (lokal) — `test/fix325-k-message-association.test.mjs` (tabel tipe, konflik album, penolakan wire-unrecorded, pasangan live-photo, parse record) |
+| Kunci publik | `validateMessageAssociation` / `parseMessageAssociationRecord` / `buildLivePhotoPairing` / opsi `association` pada `buildMessageProto` + `buildOutgoing`/`relayOutgoing` / faset kontekstual `pairedMediaType` / `video.motionPhotoPresentationOffsetMs` (`src/services/message-proto.ts`, `src/services/content.ts`) |
+| Bentuk proto | MessageContextInfo field 35 membungkus `messageAssociation` pada field 10: MessageAssociation { associationType 1 (varint), parentMessageKey 2 (MessageKey), messageIndex 3 (varint, opsional) } — nomor tercatat dari skema donor dan terkorroborasi tag terenkode (field 10 = tag 82; sub-field 1/2/3 = tag 8/18/24). Nilai enum tercatat: STICKER_ANNOTATION 11, MOTION_PHOTO 12, POLL_ADD_OPTION 20, ORIGINAL_IMAGE_DUAL_UPLOAD 24 (tabel 0..24). Penandaan paired-media: ContextInfo field 59 (tag 472), enum PairedMediaType MOTION_PHOTO_PARENT 5 / MOTION_PHOTO_CHILD 6. Offset presentasi: VideoMessage field 29 (tag 232), `motionPhotoPresentationOffsetMs` |
+| Aturan generate | Tipe wajib nama tercatat atau nilai enum mentah 0..2^31-1; kunci induk mengambil vonis kunci pesan penuh; `messageIndex` integer aman ≥0 bila dinyatakan; asosiasi yang menamai induk album ditolak (`content/invalid-association`) — keanggotaan album adalah mekanisme induknya sendiri. `pairedMediaType` hanya nilai pasangan tercatat 5/6 (selain itu `content/invalid-paired-media`). Offset live-photo integer aman 0..3600000 |
+| Aturan parse | Asosiasi wire yang malformed (tipe di luar domain, kunci induk tak lengkap/bukan alamat chat) terbaca absen, tak pernah melempar pada data wire; `messageIndex` di luar domain hitungan terbaca absen. `pairedMediaType` wire selain 5/6 terbaca absen. Offset wire di atas plafon terbaca absen |
+| Batas jujur | Kontainer motion_jpeg (segmen APP1 XMP + MP4 tempel) hanya tercatat nama segmennya; byte paketnya tidak dikarang. Penerimaan server live atas byte asosiasi belum terverifikasi — bentuk mengikuti fakta skema tercatat |
+| Syarat relay | Asosiasi bertahan pada relay: opsi `association` pemanggil menang, selain itu asosiasi hasil parse dibangun ulang; penandaan paired-media dan offset bertahan lewat konteks/field yang sama (paritas generate↔relay satu fungsi) |
+| Status vektor | Terverifikasi — vektor `message-association-motion-photo` + `paired-media-motion-photo-pair` di bawah; `test/fix326-b6-message-association-wire-numbers.test.mjs` |
+
+Vektor:
+
+```json
+{
+  "name": "message-association-motion-photo",
+  "shape": "Asosiasi pesan generik",
+  "bytes": "0a04736174759a022a5228080c12220a1536323832323240732e77686174736170702e6e657410011a07504152454e54311802",
+  "notes": "Teks 'satu' + MessageContextInfo (field 35) berisi messageAssociation (field 10): associationType 12 (MOTION_PHOTO), parentMessageKey PARENT1 dari 628222@s.whatsapp.net (fromMe), messageIndex 2. Round-trip parseMessageProto mengembalikan asosiasi yang sama; relay membangun byte yang sama."
+}
+```
+
+```json
+{
+  "name": "paired-media-motion-photo-pair",
+  "shape": "Pasangan live-photo",
+  "bytes": "4a85010a2a68747470733a2f2f6d6d672e77686174736170702e6e65742f762f7436322e373131382d32342f6162631209766964656f2f6d70341a200101010101010101010101010101010101010101010101010101010101010101322002020202020202020202020202020202020202020202020202020202020202028a0103d80306e801b009",
+  "notes": "Video anak live-photo: ContextInfo (field 17) berisi pairedMediaType 6 (MOTION_PHOTO_CHILD, field 59) dan VideoMessage field 29 motionPhotoPresentationOffsetMs 1200. Induknya gambar ber-pairedMediaType 5 (MOTION_PHOTO_PARENT). Round-trip parse mengembalikan kedua faset."
+}
+```
 
 ## Kontainer `UnCountedAssociatedMessageList` (HB-1049 addendum 2)
 

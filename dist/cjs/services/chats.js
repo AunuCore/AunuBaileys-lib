@@ -13,7 +13,7 @@
 // buildDirectChatThemeContent below, which a host sends through the
 // messages service like any other content.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TcTokenManager = exports.isTcTokenRegularUser = exports.MAX_TC_TOKEN_INDEX_ENTRIES = exports.MAX_TC_TOKEN_NODES_EXAMINED = exports.MAX_TC_TOKEN_BYTES = exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS = exports.TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = exports.TC_TOKEN_BUCKET_SECONDS = exports.TC_TOKEN_INDEX_KEY = exports.TC_TOKEN_NAMESPACE = exports.ChatsService = void 0;
+exports.TcTokenManager = exports.isTcTokenTimestampLive = exports.isTcTokenRegularUser = exports.MAX_TC_TOKEN_INDEX_ENTRIES = exports.MAX_TC_TOKEN_NODES_EXAMINED = exports.MAX_TC_TOKEN_BYTES = exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS = exports.TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = exports.TC_TOKEN_BUCKET_SECONDS = exports.TC_TOKEN_INDEX_KEY = exports.TC_TOKEN_NAMESPACE = exports.ChatsService = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const tokens_js_1 = require("../kernel/codec/tokens.js");
@@ -1137,6 +1137,27 @@ const strictTcTimestamp = (value, nowSeconds) => {
     }
     return candidate;
 };
+/**
+ * HB-1069 addendum 5: the attach-side domain for a token
+ * timestamp — the same judgement the load guard makes.
+ * The attach validators (presence, contacts, messages)
+ * accepted any timestamp under the 2100 ceiling, so a
+ * far-future or long-expired token a custom port answered
+ * attached forever, although the load guard would never
+ * read it back. A timestamp attaches only while the
+ * strict domain holds and the rolling bucket window has
+ * not expired it.
+ */
+const isTcTokenTimestampLive = (timestamp, nowSeconds) => {
+    if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) {
+        return false;
+    }
+    if (strictTcTimestamp(timestamp, nowSeconds) === undefined) {
+        return false;
+    }
+    return timestamp >= (tcTokenBucketOf(nowSeconds) - 3) * exports.TC_TOKEN_BUCKET_SECONDS;
+};
+exports.isTcTokenTimestampLive = isTcTokenTimestampLive;
 const encodeTcTokenEntry = (entry) => JSON.stringify(entry);
 const decodeTcTokenEntry = (raw, nowSeconds) => {
     if (raw === undefined || raw.length === 0 || raw.length > 65_536) {
@@ -1240,7 +1261,43 @@ class TcTokenManager {
         if (!isRecordValue(deps)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager requires a deps object with a store', {});
         }
-        const store = deps.store;
+        // HB-1004 addendum 311 + HB-729 addendum 36: every
+        // dep slot is read exactly once into a snapshot
+        // under one guard, and unknown keys refuse up
+        // front. The per-field reads let a throwing store
+        // getter escape raw, a flipping query getter split
+        // validation from assignment, and a typo'd key
+        // ('issueToLID') vanish silently.
+        let depKeys;
+        let store;
+        let query;
+        let now;
+        let resolveStorageJid;
+        let resolveIssuanceJid;
+        let issueToLid;
+        try {
+            depKeys = Object.keys(deps);
+            const record = deps;
+            store = record['store'];
+            query = record['query'];
+            now = record['now'];
+            resolveStorageJid = record['resolveStorageJid'];
+            resolveIssuanceJid = record['resolveIssuanceJid'];
+            issueToLid = record['issueToLid'];
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager deps could not be read', {});
+        }
+        for (const key of depKeys) {
+            if (key !== 'store' &&
+                key !== 'query' &&
+                key !== 'now' &&
+                key !== 'resolveStorageJid' &&
+                key !== 'resolveIssuanceJid' &&
+                key !== 'issueToLid') {
+                throw new errors_js_1.KernelError('service/invalid-request', `TcTokenManager received an unrecognised deps key: ${key}`, { key });
+            }
+        }
         const readStoreSlot = (name) => {
             try {
                 return isRecordValue(store) ? store[name] : undefined;
@@ -1261,26 +1318,37 @@ class TcTokenManager {
         catch {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager store slots could not be bound', {});
         }
-        if (deps.query !== undefined && (typeof deps.query !== 'function' || !isLiveCallable(deps.query))) {
+        if (query !== undefined && (typeof query !== 'function' || !isLiveCallable(query))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager query must be a function when supplied', {});
         }
-        if (deps.now !== undefined && (typeof deps.now !== 'function' || !isLiveCallable(deps.now))) {
+        if (now !== undefined && (typeof now !== 'function' || !isLiveCallable(now))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager now must be a function when supplied', {});
         }
-        if (deps.resolveStorageJid !== undefined && (typeof deps.resolveStorageJid !== 'function' || !isLiveCallable(deps.resolveStorageJid))) {
+        if (resolveStorageJid !== undefined && (typeof resolveStorageJid !== 'function' || !isLiveCallable(resolveStorageJid))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager resolveStorageJid must be a function when supplied', {});
         }
-        if (deps.resolveIssuanceJid !== undefined && (typeof deps.resolveIssuanceJid !== 'function' || !isLiveCallable(deps.resolveIssuanceJid))) {
+        if (resolveIssuanceJid !== undefined && (typeof resolveIssuanceJid !== 'function' || !isLiveCallable(resolveIssuanceJid))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager resolveIssuanceJid must be a function when supplied', {});
         }
-        if (deps.issueToLid !== undefined && typeof deps.issueToLid !== 'boolean') {
+        if (issueToLid !== undefined && typeof issueToLid !== 'boolean') {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager issueToLid must be a boolean when supplied', {});
         }
-        this.query = deps.query;
-        this.nowFn = deps.now ?? Date.now;
-        this.resolveStorageJid = deps.resolveStorageJid;
-        this.resolveIssuanceJid = deps.resolveIssuanceJid;
-        this.issueToLid = deps.issueToLid ?? false;
+        // HB-1004 addendum 311: the validated snapshot is
+        // what the manager keeps — the slots are bound to
+        // the deps record so a later flip cannot retarget
+        // a call the validation never judged.
+        try {
+            this.query = query === undefined ? undefined : query?.bind(deps);
+            this.nowFn = now === undefined ? Date.now : now.bind(deps);
+            this.resolveStorageJid =
+                resolveStorageJid === undefined ? undefined : resolveStorageJid.bind(deps);
+            this.resolveIssuanceJid =
+                resolveIssuanceJid === undefined ? undefined : resolveIssuanceJid.bind(deps);
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager dep slots could not be bound', {});
+        }
+        this.issueToLid = issueToLid ?? false;
     }
     nowSeconds() {
         const value = this.nowFn();

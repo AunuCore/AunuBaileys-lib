@@ -287,14 +287,14 @@ test('fix: resolveOutboundAddress rejects malformed input with a structured erro
 		isKernelError('identity/invalid-outbound-input')
 	)
 	assert.throws(
-		() => resolveOutboundAddress({ address: '555@lid' }),
+		() => resolveOutboundAddress({ address: '628555@lid' }),
 		isKernelError('identity/invalid-outbound-input')
 	)
 })
 
 test('fix: PN-only content with an unknown PN form is held, not sent to the LID (spec Bagian 9)', () => {
-	const decision = resolveOutboundAddress({ contentKind: 'interactive', address: '555@lid' })
-	assert.equal(decision.address, '555@lid')
+	const decision = resolveOutboundAddress({ contentKind: 'interactive', address: '628555@lid' })
+	assert.equal(decision.address, '628555@lid')
 	assert.equal(decision.rewritten, false)
 	assert.equal(decision.rule, 'pn-only-content-unresolved')
 	assert.equal(decision.held, true)
@@ -306,10 +306,10 @@ test('fix: the Bagian 9 exception is only via the explicit recorded opt-in', () 
 	// the opt-in with 'buttons', a kind that remains PN-only per catalog.
 	const decision = resolveOutboundAddress({
 		contentKind: 'buttons',
-		address: '555@lid',
+		address: '628555@lid',
 		allowLidWhenPnUnknown: true
 	})
-	assert.equal(decision.address, '555@lid')
+	assert.equal(decision.address, '628555@lid')
 	assert.equal(decision.rule, 'pn-only-content-unresolved')
 	assert.equal(decision.held, false)
 })
@@ -338,47 +338,47 @@ test('fix: IdentityMap default bound matches the 100k-pair budget in spec/resour
 
 test('fix: IdentityMap.link rejects addresses that are not a PN/LID pair with a structured error', () => {
 	const map = new IdentityMap()
-	assert.throws(() => map.link('garbage', '111@lid'), isKernelError('identity/invalid-link'))
-	assert.throws(() => map.link('111@s.whatsapp.net', '111@s.whatsapp.net'), isKernelError('identity/invalid-link'))
-	assert.throws(() => map.link(null, '111@lid'), isKernelError('identity/invalid-link'))
-	assert.throws(() => map.link('111@s.whatsapp.net', ''), isKernelError('identity/invalid-link'))
+	assert.throws(() => map.link('garbage', '628111@lid'), isKernelError('identity/invalid-link'))
+	assert.throws(() => map.link('628111@s.whatsapp.net', '628111@s.whatsapp.net'), isKernelError('identity/invalid-link'))
+	assert.throws(() => map.link(null, '628111@lid'), isKernelError('identity/invalid-link'))
+	assert.throws(() => map.link('628111@s.whatsapp.net', ''), isKernelError('identity/invalid-link'))
 	assert.equal(map.size, 0)
 })
 
 test('fix: re-linking a PN to a new LID removes the stale reverse mapping', () => {
 	const map = new IdentityMap()
-	map.link('111@s.whatsapp.net', '111@lid')
-	map.link('111@s.whatsapp.net', '999@lid')
-	assert.equal(map.lidFor('111@s.whatsapp.net'), '999@lid')
-	assert.equal(map.pnFor('999@lid'), '111@s.whatsapp.net')
-	assert.equal(map.pnFor('111@lid'), undefined)
+	map.link('628111@s.whatsapp.net', '628111@lid')
+	map.link('628111@s.whatsapp.net', '628999@lid')
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), '628999@lid')
+	assert.equal(map.pnFor('628999@lid'), '628111@s.whatsapp.net')
+	assert.equal(map.pnFor('628111@lid'), undefined)
 })
 
 test('fix: re-linking a LID to a new PN removes the stale forward mapping', () => {
 	const map = new IdentityMap()
-	map.link('111@s.whatsapp.net', '555@lid')
-	map.link('222@s.whatsapp.net', '555@lid')
-	assert.equal(map.pnFor('555@lid'), '222@s.whatsapp.net')
-	assert.equal(map.lidFor('222@s.whatsapp.net'), '555@lid')
-	assert.equal(map.lidFor('111@s.whatsapp.net'), undefined)
+	map.link('628111@s.whatsapp.net', '628555@lid')
+	map.link('628222@s.whatsapp.net', '628555@lid')
+	assert.equal(map.pnFor('628555@lid'), '628222@s.whatsapp.net')
+	assert.equal(map.lidFor('628222@s.whatsapp.net'), '628555@lid')
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), undefined)
 })
 
 test('fix: a lookup never returns a mapping whose reverse direction was evicted', () => {
 	const map = new IdentityMap(2)
-	map.link('111@s.whatsapp.net', '111@lid')
-	map.link('222@s.whatsapp.net', '222@lid')
+	map.link('628111@s.whatsapp.net', '628111@lid')
+	map.link('628222@s.whatsapp.net', '628222@lid')
 	// Refresh only 111 through the PN direction, then insert a third pair:
 	// the PN map evicts 222 while the LID map evicts 111, so 222's reverse
 	// entry survives without its forward entry on the pre-fix code.
-	assert.equal(map.lidFor('111@s.whatsapp.net'), '111@lid')
-	map.link('333@s.whatsapp.net', '333@lid')
-	assert.equal(map.pnFor('222@lid'), undefined)
-	assert.equal(map.lidFor('222@s.whatsapp.net'), undefined)
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), '628111@lid')
+	map.link('628333@s.whatsapp.net', '628333@lid')
+	assert.equal(map.pnFor('628222@lid'), undefined)
+	assert.equal(map.lidFor('628222@s.whatsapp.net'), undefined)
 })
 
 test('verified: IdentityMap lookups tolerate non-string input as a miss', () => {
 	const map = new IdentityMap()
-	map.link('111@s.whatsapp.net', '111@lid')
+	map.link('628111@s.whatsapp.net', '628111@lid')
 	assert.equal(map.lidFor(null), undefined)
 	assert.equal(map.pnFor(undefined), undefined)
 	assert.equal(map.pnFor(''), undefined)

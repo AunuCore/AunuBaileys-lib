@@ -85,12 +85,22 @@ const ackError = (id, code) => ({
 test('HB-1043 add. 4: a rejection parked before a same-id re-send is not charged to the new frame', async () => {
 	const h = makeHarness()
 	await h.svc.send(PEER, { text: 'hello' }, { messageId: 'CF1' })
-	// Frame 1's error ack parks: the handler's store lookup fails,
-	// so the rejection stays parked for a commit point.
+	// Batch 3.0.26 item 16/43 (HB-1043 addenda 36/37)
+	// supersede addendum 4's parking premise: parks are
+	// per-frame now, and a lookup that FAILED with no
+	// commit in flight surfaces the flushed frame's
+	// rejection immediately (an ack stanza is not itself
+	// ackable, so no redelivery can be relied on to carry
+	// the verdict again) instead of parking it for a
+	// commit point that is not coming. Frame 1's verdict
+	// therefore surfaces here, under frame 1 — the
+	// addendum-4 substance (never charged to frame 2,
+	// never swallowed by frame 1's mark) is what the
+	// assertions below still pin.
 	h.state.failNextGet = true
 	h.inject(ackError('CF1', '463'))
 	await tick()
-	assert.equal(h.svc.deadLetters().length, 0, 'the rejection is parked, not yet surfaced')
+	assert.equal(h.svc.deadLetters().length, 1, 'addendum 37: the failed lookup surfaces frame 1\u2019s rejection at once')
 
 	// The legitimate identical re-send flushes and commits inside
 	// the same frozen millisecond.

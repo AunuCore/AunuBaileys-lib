@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
+
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { createClient } from '../dist/esm/client/index.js'
 import { composeClientPayload } from '../dist/esm/client/payload.js'
@@ -508,14 +510,15 @@ test('HB-945 add. 1: a 33-byte public key without the 0x05 prefix is refused at 
 		const client = createClient({
 			url: 'wss://example.invalid',
 			reconnect: { enabled: false },
-			signalProvider: {
+			// HB-789 add. 4: full provider surface; the key under test rides the bundle.
+			signalProvider: stubSignalProvider({
 				ownPreKeyBundle: async () => ({
 					signedPreKey: { keyId: 1, keyPair: { publicKey: key, privateKey: Buffer.alloc(32, 4) }, signature: Buffer.alloc(64, 2) },
 					preKeys: []
 				}),
 				registrationId: async () => 42,
 				identityKeyPair: async () => ({ publicKey: Buffer.alloc(32, 1), privateKey: Buffer.alloc(32, 2) })
-			}
+			})
 		})
 		const events = []
 		client.events.on('prekeys.upload', (p) => events.push(p))
@@ -552,7 +555,8 @@ test('HB-542 add. 3: signedPreKeyRotationMs=1 no longer storms rotations on a re
 			registrationId: 42,
 			me: { id: '628111:3@s.whatsapp.net', name: 'Rig' }
 		},
-		signalProvider: {
+		// HB-789 add. 4: full provider surface; the rotation counter is the rig's.
+		signalProvider: stubSignalProvider({
 			ownPreKeyBundle: async (opts) => {
 				if (opts?.rotateSignedPreKey) {
 					rotateCalls += 1
@@ -566,7 +570,7 @@ test('HB-542 add. 3: signedPreKeyRotationMs=1 no longer storms rotations on a re
 			},
 			registrationId: async () => 42,
 			identityKeyPair: async () => ({ publicKey: Buffer.alloc(32, 1), privateKey: Buffer.alloc(32, 2) })
-		}
+		})
 	})
 	await client.connect()
 	await new Promise((resolve) => setTimeout(resolve, 300))

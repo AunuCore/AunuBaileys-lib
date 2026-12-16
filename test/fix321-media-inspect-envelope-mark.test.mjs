@@ -16,7 +16,7 @@ import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
 const KEY = new Uint8Array(32).fill(7)
 const parsed = (viewOnce) => ({
 	id: 'm1',
-	chatId: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
 	viewOnce,
 	content: { image: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(32).fill(5) } }
 })

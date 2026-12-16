@@ -133,7 +133,7 @@ test('HB-988: BUNDLED_WA_VERSION is frozen; the bundled floor cannot be lowered 
 })
 
 test('HB-988: TOKEN_LOOKUP export is a defensive copy; encode bytes are unchanged by writing through it', () => {
-	const node = { tag: 'iq', attrs: { to: '123@s.whatsapp.net' } }
+	const node = { tag: 'iq', attrs: { to: '628123@s.whatsapp.net' } }
 	const before = encodeNode(node)
 	TOKEN_LOOKUP.set('iq', { index: 1 })
 	tryMutate(() => {
@@ -170,7 +170,7 @@ test('HB-988 add. 6: TAG / SINGLE_TOKENS / DOUBLE_TOKENS are frozen; codec round
 	tryMutate(() => {
 		DOUBLE_TOKENS[0][11] = 'poisoned'
 	})
-	const node = { tag: 'message', attrs: { type: 'retry', to: '123@s.whatsapp.net' } }
+	const node = { tag: 'message', attrs: { type: 'retry', to: '628123@s.whatsapp.net' } }
 	const decoded = decodeNode(encodeNode(node))
 	assert.equal(decoded.tag, 'message')
 	assert.equal(decoded.attrs.type, 'retry')
@@ -221,8 +221,8 @@ test('HB-996: dispose interrupts the pacing wait of a shifted entry; entry and i
 		},
 		{ minDelayMs: 5000 }
 	)
-	assert.equal(await queue.send('111@s.whatsapp.net', { text: 'one' }), '111@s.whatsapp.net')
-	const second = queue.send('222@s.whatsapp.net', { text: 'two' })
+	assert.equal(await queue.send('628111@s.whatsapp.net', { text: 'one' }), '628111@s.whatsapp.net')
+	const second = queue.send('628222@s.whatsapp.net', { text: 'two' })
 	const secondOutcome = second.then(
 		() => 'resolved',
 		(err) => err.code
@@ -236,7 +236,7 @@ test('HB-996: dispose interrupts the pacing wait of a shifted entry; entry and i
 		new Promise((resolve) => setTimeout(() => resolve('hung'), 1000))
 	])
 	assert.deepEqual(settled, ['runtime/send-queue-disposed', 'idle'])
-	assert.deepEqual(sent, ['111@s.whatsapp.net'], 'the pacing entry was never sent')
+	assert.deepEqual(sent, ['628111@s.whatsapp.net'], 'the pacing entry was never sent')
 })
 
 test('HB-996: dispose also cuts short an injected pacing sleep that never resolves', async () => {
@@ -244,8 +244,8 @@ test('HB-996: dispose also cuts short an injected pacing sleep that never resolv
 		minDelayMs: 5000,
 		sleep: () => new Promise(() => {})
 	})
-	assert.equal(await queue.send('111@s.whatsapp.net', { text: 'one' }), '111@s.whatsapp.net')
-	const secondOutcome = queue.send('222@s.whatsapp.net', { text: 'two' }).then(
+	assert.equal(await queue.send('628111@s.whatsapp.net', { text: 'one' }), '628111@s.whatsapp.net')
+	const secondOutcome = queue.send('628222@s.whatsapp.net', { text: 'two' }).then(
 		() => 'resolved',
 		(err) => err.code
 	)

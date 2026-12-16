@@ -886,6 +886,18 @@ export interface DownloadRequest {
 	mediaKey?: Uint8Array
 	mediaType: MediaType
 	mediaHost?: string
+	/**
+	 * Caller-allowed media hosts beyond the recorded
+	 * allowlist (HB-878 addendum 26): the download twin of
+	 * the encoder's allowedMediaHosts facet. A url on one
+	 * of these hosts is fetched, and a mediaHost naming
+	 * one is honoured instead of folded to the default
+	 * host. The service's configured customUploadHosts
+	 * count as caller-allowed here too — media this
+	 * service uploaded to a custom host downloads back
+	 * from it. Hostnames only; at most 64.
+	 */
+	allowedMediaHosts?: readonly string[]
 	/** SHA-256 of the plaintext, as parsed from the message carrying this media. */
 	fileSha256?: Uint8Array
 	/** SHA-256 of the stored (encrypted) blob, as parsed from the message carrying this media. */
@@ -1002,7 +1014,7 @@ const rejectUnknownMediaKeys = (record: Record<string, unknown>, known: Readonly
 
 const MEDIA_SERVICE_OPTION_KEYS: ReadonlySet<string> = new Set(['fetch', 'now', 'maxDownloadBytes', 'maxUploadBytes', 'timeoutMs', 'customUploadHosts'])
 const UPLOAD_MEDIA_OPTION_KEYS: ReadonlySet<string> = new Set(['mediaType', 'mediaKey', 'newsletter'])
-const DOWNLOAD_REQUEST_KEYS: ReadonlySet<string> = new Set(['url', 'directPath', 'mediaKey', 'mediaType', 'mediaHost', 'fileSha256', 'fileEncSha256'])
+const DOWNLOAD_REQUEST_KEYS: ReadonlySet<string> = new Set(['url', 'directPath', 'mediaKey', 'mediaType', 'mediaHost', 'allowedMediaHosts', 'fileSha256', 'fileEncSha256'])
 
 const decryptMedia = (blob: Uint8Array, keys: MediaKeys): Uint8Array => {
 	// HB-1004 addendum 93: slice by the intrinsic length — a
@@ -1262,7 +1274,10 @@ export class MediaService implements DomainService {
 		// function in this batch (HB-676 addendum 1): a non-function
 		// `now` would otherwise escape refreshMediaConn/uploadMedia
 		// as a raw TypeError with no code.
-		if (nowOption !== undefined && typeof nowOption !== 'function') {
+		// HB-1004 addendum 306: the clock takes the same live
+		// verdict as fetch above — a revoked callable answered
+		// typeof 'function' and only failed at first use.
+		if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
 			throw new KernelError('service/invalid-request', 'MediaService now must be a function when supplied', {
 				received: typeof nowOption
 			})
@@ -1978,12 +1993,52 @@ export class MediaService implements DomainService {
 		// structured failure keeps its own code.
 		let result: BinaryNode
 		try {
-			result = await this.iq.queryIq({
-				to: SERVER_JID,
-				xmlns: 'w:m',
-				type: 'set',
-				child: { tag: 'media_conn', attrs: {} }
-			})
+			// HB-1043 addendum 30: the refresh await takes a
+			// local bound — a host query ignoring timeoutMs
+			// and never settling left the creator and every
+			// joiner hanging past dispose. The query races
+			// the service timeout and the generation's
+			// transfer abort, so dispose settles it with
+			// the disposed verdict and a stalled host with
+			// the media-timeout verdict; the losing query's
+			// late settlement is consumed by the race.
+			const refreshSignal = this.transferAbort.signal
+			result = (await new Promise<{ value: BinaryNode }>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					reject(mediaTimeoutError(this.timeoutMs))
+				}, this.timeoutMs)
+				const onAbort = (): void => {
+					clearTimeout(timer)
+					reject(this.abortVerdict(refreshSignal))
+				}
+
+				if (refreshSignal.aborted) {
+					onAbort()
+					return
+				}
+
+				refreshSignal.addEventListener('abort', onAbort, { once: true })
+				boxOperationResult(
+					this.iq.queryIq({
+						to: SERVER_JID,
+						xmlns: 'w:m',
+						type: 'set',
+						timeoutMs: this.timeoutMs,
+						child: { tag: 'media_conn', attrs: {} }
+					})
+				).then(
+					(value) => {
+						clearTimeout(timer)
+						refreshSignal.removeEventListener('abort', onAbort)
+						resolve(value)
+					},
+					(error: unknown) => {
+						clearTimeout(timer)
+						refreshSignal.removeEventListener('abort', onAbort)
+						reject(refreshSignal.aborted ? this.abortVerdict(refreshSignal) : error)
+					}
+				)
+			})).value
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -2634,6 +2689,7 @@ export class MediaService implements DomainService {
 				mediaKey: copyBytes(callerRequest.mediaKey),
 				mediaType: callerRequest.mediaType,
 				mediaHost: callerRequest.mediaHost,
+				allowedMediaHosts: callerRequest.allowedMediaHosts,
 				fileSha256: copyBytes(callerRequest.fileSha256),
 				fileEncSha256: copyBytes(callerRequest.fileEncSha256)
 			} as DownloadRequest
@@ -2679,6 +2735,26 @@ export class MediaService implements DomainService {
 			})
 		}
 
+		// HB-878 addendum 26: snapshot the caller-allowed
+		// download hosts once — plain hostnames only,
+		// capped like the encoder's facet — beside the
+		// service's own custom upload hosts.
+		const allowedDownloadHosts = new Set<string>(this.customUploadHosts)
+		if (request.allowedMediaHosts !== undefined) {
+			if (!isArrayValue(request.allowedMediaHosts) || request.allowedMediaHosts.length > 64) {
+				throw new KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {})
+			}
+
+			for (const host of request.allowedMediaHosts) {
+				const parsedHost = plainHostnameOrUndefined(host)
+				if (parsedHost === undefined) {
+					throw new KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {})
+				}
+
+				allowedDownloadHosts.add(parsedHost)
+			}
+		}
+
 		let downloaded: Uint8Array
 		// HB-609 addendum 86: an unusable directPath does
 		// not shadow a usable url beside it — the pair
@@ -2690,12 +2766,12 @@ export class MediaService implements DomainService {
 		if (!directPathUsable) {
 			// A caller-supplied url names one exact location: it stays a
 			// single attempt (documented boundary, run-1461 O1).
-			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation)
+			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation)
 		} else if (request.mediaHost !== undefined) {
 			// An explicitly named host is likewise a single attempt;
 			// resolveDownloadUrl applies the allowlist (folding an
 			// unlisted host back to the default).
-			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation)
+			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation)
 		} else {
 			downloaded = await this.downloadWithFailover(request, generation)
 		}
@@ -3606,7 +3682,7 @@ export class MediaService implements DomainService {
 	 * through the same plain-hostname parse and falls back to the
 	 * default host when it carries metacharacters (SCAN-X2).
 	 */
-	private resolveDownloadUrl(request: DownloadRequest): string {
+	private resolveDownloadUrl(request: DownloadRequest, allowedHosts: ReadonlySet<string> = new Set()): string {
 		if (request.directPath) {
 			if (typeof request.directPath !== 'string') {
 				throw new KernelError('service/invalid-request', 'downloadMedia requires directPath to be a string when supplied', {
@@ -3632,7 +3708,7 @@ export class MediaService implements DomainService {
 				let host: string
 				if (request.mediaHost !== undefined) {
 					const parsedHost = parseMediaHost(request.mediaHost)
-					host = isAllowedMediaHost(parsedHost) ? parsedHost : DEFAULT_MEDIA_HOST
+					host = isAllowedMediaHost(parsedHost) || allowedHosts.has(parsedHost) ? parsedHost : DEFAULT_MEDIA_HOST
 				} else {
 					host = plainHostnameOrUndefined(this.cachedConn?.hosts[0]?.hostname) ?? DEFAULT_MEDIA_HOST
 				}
@@ -3678,7 +3754,7 @@ export class MediaService implements DomainService {
 				})
 			}
 
-			if (!isAllowedMediaHost(parsed.hostname)) {
+			if (!isAllowedMediaHost(parsed.hostname) && !allowedHosts.has(parsed.hostname.toLowerCase())) {
 				throw new KernelError('service/invalid-request', 'downloadMedia refuses a download host outside the media allowlist', {
 					host: parsed.hostname
 				})
@@ -3981,6 +4057,29 @@ export class MediaService implements DomainService {
 							)
 						}
 
+						// HB-676 addendum 150: a chunk over a detached
+						// buffer answers an intrinsic length of 0, so
+						// the gate above passed it and out.set threw
+						// a raw TypeError the resume loop read as a
+						// mid-stream failure, burning the whole
+						// resume budget. A detached chunk is the
+						// malformed-stream refusal the non-binary
+						// chunk takes, at once.
+						let chunkDetached = false
+						try {
+							chunkDetached = (value.buffer as { detached?: unknown }).detached === true
+						} catch {
+							chunkDetached = true
+						}
+
+						if (chunkDetached) {
+							throw new KernelError(
+								label.includes('upload') ? 'service/invalid-response' : 'service/download-failed',
+								`${label} stream yielded a detached chunk`,
+								{}
+							)
+						}
+
 						total += chunkLength
 						if (total > limit) {
 							throw new KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit })
@@ -3992,7 +4091,15 @@ export class MediaService implements DomainService {
 							out = grown
 						}
 
-						out.set(value, total - chunkLength)
+						try {
+							out.set(value, total - chunkLength)
+						} catch {
+							throw new KernelError(
+								label.includes('upload') ? 'service/invalid-response' : 'service/download-failed',
+								`${label} stream yielded an unreadable chunk`,
+								{}
+							)
+						}
 					}
 				}
 			} catch (error) {

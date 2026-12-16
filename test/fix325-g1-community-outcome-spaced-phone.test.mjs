@@ -23,14 +23,14 @@ const makeService = (entryAttrs) => {
 }
 
 test('item 208: a LID answer pairing through a spaced bare phone earns its verdict', async () => {
-	const communities = makeService({ jid: '999@lid', phone_number: '+62 811-1111' })
+	const communities = makeService({ jid: '628999@lid', phone_number: '+62 811-1111' })
 	const outcomes = await communities.communityParticipantsUpdate(GROUP, ['628111111@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [{ jid: '628111111@s.whatsapp.net', status: '200' }])
 	communities.dispose()
 })
 
 test('item 208 control: an unspaced pairing earns the same verdict', async () => {
-	const communities = makeService({ jid: '999@lid', phone_number: '628111111' })
+	const communities = makeService({ jid: '628999@lid', phone_number: '628111111' })
 	const outcomes = await communities.communityParticipantsUpdate(GROUP, ['628111111@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [{ jid: '628111111@s.whatsapp.net', status: '200' }])
 	communities.dispose()

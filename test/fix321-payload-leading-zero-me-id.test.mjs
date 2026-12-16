@@ -42,6 +42,6 @@ test('HB-1027 add. 7: a leading-zero me.id is refused at the payload boundary', 
 })
 
 test('HB-1027 add. 7 control: canonical me.id composes', () => {
-	const payload = composeClientPayload(credsWith('123@s.whatsapp.net'))
-	assert.equal(payload.username, 123)
+	const payload = composeClientPayload(credsWith('628123@s.whatsapp.net'))
+	assert.equal(payload.username, 628123)
 })

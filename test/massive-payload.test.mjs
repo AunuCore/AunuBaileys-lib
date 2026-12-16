@@ -28,7 +28,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345:7@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345:7@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -48,7 +48,7 @@ test('payload: golden composition covers every recorded field and round-trips by
 	})
 
 	// Per-field golden assertions against the recorded composition.
-	assert.equal(payload.username, 12345)
+	assert.equal(payload.username, 6212345)
 	assert.equal(payload.passive, true)
 	assert.equal(payload.userAgent.platform, 1)
 	assert.deepEqual(payload.userAgent.appVersion, { primary: 2, secondary: 3000, tertiary: 101, quaternary: 7 })

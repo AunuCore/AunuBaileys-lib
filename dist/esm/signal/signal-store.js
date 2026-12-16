@@ -164,8 +164,23 @@ export const assertSenderKeyStateConsistent = (state, fail) => {
     // evict the newest key while the watermark claimed the
     // older retained keys were gone — refuse the disorder
     // here, at the save boundary the load guard mirrors.
+    // HB-974 addendum 59: an all-zero chain key is the
+    // publicly derivable chain the provider's load guard
+    // refuses — a save that accepted it landed a state no
+    // load can use, exactly the divergence this mirror
+    // exists to prevent.
+    if (state.chainKey.every((byte) => byte === 0)) {
+        fail('chainKey is all zero');
+    }
     let previousSkippedIteration = -1;
     for (const entry of state.skippedMessageKeys) {
+        // HB-974 addendum 66: a skipped slot IS the message
+        // key — an all-zero slot decrypts under keys derived
+        // from a public constant, so a forged body with a
+        // publicly computable MAC is accepted as genuine.
+        if (entry.messageKey.every((byte) => byte === 0)) {
+            fail('a skipped message key is all zero');
+        }
         if (entry.iteration >= state.iteration) {
             fail('a skipped message key entry is not behind the chain iteration');
         }
@@ -233,6 +248,19 @@ export const assertSenderKeyStateConsistent = (state, fail) => {
             fail('distributionMessage is not a valid distribution envelope');
         }
         const snapshot = record;
+        // HB-982 addendum 148: the snapshot envelope's field
+        // set is closed, mirroring the distribution parser —
+        // an unknown field saved here would be a snapshot
+        // the provider's load guard refuses.
+        for (const snapshotKey of Object.keys(snapshot)) {
+            if (snapshotKey !== 'v' &&
+                snapshotKey !== 'keyId' &&
+                snapshotKey !== 'iteration' &&
+                snapshotKey !== 'chainKey' &&
+                snapshotKey !== 'signingPublicKey') {
+                fail('distributionMessage is not a valid distribution envelope');
+            }
+        }
         const snapshotKeyId = snapshot['keyId'];
         const snapshotIteration = snapshot['iteration'];
         if (typeof snapshotKeyId !== 'number' ||
@@ -275,6 +303,13 @@ export const assertSenderKeyStateConsistent = (state, fail) => {
             return bytes;
         };
         const snapshotChainKey = decodeField(snapshot['chainKey'], 32, false);
+        // HB-974 addendum 59: the snapshot's chain key takes
+        // the same refusal as the state's — the distribution
+        // parser refuses an all-zero chain key, so a snapshot
+        // carrying one is not a distribution a peer accepts.
+        if (snapshotChainKey.every((byte) => byte === 0)) {
+            fail('distributionMessage chainKey is all zero');
+        }
         const snapshotSigningKey = decodeField(snapshot['signingPublicKey'], 33, true);
         if (snapshotKeyId !== state.keyId ||
             !snapshotSigningKey.every((byte, index) => byte === state.signingPublicKey[index])) {
@@ -477,6 +512,19 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
     const isIntegerInRange = (value, min, max) => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
     const isWireCounter = (value) => typeof value === 'number' && Number.isInteger(value) && value >= -1 && value <= 0xffffffff;
     const envelope = rec(parsed, 'a session record must be a serialized session object');
+    // HB-1015 addendum 37: the envelope key set is closed
+    // ({_sessions, version}) at every boundary that reads
+    // session text through this guard — the auth-state
+    // adapter already refused a foreign envelope key at
+    // save and load, while this guard (the memory store's
+    // save verdict and the migration pre-validation) let
+    // the same text pass, so one record was corrupt or
+    // healthy depending on the backend.
+    for (const envelopeKey of Object.keys(envelope)) {
+        if (envelopeKey !== '_sessions' && envelopeKey !== 'version') {
+            fail('a session record carries an unknown envelope key');
+        }
+    }
     const envelopeSessions = rec(envelope['_sessions'], 'a session record must hold a non-empty _sessions map of session records');
     if (Object.keys(envelopeSessions).length === 0 || Object.keys(envelopeSessions).length > 128) {
         fail('a session record must hold between 1 and 128 session entries');
@@ -672,6 +720,13 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
                 }
                 if (measure(messageKey) !== 32) {
                     fail('a stored message key is not 32 bytes');
+                }
+                // HB-974 addendum 66: the slot is the message
+                // key itself — an all-zero slot is a publicly
+                // derivable key, refused here like the zero
+                // chain material above.
+                if (messageKey.every((byte) => byte === 0)) {
+                    fail('a stored message key is all zero');
                 }
             }
         }

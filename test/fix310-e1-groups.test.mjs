@@ -113,7 +113,7 @@ class FakePort {
 	constructor(responder) {
 		this.queries = []
 		this.responder = responder ?? null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -149,8 +149,8 @@ class FakePort {
 }
 
 const GID = '12345@g.us'
-const JID_A = '111@s.whatsapp.net'
-const JID_B = '222@s.whatsapp.net'
+const JID_A = '628111@s.whatsapp.net'
+const JID_B = '628222@s.whatsapp.net'
 
 const groupNode = ({ subject = 'Old Subject', size, memberAddText, joinApproval = false, participants = [JID_A, JID_B] } = {}) => {
 	const attrs = { id: GID, subject }
@@ -247,7 +247,7 @@ class NotifFakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
+		return { me: { id: '628111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
 	}
 
 	get signal() {
@@ -972,7 +972,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 

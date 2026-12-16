@@ -188,7 +188,7 @@ class SlowStore {
 }
 
 const issuanceResult = (t, byte = 1) =>
-	node('iq', { type: 'result' }, [node('tokens', {}, [node('token', { type: 'trusted_contact', t: String(t), jid: '999@s.whatsapp.net' }, new Uint8Array([byte]))])])
+	node('iq', { type: 'result' }, [node('tokens', {}, [node('token', { type: 'trusted_contact', t: String(t), jid: '628999@s.whatsapp.net' }, new Uint8Array([byte]))])])
 
 test('item 314: a far-future tc-token timestamp is not stored and issuance stays due', async () => {
 	const store = new SlowStore()

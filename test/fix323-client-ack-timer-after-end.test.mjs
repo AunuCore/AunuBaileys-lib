@@ -215,7 +215,7 @@ test('HB-1035 add. 19: a handler calling end() leaves no ack bound timer armed p
 		const marker = recorded.length
 		holder.transport.sendNode({
 			tag: 'message',
-			attrs: { id: 'END-1', from: '12345@s.whatsapp.net', type: 'chat' },
+			attrs: { id: 'END-1', from: '6212345@s.whatsapp.net', type: 'chat' },
 			content: []
 		})
 		await waitFor(() => ending !== undefined, 'the handler starts end()')

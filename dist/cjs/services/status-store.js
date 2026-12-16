@@ -254,7 +254,7 @@ const copyStatusContent = (content) => {
     catch {
         return undefined;
     }
-    if (typeof copied !== 'object' || copied === null || Object.keys(copied).length === 0) {
+    if (typeof copied !== 'object' || copied === null || Object.keys(copied).length === 0 || !hasDefinedContentValue(copied)) {
         return undefined;
     }
     return copied;
@@ -278,24 +278,30 @@ const sanitizeStatusTimestamp = (timestamp) => typeof timestamp === 'number' &&
  * domains still stores and matches verbatim.
  */
 const canonicalStatusAuthor = (value) => {
+    // HB-974 addendum 63: a status author is a user — a
+    // group/newsletter/bare-domain author used to store
+    // verbatim as a status author. Anything outside the
+    // canonical user domain names no author.
     if (/^\d+$/.test(value)) {
         const user = value.replace(/^0+(?=\d)/, '');
-        return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@s.whatsapp.net` : value;
+        return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@s.whatsapp.net` : undefined;
     }
     const parsed = (0, jid_js_1.parseJid)(value);
     if (parsed === undefined) {
-        return value;
+        return undefined;
     }
     const kind = (0, identity_js_1.classifyAddress)(value);
     if (kind !== 'user-pn' && kind !== 'user-lid') {
-        return value;
+        return undefined;
     }
     if (!/^\d+$/.test(parsed.user)) {
-        return value;
+        return undefined;
     }
     const user = parsed.user.replace(/^0+(?=\d)/, '');
-    return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@${parsed.server}` : value;
+    return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@${parsed.server}` : undefined;
 };
+/** HB-974 addendum 63: a content copy whose every value is undefined states no content — non-empty is judged by defined values, not key count. */
+const hasDefinedContentValue = (copied) => Object.values(copied).some((entry) => entry !== undefined);
 /**
  * Extract a status entry from a stored message (D-1709-B): only a
  * message committed in the broadcast status chat is a status post;
@@ -368,9 +374,13 @@ const extractStatusEntry = (message) => {
     if (copiedContent === undefined) {
         return undefined;
     }
+    const author = canonicalStatusAuthor(from);
+    if (author === undefined) {
+        return undefined;
+    }
     return {
         id,
-        author: canonicalStatusAuthor(from),
+        author,
         // HB-974 addenda 7 + 23: the timestamp takes the
         // epoch domain — a negative, fractional or
         // astronomical value used to be stored verbatim
@@ -586,12 +596,19 @@ const makeStatusStore = (options) => {
                 throw new errors_js_1.KernelError('service/invalid-request', 'a status entry needs a content object', {});
             }
             const copiedDirectContent = copyContentValue(content);
-            if (typeof copiedDirectContent !== 'object' || copiedDirectContent === null || Object.keys(copiedDirectContent).length === 0) {
+            if (typeof copiedDirectContent !== 'object' ||
+                copiedDirectContent === null ||
+                Object.keys(copiedDirectContent).length === 0 ||
+                !hasDefinedContentValue(copiedDirectContent)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'a status entry needs a content object', {});
+            }
+            const canonicalAuthor = canonicalStatusAuthor(author);
+            if (canonicalAuthor === undefined) {
+                fail('status-invalid-entry', 'a status entry author must be a user address');
             }
             entry = {
                 id: id,
-                author: canonicalStatusAuthor(author),
+                author: canonicalAuthor,
                 timestamp: sanitizeStatusTimestamp(timestamp),
                 content: copiedDirectContent
             };

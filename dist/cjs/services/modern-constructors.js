@@ -22,8 +22,16 @@
 // calling a builder. A constructor leaves this module only when its
 // own wire shape becomes recorded (see the fragment's un-deferral
 // conditions); un-deferring one never un-defers another.
+//
+// HB-1082: the status-mention constructor left the deferred set —
+// its wire facts (protocol type 25, the mentioned-users and
+// status-mention meta nodes, the secret-stamped notice) are now
+// recorded in spec/content-catalog.md, and its builder below
+// allocates the notice content the shared encoder encodes.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.buildStatusMetadata = exports.buildStatusAudienceMetadata = exports.buildStatusAddYoursMessage = exports.buildStatusQuestionAnswerMessage = exports.buildStatusMentionMessage = exports.buildScheduledCallMessage = exports.buildEventInviteMessage = exports.buildPollAddOptionMessage = exports.buildCommentMessage = exports.buildQuestionMessage = exports.isDeferredModernConstructor = exports.listDeferredModernConstructors = exports.MAX_MODERN_LIST_ENTRIES = exports.MODERN_CONSTRUCTOR_DEFERRED_REASON = void 0;
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 // ---- errors and bounds ------------------------------------------------------
 const fail = (code, message, context) => {
@@ -40,7 +48,6 @@ const MODERN_CONSTRUCTOR_KINDS = [
     'poll-add-option',
     'event-invite',
     'scheduled-call',
-    'status-mention',
     'question-answer',
     'addYours',
     'audience',
@@ -200,9 +207,31 @@ exports.buildScheduledCallMessage = buildScheduledCallMessage;
 const buildStatusMentionMessage = (input) => {
     const kind = 'status-mention';
     const record = reqRecord(input, kind, 'statusMention');
-    reqStringList(record['mentions'], kind, 'statusMention.mentions');
-    optText(record['text'], kind, 'statusMention.text');
-    return deferred(kind);
+    const statusKey = reqMessageKey(record['statusKey'], kind, 'statusMention.statusKey');
+    const mentionsRaw = reqStringList(record['mentions'], kind, 'statusMention.mentions');
+    const group = record['group'];
+    if (group !== undefined && typeof group !== 'boolean') {
+        fail('modern-invalid-input', 'statusMention.group must be a boolean when present', { constructor: kind, what: 'statusMention.group' });
+    }
+    const mentions = [];
+    const seen = new Set();
+    for (const mention of mentionsRaw) {
+        const addressKind = (0, identity_js_1.classifyAddress)(mention);
+        if ((0, jid_js_1.parseJid)(mention) === undefined || (addressKind !== 'user-pn' && addressKind !== 'user-lid' && addressKind !== 'group')) {
+            fail('modern-invalid-input', 'statusMention.mentions entries must name user or group addresses', {
+                constructor: kind,
+                what: 'statusMention.mentions'
+            });
+        }
+        if (!seen.has(mention)) {
+            seen.add(mention);
+            mentions.push(mention);
+        }
+    }
+    return {
+        content: { statusMention: { key: statusKey, ...(group === true ? { group: true } : {}) } },
+        mentions
+    };
 };
 exports.buildStatusMentionMessage = buildStatusMentionMessage;
 const buildStatusQuestionAnswerMessage = (input) => {

@@ -24,7 +24,7 @@ const node = (tag, attrs = {}, content) => {
 }
 const iqResult = (content) => node('iq', { type: 'result' }, content)
 
-const PARTICIPANTS = ['6281@s.whatsapp.net', '6282@s.whatsapp.net', '6283@s.whatsapp.net']
+const PARTICIPANTS = ['6281281@s.whatsapp.net', '6282282@s.whatsapp.net', '6286283@s.whatsapp.net']
 
 const outcomePort = (entries) => ({
 	onNode: () => () => {},
@@ -38,32 +38,32 @@ test('HB-852 add. 3: a response naming 1 of 3 participants gives the other two e
 	const bus = new TypedBus()
 	const emitted = []
 	bus.on('group-participants.update', (payload) => emitted.push(payload))
-	const groups = new GroupsService(outcomePort([node('participant', { jid: '6281@s.whatsapp.net' })]), bus)
+	const groups = new GroupsService(outcomePort([node('participant', { jid: '6281281@s.whatsapp.net' })]), bus)
 
 	const outcomes = await groups.participantsUpdate('111@g.us', PARTICIPANTS, 'add')
 	assert.equal(outcomes.length, 3, 'every requested participant has an outcome')
 	assert.deepEqual(byJid(outcomes), {
-		'6281@s.whatsapp.net': '200',
-		'6282@s.whatsapp.net': 'missing',
-		'6283@s.whatsapp.net': 'missing'
+		'6281281@s.whatsapp.net': '200',
+		'6282282@s.whatsapp.net': 'missing',
+		'6286283@s.whatsapp.net': 'missing'
 	})
-	assert.deepEqual(emitted, [{ id: '111@g.us', participants: ['6281@s.whatsapp.net'], action: 'add' }], 'only the applied participant is emitted')
+	assert.deepEqual(emitted, [{ id: '111@g.us', participants: ['6281281@s.whatsapp.net'], action: 'add' }], 'only the applied participant is emitted')
 	groups.dispose()
 })
 
 test('HB-852 add. 3: a malformed status earns a missing outcome, not silence', async () => {
 	const groups = new GroupsService(
 		outcomePort([
-			node('participant', { jid: '6281@s.whatsapp.net' }),
-			node('participant', { jid: '6282@s.whatsapp.net', error: 'bogus' }),
-			node('participant', { jid: '6283@s.whatsapp.net', error: '403' })
+			node('participant', { jid: '6281281@s.whatsapp.net' }),
+			node('participant', { jid: '6282282@s.whatsapp.net', error: 'bogus' }),
+			node('participant', { jid: '6286283@s.whatsapp.net', error: '403' })
 		])
 	)
 	const outcomes = await groups.participantsUpdate('111@g.us', PARTICIPANTS, 'add')
 	assert.deepEqual(byJid(outcomes), {
-		'6281@s.whatsapp.net': '200',
-		'6282@s.whatsapp.net': 'missing',
-		'6283@s.whatsapp.net': '403'
+		'6281281@s.whatsapp.net': '200',
+		'6282282@s.whatsapp.net': 'missing',
+		'6286283@s.whatsapp.net': '403'
 	})
 	groups.dispose()
 })
@@ -71,16 +71,16 @@ test('HB-852 add. 3: a malformed status earns a missing outcome, not silence', a
 test('HB-852 add. 3 control: a full response keeps exactly its stated outcomes', async () => {
 	const groups = new GroupsService(
 		outcomePort([
-			node('participant', { jid: '6281@s.whatsapp.net' }),
-			node('participant', { jid: '6282@s.whatsapp.net', error: '403' }),
-			node('participant', { jid: '6283@s.whatsapp.net' })
+			node('participant', { jid: '6281281@s.whatsapp.net' }),
+			node('participant', { jid: '6282282@s.whatsapp.net', error: '403' }),
+			node('participant', { jid: '6286283@s.whatsapp.net' })
 		])
 	)
 	const outcomes = await groups.participantsUpdate('111@g.us', PARTICIPANTS, 'add')
 	assert.deepEqual(outcomes, [
-		{ jid: '6281@s.whatsapp.net', status: '200' },
-		{ jid: '6282@s.whatsapp.net', status: '403' },
-		{ jid: '6283@s.whatsapp.net', status: '200' }
+		{ jid: '6281281@s.whatsapp.net', status: '200' },
+		{ jid: '6282282@s.whatsapp.net', status: '403' },
+		{ jid: '6286283@s.whatsapp.net', status: '200' }
 	])
 	groups.dispose()
 })
@@ -91,8 +91,8 @@ test('HB-852 add. 3: the community mirror fills missing outcomes the same way', 
 	bus.on('group-participants.update', (payload) => emitted.push(payload))
 	const communities = new CommunitiesService(
 		outcomePort([
-			node('participant', { jid: '6281@s.whatsapp.net' }),
-			node('participant', { jid: '6282@s.whatsapp.net', error: 'bogus' })
+			node('participant', { jid: '6281281@s.whatsapp.net' }),
+			node('participant', { jid: '6282282@s.whatsapp.net', error: 'bogus' })
 		]),
 		bus
 	)
@@ -100,10 +100,10 @@ test('HB-852 add. 3: the community mirror fills missing outcomes the same way', 
 	const outcomes = await communities.communityParticipantsUpdate('111@g.us', PARTICIPANTS, 'add')
 	assert.equal(outcomes.length, 3, 'every requested participant has an outcome')
 	assert.deepEqual(byJid(outcomes), {
-		'6281@s.whatsapp.net': '200',
-		'6282@s.whatsapp.net': 'missing',
-		'6283@s.whatsapp.net': 'missing'
+		'6281281@s.whatsapp.net': '200',
+		'6282282@s.whatsapp.net': 'missing',
+		'6286283@s.whatsapp.net': 'missing'
 	})
-	assert.deepEqual(emitted, [{ id: '111@g.us', participants: ['6281@s.whatsapp.net'], action: 'add' }], 'only the applied participant is emitted')
+	assert.deepEqual(emitted, [{ id: '111@g.us', participants: ['6281281@s.whatsapp.net'], action: 'add' }], 'only the applied participant is emitted')
 	communities.dispose()
 })

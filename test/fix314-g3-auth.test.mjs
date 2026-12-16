@@ -53,7 +53,7 @@ test('HB-1014 add. 1: clearAll covers in-flight bare-slot saves', async () => {
 		identityKey: { publicKey: genuineIdentity.publicKey.slice(1), privateKey: genuineIdentity.privateKey },
 		noiseKey: { publicKey: genuineNoise.publicKey.slice(1), privateKey: genuineNoise.privateKey },
 		registrationId: 7,
-		me: { id: '6281@s.whatsapp.net' }
+		me: { id: '6281281@s.whatsapp.net' }
 	}
 	const saves = [
 		auth.credsStore.save(creds),

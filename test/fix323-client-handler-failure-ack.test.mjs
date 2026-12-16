@@ -42,7 +42,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -91,7 +91,7 @@ const startRegistered = async () => {
 const pushMessage = async (rig, id) => {
 	await pushNode(rig, {
 		tag: 'message',
-		attrs: { id, from: '12345@s.whatsapp.net', type: 'chat' },
+		attrs: { id, from: '6212345@s.whatsapp.net', type: 'chat' },
 		content: []
 	})
 }
@@ -185,7 +185,7 @@ test('HB-1035 add. 17: a failure on a non-ackable tag is reported and the receiv
 			throw new Error('presence boom')
 		})
 		client.session.onNode('message', () => {})
-		await pushNode(rig, { tag: 'presence', attrs: { from: '12345@s.whatsapp.net' } })
+		await pushNode(rig, { tag: 'presence', attrs: { from: '6212345@s.whatsapp.net' } })
 		await waitFor(() => errors.length >= 1, 'the presence failure is reported')
 		assert.deepEqual(errors[0], { tag: 'presence', code: 'session/handler-failed' })
 		await pushMessage(rig, 'M-AFTER')

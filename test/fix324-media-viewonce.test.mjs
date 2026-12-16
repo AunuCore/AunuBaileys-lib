@@ -20,8 +20,8 @@ const key32 = (fill) => new Uint8Array(32).fill(fill)
 
 const mkMsg = (content, id = 'm1', extra = {}) => ({
 	id,
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1_700_000_000,
 	content,
@@ -62,8 +62,8 @@ test('item 101: remember prunes on its own clock reading, never a second one', (
 	store.remember(mkMsg({ conversation: 'b' }, 'b'))
 	assert.equal(calls, 2, 'one reading per remember, none for the prune')
 	assert.equal(store.size, 1, 'capacity holds after the prune')
-	assert.ok(store.get('111@s.whatsapp.net', 'b'))
-	assert.equal(store.get('111@s.whatsapp.net', 'a'), undefined)
+	assert.ok(store.get('628111@s.whatsapp.net', 'b'))
+	assert.equal(store.get('628111@s.whatsapp.net', 'a'), undefined)
 })
 
 // ---- item 99: quoted remember recorded ---------------------------------------------
@@ -96,7 +96,7 @@ test('item 100: a store refusal does not kill a healthy raw download', async () 
 		},
 		{ viewOnce: 'v2' }
 	)
-	const base = { id: 'RAW1', chatId: '111@s.whatsapp.net', from: '628222@s.whatsapp.net', fromMe: false, timestamp: 1_700_000_000 }
+	const base = { id: 'RAW1', chatId: '628111@s.whatsapp.net', from: '628222@s.whatsapp.net', fromMe: false, timestamp: 1_700_000_000 }
 	let portCalls = 0
 	const failingStore = new RecentMessageStore({
 		now: () => {

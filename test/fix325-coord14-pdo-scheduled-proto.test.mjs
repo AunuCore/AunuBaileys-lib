@@ -85,7 +85,7 @@ test('item 396 control: sound and leading-zero scheduled targets still classify'
 	assert.equal(scheduledTargetKindOf('628222-1700000000@g.us'), 'chat')
 	assert.equal(scheduledTargetKindOf('120363001@newsletter'), 'newsletter')
 	// Leading zeros do not count against the significant cap.
-	assert.equal(scheduledTargetKindOf(`${'0'.repeat(39)}1@s.whatsapp.net`), 'chat')
+	assert.equal(scheduledTargetKindOf(`${'0'.repeat(39)}628001@s.whatsapp.net`), 'chat')
 	assert.equal(scheduledTargetKindOf(`${'1'.repeat(32)}@s.whatsapp.net`), 'chat', '32 significant digits sit at the cap')
 	assert.throws(() => scheduledTargetKindOf(`${'1'.repeat(33)}@s.whatsapp.net`), hasCode('scheduled/invalid-target'), '33 significant digits pass it')
 })
@@ -105,7 +105,7 @@ test('item 398: a 40-digit key chat or participant refuses to encode', () => {
 test('item 398 control: sound keys still encode, leading zeros included', () => {
 	assert.ok(reactionProto({ chat: PEER, id: 'M1' }).length > 0)
 	assert.ok(reactionProto({ chat: '120363001@g.us', id: 'M1', participant: PEER }).length > 0)
-	assert.ok(reactionProto({ chat: `${'0'.repeat(39)}1@s.whatsapp.net`, id: 'M1' }).length > 0, 'leading zeros strip before the cap')
+	assert.ok(reactionProto({ chat: `${'0'.repeat(39)}628001@s.whatsapp.net`, id: 'M1' }).length > 0, 'leading zeros strip before the cap')
 	assert.ok(reactionProto({ chat: 'status@broadcast', id: 'M1', participant: PEER }).length > 0)
 	assert.throws(() => reactionProto({ chat: '628222@evil.example', id: 'M1' }), hasCode('content/invalid-message-key'), 'the domain binding from addendum 1 still stands')
 })

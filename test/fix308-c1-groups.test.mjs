@@ -45,7 +45,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -87,7 +87,7 @@ class FakePort {
 	}
 }
 
-const ME = '111@s.whatsapp.net'
+const ME = '628111@s.whatsapp.net'
 const OTHER = '628222@s.whatsapp.net'
 const GID = '12345@g.us'
 const BARE = '12345'

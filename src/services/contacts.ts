@@ -14,12 +14,12 @@ import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { classifyAddress } from '../identity/identity.js'
 import { KernelError } from '../kernel/errors.js'
-import { copyIntrinsicBytes, hasLoneSurrogate } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import { ProtoWriter } from '../kernel/session/proto.js'
 import { TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js'
 import { AppStatePatcher, SYNC_ACTION_FIELD, type AppStatePatchSpec } from './appstate.js'
-import { isTcTokenRegularUser } from './chats.js'
+import { isTcTokenRegularUser, isTcTokenTimestampLive } from './chats.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, MAX_IDENTIFIER_LENGTH, SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, textOf } from './iq.js'
@@ -761,6 +761,20 @@ export class ContactsService implements DomainService {
 				})
 			}
 
+			// HB-591 addendum 12: the raw-digit gate above
+			// passes entries whose digits live only behind
+			// the '@'/':' cut ('abc@123', ':19') — their
+			// canonical digits are empty, so the query
+			// departed as contact '+' and the fallback
+			// skipped the number entirely: no verdict,
+			// breaking the exactly-once contract. Refuse
+			// the zero-canonical-digit entry the same way.
+			if (canonicalPhoneDigits(entry).length === 0) {
+				throw new KernelError('service/invalid-request', 'onWhatsApp entries must carry at least one digit in the number itself', {
+					index
+				})
+			}
+
 			// HB-982 addendum 80: no per-entry cap stood
 			// here — a 100-digit entry departed and the
 			// fallback printed a ghost JID over a hundred
@@ -1025,6 +1039,12 @@ export class ContactsService implements DomainService {
 
 	/** HB-1069: our own picture never carries a tc-token. */
 	private isSelfPictureTarget(target: string): boolean {
+		// HB-1004 addendum 310: the whole judgement is
+		// guarded — `me: null` passed the typeof-object
+		// check (typeof null is 'object') and the field
+		// reads below threw raw out of a method whose
+		// contract is to degrade, never to refuse the
+		// picture query over a token judgement.
 		let me: { id?: unknown; lid?: unknown } | undefined
 		try {
 			me = this.port.creds()?.me
@@ -1032,7 +1052,7 @@ export class ContactsService implements DomainService {
 			return false
 		}
 
-		if (me === undefined || typeof me !== 'object') {
+		if (me === undefined || me === null || typeof me !== 'object') {
 			return false
 		}
 
@@ -1041,13 +1061,36 @@ export class ContactsService implements DomainService {
 			return false
 		}
 
-		for (const own of [me.id, me.lid]) {
+		// HB-849 addendum 32: identity compares canonical
+		// userpart + address class, not user + server
+		// verbatim — our own hosted form and a leading-zero
+		// spelling name the same person, and the exact
+		// comparison attached a token to our own picture.
+		const targetKind = classifyAddress(target)
+		if (targetKind !== 'user-pn' && targetKind !== 'user-lid') {
+			return false
+		}
+
+		const canonicalUser = (user: string): string => (/^\d+$/.test(user) ? user.replace(/^0+(?=\d)/, '') : user)
+		const targetUser = canonicalUser(targetParsed.user)
+		let ownForms: unknown[]
+		try {
+			ownForms = [me.id, me.lid]
+		} catch {
+			return false
+		}
+
+		for (const own of ownForms) {
 			if (typeof own !== 'string') {
 				continue
 			}
 
 			const ownParsed = parseJid(own)
-			if (ownParsed !== undefined && ownParsed.user === targetParsed.user && ownParsed.server === targetParsed.server) {
+			if (
+				ownParsed !== undefined &&
+				classifyAddress(own) === targetKind &&
+				canonicalUser(ownParsed.user) === targetUser
+			) {
 				return true
 			}
 		}
@@ -1092,26 +1135,50 @@ export class ContactsService implements DomainService {
 			}
 		}
 
-		if (typeof node !== 'object' || node === null || isArrayValue(node)) {
+		// HB-1004 addendum 310: the shape judgement runs
+		// under one guard like the presence twin — a
+		// throwing tag/attrs/content getter (or a revoked
+		// view) rejected the picture query raw, although
+		// this method's contract degrades every token
+		// failure to the plain query.
+		try {
+			if (typeof node !== 'object' || node === null || isArrayValue(node)) {
+				return undefined
+			}
+
+			const candidate = node as BinaryNode
+			if (candidate.tag !== TC_TOKEN_WIRE_TAG) {
+				return undefined
+			}
+
+			const attrs = candidate.attrs
+			if (attrs === null || typeof attrs !== 'object' || isArrayValue(attrs)) {
+				return undefined
+			}
+
+			const t = (attrs as Record<string, unknown>)['t']
+			// HB-1069 addendum 5: the timestamp takes the
+			// load guard's domain — a far-future or expired
+			// token the store would never read back must
+			// not attach here either.
+			if (typeof t !== 'string' || !/^[0-9]{1,12}$/.test(t) || !isTcTokenTimestampLive(Number(t), Math.floor(Date.now() / 1000))) {
+				return undefined
+			}
+
+			const content: unknown = candidate.content
+			if (!(content instanceof Uint8Array)) {
+				return undefined
+			}
+
+			const length = intrinsicByteLength(content)
+			if (length <= 0 || length > 8192) {
+				return undefined
+			}
+
+			return { tag: TC_TOKEN_WIRE_TAG, attrs: { t }, content: copyIntrinsicBytes(content) }
+		} catch {
 			return undefined
 		}
-
-		const candidate = node as BinaryNode
-		if (candidate.tag !== TC_TOKEN_WIRE_TAG) {
-			return undefined
-		}
-
-		const t = candidate.attrs?.t
-		if (typeof t !== 'string' || !/^[0-9]{1,12}$/.test(t) || Number(t) > 4_102_444_800) {
-			return undefined
-		}
-
-		const content: unknown = candidate.content
-		if (!(content instanceof Uint8Array) || content.length === 0 || content.length > 8192) {
-			return undefined
-		}
-
-		return { tag: TC_TOKEN_WIRE_TAG, attrs: { t }, content: copyIntrinsicBytes(content) }
 	}
 
 	async profilePictureUrl(jid: string, type: 'preview' | 'image' = 'preview'): Promise<string | undefined> {

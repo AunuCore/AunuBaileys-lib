@@ -9,6 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
 import test from 'node:test'
 
 import { composeClientPayload, createClient } from '../dist/esm/client/index.js'
@@ -172,7 +173,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -217,7 +218,7 @@ test('fix: a second concurrent completePairing is refused pairing-in-progress; e
 		assert.equal(client.session.state(), 'awaiting-scan')
 		const first = registeredRaw()
 		const second = registeredRaw()
-		second.me = { id: '99999@s.whatsapp.net', name: 'Second' }
+		second.me = { id: '6299999@s.whatsapp.net', name: 'Second' }
 		const p1 = client.completePairing(first)
 		p1.catch(() => {})
 		const p2 = client.completePairing(second)
@@ -305,8 +306,8 @@ test('fix: concurrent rotateSignedPreKey calls upload their bundles in mint orde
 	}
 	const idKey = generateX25519KeyPair()
 	let mintSeq = 0
-	const stubProvider = {
-		kind: 'stub',
+	// HB-789 add. 4: full provider surface; the mint-order bundle is the rig's.
+	const stubProvider = stubSignalProvider({
 		async identityKeyPair() {
 			return { publicKey: idKey.publicKey, privateKey: idKey.privateKey }
 		},
@@ -331,7 +332,7 @@ test('fix: concurrent rotateSignedPreKey calls upload their bundles in mint orde
 				signedPreKeyChanged: true
 			}
 		}
-	}
+	})
 	const { client } = makeClient(rig, { initialCreds: registeredRaw(), signalProvider: stubProvider })
 	try {
 		await client.connect()
@@ -450,5 +451,5 @@ test('fix: composeClientPayload rejects a null appVersion and null options with 
 	// HB-715: registered credentials compose a login payload — passive
 	// defaults to true under the corrected composition semantics.
 	assert.equal(payload.passive, true)
-	assert.equal(payload.username, 12345)
+	assert.equal(payload.username, 6212345)
 })

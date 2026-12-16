@@ -108,14 +108,14 @@ dipakai hanya untuk validasi sebelum penolakan DEFERRED.
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | status mention message |
-| Kunci konten publik | (belum ada — DEFERRED). Sebutan pada contextInfo pesan biasa (field sebutan baku) adalah mekanisme lain yang sudah tercatat; bentuk status ini terpisah dan tidak tercatat |
-| Bentuk proto | TIDAK TERCATAT di recon-1481 |
-| Aturan generate | Masukan deskriptif tervalidasi: `mentions` larik 1..64 string tidak kosong wajib; `text` opsional string tidak kosong. Sesudah validasi: ditolak DEFERRED |
-| Syarat relay | Tidak dapat ditetapkan — bentuk wire tak tercatat di recon-1481 |
-| Syarat kutipan dan sebutan | Tidak tercatat untuk bentuk status ini |
-| Peringatan render | Tidak tercatat |
-| Aturan pengalamatan | Tidak tercatat |
-| Status vektor | Belum ada — DEFERRED: bentuk wire tak tercatat di recon-1481 |
+| Kunci konten publik | `statusMention` + `buildStatusMentionMessage` — TERALOKASI (HB-1082, bukti donor run-2935); entri penuh + vektor emas di `spec/content-catalog.md` |
+| Bentuk proto | Pesan protokol field 12: key status (field 1), type 25 (STATUS_MENTION_MESSAGE); stempel messageSecret selalu; meta stanza mentioned_users + is_status_mention/is_group_status_mention. Nomor field amplop donor tidak tercatat — pemberitahuan terenkode telanjang |
+| Aturan generate | `statusKey` lengkap wajib; `mentions` 1..64 alamat pengguna/grup; `group` boolean opsional |
+| Syarat relay | Parse type 25 wajib kunci lengkap; relay membangun ulang pemberitahuan + stempel |
+| Syarat kutipan dan sebutan | Bukan pratinjau kutipan |
+| Peringatan render | Meta stanza wajib terpasang agar sebutan dirender |
+| Aturan pengalamatan | Status ke `status@broadcast`; pemberitahuan per target |
+| Status vektor | Terverifikasi di katalog utama (vektor `status-mention-notice`) |
 
 #### Konstruktor jawaban pertanyaan status (question-answer)
 

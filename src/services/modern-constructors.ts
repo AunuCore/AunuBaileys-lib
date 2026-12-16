@@ -21,9 +21,17 @@
 // calling a builder. A constructor leaves this module only when its
 // own wire shape becomes recorded (see the fragment's un-deferral
 // conditions); un-deferring one never un-defers another.
+//
+// HB-1082: the status-mention constructor left the deferred set —
+// its wire facts (protocol type 25, the mentioned-users and
+// status-mention meta nodes, the secret-stamped notice) are now
+// recorded in spec/content-catalog.md, and its builder below
+// allocates the notice content the shared encoder encodes.
 
+import { classifyAddress } from '../identity/identity.js'
+import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
-import type { MessageKeyInput } from './message-proto.js'
+import type { ContentInput, MessageKeyInput } from './message-proto.js'
 
 // ---- errors and bounds ------------------------------------------------------
 
@@ -66,7 +74,6 @@ const MODERN_CONSTRUCTOR_KINDS: readonly ModernConstructorKind[] = [
 	'poll-add-option',
 	'event-invite',
 	'scheduled-call',
-	'status-mention',
 	'question-answer',
 	'addYours',
 	'audience',
@@ -234,8 +241,18 @@ export interface ScheduledCallInput {
 }
 
 export interface StatusMentionInput {
+	/** Key of the status message being sent (the notice names it). */
+	statusKey: MessageKeyInput
+	/** Mentioned user or group addresses (1..64, deduplicated). */
 	mentions: string[]
-	text?: string
+	/** True when the notice targets a group (group status mention). */
+	group?: boolean
+}
+
+/** The allocated status-mention build (HB-1082): the notice content to send each mentioned target, and the validated mention list the status relay's mentioned-users meta carries. */
+export interface StatusMentionBuild {
+	content: ContentInput
+	mentions: string[]
 }
 
 export interface QuestionAnswerInput {
@@ -307,12 +324,37 @@ export const buildScheduledCallMessage = (input: ScheduledCallInput): never => {
 	return deferred(kind)
 }
 
-export const buildStatusMentionMessage = (input: StatusMentionInput): never => {
+export const buildStatusMentionMessage = (input: StatusMentionInput): StatusMentionBuild => {
 	const kind: ModernConstructorKind = 'status-mention'
 	const record = reqRecord(input, kind, 'statusMention')
-	reqStringList(record['mentions'], kind, 'statusMention.mentions')
-	optText(record['text'], kind, 'statusMention.text')
-	return deferred(kind)
+	const statusKey = reqMessageKey(record['statusKey'], kind, 'statusMention.statusKey')
+	const mentionsRaw = reqStringList(record['mentions'], kind, 'statusMention.mentions')
+	const group = record['group']
+	if (group !== undefined && typeof group !== 'boolean') {
+		fail('modern-invalid-input', 'statusMention.group must be a boolean when present', { constructor: kind, what: 'statusMention.group' })
+	}
+
+	const mentions: string[] = []
+	const seen = new Set<string>()
+	for (const mention of mentionsRaw) {
+		const addressKind = classifyAddress(mention)
+		if (parseJid(mention) === undefined || (addressKind !== 'user-pn' && addressKind !== 'user-lid' && addressKind !== 'group')) {
+			fail('modern-invalid-input', 'statusMention.mentions entries must name user or group addresses', {
+				constructor: kind,
+				what: 'statusMention.mentions'
+			})
+		}
+
+		if (!seen.has(mention)) {
+			seen.add(mention)
+			mentions.push(mention)
+		}
+	}
+
+	return {
+		content: { statusMention: { key: statusKey, ...(group === true ? { group: true } : {}) } },
+		mentions
+	}
 }
 
 export const buildStatusQuestionAnswerMessage = (input: QuestionAnswerInput): never => {

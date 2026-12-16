@@ -50,8 +50,14 @@ test('HB-974 add.42: timestamps past the epoch ceiling refuse structured', () =>
 
 test('HB-974 add.42 control: timestamps at and below the ceiling build', () => {
 	const p = patcher()
+	// The ceiling is inclusive: MAX_EPOCH_MS itself builds.
 	assert.ok(p.buildPatchNode(spec(MAX_EPOCH_MS)))
-	assert.ok(p.buildPatchNode(spec(0)))
 	assert.ok(p.buildPatchNode(spec(Date.now())))
+	// HB-974 addendum 61 (batch 3.0.26 item 79): the send
+	// domain is the receive domain — the receive side refuses
+	// a zero timestamp, so timestampMs 0 no longer builds;
+	// 1 is the floor.
+	assert.ok(p.buildPatchNode(spec(1)))
+	assert.throws(() => p.buildPatchNode(spec(0)), hasCode('service/invalid-request'))
 	assert.throws(() => p.buildPatchNode(spec(-1)), hasCode('service/invalid-request'))
 })

@@ -651,6 +651,19 @@ class ContactsService {
                     entryType: typeof entry
                 });
             }
+            // HB-591 addendum 12: the raw-digit gate above
+            // passes entries whose digits live only behind
+            // the '@'/':' cut ('abc@123', ':19') — their
+            // canonical digits are empty, so the query
+            // departed as contact '+' and the fallback
+            // skipped the number entirely: no verdict,
+            // breaking the exactly-once contract. Refuse
+            // the zero-canonical-digit entry the same way.
+            if (canonicalPhoneDigits(entry).length === 0) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'onWhatsApp entries must carry at least one digit in the number itself', {
+                    index
+                });
+            }
             // HB-982 addendum 80: no per-entry cap stood
             // here — a 100-digit entry departed and the
             // fallback printed a ghost JID over a hundred
@@ -893,6 +906,12 @@ class ContactsService {
     }
     /** HB-1069: our own picture never carries a tc-token. */
     isSelfPictureTarget(target) {
+        // HB-1004 addendum 310: the whole judgement is
+        // guarded — `me: null` passed the typeof-object
+        // check (typeof null is 'object') and the field
+        // reads below threw raw out of a method whose
+        // contract is to degrade, never to refuse the
+        // picture query over a token judgement.
         let me;
         try {
             me = this.port.creds()?.me;
@@ -900,19 +919,39 @@ class ContactsService {
         catch {
             return false;
         }
-        if (me === undefined || typeof me !== 'object') {
+        if (me === undefined || me === null || typeof me !== 'object') {
             return false;
         }
         const targetParsed = (0, jid_js_1.parseJid)(target);
         if (targetParsed === undefined) {
             return false;
         }
-        for (const own of [me.id, me.lid]) {
+        // HB-849 addendum 32: identity compares canonical
+        // userpart + address class, not user + server
+        // verbatim — our own hosted form and a leading-zero
+        // spelling name the same person, and the exact
+        // comparison attached a token to our own picture.
+        const targetKind = (0, identity_js_1.classifyAddress)(target);
+        if (targetKind !== 'user-pn' && targetKind !== 'user-lid') {
+            return false;
+        }
+        const canonicalUser = (user) => (/^\d+$/.test(user) ? user.replace(/^0+(?=\d)/, '') : user);
+        const targetUser = canonicalUser(targetParsed.user);
+        let ownForms;
+        try {
+            ownForms = [me.id, me.lid];
+        }
+        catch {
+            return false;
+        }
+        for (const own of ownForms) {
             if (typeof own !== 'string') {
                 continue;
             }
             const ownParsed = (0, jid_js_1.parseJid)(own);
-            if (ownParsed !== undefined && ownParsed.user === targetParsed.user && ownParsed.server === targetParsed.server) {
+            if (ownParsed !== undefined &&
+                (0, identity_js_1.classifyAddress)(own) === targetKind &&
+                canonicalUser(ownParsed.user) === targetUser) {
                 return true;
             }
         }
@@ -955,22 +994,45 @@ class ContactsService {
                 clearTimeout(timer);
             }
         }
-        if (typeof node !== 'object' || node === null || isArrayValue(node)) {
+        // HB-1004 addendum 310: the shape judgement runs
+        // under one guard like the presence twin — a
+        // throwing tag/attrs/content getter (or a revoked
+        // view) rejected the picture query raw, although
+        // this method's contract degrades every token
+        // failure to the plain query.
+        try {
+            if (typeof node !== 'object' || node === null || isArrayValue(node)) {
+                return undefined;
+            }
+            const candidate = node;
+            if (candidate.tag !== tokens_js_1.TC_TOKEN_WIRE_TAG) {
+                return undefined;
+            }
+            const attrs = candidate.attrs;
+            if (attrs === null || typeof attrs !== 'object' || isArrayValue(attrs)) {
+                return undefined;
+            }
+            const t = attrs['t'];
+            // HB-1069 addendum 5: the timestamp takes the
+            // load guard's domain — a far-future or expired
+            // token the store would never read back must
+            // not attach here either.
+            if (typeof t !== 'string' || !/^[0-9]{1,12}$/.test(t) || !(0, chats_js_1.isTcTokenTimestampLive)(Number(t), Math.floor(Date.now() / 1000))) {
+                return undefined;
+            }
+            const content = candidate.content;
+            if (!(content instanceof Uint8Array)) {
+                return undefined;
+            }
+            const length = (0, safe_render_js_1.intrinsicByteLength)(content);
+            if (length <= 0 || length > 8192) {
+                return undefined;
+            }
+            return { tag: tokens_js_1.TC_TOKEN_WIRE_TAG, attrs: { t }, content: (0, safe_render_js_1.copyIntrinsicBytes)(content) };
+        }
+        catch {
             return undefined;
         }
-        const candidate = node;
-        if (candidate.tag !== tokens_js_1.TC_TOKEN_WIRE_TAG) {
-            return undefined;
-        }
-        const t = candidate.attrs?.t;
-        if (typeof t !== 'string' || !/^[0-9]{1,12}$/.test(t) || Number(t) > 4_102_444_800) {
-            return undefined;
-        }
-        const content = candidate.content;
-        if (!(content instanceof Uint8Array) || content.length === 0 || content.length > 8192) {
-            return undefined;
-        }
-        return { tag: tokens_js_1.TC_TOKEN_WIRE_TAG, attrs: { t }, content: (0, safe_render_js_1.copyIntrinsicBytes)(content) };
     }
     async profilePictureUrl(jid, type = 'preview') {
         this.assertLive();

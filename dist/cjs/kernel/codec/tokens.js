@@ -6,7 +6,7 @@
 // not implementation code, and are recorded in the protocol strings audit
 // (spec/protocol-strings-audit.md).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.lookupToken = exports.TOKEN_LOOKUP = exports.DOUBLE_TOKENS = exports.SINGLE_TOKENS = exports.TC_TOKEN_PRIVACY_XMLNS = exports.TC_TOKEN_TYPE_TRUSTED_CONTACT = exports.TC_TOKEN_WIRE_TAG = exports.TAG = void 0;
+exports.lookupToken = exports.TOKEN_LOOKUP = exports.DOUBLE_TOKENS = exports.SINGLE_TOKENS = exports.TC_TOKEN_PRIVACY_XMLNS = exports.TC_TOKEN_TYPE_TRUSTED_CONTACT = exports.TC_TOKEN_WIRE_TAG = exports.GROUP_STATUS_MENTION_ATTR = exports.STATUS_MENTION_ATTR = exports.STATUS_MENTIONED_USERS_TAG = exports.STATUS_MENTION_META_TAG = exports.MEMBER_TAG_APPDATA_VALUE = exports.MEMBER_TAG_APPDATA_ATTR = exports.MEMBER_TAG_REASON_DELETE = exports.MEMBER_TAG_REASON_UPDATE = exports.MEMBER_TAG_REASON_ATTR = exports.MEMBER_TAG_META_TAG = exports.TAG = void 0;
 /** Control tags used by the codec. Values are wire constants. */
 // The tables in this module are frozen, nested entries included
 // (HB-988 add. 6): encode/decode read them live, so writing through
@@ -37,6 +37,24 @@ exports.TAG = Object.freeze({
  * dictionaries below; these consts name them for the services
  * that build the stanzas.
  */
+/**
+ * HB-1052 addendum 2 / HB-1082: the member-tag and
+ * status-mention stanza meta wire names. The strings
+ * ride the dictionaries below where recorded ('appdata',
+ * 'meta' via literal encoding otherwise); these consts
+ * name them for the services that build the stanzas, so
+ * the send meta and the receive fan-out read one source.
+ */
+exports.MEMBER_TAG_META_TAG = 'meta';
+exports.MEMBER_TAG_REASON_ATTR = 'tag_reason';
+exports.MEMBER_TAG_REASON_UPDATE = 'user_update';
+exports.MEMBER_TAG_REASON_DELETE = 'user_delete';
+exports.MEMBER_TAG_APPDATA_ATTR = 'appdata';
+exports.MEMBER_TAG_APPDATA_VALUE = 'member_tag';
+exports.STATUS_MENTION_META_TAG = 'meta';
+exports.STATUS_MENTIONED_USERS_TAG = 'mentioned_users';
+exports.STATUS_MENTION_ATTR = 'is_status_mention';
+exports.GROUP_STATUS_MENTION_ATTR = 'is_group_status_mention';
 exports.TC_TOKEN_WIRE_TAG = 'tctoken';
 exports.TC_TOKEN_TYPE_TRUSTED_CONTACT = 'trusted_contact';
 exports.TC_TOKEN_PRIVACY_XMLNS = 'privacy';

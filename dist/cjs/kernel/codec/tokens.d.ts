@@ -25,6 +25,24 @@ export declare const TAG: Readonly<{
  * dictionaries below; these consts name them for the services
  * that build the stanzas.
  */
+/**
+ * HB-1052 addendum 2 / HB-1082: the member-tag and
+ * status-mention stanza meta wire names. The strings
+ * ride the dictionaries below where recorded ('appdata',
+ * 'meta' via literal encoding otherwise); these consts
+ * name them for the services that build the stanzas, so
+ * the send meta and the receive fan-out read one source.
+ */
+export declare const MEMBER_TAG_META_TAG = "meta";
+export declare const MEMBER_TAG_REASON_ATTR = "tag_reason";
+export declare const MEMBER_TAG_REASON_UPDATE = "user_update";
+export declare const MEMBER_TAG_REASON_DELETE = "user_delete";
+export declare const MEMBER_TAG_APPDATA_ATTR = "appdata";
+export declare const MEMBER_TAG_APPDATA_VALUE = "member_tag";
+export declare const STATUS_MENTION_META_TAG = "meta";
+export declare const STATUS_MENTIONED_USERS_TAG = "mentioned_users";
+export declare const STATUS_MENTION_ATTR = "is_status_mention";
+export declare const GROUP_STATUS_MENTION_ATTR = "is_group_status_mention";
 export declare const TC_TOKEN_WIRE_TAG = "tctoken";
 export declare const TC_TOKEN_TYPE_TRUSTED_CONTACT = "trusted_contact";
 export declare const TC_TOKEN_PRIVACY_XMLNS = "privacy";

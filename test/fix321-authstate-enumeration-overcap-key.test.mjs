@@ -84,7 +84,7 @@ test('HB-1015 add. 21: the enumeration walk cap is paid once, never re-listed', 
 						return function* () {
 							for (let i = 0; i < 1_000_005; i += 1) {
 								counter.reads += 1
-								yield 'default:session:6281@s.whatsapp.net.0'
+								yield 'default:session:6281281@s.whatsapp.net.0'
 							}
 						}
 					}

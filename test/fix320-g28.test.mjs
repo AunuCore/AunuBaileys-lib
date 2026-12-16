@@ -50,8 +50,8 @@ const voMedia = (extra = {}) => ({
 
 const voMsg = (media, extra = {}) => ({
 	id: 'MSG1',
-	chatId: '6281@s.whatsapp.net',
-	from: '6281@s.whatsapp.net',
+	chatId: '6281281@s.whatsapp.net',
+	from: '6281281@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1,
 	content: { image: media },
@@ -251,13 +251,13 @@ test('hb609-add59-location-fallback-shadow: a corrupt degrees spelling no longer
 
 test('hb1018-add84-raw-base-identity: an empty or control-bearing base identity recovers nothing', async () => {
 	const rawBytes = buildMessageProto({ image: imageInput({ viewOnce: true }) }, { viewOnce: 'v2' })
-	const base = { id: 'MSG9', chatId: '6281@s.whatsapp.net', from: '6281@s.whatsapp.net', fromMe: false, timestamp: 1 }
+	const base = { id: 'MSG9', chatId: '6281281@s.whatsapp.net', from: '6281281@s.whatsapp.net', fromMe: false, timestamp: 1 }
 
 	assert.equal(extractViewOnceFromRawMessage(rawBytes, { ...base, id: '' }), undefined)
 	assert.equal(extractViewOnceFromRawMessage(rawBytes, { ...base, chatId: '' }), undefined)
 	assert.equal(extractViewOnceFromRawMessage(rawBytes, { ...base, id: 'a b' }), undefined)
 	assert.equal(extractViewOnceFromRawMessage(rawBytes, { ...base, id: 'a\u0001b' }), undefined)
-	assert.equal(extractViewOnceFromRawMessage(rawBytes, { ...base, chatId: ' 6281@s.whatsapp.net' }), undefined)
+	assert.equal(extractViewOnceFromRawMessage(rawBytes, { ...base, chatId: ' 6281281@s.whatsapp.net' }), undefined)
 
 	// The raw download reports its own layer's verdict for
 	// the unusable base, not the recent store's.

@@ -106,6 +106,18 @@ export interface DownloadRequest {
     mediaKey?: Uint8Array;
     mediaType: MediaType;
     mediaHost?: string;
+    /**
+     * Caller-allowed media hosts beyond the recorded
+     * allowlist (HB-878 addendum 26): the download twin of
+     * the encoder's allowedMediaHosts facet. A url on one
+     * of these hosts is fetched, and a mediaHost naming
+     * one is honoured instead of folded to the default
+     * host. The service's configured customUploadHosts
+     * count as caller-allowed here too — media this
+     * service uploaded to a custom host downloads back
+     * from it. Hostnames only; at most 64.
+     */
+    allowedMediaHosts?: readonly string[];
     /** SHA-256 of the plaintext, as parsed from the message carrying this media. */
     fileSha256?: Uint8Array;
     /** SHA-256 of the stored (encrypted) blob, as parsed from the message carrying this media. */

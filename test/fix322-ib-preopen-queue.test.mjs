@@ -215,7 +215,7 @@ test('HB-1035 add. 14: ib stanzas arriving before open are queued and replayed a
 			identityKey: rawPair(),
 			noiseKey: rawPair(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' },
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' },
 			lastAccountSyncTimestamp: 111
 		},
 		reconnect: { enabled: false }
@@ -255,7 +255,7 @@ test('HB-1035 add. 14: a peer-spoofed pre-open ib is never queued', async () => 
 		{ tag: 'success', attrs: { t: '1700000000' }, content: [] },
 		{
 			tag: 'ib',
-			attrs: { from: '999@s.whatsapp.net' },
+			attrs: { from: '628999@s.whatsapp.net' },
 			content: [{ tag: 'offline_preview', attrs: {} }]
 		}
 	]
@@ -268,7 +268,7 @@ test('HB-1035 add. 14: a peer-spoofed pre-open ib is never queued', async () => 
 			identityKey: rawPair(),
 			noiseKey: rawPair(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		reconnect: { enabled: false }
 	})

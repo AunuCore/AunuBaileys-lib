@@ -41,7 +41,7 @@ test('HB-1035 add. 32: the canonical server address spelling stays the bare doma
 	assert.equal(isServerJid('s.whatsapp.net'), true)
 	// The JID-pair spelling inbound stanzas decode to still binds.
 	assert.equal(isServerJid('@s.whatsapp.net'), true)
-	assert.equal(isServerJid('123@s.whatsapp.net'), false)
+	assert.equal(isServerJid('628123@s.whatsapp.net'), false)
 })
 
 test('HB-1035 add. 32: server addresses encode as a JID pair with empty user, in either spelling', () => {
@@ -67,7 +67,7 @@ test('HB-1035 add. 32: only recorded server addresses take the server-address fo
 	assert.equal(parseServerAddress('@evil.example'), undefined)
 	assert.equal(parseServerAddress(' @s.whatsapp.net'), undefined)
 	assert.equal(parseServerAddress('@s.whatsapp.net:1'), undefined)
-	assert.equal(parseServerAddress('123@s.whatsapp.net'), undefined)
+	assert.equal(parseServerAddress('628123@s.whatsapp.net'), undefined)
 	assert.equal(parseServerAddress('s.whatsapp.net'), undefined)
 })
 
@@ -96,7 +96,7 @@ test('HB-1035 add. 32: the client keepalive ping and passive iq address the serv
 			identityKey: { public: identity.publicKey, private: identity.privateKey },
 			noiseKey: { public: noise.publicKey, private: noise.privateKey },
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		// 250 ms cadence: the transport liveness window is 3 cycles, and
 		// a 60 ms cadence starves under CPU contention (pong round-trip

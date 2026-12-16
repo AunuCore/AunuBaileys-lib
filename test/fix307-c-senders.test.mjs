@@ -39,7 +39,7 @@ test('HB-806: buildPdoResendKeys refuses a non-boolean targetFromMe structurally
 test('HB-806 control: valid and null-omitted direction inputs enumerate boolean keys', () => {
 	const keys = buildPdoResendKeys({
 		targetId: 'ABC',
-		targetRemoteJid: '111@s.whatsapp.net',
+		targetRemoteJid: '628111@s.whatsapp.net',
 		targetParticipant: '628111@s.whatsapp.net',
 		ownJids: ['628111@s.whatsapp.net']
 	})
@@ -51,7 +51,7 @@ test('HB-806 control: valid and null-omitted direction inputs enumerate boolean 
 
 	// Null stays tolerated as "omitted", matching the recorded
 	// uncertain-direction semantics: both directions are enumerated.
-	const uncertain = buildPdoResendKeys({ targetId: 'ABC', targetRemoteJid: '111@s.whatsapp.net', targetFromMe: null, ownJids: null })
+	const uncertain = buildPdoResendKeys({ targetId: 'ABC', targetRemoteJid: '628111@s.whatsapp.net', targetFromMe: null, ownJids: null })
 	assert.ok(uncertain.length > 0)
 	for (const key of uncertain) {
 		assert.equal(typeof key.fromMe, 'boolean')
@@ -60,7 +60,7 @@ test('HB-806 control: valid and null-omitted direction inputs enumerate boolean 
 
 // ---- HB-843 / HB-844: rich-menu senders --------------------------------------------
 
-const JID = '111@s.whatsapp.net'
+const JID = '628111@s.whatsapp.net'
 const SPEC = { body: { title: 'Menu', buttons: ['One'] } }
 const recordingSender = () => {
 	const calls = []

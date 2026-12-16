@@ -16,6 +16,12 @@ import { type SignalStore } from '../signal/signal-store.js';
  */
 /** HB-1043 addendum 12: default bound on one host-backend call. Mirrors the file-lock deadline — a legitimate backend call (a lock wait, a large file rewrite) settles well inside it, and a host with slower storage raises it through backendTimeoutMs. */
 export declare const DEFAULT_BACKEND_TIMEOUT_MS = 60000;
+/** HB-725 addendum 9: one bounded trim listing from a backend that can count past its own enumeration cap. */
+export interface TrimKeyListing {
+    keys: string[];
+    acceptedTotal: number;
+    truncated: boolean;
+}
 /**
  * The one persistence contract every backend implements. Keys and
  * values are strings; byte material is base64 inside JSON records
@@ -28,6 +34,20 @@ export interface AuthKeyValueStore {
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
+    /**
+     * HB-725 addendum 9: optional bounded trim listing.
+     * `list` refuses past the enumeration cap, which left
+     * the adapter's cap trim dead on every backend whose
+     * own list enforces that cap (SQL/Mongo/Redis): the
+     * bounded trim snapshot never received a list to
+     * bound. A backend implementing this walks its native
+     * enumeration under the trim walk bound instead,
+     * counting every key `accept` admits and collecting
+     * at most the enumeration cap of them; `truncated`
+     * reports a walk or collection cut short. Backends
+     * without it keep the list() path.
+     */
+    listForTrim?(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing>;
     dispose?: () => void;
 }
 /** In-tree in-memory AuthKeyValueStore: the reference backend and the one tests diff the others against. */
@@ -133,6 +153,8 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private writeCounter;
     private readonly instanceId;
     private closed;
+    /** HB-631 addendum 23: wakes a lock-retry sleep at dispose so the wait refuses closed at once instead of parking on its timer past teardown. */
+    private lockRetryWake;
     /** HB-755 add. 3: overall deadline for acquiring the file lock (see FILE_LOCK_TIMEOUT_MS). */
     private readonly fileLockTimeoutMs;
     constructor(path: string, options?: SingleFileKeyValueStoreOptions);
@@ -262,6 +284,17 @@ export declare class SqlKeyValueStore implements AuthKeyValueStore {
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
+    /**
+     * HB-725 addendum 9: the trim listing. The list()
+     * enumeration cap refused at 50.001 prefix keys, so
+     * the adapter trim never ran on this backend past
+     * that flood. This walk takes the trim bound
+     * instead: it counts every accepted key, collects
+     * at most the enumeration cap of them, and reports
+     * truncation rather than refusing — the trim then
+     * converges across saves.
+     */
+    listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing>;
 }
 export declare const useSqliteAuthState: (client: SqlAuthClient, options?: SqlAuthStateOptions) => AuthState;
 export declare const useMysqlAuthState: (client: SqlAuthClient, options?: SqlAuthStateOptions) => AuthState;
@@ -328,6 +361,12 @@ export declare class MongoKeyValueStore implements AuthKeyValueStore {
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
+    /**
+     * HB-725 addendum 9: the trim listing (see the SQL
+     * backend) — the cursor walk under the trim bound,
+     * counting accepted ids past the enumeration cap.
+     */
+    listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing>;
 }
 export declare const useMongoAuthState: (collection: MongoAuthCollection, options?: AuthStateOptions) => AuthState;
 /** Minimal redis client the host injects: the commands the backend performs. */
@@ -367,6 +406,15 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
+    /**
+     * HB-725 addendum 9: the trim listing (see the SQL
+     * backend) — the SCAN/KEYS walk under the trim
+     * bound, counting accepted keys past the
+     * enumeration cap instead of refusing at it. The
+     * accept predicate and the returned keys speak the
+     * adapter's key form (this store's prefix stripped).
+     */
+    listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing>;
     /** HB-982 addendum 110: the SCAN cursor walk behind list() — see there. */
     private scanKeys;
 }

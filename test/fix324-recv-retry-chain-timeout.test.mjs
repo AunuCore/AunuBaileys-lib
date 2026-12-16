@@ -126,7 +126,7 @@ test('HB-885 add. 5: a never-settling store lookup times out and the retry chain
 	}
 })
 
-test('HB-1043 add. 7: a never-settling ack lookup parks the rejection instead of hanging', async () => {
+test('HB-1043 add. 7 + add. 37: a never-settling ack lookup surfaces the orphaned rejection at the bound', async () => {
 	const inner = new MemoryMessageStore()
 	let hang = false
 	const store = {
@@ -141,15 +141,21 @@ test('HB-1043 add. 7: a never-settling ack lookup parks the rejection instead of
 		const [settled] = s.port.inject(ackError('ACK-T1'))
 		const verdict = await Promise.race([settled, settle(1000).then(() => 'still-hung')])
 		assert.notEqual(verdict, 'still-hung', 'the ack handler settles at the bound')
-		assert.equal(s.ev.sendRejected.length, 0, 'nothing surfaces off a lookup that never answered')
+		// HB-1043 addendum 37: ack stanzas are not
+		// redelivered, so a rejection parked behind a
+		// lookup that never answered had no consumer
+		// and the verdict vanished silently. The
+		// orphaned rejection surfaces at the bound
+		// instead of parking.
+		assert.equal(s.ev.sendRejected.length, 1, 'the orphaned rejection surfaces at the bound')
+		assert.equal(s.ev.sendRejected[0].code, 'messages/server-rejected')
+		assert.equal(s.service.deadLetters().length, 1)
 
-		// The rejection parked: with the store answering
-		// again, the repeated ack surfaces it exactly once.
+		// A repeated ack records nothing twice.
 		hang = false
 		const [again] = s.port.inject(ackError('ACK-T1'))
 		await again
-		assert.equal(s.ev.sendRejected.length, 1, 'the parked rejection surfaces once the store answers')
-		assert.equal(s.ev.sendRejected[0].code, 'messages/server-rejected')
+		assert.equal(s.ev.sendRejected.length, 1, 'the repeated ack surfaces nothing twice')
 		assert.equal(s.service.deadLetters().length, 1)
 	} finally {
 		s.service.dispose()

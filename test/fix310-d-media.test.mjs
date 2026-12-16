@@ -89,7 +89,7 @@ class FakePort {
 	constructor(responder) {
 		this.queries = []
 		this.responder = responder ?? null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -550,7 +550,7 @@ const VO_KEY = new Uint8Array(32).fill(7)
 const voStub = (id) => ({
 	id,
 	chatId: 'c1',
-	from: '6281@s.whatsapp.net',
+	from: '6281281@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	content: {}
@@ -559,7 +559,7 @@ const voStub = (id) => ({
 const voIntact = (id) => ({
 	id,
 	chatId: 'c1',
-	from: '6281@s.whatsapp.net',
+	from: '6281281@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	content: { image: { mediaKey: VO_KEY, url: 'https://mmg.whatsapp.net/dl/x', viewOnce: true } }
@@ -655,8 +655,8 @@ test('HB-909 add. 1: when no branch yields media, the recorded re-fetch failure 
 // ---- HB-852 add. 2: the participants event names only applied jids ---------------
 
 const GID = '12345@g.us'
-const JID_A = '111@s.whatsapp.net'
-const JID_B = '222@s.whatsapp.net'
+const JID_A = '628111@s.whatsapp.net'
+const JID_B = '628222@s.whatsapp.net'
 
 const groupsWithResponder = (responder) => {
 	const port = new FakePort(responder)

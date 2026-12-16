@@ -339,12 +339,12 @@ test('HB-609 add. 54: pkmsg field 1/6 past MAX_KEY_ID are invalid-ciphertext, no
 test('HB-1027 add. 2: IdentityMap refuses leading-zero user parts instead of keying ghosts', () => {
 	const map = new IdentityMap()
 	assert.throws(() => map.linkAltClaim('628111@s.whatsapp.net', '00123@lid'), hasCode('identity/invalid-link'))
-	assert.throws(() => map.link('00628111@s.whatsapp.net', '123@lid'), hasCode('identity/invalid-link'))
+	assert.throws(() => map.link('00628111@s.whatsapp.net', '628123@lid'), hasCode('identity/invalid-link'))
 	assert.equal(map.size, 0)
 
-	map.link('628111@s.whatsapp.net', '123@lid')
-	assert.equal(map.lidFor('628111@s.whatsapp.net'), '123@lid')
-	assert.equal(map.pnFor('123@lid'), '628111@s.whatsapp.net')
+	map.link('628111@s.whatsapp.net', '628123@lid')
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), '628123@lid')
+	assert.equal(map.pnFor('628123@lid'), '628111@s.whatsapp.net')
 })
 
 // ---- HB-1027 addendum 4: parsePeerId leading-zero names -------------------------
@@ -481,7 +481,7 @@ test('HB-849 add. 6: leading-zero, device-suffixed and non-digit group and parti
 	assert.deepEqual(meta.participants, [{ id: '628333@s.whatsapp.net' }, { id: PEER }])
 	assert.equal(meta.owner, undefined)
 
-	assert.equal(participantIdOf(node('participant', { jid: '00628111@s.whatsapp.net', lid: '123@lid' })), '123@lid')
+	assert.equal(participantIdOf(node('participant', { jid: '00628111@s.whatsapp.net', lid: '628123@lid' })), '628123@lid')
 	assert.equal(participantIdOf(node('participant', { phone_number: '00628111' })), undefined)
 
 	// The ghost spelling never reaches the wire or the cache.

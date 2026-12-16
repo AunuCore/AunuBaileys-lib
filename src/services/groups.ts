@@ -19,7 +19,7 @@ import { hasLoneSurrogate, intrinsicByteLength, safeErrorCode, safeErrorContext 
 import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, childrenNamed, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
+import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
 
 /**
  * Bot-product values recorded for the participant `bot_product`
@@ -27,7 +27,11 @@ import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, childrenNamed
  * participant attribute outside this set is not a recorded value and
  * is not surfaced — the parser never fabricates a product identity.
  */
-export const GROUP_BOT_PRODUCTS = [
+// HB-988 addendum 8: the exported table is frozen — a host
+// mutating the export diverged from the load-time snapshot
+// set the parser judges by, so the export promised products
+// the parser would never surface.
+export const GROUP_BOT_PRODUCTS = Object.freeze([
 	'1p_Caravan',
 	'1p_CoExV2',
 	'1p_GroupMuse',
@@ -39,7 +43,7 @@ export const GROUP_BOT_PRODUCTS = [
 	'1p_WAForWork',
 	'1p_WAIAS',
 	'3p_Agent'
-] as const
+] as const)
 
 export type GroupBotProduct = (typeof GROUP_BOT_PRODUCTS)[number]
 
@@ -222,16 +226,27 @@ interface AttributionFields {
  * HB-849 addendum 16 guard); a cross-domain PN form is
  * the legitimate LID pairing and stands.
  */
+/**
+ * HB-849 addendum 31: the pairing guard as one judgement —
+ * a PN form in the author's own PN class naming a different
+ * userpart names someone else and is omitted; a cross-class
+ * PN form is the legitimate LID pairing and stands. The
+ * parser, the notification actor and the cache merge all
+ * judge through here so no producer stores a pairing the
+ * parser would refuse.
+ */
+const pairedPnOf = (pnCandidate: string | undefined, author: string | undefined): string | undefined =>
+	pnCandidate !== undefined && author !== undefined && classifyAddress(author) === 'user-pn' && pnCandidate.split('@')[0] !== author.split('@')[0]
+		? undefined
+		: pnCandidate
+
 const attributionOf = (node: BinaryNode, authorAttr: string, pnAttr: string, usernameAttr: string): AttributionFields => {
 	const author = userAddressOf(attrOf(node, authorAttr))
 	const pnCandidate = pnAddressOf(attrOf(node, pnAttr))
 	// HB-849 addendum 30: the author's class comes from
 	// classifyAddress, not the '@lid' suffix — a hosted-LID
 	// author read as PN lost its legitimate PN pairing.
-	const authorPn =
-		pnCandidate !== undefined && author !== undefined && classifyAddress(author) === 'user-pn' && pnCandidate.split('@')[0] !== author.split('@')[0]
-			? undefined
-			: pnCandidate
+	const authorPn = pairedPnOf(pnCandidate, author)
 	const authorUsername = usernameFieldOf(attrOf(node, usernameAttr))
 	return {
 		...(author !== undefined ? { author } : {}),
@@ -563,6 +578,32 @@ export const parseParticipantOutcomes = (
 		throw new KernelError(errorCode, `${operation} response carried no outcome node`, {})
 	}
 
+	// HB-1004 addendum 313: the requested list is host
+	// input to an exported parser — a non-array list or a
+	// non-string entry threw raw out of the includes()
+	// probe below instead of this site's verdict. Snapshot
+	// the entries once under a guard.
+	if (!isArrayValue(participantList)) {
+		throw new KernelError(errorCode, `${operation} participant list must be an array of participant ids`, {})
+	}
+
+	const requestedList: string[] = []
+	try {
+		for (const entry of participantList as unknown[]) {
+			if (typeof entry !== 'string') {
+				throw new KernelError(errorCode, `${operation} participant list entries must be participant id strings`, {})
+			}
+
+			requestedList.push(entry)
+		}
+	} catch (error) {
+		if (isKernelError(error)) {
+			throw error
+		}
+
+		throw new KernelError(errorCode, `${operation} participant list could not be read`, {})
+	}
+
 	// An entry without an id names no participant, so it earns no
 	// outcome at all — reporting it with the default '200' would
 	// fabricate a success the server never stated.
@@ -572,8 +613,8 @@ export const parseParticipantOutcomes = (
 	// applied (mirrors the HB-1007 group filter). Only requested
 	// jids earn outcomes; a bare requested id matches its
 	// full-jid answer form.
-	const requested = new Set(participantList)
-	const requestedBare = new Set(participantList.filter((entry) => !entry.includes('@')))
+	const requested = new Set(requestedList)
+	const requestedBare = new Set(requestedList.filter((entry) => !entry.includes('@')))
 	// HB-795 addendum 56: a hosted-form answer for a
 	// plain-form request of the same class and userpart read
 	// as 'missing' — matching compares userpart + address
@@ -582,7 +623,7 @@ export const parseParticipantOutcomes = (
 	// class+userpart keys the cross-form slot; an exact
 	// spelling match always wins first (mirrors groups).
 	const requestedByClass = new Map<string, string>()
-	for (const entry of participantList) {
+	for (const entry of requestedList) {
 		const kind = classifyAddress(entry)
 		if (kind === 'user-pn' || kind === 'user-lid') {
 			const key = `${kind}:${entry.split('@')[0] as string}`
@@ -712,11 +753,38 @@ export const parseParticipantOutcomes = (
  * still yields to a fuller one behind it.
  */
 export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantList: string[]): ParticipantOutcome[] => {
-	const answeredJids = new Set(outcomes.map((entry) => entry.jid))
-	for (const participant of participantList) {
-		if (!answeredJids.has(participant)) {
-			outcomes.push({ jid: participant, status: 'missing' })
+	// HB-1004 addendum 313: both lists are host input to an
+	// exported helper — unreadable shapes threw raw out of
+	// the map/iteration instead of this site's verdict.
+	if (!isArrayValue(outcomes) || !isArrayValue(participantList)) {
+		throw new KernelError('groups/invalid-response', 'fillMissingOutcomes requires outcome and participant arrays', {})
+	}
+
+	const answeredJids = new Set<string>()
+	try {
+		for (const entry of outcomes as unknown[]) {
+			if (!isRecordValue(entry) || typeof entry['jid'] !== 'string') {
+				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes outcomes must carry string jids', {})
+			}
+
+			answeredJids.add(entry['jid'])
 		}
+
+		for (const participant of participantList as unknown[]) {
+			if (typeof participant !== 'string') {
+				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes participant entries must be participant id strings', {})
+			}
+
+			if (!answeredJids.has(participant)) {
+				outcomes.push({ jid: participant, status: 'missing' })
+			}
+		}
+	} catch (error) {
+		if (isKernelError(error)) {
+			throw error
+		}
+
+		throw new KernelError('groups/invalid-response', 'fillMissingOutcomes inputs could not be read', {})
 	}
 
 	return outcomes
@@ -1167,9 +1235,41 @@ const parseGroupEncryptionKey = (node: BinaryNode | undefined): GroupEncryptionK
  */
 const MAX_FIELD_CANDIDATE_CHILDREN = 1024
 
+/**
+ * HB-982 addendum 149: the inner scan of one field
+ * candidate spent its own examined budget, so total inner
+ * work multiplied with the candidate count while the outer
+ * walk counted each candidate once. Every inner scan in
+ * one parse now spends one shared budget — the caller's
+ * examined budget when handed in, else a parse-local one
+ * of the same size the outer walk allows.
+ */
+interface FieldScanBudget {
+	remaining: number
+}
+
+const fieldChildrenNamed = (node: BinaryNode, tag: string, budget: FieldScanBudget): BinaryNode[] => {
+	const children: BinaryNode[] = []
+	for (const entry of iterateChildren(node)) {
+		budget.remaining -= 1
+		if (budget.remaining < 0) {
+			break
+		}
+
+		if (entry.tag === tag) {
+			children.push(entry.node)
+			if (children.length >= MAX_FIELD_CANDIDATE_CHILDREN) {
+				break
+			}
+		}
+	}
+
+	return children
+}
+
 /** The first usable (non-blank) body text a description candidate states, if any. */
-const usableDescriptionBodyOf = (descNode: BinaryNode): string | undefined => {
-	for (const body of childrenNamed(descNode, 'body', MAX_FIELD_CANDIDATE_CHILDREN)) {
+const usableDescriptionBodyOf = (descNode: BinaryNode, budget: FieldScanBudget): string | undefined => {
+	for (const body of fieldChildrenNamed(descNode, 'body', budget)) {
 		const text = nonBlankText(textOf(body))
 		if (text !== undefined) {
 			return text
@@ -1180,9 +1280,9 @@ const usableDescriptionBodyOf = (descNode: BinaryNode): string | undefined => {
 }
 
 /** The key material an encryption_keys candidate states: the first usable group key, plus the first usable membership form key beside it. */
-const usableEncryptionKeysOf = (node: BinaryNode): GroupEncryptionKeys | undefined => {
+const usableEncryptionKeysOf = (node: BinaryNode, budget: FieldScanBudget): GroupEncryptionKeys | undefined => {
 	let groupEncryptionKey: GroupEncryptionKeyMaterial | undefined
-	for (const child of childrenNamed(node, 'group_encryption_key', MAX_FIELD_CANDIDATE_CHILDREN)) {
+	for (const child of fieldChildrenNamed(node, 'group_encryption_key', budget)) {
 		groupEncryptionKey = parseGroupEncryptionKey(child)
 		if (groupEncryptionKey !== undefined) {
 			break
@@ -1194,7 +1294,7 @@ const usableEncryptionKeysOf = (node: BinaryNode): GroupEncryptionKeys | undefin
 	}
 
 	let membershipFormKey: GroupEncryptionKeyMaterial | undefined
-	for (const child of childrenNamed(node, 'membership_form_key', MAX_FIELD_CANDIDATE_CHILDREN)) {
+	for (const child of fieldChildrenNamed(node, 'membership_form_key', budget)) {
 		membershipFormKey = parseGroupEncryptionKey(child)
 		if (membershipFormKey !== undefined) {
 			break
@@ -1262,6 +1362,14 @@ const parseGroupNodeWithTruncation = (
 	// still names the current description version through
 	// its id, exactly as a lone blank description always
 	// did — but a winning body pairs only with its own id.
+	// HB-1004 addendum 313: Math.trunc ran the budget's
+	// valueOf unguarded — a hostile budget object threw raw
+	// out of the exported parser. Only a number budget is
+	// judged; NaN keeps its historical empty cap.
+	if (typeof participantBudget !== 'number') {
+		throw new KernelError('groups/invalid-response', 'group participant budget must be a number', {})
+	}
+
 	const participantCap = Math.max(0, Math.min(MAX_PARTICIPANTS, Math.trunc(participantBudget) || 0))
 	const seenTags = new Set<string>()
 	let descriptionWinner: { description: string; descriptionId?: string; attribution: AttributionFields; setAt?: number } | undefined
@@ -1315,6 +1423,9 @@ const parseGroupNodeWithTruncation = (
 	// long. Every child examined spends the budget now, and
 	// spending it ends the walk whether or not the fields
 	// settled.
+	// HB-982 addendum 149: one inner-scan budget for every
+	// field candidate in this parse (see fieldChildrenNamed).
+	const fieldBudget: FieldScanBudget = examinedBudget ?? { remaining: MAX_PARTICIPANT_EXAMINE }
 	let childrenExamined = 0
 	// HB-897 addendum 8: a walk stopped by either examined
 	// budget never saw the children behind the stop point —
@@ -1347,7 +1458,7 @@ const parseGroupNodeWithTruncation = (
 				}
 
 				if (descriptionWinner === undefined) {
-					const body = usableDescriptionBodyOf(entry)
+					const body = usableDescriptionBodyOf(entry, fieldBudget)
 					if (body !== undefined) {
 						// HB-1078: the winning candidate's
 						// attribution rides with its body —
@@ -1439,7 +1550,7 @@ const parseGroupNodeWithTruncation = (
 				// usable one carries no recorded key
 				// material and states nothing.
 				if (encryptionWinner === undefined) {
-					encryptionWinner = usableEncryptionKeysOf(entry)
+					encryptionWinner = usableEncryptionKeysOf(entry, fieldBudget)
 				}
 			}
 		} else {
@@ -1592,7 +1703,12 @@ const parseGroupNodeWithTruncation = (
 		// presence reading; a present-but-unrecorded state
 		// fabricates no ON.
 		joinApprovalMode: joinApprovalWinner ?? (seenTags.has('membership_approval_mode') && !joinApprovalStateSeen),
-		isCommunity: seenTags.has('parent')
+		// HB-914 addendum 16: one isCommunity semantics in
+		// both parsers — a <parent> or <default_sub_community>
+		// child marks the community node itself; a
+		// <linked_parent> child marks a sub-group pointing at
+		// its parent and never makes this node a community.
+		isCommunity: seenTags.has('parent') || seenTags.has('default_sub_community')
 	}
 
 	// HB-914: the same binary coercion as the notification path —
@@ -2095,7 +2211,29 @@ export class GroupsService implements DomainService {
 		this.metadataCacheSize = size === undefined ? DEFAULT_METADATA_CACHE_SIZE : size
 		this.iq = new IqClient(port)
 		this.subscribeCacheListeners()
-		this.subscribeParticipatingSync()
+		// HB-899 addendum 20: the participating-sync
+		// subscribe ran after the cache listeners landed —
+		// its refusal failed construction but left the
+		// cache handlers live on a service nobody owns
+		// (the disposed latch starts clear, so the orphans
+		// kept reading bus payloads). Roll the pair back
+		// before the refusal propagates.
+		try {
+			this.subscribeParticipatingSync()
+		} catch (error) {
+			this.cacheSubscriptionGeneration += 1
+			const unsubscribeGroupsUpdate = this.unsubscribeGroupsUpdate
+			this.unsubscribeGroupsUpdate = undefined
+			const unsubscribeGroupParticipantsUpdate = this.unsubscribeGroupParticipantsUpdate
+			this.unsubscribeGroupParticipantsUpdate = undefined
+			const groupsUpdateHandler = this.groupsUpdateHandler
+			this.groupsUpdateHandler = undefined
+			const groupParticipantsHandler = this.groupParticipantsHandler
+			this.groupParticipantsHandler = undefined
+			this.releaseCacheSubscription('groups.update', groupsUpdateHandler, unsubscribeGroupsUpdate)
+			this.releaseCacheSubscription('group-participants.update', groupParticipantsHandler, unsubscribeGroupParticipantsUpdate)
+			throw error
+		}
 	}
 
 	/**
@@ -2275,7 +2413,11 @@ export class GroupsService implements DomainService {
 		}
 
 		try {
-			;(offSlot as (e: K, h: (payload: ServiceEventMap[K]) => void) => void).call(this.bus, event, handler)
+			// HB-676 addendum 151: the off() result was
+			// discarded — an async off() rejection escaped
+			// dispose() unhandled while the unsubscribe
+			// handle beside it was settled. Settle both.
+			settleThenable((offSlot as (e: K, h: (payload: ServiceEventMap[K]) => void) => unknown).call(this.bus, event, handler))
 		} catch {
 			// The generation guard still silences the handler.
 		}
@@ -2812,14 +2954,23 @@ export class GroupsService implements DomainService {
 		// without explicit attribution fields takes the
 		// actor triple as its attribution.
 		const actorAuthor = typeof author === 'string' ? userAddressOf(author) : undefined
-		const actorAuthorPn = typeof authorPn === 'string' ? pnAddressOf(authorPn) : undefined
+		// HB-849 addendum 31: the merge judged PN forms by
+		// domain alone — a PN-form naming a different
+		// userpart than its PN author stored a ghost
+		// pairing the parser omits. Every PN merge takes
+		// the pairedPnOf guard against its effective
+		// author; a Pn-only update is judged against the
+		// cached author below, once the entry is known.
+		const actorAuthorPn = pairedPnOf(typeof authorPn === 'string' ? pnAddressOf(authorPn) : undefined, actorAuthor)
 		const actorAuthorUsername = typeof authorUsername === 'string' ? usernameFieldOf(authorUsername) : undefined
 		const subjectAuthorMerge =
 			(typeof subjectAuthor === 'string' ? userAddressOf(subjectAuthor) : undefined) ??
 			(subjectMerge !== undefined ? actorAuthor : undefined)
-		const subjectAuthorPnMerge =
+		let subjectAuthorPnMerge = pairedPnOf(
 			(typeof subjectAuthorPn === 'string' ? pnAddressOf(subjectAuthorPn) : undefined) ??
-			(subjectMerge !== undefined ? actorAuthorPn : undefined)
+				(subjectMerge !== undefined ? actorAuthorPn : undefined),
+			subjectAuthorMerge
+		)
 		const subjectAuthorUsernameMerge =
 			(typeof subjectAuthorUsername === 'string' ? usernameFieldOf(subjectAuthorUsername) : undefined) ??
 			(subjectMerge !== undefined ? actorAuthorUsername : undefined)
@@ -2827,14 +2978,16 @@ export class GroupsService implements DomainService {
 		const descriptionAuthorMerge =
 			(typeof descriptionAuthor === 'string' ? userAddressOf(descriptionAuthor) : undefined) ??
 			(descriptionMerge !== undefined ? actorAuthor : undefined)
-		const descriptionAuthorPnMerge =
+		let descriptionAuthorPnMerge = pairedPnOf(
 			(typeof descriptionAuthorPn === 'string' ? pnAddressOf(descriptionAuthorPn) : undefined) ??
-			(descriptionMerge !== undefined ? actorAuthorPn : undefined)
+				(descriptionMerge !== undefined ? actorAuthorPn : undefined),
+			descriptionAuthorMerge
+		)
 		const descriptionAuthorUsernameMerge =
 			(typeof descriptionAuthorUsername === 'string' ? usernameFieldOf(descriptionAuthorUsername) : undefined) ??
 			(descriptionMerge !== undefined ? actorAuthorUsername : undefined)
 		const descriptionSetAtMerge = strictEpochSeconds(descriptionSetAt)
-		const ownerPnMerge = typeof ownerPn === 'string' ? pnAddressOf(ownerPn) : undefined
+		let ownerPnMerge = typeof ownerPn === 'string' ? pnAddressOf(ownerPn) : undefined
 		const ownerUsernameMerge = typeof ownerUsername === 'string' ? usernameFieldOf(ownerUsername) : undefined
 		const hasAttributionMerge =
 			subjectAuthorMerge !== undefined ||
@@ -2897,6 +3050,20 @@ export class GroupsService implements DomainService {
 			return
 		}
 
+		// HB-849 addendum 31: a Pn-only update states no
+		// author of its own, so its PN form pairs with the
+		// cached author it would attach to; the owner PN
+		// pairs with the cached owner the same way.
+		if (subjectAuthorMerge === undefined) {
+			subjectAuthorPnMerge = pairedPnOf(subjectAuthorPnMerge, cached.subjectAuthor)
+		}
+
+		if (descriptionAuthorMerge === undefined) {
+			descriptionAuthorPnMerge = pairedPnOf(descriptionAuthorPnMerge, cached.descriptionAuthor)
+		}
+
+		ownerPnMerge = pairedPnOf(ownerPnMerge, cached.owner)
+
 		let mergedChanged = false
 		if (subjectMerge !== undefined) {
 			mergedChanged = mergedChanged || cached.subject !== subjectMerge
@@ -2933,9 +3100,13 @@ export class GroupsService implements DomainService {
 			} else {
 				delete cached.subjectSetAt
 			}
-		} else {
+		} else if (cached.subject !== '') {
 			// An attribution-only statement (no subject
 			// beside it) merges the fields it states.
+			// HB-1078 addendum 2: only onto a stated
+			// subject — attribution merged onto the
+			// unstated ('') subject published an author
+			// for a subject the parser never stated.
 			if (subjectAuthorMerge !== undefined) {
 				mergedChanged = mergedChanged || cached.subjectAuthor !== subjectAuthorMerge
 				cached.subjectAuthor = subjectAuthorMerge
@@ -3028,11 +3199,35 @@ export class GroupsService implements DomainService {
 				delete cached.descriptionId
 			}
 		} else if (descriptionIdMerge !== undefined) {
-			mergedChanged = mergedChanged || cached.descriptionId !== descriptionIdMerge
+			// HB-912 addendum 12: an id stated without its
+			// body names a description version whose body
+			// this update does not state — pairing it with
+			// the cached body fabricated a body/id pair
+			// the server never stated (the addendum 10
+			// judgement, mirrored). The body and its
+			// attribution clear; the id stands alone, as
+			// the parser's id fallback does.
+			mergedChanged =
+				mergedChanged ||
+				cached.description !== undefined ||
+				cached.descriptionAuthor !== undefined ||
+				cached.descriptionAuthorPn !== undefined ||
+				cached.descriptionAuthorUsername !== undefined ||
+				cached.descriptionSetAt !== undefined ||
+				cached.descriptionId !== descriptionIdMerge
+			delete cached.description
+			delete cached.descriptionAuthor
+			delete cached.descriptionAuthorPn
+			delete cached.descriptionAuthorUsername
+			delete cached.descriptionSetAt
 			cached.descriptionId = descriptionIdMerge
 		}
 
-		if (!descriptionDelete && descriptionMerge === undefined) {
+		// HB-1078 addendum 2: description attribution merges
+		// only onto a stated body — attribution merged onto
+		// an absent body published an author for a
+		// description that does not stand.
+		if (!descriptionDelete && descriptionMerge === undefined && cached.description !== undefined) {
 			if (descriptionAuthorMerge !== undefined) {
 				mergedChanged = mergedChanged || cached.descriptionAuthor !== descriptionAuthorMerge
 				cached.descriptionAuthor = descriptionAuthorMerge
@@ -3449,6 +3644,12 @@ export class GroupsService implements DomainService {
 
 		if (this.epochCurrent(epochAtSend)) {
 			this.invalidateGroupMetadata(jid)
+			// HB-865 addendum 7: a successful leave announces
+			// the departure on the participants event, like
+			// the community leave does — hosts following the
+			// bus saw the community departure but never the
+			// group one.
+			this.emitEvent('group-participants.update', { id, action: 'remove' })
 		}
 	}
 
@@ -4626,9 +4827,20 @@ export class GroupsService implements DomainService {
 
 	async getInviteInfo(code: string): Promise<GroupMetadata> {
 		this.assertLive()
+		const epochAtSend = this.metadataCacheEpoch
 		this.assertInviteCode(code)
 		const result = await this.groupServerQuery('get', [{ tag: 'invite', attrs: { code } }])
-		return parseMetadataResponse(result)
+		const metadata = parseMetadataResponse(result)
+		// HB-865 addendum 6: a fresh invite-info read is
+		// newer than the cache entry for the same id —
+		// invalidate it like the community read does
+		// (addendum 5), so the next metadata read refetches
+		// instead of serving the pre-invite subject.
+		if (this.epochCurrent(epochAtSend)) {
+			this.invalidateGroupMetadata(metadata.id)
+		}
+
+		return metadata
 	}
 
 	async settingUpdate(
@@ -4722,22 +4934,35 @@ export class GroupsService implements DomainService {
 		// (an event naming only the applied key).
 		const applied: { announce?: boolean; restrict?: boolean; memberAddMode?: 'admin' | 'all_member' } = {}
 		let attempted = false
-		const epochAtSend = this.metadataCacheEpoch
+		// HB-631 addendum 20: the epoch was pinned once at
+		// the head — a dispose -> start cycle landing
+		// between the queries moved the epoch, so the later
+		// query departed and landed in the NEW lifecycle
+		// while the finally stayed gated on the old epoch
+		// and published nothing there. Re-pin before each
+		// query: the publish gate judges the lifecycle the
+		// last query actually departed in. A single query
+		// resolving across the cycle still publishes
+		// nothing (addendum 9) — no re-pin happens after it.
+		let epochAtSend = this.metadataCacheEpoch
 		try {
 			if (announce !== undefined) {
 				attempted = true
+				epochAtSend = this.metadataCacheEpoch
 				await this.groupQuery(jid, 'set', [{ tag: announce ? 'announcement' : 'not_announcement', attrs: {} }])
 				applied.announce = announce
 			}
 
 			if (restrict !== undefined) {
 				attempted = true
+				epochAtSend = this.metadataCacheEpoch
 				await this.groupQuery(jid, 'set', [{ tag: restrict ? 'locked' : 'unlocked', attrs: {} }])
 				applied.restrict = restrict
 			}
 
 			if (memberAddMode !== undefined) {
 				attempted = true
+				epochAtSend = this.metadataCacheEpoch
 				await this.groupQuery(jid, 'set', [
 					{
 						tag: 'member_add_mode',

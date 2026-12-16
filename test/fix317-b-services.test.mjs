@@ -22,8 +22,8 @@ import { PresenceService } from '../dist/esm/services/presence.js'
 import { PrivacyService } from '../dist/esm/services/privacy.js'
 
 const hasCode = (code) => (err) => err && err.code === code
-const JID = '6282@s.whatsapp.net'
-const ME = '6281@s.whatsapp.net'
+const JID = '6282282@s.whatsapp.net'
+const ME = '6281281@s.whatsapp.net'
 
 const iq = (content) => ({ tag: 'iq', attrs: { type: 'result' }, content })
 const usyncList = (users) =>
@@ -327,7 +327,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 	await fire({
 		tag: 'notification',
 		attrs: { from: JID, id: 'n7', type: 'devices' },
-		content: [{ tag: 'add', attrs: {}, content: [{ tag: 'device', attrs: { jid: '6282:1@s.whatsapp.net' } }] }]
+		content: [{ tag: 'add', attrs: {}, content: [{ tag: 'device', attrs: { jid: '6282282:1@s.whatsapp.net' } }] }]
 	})
 	await fire({
 		tag: 'notification',
@@ -338,7 +338,7 @@ test('HB-1018 add. 13: notifications blank from/id/subject/invite/collection/blo
 	})
 	assert.deepEqual(dirty, ['critical_block'])
 	assert.equal(devices.length, 1)
-	assert.deepEqual(devices[0].devices, ['6282:1@s.whatsapp.net'])
+	assert.deepEqual(devices[0].devices, ['6282282:1@s.whatsapp.net'])
 	assert.ok(bus.events.some(([name, payload]) => name === 'groups.update' && payload.groups[0].subject === 'Hello World'))
 	assert.ok(bus.events.some(([name, payload]) => name === 'groups.update' && payload.groups[0].inviteCode === 'AbC123'))
 	assert.ok(bus.events.some(([name]) => name === 'newsletter.reaction'))

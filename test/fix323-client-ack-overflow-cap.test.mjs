@@ -40,7 +40,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -109,7 +109,7 @@ test('HB-1035 add. 18: past both ack caps a stanza is acked immediately instead 
 		for (let i = 0; i < total; i += 1) {
 			await pushNode(rig, {
 				tag: 'message',
-				attrs: { id: `OV-${i}`, from: '12345@s.whatsapp.net', type: 'chat' },
+				attrs: { id: `OV-${i}`, from: '6212345@s.whatsapp.net', type: 'chat' },
 				content: []
 			})
 		}

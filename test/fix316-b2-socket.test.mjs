@@ -198,26 +198,26 @@ test('HB-1018 add. 8: resolveOutboundAddress refuses whitespace address/kind/alt
 	assert.throws(() => resolveOutboundAddress({ address: ' ', contentKind: 'text' }), invalid)
 	assert.throws(() => resolveOutboundAddress({ address: '123 @lid', contentKind: 'text' }), invalid)
 	assert.throws(() => resolveOutboundAddress({ address: '', contentKind: 'text' }), invalid)
-	assert.throws(() => resolveOutboundAddress({ address: '123@lid', contentKind: '' }), invalid)
-	assert.throws(() => resolveOutboundAddress({ address: '123@lid', contentKind: ' ' }), invalid)
+	assert.throws(() => resolveOutboundAddress({ address: '628123@lid', contentKind: '' }), invalid)
+	assert.throws(() => resolveOutboundAddress({ address: '628123@lid', contentKind: ' ' }), invalid)
 	// The padded kind must not slip past the PN-only set check.
-	assert.throws(() => resolveOutboundAddress({ address: '123@lid', contentKind: ' interactive' }), invalid)
+	assert.throws(() => resolveOutboundAddress({ address: '628123@lid', contentKind: ' interactive' }), invalid)
 	assert.throws(
-		() => resolveOutboundAddress({ address: '123@lid', contentKind: 'interactive', alternateAddress: ' ' }),
+		() => resolveOutboundAddress({ address: '628123@lid', contentKind: 'interactive', alternateAddress: ' ' }),
 		invalid
 	)
 	assert.throws(
-		() => resolveOutboundAddress({ address: '123@lid', contentKind: 'interactive', alternateAddress: '' }),
+		() => resolveOutboundAddress({ address: '628123@lid', contentKind: 'interactive', alternateAddress: '' }),
 		invalid
 	)
-	assert.deepEqual(resolveOutboundAddress({ address: '123@lid', contentKind: 'text' }), {
-		address: '123@lid',
+	assert.deepEqual(resolveOutboundAddress({ address: '628123@lid', contentKind: 'text' }), {
+		address: '628123@lid',
 		rewritten: false
 	})
-	const held = resolveOutboundAddress({ address: '123@lid', contentKind: 'interactive' })
+	const held = resolveOutboundAddress({ address: '628123@lid', contentKind: 'interactive' })
 	assert.equal(held.held, true)
 	assert.deepEqual(
-		resolveOutboundAddress({ address: '123@lid', contentKind: 'interactive', alternateAddress: '6281@s.whatsapp.net' }),
-		{ address: '6281@s.whatsapp.net', rewritten: true, rule: 'pn-only-content' }
+		resolveOutboundAddress({ address: '628123@lid', contentKind: 'interactive', alternateAddress: '6281281@s.whatsapp.net' }),
+		{ address: '6281281@s.whatsapp.net', rewritten: true, rule: 'pn-only-content' }
 	)
 })

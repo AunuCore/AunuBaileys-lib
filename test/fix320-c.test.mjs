@@ -120,7 +120,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 const registeredClient = async (options = {}) => {
@@ -160,8 +160,8 @@ test('HB-1004 add. 79: query() binds the response to the stanza actually sent, n
 			get: () => {
 				reads += 1
 				return reads <= 1
-					? { to: '111@s.whatsapp.net', type: 'get', xmlns: 'w:p', id: 'QGET1' }
-					: { to: '222@s.whatsapp.net', type: 'get', xmlns: 'w:p', id: 'QGET1' }
+					? { to: '628111@s.whatsapp.net', type: 'get', xmlns: 'w:p', id: 'QGET1' }
+					: { to: '628222@s.whatsapp.net', type: 'get', xmlns: 'w:p', id: 'QGET1' }
 			}
 		})
 		let settled = 'pending'
@@ -175,13 +175,13 @@ test('HB-1004 add. 79: query() binds the response to the stanza actually sent, n
 		)
 		await waitFor(() => rig.receivedNodes.some((n) => n.attrs?.id === 'QGET1'), 'outgoing QGET1')
 		const outgoing = rig.receivedNodes.find((n) => n.attrs?.id === 'QGET1')
-		assert.equal(outgoing.attrs.to, '111@s.whatsapp.net', 'the sent stanza carries the first attrs snapshot')
-		await pushNode(rig, { tag: 'iq', attrs: { id: 'QGET1', type: 'result', from: '222@s.whatsapp.net', xmlns: 'w:p' }, content: [] })
+		assert.equal(outgoing.attrs.to, '628111@s.whatsapp.net', 'the sent stanza carries the first attrs snapshot')
+		await pushNode(rig, { tag: 'iq', attrs: { id: 'QGET1', type: 'result', from: '628222@s.whatsapp.net', xmlns: 'w:p' }, content: [] })
 		await settle()
 		assert.equal(settled, 'pending', 'a response from a non-destination does not settle the query')
-		await pushNode(rig, { tag: 'iq', attrs: { id: 'QGET1', type: 'result', from: '111@s.whatsapp.net', xmlns: 'w:p' }, content: [] })
+		await pushNode(rig, { tag: 'iq', attrs: { id: 'QGET1', type: 'result', from: '628111@s.whatsapp.net', xmlns: 'w:p' }, content: [] })
 		await queryPromise
-		assert.equal(settled, 'resolved:111@s.whatsapp.net')
+		assert.equal(settled, 'resolved:628111@s.whatsapp.net')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()
@@ -217,17 +217,17 @@ test('HB-1018 add. 30: core ack refuses whitespace/C0/DEL identifiers and echoes
 	try {
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'MSG-CTRL', from: '999@s.whatsapp.net', participant: '888\u0001@s.whatsapp.net', type: 'a b' },
+			attrs: { id: 'MSG-CTRL', from: '628999@s.whatsapp.net', participant: '888\u0001@s.whatsapp.net', type: 'a b' },
 			content: []
 		})
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'BAD\u0001ID', from: '999@s.whatsapp.net', type: 'text' },
+			attrs: { id: 'BAD\u0001ID', from: '628999@s.whatsapp.net', type: 'text' },
 			content: []
 		})
 		await pushNode(rig, {
 			tag: 'message',
-			attrs: { id: 'MSG-OK', from: '999@s.whatsapp.net', participant: '888@s.whatsapp.net', type: 'text' },
+			attrs: { id: 'MSG-OK', from: '628999@s.whatsapp.net', participant: '628888@s.whatsapp.net', type: 'text' },
 			content: []
 		})
 		await waitFor(
@@ -246,7 +246,7 @@ test('HB-1018 add. 30: core ack refuses whitespace/C0/DEL identifiers and echoes
 			'a control-bearing stanza id is never acked'
 		)
 		const okAck = acks.find((ack) => ack.attrs.id === 'MSG-OK')
-		assert.equal(okAck.attrs.participant, '888@s.whatsapp.net')
+		assert.equal(okAck.attrs.participant, '628888@s.whatsapp.net')
 		assert.equal(okAck.attrs.type, 'text')
 	} finally {
 		await client.end().catch(() => {})

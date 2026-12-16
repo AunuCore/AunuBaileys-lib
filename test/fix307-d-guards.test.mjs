@@ -70,13 +70,13 @@ const textOf = (built) => {
 }
 
 const GID = '12345@g.us'
-const MEMBER = '111@s.whatsapp.net'
+const MEMBER = '628111@s.whatsapp.net'
 
 const groupResponse = (subject = 'Original') =>
 	iqResult([
-		node('group', { id: '12345', subject, creator: '111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
-			node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' }),
-			node('participant', { jid: '222@s.whatsapp.net' })
+		node('group', { id: '12345', subject, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '2' }, [
+			node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' }),
+			node('participant', { jid: '628222@s.whatsapp.net' })
 		])
 	])
 

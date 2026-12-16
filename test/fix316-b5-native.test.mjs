@@ -79,8 +79,8 @@ test('A1 sendReviewAndPay whitespace target never reaches the sender', async () 
 		(err) => err.code === 'content/native-flow-invalid-target'
 	)
 	assert.equal(sentTo, null)
-	assert.equal(await sendReviewAndPay(sender, '6281@s.whatsapp.net', golden), 'sent')
-	assert.equal(sentTo, '6281@s.whatsapp.net')
+	assert.equal(await sendReviewAndPay(sender, '6281281@s.whatsapp.net', golden), 'sent')
+	assert.equal(sentTo, '6281281@s.whatsapp.net')
 })
 
 test('A2 legacy button/row ids and display text whitespace is rejected', () => {
@@ -102,13 +102,13 @@ test('A2 legacy button/row ids and display text whitespace is rejected', () => {
 test('A3 rich key/hscroll/action whitespace is rejected', () => {
 	const text = [{ kind: 'text', text: 'hi there' }]
 	throwsCode(() => buildRichEdit({ chat: ' ', id: 'ABC' }, text), 'content/rich-invalid-key')
-	throwsCode(() => buildRichEdit({ chat: '6281@s.whatsapp.net', id: 'a b' }, text), 'content/rich-invalid-key')
+	throwsCode(() => buildRichEdit({ chat: '6281281@s.whatsapp.net', id: 'a b' }, text), 'content/rich-invalid-key')
 	throwsCode(
-		() => buildRichEdit({ chat: '6281@s.whatsapp.net', id: 'ABC', participant: ' ' }, text),
+		() => buildRichEdit({ chat: '6281281@s.whatsapp.net', id: 'ABC', participant: ' ' }, text),
 		'content/rich-invalid-key'
 	)
 	throwsCode(
-		() => buildRichEdit({ chat: '6281@s.whatsapp.net', id: 'ABC', participant: 'a b' }, text),
+		() => buildRichEdit({ chat: '6281281@s.whatsapp.net', id: 'ABC', participant: 'a b' }, text),
 		'content/rich-invalid-key'
 	)
 	for (const bad of [' ', 'a b']) {
@@ -127,8 +127,8 @@ test('A3 rich key/hscroll/action whitespace is rejected', () => {
 		'content/rich-invalid-primitive'
 	)
 	// Normal key + participant, hscroll and action compile fine.
-	const edit = buildRichEdit({ chat: '1202@g.us', id: 'ABC', participant: '6281@s.whatsapp.net' }, text)
-	assert.equal(edit.key.participant, '6281@s.whatsapp.net')
+	const edit = buildRichEdit({ chat: '1202@g.us', id: 'ABC', participant: '6281281@s.whatsapp.net' }, text)
+	assert.equal(edit.key.participant, '6281281@s.whatsapp.net')
 	assert.equal(compileRichMessage([...text, { kind: 'hscroll', items: [{ id: 'i1', title: 'My title' }] }]).deferred.length, 1)
 	assert.equal(compileRichMessage([...text, { kind: 'footerAction', label: 'go now', actionId: 'go' }]).deferred.length, 1)
 })
@@ -138,16 +138,16 @@ test('A4 scheduled id whitespace is rejected', () => {
 	const now = 1700000000
 	const encode = (id) => () =>
 		encodeScheduledMessage(
-			{ chatId: '6281@s.whatsapp.net', content: { text: 'hi' }, sendAtSeconds: now + 3600, nowSeconds: now, id },
+			{ chatId: '6281281@s.whatsapp.net', content: { text: 'hi' }, sendAtSeconds: now + 3600, nowSeconds: now, id },
 			key
 		)
 	for (const bad of ['', ' ', 'a b']) {
 		throwsCode(encode(bad), 'scheduled/invalid-input')
 	}
 
-	throwsCode(() => buildScheduledMsgMetaNode({ id: 'a b', chatId: '6281@s.whatsapp.net', sendAtSeconds: now }), 'scheduled/invalid-input')
+	throwsCode(() => buildScheduledMsgMetaNode({ id: 'a b', chatId: '6281281@s.whatsapp.net', sendAtSeconds: now }), 'scheduled/invalid-input')
 	throwsCode(
-		() => buildUnscheduleProtocolMessage({ chatId: '6281@s.whatsapp.net', scheduledId: ' ' }),
+		() => buildUnscheduleProtocolMessage({ chatId: '6281281@s.whatsapp.net', scheduledId: ' ' }),
 		'scheduled/invalid-input'
 	)
 	assert.equal(encode('sched-1')().id, 'sched-1')
@@ -156,11 +156,11 @@ test('A4 scheduled id whitespace is rejected', () => {
 // ---- HB-1004 addendum 57 ---------------------------------------------------
 
 test('B1 copyLegacyContext snapshots quoted/forwardedNewsletter/groupStatus/spoiler', () => {
-	const quoted = { key: { id: 'Q1', chat: '6281@s.whatsapp.net' }, text: 'orig' }
+	const quoted = { key: { id: 'Q1', chat: '6281281@s.whatsapp.net' }, text: 'orig' }
 	const forwardedNewsletter = { newsletterJid: '120363@newsletter', serverMessageId: 5 }
 	const groupStatus = { status: 'orig' }
 	const spoiler = { enabled: true }
-	const mentions = ['6281@s.whatsapp.net']
+	const mentions = ['6281281@s.whatsapp.net']
 	const converted = convertLegacyInteractive({
 		buttons: {
 			contentText: 'hi',
@@ -181,7 +181,7 @@ test('B1 copyLegacyContext snapshots quoted/forwardedNewsletter/groupStatus/spoi
 	forwardedNewsletter.serverMessageId = 99
 	groupStatus.status = 'HACKED'
 	spoiler.enabled = false
-	mentions.push('6282@s.whatsapp.net')
+	mentions.push('6282282@s.whatsapp.net')
 	assert.equal(converted.interactive.quoted.text, 'orig')
 	assert.equal(converted.interactive.quoted.key.id, 'Q1')
 	assert.equal(converted.interactive.forwardedNewsletter.serverMessageId, 5)

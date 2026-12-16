@@ -22,25 +22,25 @@ const communityWith = (attrs, children) => node('community', { id: '120363000000
 test('item 264: a hosted-LID roster primary keeps its PN pairing and dedupes cross-form', () => {
 	const metadata = parseGroupNode(
 		groupWith({ size: '2' }, [
-			node('participant', { jid: '999@hosted.lid', phone_number: '628999@s.whatsapp.net' }),
+			node('participant', { jid: '628999@hosted.lid', phone_number: '628999@s.whatsapp.net' }),
 			node('participant', { jid: '628999@s.whatsapp.net' })
 		])
 	)
 	assert.equal(metadata.participants.length, 1, 'one person in hosted-LID and PN forms is one participant')
-	assert.equal(metadata.participants[0].id, '999@hosted.lid')
+	assert.equal(metadata.participants[0].id, '628999@hosted.lid')
 	assert.equal(metadata.participants[0].phoneNumber, '628999@s.whatsapp.net')
 })
 
 test('item 264: a foreign LID pairing on a hosted-LID primary suppresses nobody', () => {
 	const metadata = parseGroupNode(
 		groupWith({ size: '2' }, [
-			node('participant', { jid: '999@hosted.lid', lid: '555@lid' }),
-			node('participant', { jid: '555@lid' })
+			node('participant', { jid: '628999@hosted.lid', lid: '628555@lid' }),
+			node('participant', { jid: '628555@lid' })
 		])
 	)
 	assert.deepEqual(
 		metadata.participants.map((participant) => participant.id),
-		['999@hosted.lid', '555@lid'],
+		['628999@hosted.lid', '628555@lid'],
 		'the ghost pairing is omitted and the legitimate 555 entry stands'
 	)
 	assert.equal(metadata.participants[0].lid, undefined)
@@ -49,7 +49,7 @@ test('item 264: a foreign LID pairing on a hosted-LID primary suppresses nobody'
 test('item 264: the community roster judges the hosted-LID class the same way', () => {
 	const metadata = parseCommunityNode(
 		communityWith({ size: '2' }, [
-			node('participant', { jid: '999@hosted.lid', phone_number: '628999@s.whatsapp.net' }),
+			node('participant', { jid: '628999@hosted.lid', phone_number: '628999@s.whatsapp.net' }),
 			node('participant', { jid: '628999@s.whatsapp.net' })
 		])
 	)
@@ -59,16 +59,16 @@ test('item 264: the community roster judges the hosted-LID class the same way', 
 
 test('item 264: a hosted-LID owner and subject author keep their PN pairings', () => {
 	const metadata = parseGroupNode(
-		groupWith({ creator: '999@hosted.lid', creator_pn: '628999@s.whatsapp.net', s_o: '111@hosted.lid', s_o_pn: '628111@s.whatsapp.net' }, [])
+		groupWith({ creator: '628999@hosted.lid', creator_pn: '628999@s.whatsapp.net', s_o: '628111@hosted.lid', s_o_pn: '628111@s.whatsapp.net' }, [])
 	)
-	assert.equal(metadata.owner, '999@hosted.lid')
+	assert.equal(metadata.owner, '628999@hosted.lid')
 	assert.equal(metadata.ownerPn, '628999@s.whatsapp.net')
-	assert.equal(metadata.subjectAuthor, '111@hosted.lid')
+	assert.equal(metadata.subjectAuthor, '628111@hosted.lid')
 	assert.equal(metadata.subjectAuthorPn, '628111@s.whatsapp.net')
 })
 
 test('item 264: the community owner pairing survives a hosted-LID creator', () => {
-	const metadata = parseCommunityNode(communityWith({ creator: '999@hosted.lid', creator_pn: '628999@s.whatsapp.net' }, []))
+	const metadata = parseCommunityNode(communityWith({ creator: '628999@hosted.lid', creator_pn: '628999@s.whatsapp.net' }, []))
 	assert.equal(metadata.ownerPn, '628999@s.whatsapp.net')
 })
 
@@ -89,21 +89,21 @@ test('item 264: a hosted-LID notification participant dedupes with its PN form',
 	handlers.get('notification')?.(
 		node('notification', { type: 'w:gp2', from: GROUP, id: 'N264', t: '1700000002' }, [
 			node('add', {}, [
-				node('participant', { jid: '999@hosted.lid', phone_number: '628999@s.whatsapp.net' }),
+				node('participant', { jid: '628999@hosted.lid', phone_number: '628999@s.whatsapp.net' }),
 				node('participant', { jid: '628999@s.whatsapp.net' })
 			])
 		])
 	)
 	await tick()
 	assert.equal(updates.length, 1)
-	assert.deepEqual(updates[0].participants, ['999@hosted.lid'], 'one person in two forms emits once')
+	assert.deepEqual(updates[0].participants, ['628999@hosted.lid'], 'one person in two forms emits once')
 	service.dispose()
 })
 
 test('item 264 control: a plain @lid primary keeps the recorded pairing judgement', () => {
 	const metadata = parseGroupNode(
 		groupWith({ size: '2' }, [
-			node('participant', { jid: '999@lid', phone_number: '628999@s.whatsapp.net' }),
+			node('participant', { jid: '628999@lid', phone_number: '628999@s.whatsapp.net' }),
 			node('participant', { jid: '628999@s.whatsapp.net' })
 		])
 	)

@@ -205,11 +205,20 @@ test('HB-905 add. 3: peerSessionInfo answers unknown when a sibling entry is out
 	const info = await a.peerSessionInfo(B_PEER)
 	assert.ok(info !== undefined, 'control: the genuine record speaks')
 
+	// Batch 3.0.26 amendment (item 20, HB-905 add. 6): a
+	// closed sibling is judged against the load guard's
+	// cheap domain — registrationId in [1, MAX],
+	// baseKeyType in {1, 2}, and indexInfo.baseKey naming
+	// its canonical map key (a real 33-byte prefixed
+	// public key). The sibling therefore rides a genuine
+	// minted public key, not a fill-byte string.
+	const otherKey = Buffer.from(
+		(await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()).publicKey
+	).toString('base64')
 	const withSibling = (closed) =>
 		tamperRecord(genuine, (entry, record) => {
 			const sibling = JSON.parse(JSON.stringify(entry))
 			// A second entry under a different, well-formed map key.
-			const otherKey = Buffer.from(new Uint8Array(33).fill(7)).toString('base64')
 			sibling.indexInfo.baseKey = otherKey
 			sibling.indexInfo.closed = closed
 			record._sessions[otherKey] = sibling

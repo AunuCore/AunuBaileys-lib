@@ -12,6 +12,7 @@ export declare const SYNC_ACTION_FIELD: Readonly<{
     readonly clearChat: 21;
     readonly deleteChat: 22;
     readonly favorites: 56;
+    readonly labelSchedule: 105;
 }>;
 /** Mutation operation values (wire facts): SET = 0, REMOVE = 1. */
 export type PatchOperation = 'SET' | 'REMOVE';
@@ -365,5 +366,40 @@ export declare const broadcastListEventFromAction: (action: AppliedAppStateActio
 } | {
     event: "broadcast-lists.delete";
     id: string;
+} | undefined;
+export interface LabelScheduleWindow {
+    /** Days the window applies to (day numbers 0..7 as the schema enumerates them). */
+    days: number[];
+    /** Window start, minutes into the day (0..1440). */
+    startMinutes: number;
+    /** Window end, minutes into the day (0..1440). */
+    endMinutes: number;
+}
+export interface LabelScheduleAction {
+    notificationScheduleEnabled?: boolean;
+    windows?: LabelScheduleWindow[];
+    muteOutside?: boolean;
+    hideOutside?: boolean;
+    /** Epoch ms until which the label stays unmuted outside its windows. */
+    unmutedUntilMs?: number;
+    /** Epoch ms until which the label stays unhidden outside its windows. */
+    unhiddenUntilMs?: number;
+}
+/** Most windows one label schedule may carry (invariant A). */
+export declare const MAX_LABEL_SCHEDULE_WINDOWS = 64;
+/** Encode one label schedule action into its SyncActionValue field-105 inner bytes (D-2945-A). */
+export declare const encodeLabelScheduleAction: (input: unknown) => Uint8Array;
+/** Decode SyncActionValue field-105 inner bytes into a label schedule action (D-2945-A). */
+export declare const decodeLabelScheduleAction: (bytes: unknown) => LabelScheduleAction;
+/**
+ * Derive the label schedule an applied app-state action
+ * carries (D-2945-A), or undefined when the action is not
+ * a field-105 label schedule. The index parts ride
+ * verbatim for the host's label derivation, like the
+ * other label actions.
+ */
+export declare const labelScheduleFromAction: (action: AppliedAppStateAction) => {
+    index: string[];
+    schedule: LabelScheduleAction;
 } | undefined;
 //# sourceMappingURL=appstate.d.ts.map

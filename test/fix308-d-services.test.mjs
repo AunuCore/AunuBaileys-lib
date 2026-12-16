@@ -50,7 +50,7 @@ class FakePort {
 		this.sent = []
 		this.handlers = new Map()
 		this.responder = responder ?? null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -174,9 +174,9 @@ test('HB-884: sendStickerReaction with a bare sticker buffer and null opts resol
 	// The HB-884 probe shape: one bare buffer (not an array) and
 	// an explicit null opts — this threw a raw TypeError before
 	// the HB-869 normalisation (`opts ?? {}`) closed the facet.
-	assert.equal(await reactions.sendStickerReaction({ chat: '111@s.whatsapp.net', id: 'MSG1' }, webpBytes(), null), 1)
+	assert.equal(await reactions.sendStickerReaction({ chat: '628111@s.whatsapp.net', id: 'MSG1' }, webpBytes(), null), 1)
 	assert.equal(sent.length, 1)
 	// Control: omitted opts behaves identically.
-	assert.equal(await reactions.sendStickerReaction({ chat: '111@s.whatsapp.net', id: 'MSG1' }, webpBytes()), 1)
+	assert.equal(await reactions.sendStickerReaction({ chat: '628111@s.whatsapp.net', id: 'MSG1' }, webpBytes()), 1)
 	assert.equal(sent.length, 2)
 })

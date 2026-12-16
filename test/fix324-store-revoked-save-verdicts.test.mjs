@@ -62,7 +62,7 @@ const genuineResult = async () => {
 		senderKeys: [],
 		appStateSyncKeys: [],
 		appStateSyncVersions: [],
-		lidMappings: [{ pnJid: '628111@s.whatsapp.net', lidJid: '12345@lid' }],
+		lidMappings: [{ pnJid: '628111@s.whatsapp.net', lidJid: '6212345@lid' }],
 		report: []
 	}
 }

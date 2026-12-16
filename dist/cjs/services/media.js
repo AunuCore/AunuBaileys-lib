@@ -797,7 +797,7 @@ const rejectUnknownMediaKeys = (record, known, what) => {
 };
 const MEDIA_SERVICE_OPTION_KEYS = new Set(['fetch', 'now', 'maxDownloadBytes', 'maxUploadBytes', 'timeoutMs', 'customUploadHosts']);
 const UPLOAD_MEDIA_OPTION_KEYS = new Set(['mediaType', 'mediaKey', 'newsletter']);
-const DOWNLOAD_REQUEST_KEYS = new Set(['url', 'directPath', 'mediaKey', 'mediaType', 'mediaHost', 'fileSha256', 'fileEncSha256']);
+const DOWNLOAD_REQUEST_KEYS = new Set(['url', 'directPath', 'mediaKey', 'mediaType', 'mediaHost', 'allowedMediaHosts', 'fileSha256', 'fileEncSha256']);
 const decryptMedia = (blob, keys) => {
     // HB-1004 addendum 93: slice by the intrinsic length — a
     // shadowed claim mis-sliced the MAC boundary.
@@ -1027,7 +1027,10 @@ class MediaService {
         // function in this batch (HB-676 addendum 1): a non-function
         // `now` would otherwise escape refreshMediaConn/uploadMedia
         // as a raw TypeError with no code.
-        if (nowOption !== undefined && typeof nowOption !== 'function') {
+        // HB-1004 addendum 306: the clock takes the same live
+        // verdict as fetch above — a revoked callable answered
+        // typeof 'function' and only failed at first use.
+        if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'MediaService now must be a function when supplied', {
                 received: typeof nowOption
             });
@@ -1675,12 +1678,45 @@ class MediaService {
         // structured failure keeps its own code.
         let result;
         try {
-            result = await this.iq.queryIq({
-                to: iq_js_1.SERVER_JID,
-                xmlns: 'w:m',
-                type: 'set',
-                child: { tag: 'media_conn', attrs: {} }
-            });
+            // HB-1043 addendum 30: the refresh await takes a
+            // local bound — a host query ignoring timeoutMs
+            // and never settling left the creator and every
+            // joiner hanging past dispose. The query races
+            // the service timeout and the generation's
+            // transfer abort, so dispose settles it with
+            // the disposed verdict and a stalled host with
+            // the media-timeout verdict; the losing query's
+            // late settlement is consumed by the race.
+            const refreshSignal = this.transferAbort.signal;
+            result = (await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    reject(mediaTimeoutError(this.timeoutMs));
+                }, this.timeoutMs);
+                const onAbort = () => {
+                    clearTimeout(timer);
+                    reject(this.abortVerdict(refreshSignal));
+                };
+                if (refreshSignal.aborted) {
+                    onAbort();
+                    return;
+                }
+                refreshSignal.addEventListener('abort', onAbort, { once: true });
+                boxOperationResult(this.iq.queryIq({
+                    to: iq_js_1.SERVER_JID,
+                    xmlns: 'w:m',
+                    type: 'set',
+                    timeoutMs: this.timeoutMs,
+                    child: { tag: 'media_conn', attrs: {} }
+                })).then((value) => {
+                    clearTimeout(timer);
+                    refreshSignal.removeEventListener('abort', onAbort);
+                    resolve(value);
+                }, (error) => {
+                    clearTimeout(timer);
+                    refreshSignal.removeEventListener('abort', onAbort);
+                    reject(refreshSignal.aborted ? this.abortVerdict(refreshSignal) : error);
+                });
+            })).value;
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -2277,6 +2313,7 @@ class MediaService {
                 mediaKey: copyBytes(callerRequest.mediaKey),
                 mediaType: callerRequest.mediaType,
                 mediaHost: callerRequest.mediaHost,
+                allowedMediaHosts: callerRequest.allowedMediaHosts,
                 fileSha256: copyBytes(callerRequest.fileSha256),
                 fileEncSha256: copyBytes(callerRequest.fileEncSha256)
             };
@@ -2318,6 +2355,23 @@ class MediaService {
                 mediaType: (0, errors_js_1.safeStringify)(request.mediaType)
             });
         }
+        // HB-878 addendum 26: snapshot the caller-allowed
+        // download hosts once — plain hostnames only,
+        // capped like the encoder's facet — beside the
+        // service's own custom upload hosts.
+        const allowedDownloadHosts = new Set(this.customUploadHosts);
+        if (request.allowedMediaHosts !== undefined) {
+            if (!isArrayValue(request.allowedMediaHosts) || request.allowedMediaHosts.length > 64) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {});
+            }
+            for (const host of request.allowedMediaHosts) {
+                const parsedHost = plainHostnameOrUndefined(host);
+                if (parsedHost === undefined) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {});
+                }
+                allowedDownloadHosts.add(parsedHost);
+            }
+        }
         let downloaded;
         // HB-609 addendum 86: an unusable directPath does
         // not shadow a usable url beside it — the pair
@@ -2329,13 +2383,13 @@ class MediaService {
         if (!directPathUsable) {
             // A caller-supplied url names one exact location: it stays a
             // single attempt (documented boundary, run-1461 O1).
-            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation);
+            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation);
         }
         else if (request.mediaHost !== undefined) {
             // An explicitly named host is likewise a single attempt;
             // resolveDownloadUrl applies the allowlist (folding an
             // unlisted host back to the default).
-            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation);
+            downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation);
         }
         else {
             downloaded = await this.downloadWithFailover(request, generation);
@@ -3182,7 +3236,7 @@ class MediaService {
      * through the same plain-hostname parse and falls back to the
      * default host when it carries metacharacters (SCAN-X2).
      */
-    resolveDownloadUrl(request) {
+    resolveDownloadUrl(request, allowedHosts = new Set()) {
         if (request.directPath) {
             if (typeof request.directPath !== 'string') {
                 throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires directPath to be a string when supplied', {
@@ -3203,7 +3257,7 @@ class MediaService {
                 let host;
                 if (request.mediaHost !== undefined) {
                     const parsedHost = parseMediaHost(request.mediaHost);
-                    host = (0, exports.isAllowedMediaHost)(parsedHost) ? parsedHost : exports.DEFAULT_MEDIA_HOST;
+                    host = (0, exports.isAllowedMediaHost)(parsedHost) || allowedHosts.has(parsedHost) ? parsedHost : exports.DEFAULT_MEDIA_HOST;
                 }
                 else {
                     host = plainHostnameOrUndefined(this.cachedConn?.hosts[0]?.hostname) ?? exports.DEFAULT_MEDIA_HOST;
@@ -3245,7 +3299,7 @@ class MediaService {
                     scheme: parsed.protocol
                 });
             }
-            if (!(0, exports.isAllowedMediaHost)(parsed.hostname)) {
+            if (!(0, exports.isAllowedMediaHost)(parsed.hostname) && !allowedHosts.has(parsed.hostname.toLowerCase())) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download host outside the media allowlist', {
                     host: parsed.hostname
                 });
@@ -3495,6 +3549,24 @@ class MediaService {
                         if (chunkLength < 0) {
                             throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream yielded an unmeasurable chunk`, {});
                         }
+                        // HB-676 addendum 150: a chunk over a detached
+                        // buffer answers an intrinsic length of 0, so
+                        // the gate above passed it and out.set threw
+                        // a raw TypeError the resume loop read as a
+                        // mid-stream failure, burning the whole
+                        // resume budget. A detached chunk is the
+                        // malformed-stream refusal the non-binary
+                        // chunk takes, at once.
+                        let chunkDetached = false;
+                        try {
+                            chunkDetached = value.buffer.detached === true;
+                        }
+                        catch {
+                            chunkDetached = true;
+                        }
+                        if (chunkDetached) {
+                            throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream yielded a detached chunk`, {});
+                        }
                         total += chunkLength;
                         if (total > limit) {
                             throw new errors_js_1.KernelError('service/media-too-large', `${label} exceeded the limit of ${limit} bytes`, { limit });
@@ -3504,7 +3576,12 @@ class MediaService {
                             grown.set(out.subarray(0, total - chunkLength));
                             out = grown;
                         }
-                        out.set(value, total - chunkLength);
+                        try {
+                            out.set(value, total - chunkLength);
+                        }
+                        catch {
+                            throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream yielded an unreadable chunk`, {});
+                        }
                     }
                 }
             }

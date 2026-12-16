@@ -108,10 +108,19 @@ test('HB-609 add. 13 control: a pkmsg envelope WITH the message field still reac
 	// HB-609 addenda 18/19 in release 3.0.9 widened the mirror to
 	// refuse exactly those shapes, so the control now uses
 	// well-formed fields and keeps the same assertion.)
-	const identity = await provider.identityKeyPair()
+	// Batch 3.0.26 amendment (item 71, HB-570 add. 6): the
+	// envelope identity (field 3) must be a PEER identity —
+	// a pkmsg carrying our own identity key is now refused
+	// as invalid-ciphertext before any pin can stage, so
+	// the control rig mints a distinct peer identity (and
+	// a distinct base/ephemeral key) instead of reusing
+	// the receiver's own pair on both sides.
+	const peer = new EngineSignalProvider(new InMemorySignalStore())
+	const peerIdentity = await peer.identityKeyPair()
+	const peerBaseKey = (await peer.generateSignedPreKey(1)).keyPair.publicKey
 	const inner = new Uint8Array([
 		0x33,
-		...fieldBytes(1, identity.publicKey),
+		...fieldBytes(1, peerBaseKey),
 		...fieldVarint(2, 0),
 		...fieldBytes(4, new Uint8Array([1, 2, 3])),
 		0, 0, 0, 0, 0, 0, 0, 0
@@ -119,8 +128,8 @@ test('HB-609 add. 13 control: a pkmsg envelope WITH the message field still reac
 	const withMessage = new Uint8Array([
 		0x33,
 		...fieldVarint(1, 600),
-		...fieldBytes(2, identity.publicKey),
-		...fieldBytes(3, identity.publicKey),
+		...fieldBytes(2, peerBaseKey),
+		...fieldBytes(3, peerIdentity.publicKey),
 		...fieldBytes(4, inner),
 		...fieldVarint(5, 255),
 		...fieldVarint(6, 1)

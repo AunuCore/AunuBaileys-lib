@@ -179,7 +179,7 @@ const registeredRaw = () => ({
 	identityKey: rawPair(),
 	noiseKey: rawPair(),
 	registrationId: 4242,
-	me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+	me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 })
 
 const makeClient = (rig, extra = {}) => {
@@ -316,7 +316,7 @@ test('fix HB-553: valid store-loaded creds still connect and register (control)'
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
-		assert.equal(client.session.creds().me.id, '12345@s.whatsapp.net')
+		assert.equal(client.session.creds().me.id, '6212345@s.whatsapp.net')
 	} finally {
 		await client.end()
 	}

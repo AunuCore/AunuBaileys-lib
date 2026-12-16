@@ -131,11 +131,21 @@ export class PrivacyService {
             bus === undefined ? undefined : emitSlot.bind(bus);
         this.iq = new IqClient(port);
     }
+    // HB-631 addendum 22: the outbound lifecycle epoch,
+    // like the sibling services — the disposed latch
+    // alone let a write from before a dispose -> start
+    // cycle emit into the new lifecycle. Outbound calls
+    // pin the epoch; dispose and a revive start move it.
+    lifecycleEpoch = 0;
     start() {
+        if (this.disposedFlag) {
+            this.lifecycleEpoch += 1;
+        }
         this.disposedFlag = false;
     }
     dispose() {
         this.disposedFlag = true;
+        this.lifecycleEpoch += 1;
     }
     async fetchPrivacySettings() {
         this.assertLive();
@@ -193,6 +203,7 @@ export class PrivacyService {
     }
     async setPrivacy(category, value) {
         this.assertLive();
+        const epochAtSend = this.lifecycleEpoch;
         // HB-940: category and value rode verbatim as attrs, and
         // the encoder drops non-string attrs silently — a
         // wrong-typed category/value (or an empty value) departed
@@ -224,7 +235,7 @@ export class PrivacyService {
         // from the verdict, so a throwing or rejecting
         // host bus loses the event, never reports this
         // landed write as failed.
-        if (!this.disposedFlag && this.busEmit !== undefined) {
+        if (!this.disposedFlag && this.lifecycleEpoch === epochAtSend && this.busEmit !== undefined) {
             try {
                 settleThenable(this.busEmit('settings.update', { category, value }));
             }

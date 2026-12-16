@@ -39,7 +39,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -107,7 +107,7 @@ test('HB-795 add. 49: the first owner\'s unsubscribe leaves the second owner sub
 		const push = (id) =>
 			pushNode(rig, {
 				tag: 'message',
-				attrs: { id, from: '12345@s.whatsapp.net', type: 'chat' },
+				attrs: { id, from: '6212345@s.whatsapp.net', type: 'chat' },
 				content: []
 			})
 		const offFirst = client.session.onNode('message', handler)

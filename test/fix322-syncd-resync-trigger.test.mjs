@@ -290,7 +290,7 @@ const registeredCreds = (extra = {}) => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' },
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' },
 		...extra
 	}
 }
@@ -345,6 +345,8 @@ test('HB-1035 add.14 facet 3: a landed key share fires the resync; the snapshot 
 			identityKey: { public: identity.publicKey, private: identity.privateKey },
 			noiseKey: { public: noise.publicKey, private: noise.privateKey },
 			registrationId: 4242,
+			// Batch 3.0.26 amendment (item 61, HB-974 add. 60):
+			// companion device 1 in plain uint16 form.
 			me: { id: '628111:1@s.whatsapp.net', name: 'Rig User' },
 			lastAccountSyncTimestamp: 111
 		},

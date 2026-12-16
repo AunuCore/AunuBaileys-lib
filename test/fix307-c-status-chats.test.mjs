@@ -55,18 +55,23 @@ test('HB-818: fetchStatuses reads a non-iterable batch as an empty batch', () =>
 })
 
 test('HB-855: saveStatus refuses a direct entry whose content is not a content object', () => {
+	// Batch 3.0.26 item 114 (HB-974 addendum 63) binds the
+	// direct author to the user domain — the fixture author is
+	// a user address now; the content-object verdicts are the
+	// recorded HB-855 ones.
 	const store = makeStatusStore()
-	assert.throws(() => store.saveStatus({ id: 'x', author: 'a', timestamp: 5, content: undefined }), isInvalidRequest)
-	assert.throws(() => store.saveStatus({ id: 'x', author: 'a', timestamp: 5, content: null }), isInvalidRequest)
-	assert.throws(() => store.saveStatus({ id: 'x', author: 'a', timestamp: 5, content: 'text' }), isInvalidRequest)
-	assert.throws(() => store.saveStatus({ id: 'x', author: 'a', timestamp: 5, content: {} }), isInvalidRequest)
+	const author = '628111@s.whatsapp.net'
+	assert.throws(() => store.saveStatus({ id: 'x', author, timestamp: 5, content: undefined }), isInvalidRequest)
+	assert.throws(() => store.saveStatus({ id: 'x', author, timestamp: 5, content: null }), isInvalidRequest)
+	assert.throws(() => store.saveStatus({ id: 'x', author, timestamp: 5, content: 'text' }), isInvalidRequest)
+	assert.throws(() => store.saveStatus({ id: 'x', author, timestamp: 5, content: {} }), isInvalidRequest)
 	assert.equal(store.size, 0, 'no corrupt entry was stored')
 	// Control: a valid direct entry saves and reads back intact.
-	const entry = store.saveStatus({ id: 'x', author: 'a', timestamp: 5, content: { text: 'hi' } })
+	const entry = store.saveStatus({ id: 'x', author, timestamp: 5, content: { text: 'hi' } })
 	assert.equal(entry.id, 'x')
-	assert.deepEqual(store.getStatuses('a')[0].content, { text: 'hi' })
+	assert.deepEqual(store.getStatuses(author)[0].content, { text: 'hi' })
 	// Control: the recorded id/author guard is unchanged.
-	assert.throws(() => store.saveStatus({ id: '', author: 'a', timestamp: 5, content: { text: 'hi' } }), hasCode('runtime/status-invalid-entry'))
+	assert.throws(() => store.saveStatus({ id: '', author, timestamp: 5, content: { text: 'hi' } }), hasCode('runtime/status-invalid-entry'))
 })
 
 // ---- HB-857 / HB-858: chats JID guards -----------------------------------------------------
@@ -86,7 +91,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -154,14 +159,14 @@ const makeChats = () => {
 test('HB-857: favorites refuse an empty or non-string chat id before any patch is built', async () => {
 	const { port, events, chats } = makeChats()
 	await assert.rejects(() => chats.addToFavorites(['']), isInvalidRequest)
-	await assert.rejects(() => chats.addToFavorites(['222@s.whatsapp.net', '']), isInvalidRequest)
+	await assert.rejects(() => chats.addToFavorites(['628222@s.whatsapp.net', '']), isInvalidRequest)
 	await assert.rejects(() => chats.removeFromFavorites([null]), isInvalidRequest)
 	assert.equal(port.queries.length, 0, 'no patch reached the wire')
 	assert.deepEqual(events, [], 'no chats.update was emitted')
 	// Control: a valid id patches and emits exactly as before.
-	await chats.addToFavorites(['222@s.whatsapp.net'])
+	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(port.queries.length, 1)
-	assert.deepEqual(events, [{ chats: [{ id: '222@s.whatsapp.net' }] }])
+	assert.deepEqual(events, [{ chats: [{ id: '628222@s.whatsapp.net' }] }])
 })
 
 test('HB-858: chatModify and every derived method refuse an empty chat JID', async () => {
@@ -177,7 +182,7 @@ test('HB-858: chatModify and every derived method refuse an empty chat JID', asy
 	assert.equal(port.queries.length, 0, 'no patch reached the wire')
 	assert.deepEqual(events, [], 'no chats.update was emitted')
 	// Control: a valid JID modifies exactly as before.
-	await chats.archiveChat('222@s.whatsapp.net', true)
+	await chats.archiveChat('628222@s.whatsapp.net', true)
 	assert.equal(port.queries.length, 1)
-	assert.deepEqual(events, [{ chats: [{ id: '222@s.whatsapp.net', archived: true }] }])
+	assert.deepEqual(events, [{ chats: [{ id: '628222@s.whatsapp.net', archived: true }] }])
 })

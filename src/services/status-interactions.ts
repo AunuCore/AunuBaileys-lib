@@ -66,6 +66,19 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 // HB-1004 addendum 226: instanceof runs getPrototypeOf on the
 // caught value, which throws afresh on a revoked proxy inside
 // the catch that exists to produce the structured verdict.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 const isKernelErrorValue = (error: unknown): error is KernelError => {
 	try {
 		return error instanceof KernelError
@@ -97,6 +110,29 @@ const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 }
 
 /**
+ * HB-729 addendum 40: builder inputs take a closed key
+ * set — a typo (`ownn`) used to pass silently and skip
+ * the own-status guard it named. Unknown keys refuse.
+ */
+const rejectUnknownStatusKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		return fail('invalid-input', `${what} could not be read (an accessor threw)`, { what })
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			fail('invalid-input', `${what} received an unrecognised key: ${key.slice(0, 512)}`, { what, key })
+		}
+	}
+}
+
+const STATUS_VIEW_KEYS: ReadonlySet<string> = new Set(['id', 'author', 'timestampSeconds', 'own'])
+const STATUS_REACTION_KEYS: ReadonlySet<string> = new Set(['id', 'author', 'own', 'reaction'])
+
+/**
  * HB-977 addendum 1: the own-status check compares user + server,
  * ignoring the device part — the device form (`628222:5@...`, the
  * usual creds.me.id shape) and the bare author form name the same
@@ -112,7 +148,24 @@ const isSameUser = (a: string, b: string): boolean => {
 
 	const parsedA = parseJid(a)
 	const parsedB = parseJid(b)
-	return parsedA !== undefined && parsedB !== undefined && parsedA.user === parsedB.user && parsedA.server === parsedB.server
+	if (parsedA === undefined || parsedB === undefined) {
+		return false
+	}
+
+	// HB-849 addendum 32: identity compares canonical
+	// userpart + address class, not user + server
+	// verbatim — the hosted form ('628111@hosted') and a
+	// leading-zero spelling name the same person as the
+	// plain form, and the exact comparison let one's own
+	// status through as a stranger's.
+	const kindA = classifyAddress(a)
+	const kindB = classifyAddress(b)
+	if (kindA !== kindB || (kindA !== 'user-pn' && kindA !== 'user-lid')) {
+		return false
+	}
+
+	const canonicalUser = (user: string): string => (/^\d+$/.test(user) ? user.replace(/^0+(?=\d)/, '') : user)
+	return canonicalUser(parsedA.user) === canonicalUser(parsedB.user)
 }
 
 /** HB-982 addendum 47: longest status-interaction identifier/reaction accepted — 100.000-char values rode into the plan whole. */
@@ -180,6 +233,7 @@ export interface StatusViewInput {
  */
 export const buildStatusViewReceiptNode = (input: StatusViewInput): BinaryNode => {
 	const record = reqRecord(input, 'status view input')
+	rejectUnknownStatusKeys(record, STATUS_VIEW_KEYS, 'status view input')
 	const id = reqString(hostRead(() => record['id']), 'status view id')
 	const author = reqString(hostRead(() => record['author']), 'status view author')
 	domainOf(author, 'status view author')
@@ -246,6 +300,7 @@ export interface StatusReactionPlan {
  */
 export const buildStatusReactionPlan = (input: StatusReactionInput): StatusReactionPlan => {
 	const record = reqRecord(input, 'status reaction input')
+	rejectUnknownStatusKeys(record, STATUS_REACTION_KEYS, 'status reaction input')
 	const id = reqString(hostRead(() => record['id']), 'status reaction id')
 	const author = reqString(hostRead(() => record['author']), 'status reaction author')
 	const own = reqString(hostRead(() => record['own']), 'status reaction own')
@@ -267,8 +322,18 @@ export const buildStatusReactionPlan = (input: StatusReactionInput): StatusReact
 	// text — it rode into the plan verbatim.
 	// HB-982 addendum 47: the reaction text is length-capped
 	// like the identifiers above.
-	if (reaction !== undefined && (typeof reaction !== 'string' || reaction.length > MAX_STATUS_INTERACTION_STRING_LENGTH || hasLoneSurrogate(reaction))) {
-		fail('invalid-input', 'status reaction reaction must be a string within the length cap when present')
+	// HB-1018 addendum 109: a whitespace-only or
+	// control-bearing reaction passed as reaction text —
+	// the newsletter reaction's display alphabet binds
+	// here too. The empty string stays the removal form.
+	if (
+		reaction !== undefined &&
+		(typeof reaction !== 'string' ||
+			reaction.length > MAX_STATUS_INTERACTION_STRING_LENGTH ||
+			hasLoneSurrogate(reaction) ||
+			(reaction !== '' && (reaction.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/.test(reaction))))
+	) {
+		fail('invalid-input', 'status reaction reaction must be display text within the length cap when present')
 	}
 
 	return {
@@ -309,7 +374,11 @@ export const makeUserStatusInteractor = (port: SessionPort): UserStatusInteracto
 		sendNode = undefined
 	}
 
-	if (typeof sendNode !== 'function') {
+	// HB-975 addendum 73: a revoked callable passes
+	// typeof yet throws on every call — the construction
+	// verdict takes the liveness probe the sibling
+	// constructors use.
+	if (!isLiveFunction(sendNode)) {
 		fail('invalid-port', 'makeUserStatusInteractor requires a session port with sendNode')
 	}
 

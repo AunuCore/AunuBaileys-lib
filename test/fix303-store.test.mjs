@@ -400,37 +400,37 @@ test('HB-646: a pre-existing loose-permission auth file is tightened on write', 
 
 test('HB-649: an unverified alt claim cannot displace an established mapping', () => {
 	const map = new IdentityMap()
-	map.link('111@s.whatsapp.net', '111@lid')
-	assert.equal(map.linkAltClaim('111@s.whatsapp.net', '999@lid'), false, 'conflicting claim on the PN side is refused')
-	assert.equal(map.linkAltClaim('222@s.whatsapp.net', '111@lid'), false, 'conflicting claim on the LID side is refused')
-	assert.equal(map.lidFor('111@s.whatsapp.net'), '111@lid', 'the established mapping survives')
-	assert.equal(map.pnFor('111@lid'), '111@s.whatsapp.net')
-	assert.equal(map.pnFor('999@lid'), undefined, 'the attacker LID was never linked')
+	map.link('628111@s.whatsapp.net', '628111@lid')
+	assert.equal(map.linkAltClaim('628111@s.whatsapp.net', '628999@lid'), false, 'conflicting claim on the PN side is refused')
+	assert.equal(map.linkAltClaim('628222@s.whatsapp.net', '628111@lid'), false, 'conflicting claim on the LID side is refused')
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), '628111@lid', 'the established mapping survives')
+	assert.equal(map.pnFor('628111@lid'), '628111@s.whatsapp.net')
+	assert.equal(map.pnFor('628999@lid'), undefined, 'the attacker LID was never linked')
 })
 
 test('HB-649: an alt claim records a fresh pair, and a later verified link can replace it', () => {
 	const map = new IdentityMap()
-	assert.equal(map.linkAltClaim('333@s.whatsapp.net', '333@lid'), true)
-	assert.equal(map.lidFor('333@s.whatsapp.net'), '333@lid')
+	assert.equal(map.linkAltClaim('628333@s.whatsapp.net', '628333@lid'), true)
+	assert.equal(map.lidFor('628333@s.whatsapp.net'), '628333@lid')
 	// A second conflicting unverified claim still cannot displace the first.
-	assert.equal(map.linkAltClaim('333@s.whatsapp.net', '444@lid'), false)
+	assert.equal(map.linkAltClaim('628333@s.whatsapp.net', '628444@lid'), false)
 	// But a verified link outranks the unverified claim.
-	map.link('333@s.whatsapp.net', '444@lid')
-	assert.equal(map.lidFor('333@s.whatsapp.net'), '444@lid')
-	assert.equal(map.pnFor('333@lid'), undefined)
+	map.link('628333@s.whatsapp.net', '628444@lid')
+	assert.equal(map.lidFor('628333@s.whatsapp.net'), '628444@lid')
+	assert.equal(map.pnFor('628333@lid'), undefined)
 })
 
 test('HB-651: link() rejects non-decimal user parts on either side', () => {
 	const map = new IdentityMap()
 	const code = 'identity/invalid-link'
-	throwsWithCode(() => map.link('alice@s.whatsapp.net', '111@lid'), code)
-	throwsWithCode(() => map.link('111@s.whatsapp.net', 'abc123@lid'), code)
-	throwsWithCode(() => map.link('111-222@s.whatsapp.net', '111@lid'), code)
-	throwsWithCode(() => map.linkAltClaim('111@s.whatsapp.net', 'not-a-lid@lid'), code)
+	throwsWithCode(() => map.link('alice@s.whatsapp.net', '628111@lid'), code)
+	throwsWithCode(() => map.link('628111@s.whatsapp.net', 'abc628123@lid'), code)
+	throwsWithCode(() => map.link('111-628222@s.whatsapp.net', '628111@lid'), code)
+	throwsWithCode(() => map.linkAltClaim('628111@s.whatsapp.net', 'not-a-lid@lid'), code)
 	assert.equal(map.size, 0, 'no malformed mapping was stored')
 	// Control: ordinary decimal users with a device suffix still link.
-	map.link('111:3@s.whatsapp.net', '111@lid')
-	assert.equal(map.lidFor('111@s.whatsapp.net'), '111@lid')
+	map.link('628111:3@s.whatsapp.net', '628111@lid')
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), '628111@lid')
 })
 
 // ---- HB-652 / SCAN-X3: BlackBox shape width cap + honest byte estimator -----

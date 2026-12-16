@@ -12,8 +12,8 @@ import { BoundedMap } from '../dist/esm/store/index.js'
 import { ServiceHost } from '../dist/esm/services/index.js'
 
 test('address classification covers the server families', () => {
-	assert.equal(classifyAddress('123@s.whatsapp.net'), 'user-pn')
-	assert.equal(classifyAddress('123@lid'), 'user-lid')
+	assert.equal(classifyAddress('628123@s.whatsapp.net'), 'user-pn')
+	assert.equal(classifyAddress('628123@lid'), 'user-lid')
 	assert.equal(classifyAddress('123-456@g.us'), 'group')
 	assert.equal(classifyAddress('status@broadcast'), 'broadcast')
 	assert.equal(classifyAddress('123@newsletter'), 'newsletter')
@@ -23,32 +23,32 @@ test('address classification covers the server families', () => {
 test('PN-only content is rewritten from LID to the known PN form', () => {
 	const decision = resolveOutboundAddress({
 		contentKind: 'interactive',
-		address: '555@lid',
-		alternateAddress: '555@s.whatsapp.net'
+		address: '628555@lid',
+		alternateAddress: '628555@s.whatsapp.net'
 	})
-	assert.deepEqual(decision, { address: '555@s.whatsapp.net', rewritten: true, rule: 'pn-only-content' })
+	assert.deepEqual(decision, { address: '628555@s.whatsapp.net', rewritten: true, rule: 'pn-only-content' })
 })
 
 test('PN-only content without a known PN form is kept but flagged', () => {
-	const decision = resolveOutboundAddress({ contentKind: 'interactive', address: '555@lid' })
-	assert.equal(decision.address, '555@lid')
+	const decision = resolveOutboundAddress({ contentKind: 'interactive', address: '628555@lid' })
+	assert.equal(decision.address, '628555@lid')
 	assert.equal(decision.rewritten, false)
 	assert.equal(decision.rule, 'pn-only-content-unresolved')
 })
 
 test('ordinary content to a LID is untouched', () => {
-	const decision = resolveOutboundAddress({ contentKind: 'conversation', address: '555@lid' })
-	assert.deepEqual(decision, { address: '555@lid', rewritten: false })
+	const decision = resolveOutboundAddress({ contentKind: 'conversation', address: '628555@lid' })
+	assert.deepEqual(decision, { address: '628555@lid', rewritten: false })
 })
 
 test('identity map links both directions, strips devices, and stays bounded', () => {
 	const map = new IdentityMap(2)
-	map.link('111:3@s.whatsapp.net', '111@lid')
-	assert.equal(map.pnFor('111@lid'), '111@s.whatsapp.net')
-	assert.equal(map.lidFor('111@s.whatsapp.net'), '111@lid')
-	map.link('222@s.whatsapp.net', '222@lid')
-	map.link('333@s.whatsapp.net', '333@lid') // evicts the LRU entry (111)
-	assert.equal(map.pnFor('111@lid'), undefined)
+	map.link('628111:3@s.whatsapp.net', '628111@lid')
+	assert.equal(map.pnFor('628111@lid'), '628111@s.whatsapp.net')
+	assert.equal(map.lidFor('628111@s.whatsapp.net'), '628111@lid')
+	map.link('628222@s.whatsapp.net', '628222@lid')
+	map.link('628333@s.whatsapp.net', '628333@lid') // evicts the LRU entry (111)
+	assert.equal(map.pnFor('628111@lid'), undefined)
 	assert.equal(map.size, 2)
 })
 

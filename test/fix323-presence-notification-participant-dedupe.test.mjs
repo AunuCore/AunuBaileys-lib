@@ -43,16 +43,16 @@ const makeHarness = () => {
 
 test('item 26: one person named by LID+phone and again by phone emits once', async () => {
 	const { service, dispatch, participants } = makeHarness()
-	await dispatch('add', [{ jid: '555@lid', phone_number: '628111' }, { jid: '628111@s.whatsapp.net' }])
-	assert.deepEqual(participants(), [['555@lid']])
+	await dispatch('add', [{ jid: '628555@lid', phone_number: '628111' }, { jid: '628111@s.whatsapp.net' }])
+	assert.deepEqual(participants(), [['628555@lid']])
 	service.dispose()
 })
 
 test('item 26: the modify branch dedupes cross-form too, including a lid-only restatement', async () => {
 	const { service, dispatch, participants } = makeHarness()
 	await dispatch('modify', [
-		{ jid: '628222@s.whatsapp.net', lid: '777@lid' },
-		{ lid: '777@lid' },
+		{ jid: '628222@s.whatsapp.net', lid: '628777@lid' },
+		{ lid: '628777@lid' },
 		{ jid: '628333@s.whatsapp.net' }
 	])
 	assert.deepEqual(participants(), [['628222@s.whatsapp.net', '628333@s.whatsapp.net']])

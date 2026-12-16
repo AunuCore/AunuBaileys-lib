@@ -73,7 +73,7 @@ test('HB-982 add.112: a huge rejected registrationId echoes capped (creds surfac
 				identityKey: { public: identity.publicKey, private: identity.privateKey },
 				noiseKey: { public: noise.publicKey, private: noise.privateKey },
 				registrationId: HUGE,
-				me: { id: '12345@s.whatsapp.net' }
+				me: { id: '6212345@s.whatsapp.net' }
 			}),
 		(err) => {
 			assert.equal(err.code, 'session/bad-credentials')

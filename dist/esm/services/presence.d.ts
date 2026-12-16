@@ -3,6 +3,8 @@ import type { SessionPort } from '../client/client.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 export type PresenceType = 'available' | 'unavailable' | 'composing' | 'recording' | 'paused';
+/** HB-1043 addendum 29: bound on one presence port send — a host sendNode that never settles parked sendPresenceUpdate/presenceSubscribe forever, past dispose. Expiry is a may-still-deliver timeout verdict; the abandoned call stays subscribed through the race. */
+export declare const PRESENCE_SEND_TIMEOUT_MS = 30000;
 export declare class PresenceService implements DomainService {
     private readonly port;
     private readonly bus?;
@@ -44,6 +46,8 @@ export declare class PresenceService implements DomainService {
      * subscriptionGeneration.)
      */
     private lifecycleEpoch;
+    /** HB-1043 addendum 29: dispose waiters for in-flight port sends — each send registers one and removes it as its race settles; dispose() fires and clears the set so a parked send settles with the disposed verdict instead of outliving the service. */
+    private readonly sendDisposeWaiters;
     private assertLive;
     private epochCurrent;
     /** Refuse a send that would depart from a dead lifecycle epoch. */

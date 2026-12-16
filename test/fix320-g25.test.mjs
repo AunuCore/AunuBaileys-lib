@@ -189,6 +189,12 @@ test('HB-906 addendum 1 (fix320-pairing-code-ascii-fold-only): Unicode folds ont
 // ---- HB-974 addendum 24: me.id numeric domain ----------------------------
 
 test('HB-974 addendum 24 (fix320-meid-device-uint16): device above 65535 is refused at every me.id boundary', () => {
+	// Batch 3.0.26 amendment (item 61, HB-974 add. 60): the
+	// device part is the plain uint16 companion index —
+	// the fixtures name it directly instead of the old
+	// '628'-prefixed device text, which the boundary now
+	// reads as a device past the wire range. The uint16
+	// refusal substance is unchanged.
 	assert.throws(() => mkCreds('628123456789:70000@s.whatsapp.net'), hasCode('session/bad-credentials'))
 	assert.throws(() => mkCreds('628123456789:65536@s.whatsapp.net'), hasCode('session/bad-credentials'))
 
@@ -211,8 +217,14 @@ test('HB-974 addendum 24 (fix320-meid-user-safe-integer): a user past the safe-i
 	assert.throws(() => mkCreds('99999999999999999999@s.whatsapp.net'), hasCode('session/bad-credentials'))
 	assert.throws(() => mkCreds('9007199254740992@s.whatsapp.net'), hasCode('session/bad-credentials'))
 
-	const atCap = mkCreds('9007199254740991@s.whatsapp.net')
-	assert.equal(composeClientPayload(atCap).username, 9007199254740991)
+	// Batch 3.0.26 amendment (item 61, HB-974 add. 60): a
+	// phone-domain user is 6–15 digits, so the largest
+	// composable username is the 15-digit cap — every
+	// 16-digit user (the old safe-integer boundary
+	// included) is refused bad-credentials at the same
+	// boundary, never composed with the username omitted.
+	const atCap = mkCreds('999999999999999@s.whatsapp.net')
+	assert.equal(composeClientPayload(atCap).username, 999999999999999)
 
 	const handAssembled = { ...atCap, me: { id: '99999999999999999999@s.whatsapp.net' } }
 	assert.throws(() => composeClientPayload(handAssembled), hasCode('session/bad-credentials'))

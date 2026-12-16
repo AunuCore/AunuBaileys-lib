@@ -105,7 +105,9 @@ export const SYNC_ACTION_FIELD = Object.freeze({
     markRead: 20,
     clearChat: 21,
     deleteChat: 22,
-    favorites: 56
+    favorites: 56,
+    // D-2945-A: label notification schedule (field 105).
+    labelSchedule: 105
 });
 const OPERATION_VALUE = { SET: 0, REMOVE: 1 };
 /** MAC operation byte (construction fact): SET = 0x01, REMOVE = 0x02. */
@@ -1445,14 +1447,21 @@ export class AppStatePatcher {
         // year 2100 both built patches carrying a timestamp
         // outside the epoch domain every other boundary in
         // the tree enforces.
-        if (spec.timestampMs !== undefined && (!Number.isSafeInteger(spec.timestampMs) || spec.timestampMs < 0 || spec.timestampMs > MAX_EPOCH_MS)) {
-            throw new KernelError('service/invalid-request', 'app-state timestampMs must be a non-negative safe integer within the year-2100 epoch ceiling when present', {});
+        // HB-974 addendum 61: the receive side refuses a
+        // zero timestamp as a failed collection and skips
+        // field 1 as the timestamp slot — a builder that
+        // accepted timestampMs 0 or actionField 1 produced
+        // patches no fetch could adopt whole. The send
+        // domain is the receive domain: timestamp at
+        // least 1, actionField at least 2.
+        if (spec.timestampMs !== undefined && (!Number.isSafeInteger(spec.timestampMs) || spec.timestampMs < 1 || spec.timestampMs > MAX_EPOCH_MS)) {
+            throw new KernelError('service/invalid-request', 'app-state timestampMs must be a positive safe integer within the year-2100 epoch ceiling when present', {});
         }
         if (!Number.isSafeInteger(spec.apiVersion) || spec.apiVersion < 1) {
             throw new KernelError('service/invalid-request', 'app-state apiVersion must be a positive safe integer', {});
         }
-        if (!Number.isSafeInteger(spec.actionField) || spec.actionField < 1 || spec.actionField > MAX_ACTION_FIELD) {
-            throw new KernelError('service/invalid-request', 'app-state actionField must be a positive safe integer within the wire field range', {});
+        if (!Number.isSafeInteger(spec.actionField) || spec.actionField < 2 || spec.actionField > MAX_ACTION_FIELD) {
+            throw new KernelError('service/invalid-request', 'app-state actionField must be a safe integer of at least 2 within the wire field range (field 1 is the timestamp slot)', {});
         }
         // HB-974 addendum 45: deviceIndex is a JID device
         // index — the wire device field is a uint16
@@ -1817,6 +1826,21 @@ export const validateBroadcastListRecord = (input) => {
         return broadcastListFail('a broadcast-list record must be an object');
     }
     const record = input;
+    // HB-729 addendum 37: the record's key set is closed —
+    // a typo (`nam`) used to pass validation and drop the
+    // name silently. An unknown key names the typo.
+    let recordKeys;
+    try {
+        recordKeys = Object.keys(record);
+    }
+    catch {
+        return broadcastListFail('a broadcast-list record could not be read (an accessor threw)');
+    }
+    for (const recordKey of recordKeys) {
+        if (recordKey !== 'id' && recordKey !== 'name' && recordKey !== 'participants') {
+            return broadcastListFail(`a broadcast-list record carries an unknown key "${recordKey.slice(0, 512)}"`);
+        }
+    }
     let id;
     let name;
     let participants;
@@ -1832,12 +1856,26 @@ export const validateBroadcastListRecord = (input) => {
     if (name !== undefined && (typeof name !== 'string' || name.length === 0 || name.length > 256 || BROADCAST_LIST_ID_MALFORMED.test(name))) {
         return broadcastListFail('a broadcast-list name must be a non-empty string within the cap when present');
     }
-    if (!isArrayValue(participants) || participants.length === 0 || participants.length > MAX_BROADCAST_LIST_PARTICIPANTS) {
+    if (!isArrayValue(participants)) {
+        return broadcastListFail(`a broadcast-list record needs 1..${MAX_BROADCAST_LIST_PARTICIPANTS} participants`);
+    }
+    // HB-1004 addendum 312: the length read sat outside
+    // the guard the element reads take — a throwing
+    // length getter escaped as a raw TypeError. Pin it
+    // once under the same structured verdict.
+    let participantsLength;
+    try {
+        participantsLength = participants.length;
+    }
+    catch {
+        return broadcastListFail('a broadcast-list record could not be read (an accessor threw)');
+    }
+    if (!Number.isSafeInteger(participantsLength) || participantsLength === 0 || participantsLength > MAX_BROADCAST_LIST_PARTICIPANTS) {
         return broadcastListFail(`a broadcast-list record needs 1..${MAX_BROADCAST_LIST_PARTICIPANTS} participants`);
     }
     const members = [];
     const seen = new Set();
-    for (let index = 0; index < participants.length; index += 1) {
+    for (let index = 0; index < participantsLength; index += 1) {
         let entry;
         try {
             entry = participants[index];
@@ -1876,8 +1914,8 @@ const validateBroadcastListAction = (input) => {
     catch {
         return broadcastListFail('a broadcast-list recorded action could not be read (an accessor threw)');
     }
-    if (typeof actionField !== 'number' || !Number.isSafeInteger(actionField) || actionField < 1 || actionField > MAX_ACTION_FIELD) {
-        return broadcastListFail('a broadcast-list recorded action field must be a protobuf field number');
+    if (typeof actionField !== 'number' || !Number.isSafeInteger(actionField) || actionField < 2 || actionField > MAX_ACTION_FIELD) {
+        return broadcastListFail('a broadcast-list recorded action field must be a protobuf field number of at least 2 (field 1 is the timestamp slot)');
     }
     if (!isByteArray(actionInner) || intrinsicByteLength(actionInner) <= 0 || intrinsicByteLength(actionInner) > MAX_ACTION_INNER_BYTES) {
         return broadcastListFail('a broadcast-list recorded action needs non-empty inner bytes within the action cap');
@@ -1922,8 +1960,32 @@ export const broadcastListEventFromAction = (action) => {
     if (!action || typeof action !== 'object' || action.collection !== BUSINESS_BROADCAST_LIST_COLLECTION) {
         return undefined;
     }
-    const index = action.index;
-    if (!isArrayValue(index) || index[0] !== BUSINESS_BROADCAST_LIST_SCHEMA || typeof index[1] !== 'string') {
+    // HB-1062 addendum 1: the event derivation judged
+    // only index[0]/index[1] — a three-part index, a
+    // zero actionField, or a bogus operation all derived
+    // an upsert, fabricating a broadcast-list change
+    // from an action with no recorded shape. The index
+    // is exactly [schema, id], the actionField is a
+    // recorded action slot (at least 2; field 1 is the
+    // timestamp), and the operation is SET or REMOVE.
+    let index;
+    let actionField;
+    let operation;
+    try {
+        index = action.index;
+        actionField = action.actionField;
+        operation = action.operation;
+    }
+    catch {
+        return undefined;
+    }
+    if (!isArrayValue(index) || index.length !== 2 || index[0] !== BUSINESS_BROADCAST_LIST_SCHEMA || typeof index[1] !== 'string') {
+        return undefined;
+    }
+    if (typeof actionField !== 'number' || !Number.isSafeInteger(actionField) || actionField < 2 || actionField > MAX_ACTION_FIELD) {
+        return undefined;
+    }
+    if (operation !== 'SET' && operation !== 'REMOVE') {
         return undefined;
     }
     let id;
@@ -1933,6 +1995,321 @@ export const broadcastListEventFromAction = (action) => {
     catch {
         return undefined;
     }
-    return action.operation === 'REMOVE' ? { event: 'broadcast-lists.delete', id } : { event: 'broadcast-lists.upsert', id };
+    return operation === 'REMOVE' ? { event: 'broadcast-lists.delete', id } : { event: 'broadcast-lists.upsert', id };
+};
+/** Most windows one label schedule may carry (invariant A). */
+export const MAX_LABEL_SCHEDULE_WINDOWS = 64;
+const LABEL_SCHEDULE_ACTION_KEYS = new Set([
+    'notificationScheduleEnabled',
+    'windows',
+    'muteOutside',
+    'hideOutside',
+    'unmutedUntilMs',
+    'unhiddenUntilMs'
+]);
+const labelScheduleFail = (message) => {
+    throw new KernelError('service/invalid-request', message, {});
+};
+const labelScheduleResponseFail = (message) => {
+    throw new KernelError('service/invalid-response', message, {});
+};
+const reqLabelScheduleBool = (value, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'boolean') {
+        return labelScheduleFail(`label schedule ${what} must be a boolean when present`);
+    }
+    return value;
+};
+const reqLabelScheduleMinutes = (value, what) => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 1440) {
+        return labelScheduleFail(`label schedule ${what} must be an integer of minutes within 0..1440`);
+    }
+    return value;
+};
+const reqLabelScheduleUntilMs = (value, what) => {
+    if (value === undefined) {
+        return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > MAX_EPOCH_MS) {
+        return labelScheduleFail(`label schedule ${what} must be an epoch-millisecond safe integer within the year-2100 ceiling when present`);
+    }
+    return value;
+};
+const encodeLabelScheduleWindow = (value, index) => {
+    if (!value || typeof value !== 'object' || isArrayValue(value)) {
+        return labelScheduleFail(`label schedule windows[${index}] must be an object`);
+    }
+    const record = value;
+    let keys;
+    let days;
+    let startMinutes;
+    let endMinutes;
+    try {
+        keys = Object.keys(record);
+        days = record['days'];
+        startMinutes = record['startMinutes'];
+        endMinutes = record['endMinutes'];
+    }
+    catch {
+        return labelScheduleFail(`label schedule windows[${index}] could not be read (an accessor threw)`);
+    }
+    for (const key of keys) {
+        if (key !== 'days' && key !== 'startMinutes' && key !== 'endMinutes') {
+            return labelScheduleFail(`label schedule windows[${index}] carries an unknown key "${key.slice(0, 512)}"`);
+        }
+    }
+    if (!isArrayValue(days) || days.length === 0 || days.length > 7) {
+        return labelScheduleFail(`label schedule windows[${index}].days must name 1..7 days`);
+    }
+    const dayValues = [];
+    for (const day of days) {
+        if (typeof day !== 'number' || !Number.isSafeInteger(day) || day < 0 || day > 7) {
+            return labelScheduleFail(`label schedule windows[${index}].days entries must be day numbers within 0..7`);
+        }
+        if (!dayValues.includes(day)) {
+            dayValues.push(day);
+        }
+    }
+    const packed = new ProtoWriter();
+    for (const day of dayValues) {
+        packed.varint(day);
+    }
+    return new ProtoWriter()
+        .bytesField(1, packed.finish())
+        .varintField(2, reqLabelScheduleMinutes(startMinutes, `windows[${index}].startMinutes`))
+        .varintField(3, reqLabelScheduleMinutes(endMinutes, `windows[${index}].endMinutes`))
+        .finish();
+};
+/** Encode one label schedule action into its SyncActionValue field-105 inner bytes (D-2945-A). */
+export const encodeLabelScheduleAction = (input) => {
+    if (!input || typeof input !== 'object' || isArrayValue(input)) {
+        return labelScheduleFail('a label schedule action must be an object');
+    }
+    const record = input;
+    let keys;
+    const values = {};
+    try {
+        keys = Object.keys(record);
+        for (const key of LABEL_SCHEDULE_ACTION_KEYS) {
+            values[key] = record[key];
+        }
+    }
+    catch {
+        return labelScheduleFail('a label schedule action could not be read (an accessor threw)');
+    }
+    for (const key of keys) {
+        if (!LABEL_SCHEDULE_ACTION_KEYS.has(key)) {
+            return labelScheduleFail(`a label schedule action carries an unknown key "${key.slice(0, 512)}"`);
+        }
+    }
+    const writer = new ProtoWriter();
+    const enabled = reqLabelScheduleBool(values['notificationScheduleEnabled'], 'notificationScheduleEnabled');
+    if (enabled !== undefined) {
+        writer.boolField(1, enabled);
+    }
+    const windows = values['windows'];
+    if (windows !== undefined) {
+        if (!isArrayValue(windows) || windows.length > MAX_LABEL_SCHEDULE_WINDOWS) {
+            return labelScheduleFail(`a label schedule action carries at most ${MAX_LABEL_SCHEDULE_WINDOWS} windows`);
+        }
+        const windowList = windows;
+        for (let index = 0; index < windowList.length; index += 1) {
+            writer.bytesField(2, encodeLabelScheduleWindow(windowList[index], index));
+        }
+    }
+    const muteOutside = reqLabelScheduleBool(values['muteOutside'], 'muteOutside');
+    if (muteOutside !== undefined) {
+        writer.boolField(3, muteOutside);
+    }
+    const hideOutside = reqLabelScheduleBool(values['hideOutside'], 'hideOutside');
+    if (hideOutside !== undefined) {
+        writer.boolField(4, hideOutside);
+    }
+    const unmutedUntilMs = reqLabelScheduleUntilMs(values['unmutedUntilMs'], 'unmutedUntilMs');
+    if (unmutedUntilMs !== undefined && unmutedUntilMs > 0) {
+        writer.varintField(5, BigInt(unmutedUntilMs));
+    }
+    const unhiddenUntilMs = reqLabelScheduleUntilMs(values['unhiddenUntilMs'], 'unhiddenUntilMs');
+    if (unhiddenUntilMs !== undefined && unhiddenUntilMs > 0) {
+        writer.varintField(6, BigInt(unhiddenUntilMs));
+    }
+    return writer.finish();
+};
+const decodeLabelScheduleBool = (fields, field, what) => {
+    const entry = fields.find((candidate) => candidate.field === field);
+    if (entry === undefined) {
+        return undefined;
+    }
+    if (entry.wire !== 0 || entry.varint === undefined || entry.varint > 1n) {
+        return labelScheduleResponseFail(`label schedule ${what} is not a boolean varint`);
+    }
+    return entry.varint === 1n;
+};
+const decodeLabelScheduleUntilMs = (fields, field, what) => {
+    const entry = fields.find((candidate) => candidate.field === field);
+    if (entry === undefined) {
+        return undefined;
+    }
+    if (entry.wire !== 0 || entry.varint === undefined || entry.varint > BigInt(MAX_EPOCH_MS)) {
+        return labelScheduleResponseFail(`label schedule ${what} is outside the epoch-millisecond domain`);
+    }
+    return Number(entry.varint);
+};
+const decodeLabelScheduleWindow = (bytes) => {
+    let fields;
+    try {
+        fields = readProtoFields(bytes);
+    }
+    catch {
+        return labelScheduleResponseFail('a label schedule window is not a readable protobuf payload');
+    }
+    const days = [];
+    let startMinutes;
+    let endMinutes;
+    for (const entry of fields) {
+        if (entry.field === 1 && entry.wire === 2 && entry.bytes !== undefined) {
+            // Packed repeated day numbers.
+            let offset = 0;
+            const packed = entry.bytes;
+            while (offset < packed.length) {
+                let value = 0n;
+                let shift = 0n;
+                let terminated = false;
+                while (offset < packed.length) {
+                    const byte = packed[offset];
+                    offset += 1;
+                    value |= BigInt(byte & 0x7f) << shift;
+                    if ((byte & 0x80) === 0) {
+                        terminated = true;
+                        break;
+                    }
+                    shift += 7n;
+                    if (shift > 63n) {
+                        return labelScheduleResponseFail('a label schedule window day is not a readable varint');
+                    }
+                }
+                if (!terminated || value > 7n) {
+                    return labelScheduleResponseFail('a label schedule window day is outside 0..7');
+                }
+                const day = Number(value);
+                if (!days.includes(day)) {
+                    days.push(day);
+                }
+            }
+        }
+        else if (entry.field === 1 && entry.wire === 0 && entry.varint !== undefined) {
+            if (entry.varint > 7n) {
+                return labelScheduleResponseFail('a label schedule window day is outside 0..7');
+            }
+            const day = Number(entry.varint);
+            if (!days.includes(day)) {
+                days.push(day);
+            }
+        }
+        else if ((entry.field === 2 || entry.field === 3) && entry.wire === 0 && entry.varint !== undefined) {
+            if (entry.varint > 1440n) {
+                return labelScheduleResponseFail('a label schedule window bound is outside 0..1440 minutes');
+            }
+            if (entry.field === 2) {
+                startMinutes = Number(entry.varint);
+            }
+            else {
+                endMinutes = Number(entry.varint);
+            }
+        }
+        else {
+            return labelScheduleResponseFail('a label schedule window carries an unrecorded field');
+        }
+    }
+    if (days.length === 0 || days.length > 7 || startMinutes === undefined || endMinutes === undefined) {
+        return labelScheduleResponseFail('a label schedule window needs days, startMinutes, and endMinutes');
+    }
+    return { days, startMinutes, endMinutes };
+};
+/** Decode SyncActionValue field-105 inner bytes into a label schedule action (D-2945-A). */
+export const decodeLabelScheduleAction = (bytes) => {
+    if (!isByteArray(bytes) || intrinsicByteLength(bytes) > MAX_ACTION_INNER_BYTES) {
+        return labelScheduleResponseFail('a label schedule action must be protobuf bytes within the action cap');
+    }
+    let fields;
+    try {
+        fields = readProtoFields(copyIntrinsicBytes(bytes));
+    }
+    catch {
+        return labelScheduleResponseFail('a label schedule action is not a readable protobuf payload');
+    }
+    const action = {};
+    const enabled = decodeLabelScheduleBool(fields, 1, 'notificationScheduleEnabled');
+    if (enabled !== undefined) {
+        action.notificationScheduleEnabled = enabled;
+    }
+    const windowFields = fields.filter((entry) => entry.field === 2);
+    if (windowFields.length > MAX_LABEL_SCHEDULE_WINDOWS) {
+        return labelScheduleResponseFail(`a label schedule action carries more than ${MAX_LABEL_SCHEDULE_WINDOWS} windows`);
+    }
+    if (windowFields.length > 0) {
+        action.windows = windowFields.map((entry) => {
+            if (entry.wire !== 2 || entry.bytes === undefined) {
+                return labelScheduleResponseFail('a label schedule window is not a length-delimited payload');
+            }
+            return decodeLabelScheduleWindow(entry.bytes);
+        });
+    }
+    const muteOutside = decodeLabelScheduleBool(fields, 3, 'muteOutside');
+    if (muteOutside !== undefined) {
+        action.muteOutside = muteOutside;
+    }
+    const hideOutside = decodeLabelScheduleBool(fields, 4, 'hideOutside');
+    if (hideOutside !== undefined) {
+        action.hideOutside = hideOutside;
+    }
+    const unmutedUntilMs = decodeLabelScheduleUntilMs(fields, 5, 'unmutedUntilMs');
+    if (unmutedUntilMs !== undefined) {
+        action.unmutedUntilMs = unmutedUntilMs;
+    }
+    const unhiddenUntilMs = decodeLabelScheduleUntilMs(fields, 6, 'unhiddenUntilMs');
+    if (unhiddenUntilMs !== undefined) {
+        action.unhiddenUntilMs = unhiddenUntilMs;
+    }
+    for (const entry of fields) {
+        if (entry.field < 1 || entry.field > 6) {
+            return labelScheduleResponseFail('a label schedule action carries an unrecorded field');
+        }
+    }
+    return action;
+};
+/**
+ * Derive the label schedule an applied app-state action
+ * carries (D-2945-A), or undefined when the action is not
+ * a field-105 label schedule. The index parts ride
+ * verbatim for the host's label derivation, like the
+ * other label actions.
+ */
+export const labelScheduleFromAction = (action) => {
+    if (!action || typeof action !== 'object') {
+        return undefined;
+    }
+    let actionField;
+    let index;
+    let actionInner;
+    try {
+        actionField = action.actionField;
+        index = action.index;
+        actionInner = action.actionInner;
+    }
+    catch {
+        return undefined;
+    }
+    if (actionField !== SYNC_ACTION_FIELD.labelSchedule || !isArrayValue(index)) {
+        return undefined;
+    }
+    try {
+        return { index: [...index], schedule: decodeLabelScheduleAction(actionInner) };
+    }
+    catch {
+        return undefined;
+    }
 };
 //# sourceMappingURL=appstate.js.map

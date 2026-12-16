@@ -19,7 +19,7 @@ import {
 } from '../dist/esm/services/calls.js'
 
 const node = (tag, attrs = {}, content) => ({ tag, attrs, ...(content !== undefined ? { content } : {}) })
-const ME = '111@s.whatsapp.net'
+const ME = '628111@s.whatsapp.net'
 const PEER = '628111@s.whatsapp.net'
 const GROUP = '120363111@g.us'
 const isInvalidRequest = (err) => err?.code === 'service/invalid-request'
@@ -262,7 +262,7 @@ test('item 201: rejectCall binds target, call id and the own identity', async ()
 	const calls = new CallsService(port)
 	await assert.rejects(() => calls.rejectCall(GROUP, 'CALL-1'), isInvalidRequest)
 	await assert.rejects(() => calls.rejectCall(PEER, ' '), isInvalidRequest)
-	port.meId = '111:3@s.whatsapp.net'
+	port.meId = '628111:3@s.whatsapp.net'
 	const calls2 = new CallsService(port)
 	const reject = calls2.buildRejectNode('628111:2@s.whatsapp.net', 'CALL-1')
 	assert.equal(reject.attrs.from, ME, 'the device-form own id canonicalises')

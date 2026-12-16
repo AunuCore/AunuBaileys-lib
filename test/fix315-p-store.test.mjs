@@ -171,10 +171,10 @@ test('HB-1018 add. 4: whitespace me.id/pairingCode refuse at normalize and snaps
 		identityKey: rawPair(),
 		noiseKey: rawNoisePair(),
 		registrationId: 1,
-		me: { id: '62812@s.whatsapp.net' },
+		me: { id: '6281212@s.whatsapp.net' },
 		pairingCode: 'ABCD1234'
 	})
-	assert.equal(ok.me.id, '62812@s.whatsapp.net')
+	assert.equal(ok.me.id, '6281212@s.whatsapp.net')
 	assert.equal(ok.pairingCode, 'ABCD1234')
 })
 
@@ -189,7 +189,7 @@ test('HB-1018 add. 4: whitespace status id/author never store or extract', () =>
 		extractStatusEntry({ chatId: 'status@broadcast', id: ' ', from: ' ', timestamp: 1, content: { conversation: 'x' } }),
 		undefined
 	)
-	const saved = store.saveStatus({ id: 'abc', author: '62812@s.whatsapp.net', timestamp: 2, content: { conversation: 'x' } })
+	const saved = store.saveStatus({ id: 'abc', author: '6281212@s.whatsapp.net', timestamp: 2, content: { conversation: 'x' } })
 	assert.equal(saved.id, 'abc')
 	assert.equal(store.size, 1)
 })

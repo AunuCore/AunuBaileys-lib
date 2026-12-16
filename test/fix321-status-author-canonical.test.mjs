@@ -47,9 +47,26 @@ test('HB-849 add. 15: extractStatusEntry canonicalises the author', () => {
 })
 
 test('HB-849 add. 15: a non-digit author keeps its spelling and still dedupes (control)', () => {
+	// Batch 3.0.26 amendment (item 114, HB-974 add. 63):
+	// a status author is a user address — the non-digit
+	// author this control used to store verbatim now
+	// names no author at all. The stored-message path
+	// extracts nothing; the direct-entry path refuses
+	// structured. Digit-author dedupe stands beside it.
 	const store = makeStatusStore()
-	store.saveStatus(stored('1', 'a@s.whatsapp.net'))
-	store.saveStatus(stored('1', 'a@s.whatsapp.net'))
+	assert.equal(store.saveStatus(stored('1', 'a@s.whatsapp.net')), undefined)
+	assert.equal(store.size, 0)
+	assert.equal(store.getStatuses('a@s.whatsapp.net').length, 0)
+	assert.equal(extractStatusEntry(stored('1', 'a@s.whatsapp.net')), undefined)
+	assert.throws(
+		() => store.saveStatus({ id: '1', author: 'a@s.whatsapp.net', timestamp: 5, content: { text: 'x' } }),
+		(err) => err && err.code === 'runtime/status-invalid-entry'
+	)
+
+	// The digit-author dedupe the control guarded: the
+	// same post under two spellings stays one entry.
+	store.saveStatus(stored('1', '628111:5@s.whatsapp.net'))
+	store.saveStatus(stored('1', '628111@s.whatsapp.net'))
 	assert.equal(store.size, 1)
-	assert.equal(store.getStatuses('a@s.whatsapp.net').length, 1)
+	assert.equal(store.getStatuses('628111@s.whatsapp.net').length, 1)
 })

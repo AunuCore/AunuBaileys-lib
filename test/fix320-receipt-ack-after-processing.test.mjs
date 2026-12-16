@@ -22,7 +22,7 @@ const registeredCreds = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -92,7 +92,7 @@ const startRegistered = async () => {
 const ackFor = (rig, id) => rig.receivedNodes.some((node) => node.tag === 'ack' && node.attrs?.id === id)
 const retryReceipt = (id) => ({
 	tag: 'receipt',
-	attrs: { from: '999@s.whatsapp.net', id, type: 'retry' },
+	attrs: { from: '628999@s.whatsapp.net', id, type: 'retry' },
 	content: []
 })
 

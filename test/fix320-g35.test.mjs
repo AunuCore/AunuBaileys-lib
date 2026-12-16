@@ -371,7 +371,7 @@ test('HB-858 addendum 2: chatModify and favorites bind the chat id to a recorded
 		'123:5@evil.example',
 		`${'9'.repeat(33)}@g.us`,
 		`${'9'.repeat(33)}@s.whatsapp.net`,
-		'999999-123@s.whatsapp.net'
+		'999999-628123@s.whatsapp.net'
 	]
 	for (const ghost of ghosts) {
 		patches.length = 0

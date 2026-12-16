@@ -143,6 +143,8 @@ export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000;
 /** HB-974 addendum 21: epoch-millisecond ceiling (year 2100) for ref timestamps. */
 const MAX_EPOCH_MS = 4_102_444_800_000;
 const MAX_PAIRING_REF_BYTES = 4096;
+/** HB-948 addendum 9: newest in-flight saves kept under repair tracking; older ones release their snapshot (see savesInFlight). */
+const MAX_TRACKED_SAVES = 8;
 /** Raw phone-input character cap judged before any formatting strip (HB-982 addendum 15). */
 const MAX_PAIRING_PHONE_INPUT_CHARS = 64;
 /** Caps for node-error code/text carried into structured errors (HB-1018 addendum 22). */
@@ -464,13 +466,21 @@ const findChildOfTag = (node, tag, snapshots) => {
 // the walk simply finds nothing, the same verdict as an
 // absent node.
 const MAX_PAIRING_NODE_DEPTH = 512;
-const findDescendant = (node, tag, snapshots) => {
+/**
+ * HB-1032 addendum 3: every descendant carrying the tag,
+ * in pre-order, children in document order (an explicit
+ * stack, children pushed in reverse). The
+ * companion-hello handler needs any-match semantics over
+ * the link nodes — the first-match walk this replaces let
+ * a non-primary first node (a companion_hello echo) mask
+ * a valid primary_hello behind it, and the pairing hung
+ * until the ref expired.
+ */
+const findDescendants = (node, tag, snapshots) => {
     if (!node || typeof node !== 'object') {
-        return undefined;
+        return [];
     }
-    // Pre-order, children in document order — the same first
-    // match the recursive walk returned, driven by an
-    // explicit stack (children pushed in reverse).
+    const matches = [];
     const visited = new WeakSet();
     const stack = [{ node, depth: 0 }];
     while (stack.length > 0) {
@@ -480,7 +490,7 @@ const findDescendant = (node, tag, snapshots) => {
         }
         visited.add(current.node);
         if (snapshotNode(current.node, snapshots).tag === tag) {
-            return current.node;
+            matches.push(current.node);
         }
         const children = childEntriesOf(current.node, snapshots);
         for (let index = children.length - 1; index >= 0; index -= 1) {
@@ -490,7 +500,7 @@ const findDescendant = (node, tag, snapshots) => {
             }
         }
     }
-    return undefined;
+    return matches;
 };
 const bytesOf = (node, snapshots) => {
     if (!node) {
@@ -816,8 +826,22 @@ export class PairingCodeManager {
      * credentials in a shared store. dispose() awaits this set to
      * quiescence, mirroring how it already awaits the in-flight
      * request's rollback (HB-731).
+     *
+     * HB-948 addendum 9: retention is capped. A save whose
+     * host never settles used to stay tracked forever,
+     * holding its full credentials snapshot (private keys
+     * included) in the repair closure — repeated requests
+     * against a dead store grew the set without bound, and
+     * dispose() paid one save budget per retained save in
+     * sequence. Only the newest saves need repair tracking
+     * (the chain serializes writes, so the newest save's
+     * late-settle repair is the one that converges the
+     * store); past the cap the oldest tracked save is
+     * released — its snapshot reference drops and its late
+     * settlement repairs nothing. The map value is that
+     * release.
      */
-    savesInFlight = new Set();
+    savesInFlight = new Map();
     constructor(options) {
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires an options object with a port and a creds host');
@@ -1519,7 +1543,7 @@ export class PairingCodeManager {
         if (this.savesInFlight.size > 0) {
             const waited = new Set();
             for (;;) {
-                const pending = [...this.savesInFlight].filter((save) => !waited.has(save));
+                const pending = [...this.savesInFlight.keys()].filter((save) => !waited.has(save));
                 if (pending.length === 0) {
                     break;
                 }
@@ -1596,18 +1620,30 @@ export class PairingCodeManager {
                 return false;
             }
         }
-        const linkNode = findDescendant(node, 'link_code_companion_reg');
-        // HB-1004 addendum 149: same guarded stage read — a
-        // throwing attrs getter on the link node is no
-        // primary_hello.
-        let stage;
-        try {
-            stage = linkNode?.attrs?.['stage'];
+        // HB-1032 addendum 3: any-match over the link nodes —
+        // the first link_code_companion_reg in the
+        // notification used to decide alone, so a
+        // non-primary first node (a companion_hello echo)
+        // masked a valid primary_hello behind it and
+        // companion_finish never left. The first node whose
+        // stage IS primary_hello governs; a node whose stage
+        // read throws is simply not that node (HB-1004
+        // addendum 149's guarded read, per node).
+        let linkNode;
+        for (const candidate of findDescendants(node, 'link_code_companion_reg')) {
+            let stage;
+            try {
+                stage = candidate.attrs?.['stage'];
+            }
+            catch {
+                continue;
+            }
+            if (stage === 'primary_hello') {
+                linkNode = candidate;
+                break;
+            }
         }
-        catch {
-            return false;
-        }
-        if (!linkNode || stage !== 'primary_hello') {
+        if (!linkNode) {
             return false;
         }
         const pending = this.pending;
@@ -1639,7 +1675,14 @@ export class PairingCodeManager {
             if (pending.cancelled) {
                 return;
             }
-            this.port.sendNode(finishNode);
+            // HB-676 addendum 154: adopt the send
+            // result into the flight — sendNode is
+            // typed void, so an async host port's
+            // rejection used to orphan as an
+            // unhandled rejection (a process crash
+            // under Node's default) instead of
+            // reaching the flight's own catch below.
+            return adoptThenable(this.port.sendNode(finishNode)).then(() => undefined);
         })
             .catch((err) => {
             // Background by design: a failed finish is recorded on
@@ -1669,11 +1712,22 @@ export class PairingCodeManager {
         // intervened, so the rollback below still runs.
         let registered = false;
         try {
-            // HB-729 addendum 9: literal true only, as at
-            // the request gate — a truthy non-boolean probe
-            // answer skipped the rollback of provisional
-            // credentials that no registration replaced.
-            registered = this.host.isRegistered() === true;
+            // HB-819 addendum 2: the skip-rollback gate
+            // takes the staging-record evidence, not the
+            // host's bare isRegistered() answer. A naive
+            // host answers that probe from `me !==
+            // undefined` — and the provisional set THIS
+            // request staged carries a me of its own, so
+            // expiry read its own staging as an intervening
+            // registration, skipped the rollback, and left
+            // provisional credentials in memory and store
+            // for the life of the process (every later
+            // request then refused as pairing-conflict).
+            // registrationIntervened is the evidence the
+            // request path already trusts: the live set is
+            // foreign exactly when it no longer carries
+            // this request's code and looks registered.
+            registered = this.registrationIntervened(pending.code);
         }
         catch {
             registered = false;
@@ -1828,12 +1882,26 @@ export class PairingCodeManager {
                 }
             }
         });
-        this.savesInFlight.add(underlying);
+        // HB-948 addendum 9: the repair snapshot rides a
+        // releasable cell — when retention pruning drops
+        // this save, the cell clears and the snapshot
+        // (private keys included) is no longer retained by
+        // this manager, however long the host's save stays
+        // unsettled.
+        let repairSnapshot = snapshot;
+        this.savesInFlight.set(underlying, () => {
+            repairSnapshot = undefined;
+        });
+        while (this.savesInFlight.size > MAX_TRACKED_SAVES) {
+            const oldest = this.savesInFlight.keys().next().value;
+            this.savesInFlight.get(oldest)?.();
+            this.savesInFlight.delete(oldest);
+        }
         let timedOut = false;
         underlying.then(() => {
             this.savesInFlight.delete(underlying);
-            if (timedOut) {
-                this.repairStoreAfterLateSave(snapshot);
+            if (timedOut && repairSnapshot !== undefined) {
+                this.repairStoreAfterLateSave(repairSnapshot);
             }
         }, () => {
             this.savesInFlight.delete(underlying);

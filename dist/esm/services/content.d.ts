@@ -1,5 +1,6 @@
 import { type IdentityMap, type OutboundAddressDecision } from '../identity/identity.js';
-import { type ContentInput, type ViewOnceVersion } from './message-proto.js';
+import type { BinaryNode } from '../kernel/codec/node.js';
+import { type ContentInput, type MessageAssociationInput, type ViewOnceVersion } from './message-proto.js';
 export declare const BIZ_REQUIRED_KINDS: ReadonlySet<string>;
 interface SnapshotBudget {
     nodes: number;
@@ -33,6 +34,16 @@ export interface BuildOutgoingOptions {
     chatJid?: string;
     /** Target form for reconciled mentions: 'pn' (default), 'lid', or 'keep' (leave mentions untouched). */
     mentionFormat?: MentionFormat;
+    /**
+     * Caller-allowed media hosts beyond the built-in allowlist
+     * (HB-878 addendum 26): the same facet the proto encoder
+     * accepts, forwarded so media uploaded to a custom host
+     * can be sent through this builder instead of being
+     * refused as an invalid locator.
+     */
+    allowedMediaHosts?: readonly string[];
+    /** Message association stamped into the message context (HB-1049 addendum 3): generate and relay carry the same association, so the pairing survives a rebuild. */
+    association?: MessageAssociationInput;
 }
 /**
  * The ONE predicate for "building this kind stamps a messageSecret"
@@ -44,6 +55,18 @@ export interface BuildOutgoingOptions {
  * a fresh secret per attempt under a pinned id.
  */
 export declare const kindStampsMessageSecret: (kind: string, secureMetaServiceLabel?: boolean) => boolean;
+/**
+ * The kind a content value encodes as on the wire (HB-743
+ * addendum 2): a forward wrapper delegates to its inner
+ * shape, so obligations judged by kind — the <biz>
+ * companion, the secret stamp, PN-only addressing — must
+ * unwrap the forward chain (bounded, guarded reads) and
+ * judge the inner kind. An unreadable wrapper answers its
+ * raw kind and lets the encoder refuse it structurally.
+ */
+export declare const effectiveContentKindOf: (content: ContentInput) => string;
+/** True when building this content stamps a messageSecret, judged by its effective kind (HB-743 addendum 2) — the content-level form of kindStampsMessageSecret for send-side pinning. */
+export declare const contentStampsMessageSecret: (content: ContentInput, secureMetaServiceLabel?: boolean) => boolean;
 export interface BuildOutgoingResult {
     protoBytes: Uint8Array;
     requiresBiz: boolean;
@@ -59,7 +82,26 @@ export interface BuildOutgoingResult {
     effectiveContent: ContentInput;
     /** Present exactly when a secret was stamped into the proto. */
     messageSecret?: Uint8Array;
+    /**
+     * Stanza meta companion the send path attaches beside
+     * the encrypted/plaintext child (HB-1052 addendum 2 /
+     * HB-1082): the member-tag meta for a memberLabel
+     * build, the status-mention meta for a statusMention
+     * notice. Present exactly for those kinds.
+     */
+    metaNode?: BinaryNode;
 }
+export declare const buildMemberLabelMetaNode: (content: ContentInput) => BinaryNode | undefined;
+/** The status-mention notice stanza meta (HB-1082): is_status_mention, or is_group_status_mention for a group target. */
+export declare const buildStatusMentionMetaNode: (group: boolean) => BinaryNode;
+/**
+ * The mentioned-users meta the status relay carries
+ * (HB-1082): <meta><mentioned_users><to jid/>…</…></meta>
+ * naming the explicitly mentioned users and groups.
+ * Bounded and address-validated like every send gate:
+ * a mention names a user or group chat address.
+ */
+export declare const buildStatusMentionedUsersNode: (mentions: readonly string[]) => BinaryNode;
 /**
  * The one shared builder. Biz-required kinds (and any kind under the
  * secure-meta label) always leave with a 32-byte messageSecret stamped;

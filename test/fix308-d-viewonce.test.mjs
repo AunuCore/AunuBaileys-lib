@@ -31,8 +31,8 @@ const key32 = (fill) => new Uint8Array(32).fill(fill)
 
 const mkMsg = (media, id = 'm1') => ({
 	id,
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	viewOnce: 'v2',
@@ -82,7 +82,7 @@ test('HB-853 add. 1: an empty-locator copy neither evicts the intact copy nor bl
 	assert.equal(result.data.length, 3)
 	assert.equal(calls.length, 1)
 	assert.equal(calls[0].url, 'https://mmg.whatsapp.net/x', 'the download rode the intact remembered locator')
-	const stored = downloader.recentMessages.get('111@s.whatsapp.net', 'm1')
+	const stored = downloader.recentMessages.get('628111@s.whatsapp.net', 'm1')
 	assert.equal(stored.content.image.url, 'https://mmg.whatsapp.net/x', 'the intact copy survived in the recent store')
 })
 

@@ -23,21 +23,21 @@ const makeService = (entryAttrs) => {
 }
 
 test('item 162: a LID answer pairing through a spaced bare phone earns its verdict', async () => {
-	const groups = makeService({ jid: '999@lid', phone_number: '+62 811-111' })
+	const groups = makeService({ jid: '628999@lid', phone_number: '+62 811-111' })
 	const outcomes = await groups.participantsUpdate(GROUP, ['62811111@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [{ jid: '62811111@s.whatsapp.net', status: '200' }])
 	groups.dispose()
 })
 
 test('item 162 control: an unspaced pairing earns the same verdict', async () => {
-	const groups = makeService({ jid: '999@lid', phone_number: '62811111' })
+	const groups = makeService({ jid: '628999@lid', phone_number: '62811111' })
 	const outcomes = await groups.participantsUpdate(GROUP, ['62811111@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [{ jid: '62811111@s.whatsapp.net', status: '200' }])
 	groups.dispose()
 })
 
 test('item 162 control: an answer naming nobody requested still reads missing', async () => {
-	const groups = makeService({ jid: '999@lid', phone_number: '+62 822-222' })
+	const groups = makeService({ jid: '628999@lid', phone_number: '+62 822-222' })
 	const outcomes = await groups.participantsUpdate(GROUP, ['62811111@s.whatsapp.net'], 'add')
 	assert.deepEqual(outcomes, [{ jid: '62811111@s.whatsapp.net', status: 'missing' }])
 	groups.dispose()

@@ -111,14 +111,54 @@ const isDigitUserAddress = (jid) => {
     const parsed = parseJid(jid);
     return parsed !== undefined && isCappedDigitSegment(parsed.user);
 };
-/** Same user = same user part on the same server, device suffix ignored. */
+/**
+ * HB-1063 addendum 3: the server class a spelling belongs
+ * to — 'hosted' and 's.whatsapp.net' are one phone-number
+ * class, 'hosted.lid' and 'lid' one LID class (the
+ * identity map's canonicalKey classes). Identity equality
+ * in this tree is class + normalised user, never the
+ * verbatim server.
+ */
+const serverClassOf = (server) => server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server;
+/**
+ * HB-737 addendum 8: the canonical spelling a PDO key
+ * names — leading zeros drop from each digit segment
+ * (the read path's canonical spelling), the device
+ * suffix stays. Keys enumerated under a leading-zero
+ * spelling matched no record the canonical store holds.
+ * HB-1063 addendum 3: the server folds to its class's
+ * plain form for the same reason — the store's canonical
+ * spelling carries the plain server.
+ */
+const canonicalPdoJid = (value) => {
+    const parsed = parseJid(value);
+    if (parsed === undefined) {
+        return value;
+    }
+    const user = parsed.user
+        .split('-')
+        .map((segment) => segment.replace(/^0+(?=\d)/, ''))
+        .join('-');
+    const server = serverClassOf(parsed.server);
+    return parsed.device === undefined ? `${user}@${server}` : `${user}:${parsed.device}@${server}`;
+};
+/**
+ * Same user = same normalised user part in the same server
+ * class, device suffix ignored. HB-1063 addendum 3: the
+ * verbatim server comparison discarded a genuine primary
+ * PDO response spelled '123@hosted' when the account's
+ * own JIDs carried '123@s.whatsapp.net' — the response
+ * classified non-primary and the placeholder neither
+ * recovered nor became unrecoverable.
+ */
 const isSameUser = (a, b) => {
     const parsedA = parseJid(a);
     const parsedB = parseJid(b);
     if (parsedA === undefined || parsedB === undefined) {
         return a === b;
     }
-    return parsedA.user === parsedB.user && parsedA.server === parsedB.server;
+    return (parsedA.user.replace(/^0+(?=\d)/, '') === parsedB.user.replace(/^0+(?=\d)/, '') &&
+        serverClassOf(parsedA.server) === serverClassOf(parsedB.server));
 };
 const isParticipantMe = (ownJids, candidates) => candidates.some((candidate) => typeof candidate === 'string' &&
     candidate.length > 0 &&
@@ -259,13 +299,17 @@ export const buildPdoResendKeys = (input) => {
                 }
                 throw new KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});
             }
-            ownJidsSnapshot.push(typeof entry === 'string' && isDigitUserAddress(entry) ? entry : undefined);
+            ownJidsSnapshot.push(typeof entry === 'string' && isDigitUserAddress(entry) ? canonicalPdoJid(entry) : undefined);
         }
     }
     const ownJids = ownJidsSnapshot;
-    const remoteJid = (targetRemoteJid ?? undefined);
-    const participant = (targetParticipant ?? undefined);
-    const fallback = (fallbackParticipant ?? undefined);
+    const remoteJid = targetRemoteJid === undefined || targetRemoteJid === null ? undefined : canonicalPdoJid(targetRemoteJid);
+    const participant = targetParticipant === undefined || targetParticipant === null
+        ? undefined
+        : canonicalPdoJid(targetParticipant);
+    const fallback = fallbackParticipant === undefined || fallbackParticipant === null
+        ? undefined
+        : canonicalPdoJid(fallbackParticipant);
     const resolveAlt = (jid, supplied, fits) => {
         // HB-806 addendum 2: an alternate form is the alternate
         // form OF its base — supplied without the base JID it
@@ -281,7 +325,7 @@ export const buildPdoResendKeys = (input) => {
         // a resolver used to enter the keys); degrade to "no
         // alternate known", exactly like a failing resolver.
         if (typeof supplied === 'string' && supplied.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(supplied)) {
-            return supplied;
+            return canonicalPdoJid(supplied);
         }
         if (typeof resolveAltJid !== 'function') {
             return undefined;
@@ -292,7 +336,7 @@ export const buildPdoResendKeys = (input) => {
             // takes the same domain binding as a supplied
             // one — a ghost-domain answer degrades to "no
             // alternate known", like a failing resolver.
-            return typeof resolved === 'string' && resolved.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(resolved) && fits(resolved) ? resolved : undefined;
+            return typeof resolved === 'string' && resolved.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(resolved) && fits(resolved) ? canonicalPdoJid(resolved) : undefined;
         }
         catch {
             // A failing resolver degrades to "no alternate form known";

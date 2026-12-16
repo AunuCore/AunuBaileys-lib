@@ -37,7 +37,7 @@ test('HB-1004 add.232 control: live slots construct and the services work', asyn
 	const bus = { emit: (event, payload) => emitted.push([event, payload]) }
 	const patcher = { applyPatch: async () => {} }
 	const chats = new ChatsService(port(), bus, patcher)
-	await chats.chatModify('222@s.whatsapp.net', { archive: true })
+	await chats.chatModify('628222@s.whatsapp.net', { archive: true })
 	assert.ok(emitted.length >= 1)
 	const contacts = new ContactsService(port(), bus, patcher)
 	assert.ok(contacts)

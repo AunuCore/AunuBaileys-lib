@@ -25,10 +25,12 @@ const rawMetadata = (overrides = {}) => ({
 })
 
 test('item 91: an overlong wire name is refused, not surfaced', () => {
+	// Batch 3.0.26 item 115 (HB-896 addendum 2) superseded the
+	// fabricated name:'' — a refused name is now omitted.
 	const metadata = parseNewsletterMetadata(rawMetadata({ name: { text: 'x'.repeat(100000) } }))
-	assert.equal(metadata.name, '')
+	assert.equal('name' in metadata, false)
 	const capped = parseNewsletterMetadata(rawMetadata({ name: { text: 'y'.repeat(4097) } }))
-	assert.equal(capped.name, '')
+	assert.equal('name' in capped, false)
 	const atCap = parseNewsletterMetadata(rawMetadata({ name: { text: 'z'.repeat(4096) } }))
 	assert.equal(atCap.name.length, 4096, 'control: text at the cap surfaces')
 })

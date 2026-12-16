@@ -113,7 +113,7 @@ class BurstTransport {
 						parts.push(
 							frameMessage(
 								this.cipher.encrypt(
-									encodeNode({ tag: 'message', attrs: { id: `burst-${i}`, from: '999@s.whatsapp.net', type: 'text' }, content: [] })
+									encodeNode({ tag: 'message', attrs: { id: `burst-${i}`, from: '628999@s.whatsapp.net', type: 'text' }, content: [] })
 								)
 							)
 						)
@@ -182,7 +182,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 

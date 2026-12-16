@@ -85,7 +85,6 @@ export declare const buildChannelStatusAttribution: () => ChannelStatusAttributi
  * structured instead of silently dropping the attribution.
  */
 export declare const applyChannelStatusAttribution: (content: ContentInput) => ContentInput;
-/** Build the recorded channel-status publish stanza (D-1704-C addenda 1-2). */
 export declare const buildChannelStatusPublishNode: (input: ChannelStatusPublishInput) => BinaryNode;
 export interface ChannelStatusReceived {
     /** Message id: the stanza id, or its server_id when present. */
@@ -209,10 +208,24 @@ export declare class ChannelStatusService implements DomainService {
     private readonly bus?;
     readonly name = "channel-status";
     private disposedFlag;
+    private lifecycleEpoch;
+    /**
+     * HB-729 addendum 42: the bus slot, snapshotted and
+     * bound at construction (the ChannelStatusReceiver
+     * shape). The bus parameter used to be accepted and
+     * never used — a host wiring it believed posts were
+     * observable while nothing ever emitted. A supplied
+     * bus now receives the recorded 'newsletter.status'
+     * event after every successful post; an unusable bus
+     * refuses at construction instead of silently
+     * observing nothing.
+     */
+    private readonly busEmit;
     constructor(port: SessionPort, fetchMetadata: (jid: string) => Promise<NewsletterMetadata>, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
     private assertLive;
+    private assertEpoch;
     /** Post one status to a channel the caller owns or administers. */
     postStatus(input: ChannelStatusPostInput): Promise<ChannelStatusPostResult>;
     /** Post a plain-text status to a channel the caller owns or administers. */

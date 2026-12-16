@@ -9,7 +9,7 @@ import test from 'node:test'
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { PresenceService } from '../dist/esm/services/presence.js'
 
-const ME = '111@s.whatsapp.net'
+const ME = '628111@s.whatsapp.net'
 const PEER = '628111@s.whatsapp.net'
 
 class FakePort {

@@ -84,7 +84,7 @@ class FakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net' }, registrationId: 42 }
+		return { me: { id: '628111@s.whatsapp.net' }, registrationId: 42 }
 	}
 }
 
@@ -281,7 +281,7 @@ const MEDIA_KEY = new Uint8Array(32).fill(7)
 
 const voMessage = (overrides = {}) => ({
 	id: 'm1',
-	chatId: 'c1@s.whatsapp.net',
+	chatId: 'c628001@s.whatsapp.net',
 	from: 's@s.whatsapp.net',
 	fromMe: false,
 	content: { image: { mediaKey: MEDIA_KEY, url: 'https://mmg.whatsapp.net/x' } },

@@ -92,7 +92,7 @@ class MediaFakePort {
 	constructor(responder) {
 		this.queries = []
 		this.responder = responder ?? null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -359,7 +359,7 @@ test('HB-953: buildMessageProto refuses an empty-string mention on extended text
 })
 
 test('HB-953 control: a real mention JID still builds', () => {
-	const bytes = buildMessageProto({ image: mediaSlot({ mentions: ['123@s.whatsapp.net'] }) })
+	const bytes = buildMessageProto({ image: mediaSlot({ mentions: ['628123@s.whatsapp.net'] }) })
 	assert.ok(bytes.length > 0)
 })
 
@@ -730,7 +730,7 @@ test('HB-973 add. 1 control: send() accepts a stickerAudio whose keyless half is
 // HB-1037 addendum 2 fixture amendment: a real VP8L container.
 const webpBytes = () => new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 
-const REACTION_KEY = { chat: '123@s.whatsapp.net', id: 'MSG1' }
+const REACTION_KEY = { chat: '628123@s.whatsapp.net', id: 'MSG1' }
 
 test('HB-974: an upload answer without fileSha256 is refused at prepare time and never cached', async () => {
 	let uploadCalls = 0

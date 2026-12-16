@@ -83,7 +83,7 @@ test('HB-1035 add. 14: an unnamed registered session still announces presence av
 			identityKey: rawPair(),
 			noiseKey: rawPair(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net' }
+			me: { id: '6212345@s.whatsapp.net' }
 		},
 		reconnect: { enabled: false }
 	})
@@ -111,7 +111,7 @@ test('HB-1035 add. 14: a named session announces presence with its name, in reco
 			identityKey: rawPair(),
 			noiseKey: rawPair(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		reconnect: { enabled: false }
 	})
@@ -176,7 +176,7 @@ test('HB-1035 add. 14: a name arriving at pairing completion is announced on the
 			identityKey: identity,
 			noiseKey: noise,
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Paired Name' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Paired Name' }
 		})
 		assert.equal(client.session.state(), 'registered')
 		// The success stanza follows pair-success on the wire;

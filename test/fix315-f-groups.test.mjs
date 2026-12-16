@@ -91,7 +91,7 @@ test('HB-657 add. 2: bare-domain senders pass no authority branch', async () => 
 		{
 			tag: 'notification',
 			attrs: { from: '@lid', id: '4', type: 'devices' },
-			content: [{ tag: 'add', attrs: {}, content: [{ tag: 'device', attrs: { jid: '6281@s.whatsapp.net' } }] }]
+			content: [{ tag: 'add', attrs: {}, content: [{ tag: 'device', attrs: { jid: '6281281@s.whatsapp.net' } }] }]
 		},
 		{ onDevicesUpdate: (update) => (devices = update) }
 	)
@@ -117,8 +117,8 @@ const outcomePort = () => {
 							attrs: {},
 							content: [
 								{ tag: 'participant', attrs: { jid: '6281@newsletter' } },
-								{ tag: 'participant', attrs: { jid: '6281@s.whatsapp.net' } },
-								{ tag: 'participant', attrs: { jid: '6281@s.whatsapp.net', error: '403' } }
+								{ tag: 'participant', attrs: { jid: '6281281@s.whatsapp.net' } },
+								{ tag: 'participant', attrs: { jid: '6281281@s.whatsapp.net', error: '403' } }
 							]
 						}
 					]
@@ -133,20 +133,20 @@ test('HB-1007 add. 2: bare outcome matches participant domains only, first outco
 	const emitted = []
 	bus.on('group-participants.update', (payload) => emitted.push(payload))
 	const groups = new GroupsService(outcomePort().port, bus)
-	assert.deepEqual(await groups.participantsUpdate('111@g.us', ['6281'], 'add'), [
-		{ jid: '6281@s.whatsapp.net', status: '200' }
+	assert.deepEqual(await groups.participantsUpdate('111@g.us', ['6281281'], 'add'), [
+		{ jid: '6281281@s.whatsapp.net', status: '200' }
 	])
-	assert.deepEqual(emitted, [{ id: '111@g.us', participants: ['6281@s.whatsapp.net'], action: 'add' }])
+	assert.deepEqual(emitted, [{ id: '111@g.us', participants: ['6281281@s.whatsapp.net'], action: 'add' }])
 	const communities = new CommunitiesService(outcomePort().port, bus)
-	assert.deepEqual(await communities.communityParticipantsUpdate('111@g.us', ['6281'], 'add'), [
-		{ jid: '6281@s.whatsapp.net', status: '200' }
+	assert.deepEqual(await communities.communityParticipantsUpdate('111@g.us', ['6281281'], 'add'), [
+		{ jid: '6281281@s.whatsapp.net', status: '200' }
 	])
 })
 
 test('HB-851 add. 2: whitespace-only subject/participant never departs', async () => {
 	const { port, sent } = outcomePort()
 	const groups = new GroupsService(port, new TypedBus())
-	await assert.rejects(groups.createGroup(' ', ['6281@s.whatsapp.net']), hasCode('service/invalid-request'))
+	await assert.rejects(groups.createGroup(' ', ['6281281@s.whatsapp.net']), hasCode('service/invalid-request'))
 	await assert.rejects(groups.createGroup('Subject', [' ']), hasCode('service/invalid-request'))
 	assert.equal(sent.length, 0)
 	const communities = new CommunitiesService(port, new TypedBus())

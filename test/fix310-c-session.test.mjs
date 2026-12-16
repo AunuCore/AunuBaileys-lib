@@ -63,6 +63,7 @@
 
 import assert from 'node:assert/strict'
 import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
 import { createHash } from 'node:crypto'
 import { after, test } from 'node:test'
 
@@ -147,7 +148,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -1275,9 +1276,10 @@ test('HB-895 add. 4: a raw transport throw surfaces as session/send-failed on se
 
 test('HB-895 add. 5: a malformed handshake bundle is refused with session/prekey-bundle-failed', async () => {
 	const rig = makeRig()
-	const provider = {
+	// HB-789 add. 4: full provider surface; the malformed bundle return is the rig's.
+	const provider = stubSignalProvider({
 		ownPreKeyBundle: async () => ({})
-	}
+	})
 	const { client } = makeClient(rig, { signalProvider: provider, reconnect: { enabled: false } })
 	await assert.rejects(client.connect(), hasCode('session/prekey-bundle-failed'))
 	await client.end()
@@ -1442,7 +1444,7 @@ class NotifFakePort {
 	}
 
 	creds() {
-		return { me: { id: '111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
+		return { me: { id: '628111@s.whatsapp.net', name: 'Tester' }, registrationId: 42 }
 	}
 
 	get signal() {
@@ -1536,7 +1538,7 @@ const appKeys = {
 const appOkPort = { query: async () => nNode('iq', { type: 'result' }, []) }
 const patchSpec = {
 	collection: 'regular_low',
-	index: ['222@s.whatsapp.net'],
+	index: ['628222@s.whatsapp.net'],
 	apiVersion: 3,
 	operation: 'SET',
 	actionField: 56,

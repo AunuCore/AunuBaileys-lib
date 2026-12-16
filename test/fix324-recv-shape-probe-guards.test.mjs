@@ -146,7 +146,7 @@ test('HB-1004 add. 241: the on-demand entry refuses a throwing field getter stru
 	const input = {
 		chatJid: '628222@s.whatsapp.net',
 		onDemandMsgCount: 10,
-		accountLid: '123@lid',
+		accountLid: '628123@lid',
 		oldestMsgId: 'M1',
 		oldestMsgTimestampMs: 1,
 		oldestMsgFromMe: false

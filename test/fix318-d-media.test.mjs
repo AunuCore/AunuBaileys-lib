@@ -246,7 +246,7 @@ const node = (tag, attrs = {}, content) => {
 class MediaFakePort {
 	constructor(hosts = ['up.example.test']) {
 		this.hosts = hosts
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}

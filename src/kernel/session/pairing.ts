@@ -24,7 +24,10 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 
 // Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
 // spec order — including `closed`, the deliberate end-of-session marker.
-export const PAIRING_STATES = [
+// Frozen (HB-988 addendum 7): `as const` binds only the type —
+// a JS host could push/splice the exported tables and every
+// live consumer would read the mutated vocabulary.
+export const PAIRING_STATES = Object.freeze([
 	'idle',
 	'connecting',
 	'handshake',
@@ -35,11 +38,11 @@ export const PAIRING_STATES = [
 	'failed',
 	'recovering',
 	'closed'
-] as const
+] as const)
 
 export type PairingState = (typeof PAIRING_STATES)[number]
 
-export const PAIRING_EVENTS = [
+export const PAIRING_EVENTS = Object.freeze([
 	'begin',
 	'transport-open',
 	'handshake-done',
@@ -54,7 +57,7 @@ export const PAIRING_EVENTS = [
 	'challenge-reissued',
 	'handshake-done-code',
 	'close'
-] as const
+] as const)
 
 export type PairingEvent = (typeof PAIRING_EVENTS)[number]
 
@@ -205,6 +208,31 @@ export class PairingMachine {
 			throw new SessionError('bad-pairing-config', 'PairingMachine options must be an object')
 		}
 
+		// HB-729 addendum 31: an unknown option key is a typo
+		// that silently dropped the budget it named — a
+		// `maxAttempt: 2` ran on the default 5 with no
+		// signal. Refuse keys outside the written set, like
+		// the pairing-code manager; the enumeration is
+		// guarded against a throwing ownKeys trap.
+		{
+			let keys: string[]
+			try {
+				keys = Object.keys(options)
+			} catch {
+				throw new SessionError('bad-pairing-config', 'PairingMachine options could not be read (an accessor threw)')
+			}
+
+			if (keys.length > 64) {
+				throw new SessionError('bad-pairing-config', 'PairingMachine options carry too many keys')
+			}
+
+			for (const key of keys) {
+				if (key !== 'maxAttempts' && key !== 'attemptWindowMs' && key !== 'now') {
+					throw new SessionError('bad-pairing-config', `PairingMachine options received an unrecognised key: ${key}`, { key })
+				}
+			}
+		}
+
 		// HB-1004 add. 14: read each option once into a local, then
 		// validate and store that local — a clock getter answering
 		// function, function, 42 used to pass validation and store
@@ -308,11 +336,25 @@ export class PairingMachine {
 	 */
 	chargeAttempt(): boolean {
 		this.pruneWindow()
+		// HB-516 addendum 1: a terminal machine spends
+		// nothing — charging in `closed`/`failed` used to
+		// move the counter for a session that can never
+		// attempt again. The verdict reports the budget as
+		// it stands.
+		if (this._state === 'closed' || this._state === 'failed') {
+			return this._attempts >= this.maxAttempts
+		}
+
 		if (this._attempts === 0) {
 			this._windowStartedAt = this.now()
 		}
 
-		this._attempts += 1
+		// HB-516 addendum 1: the counter clamps at the
+		// written pairing ceiling — a restore at the cap
+		// plus one charge snapshot 1001, a window both
+		// stores refuse, so the budget never persisted and
+		// a restart handed back a full one.
+		this._attempts = Math.min(this._attempts + 1, MAX_PAIRING_ATTEMPTS)
 		return this._attempts >= this.maxAttempts
 	}
 
@@ -571,7 +613,11 @@ export class PairingMachine {
 				this._windowStartedAt = this.now()
 			}
 
-			this._attempts += 1
+			// HB-516 addendum 1: the dispatch charge clamps
+			// at the same written ceiling as chargeAttempt
+			// — a restored cap plus one failed attempt
+			// snapshot a window the stores refuse.
+			this._attempts = Math.min(this._attempts + 1, MAX_PAIRING_ATTEMPTS)
 		}
 
 		if (event === 'retry' && this._attempts >= this.maxAttempts) {

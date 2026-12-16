@@ -42,7 +42,7 @@ test('item 35 control: a canonicalisable own id still sends, canonicalised', asy
 	const { service, sent } = makeService('628111:5@s.whatsapp.net')
 	await service.sendPresenceUpdate('composing', PEER)
 	assert.equal(sent[0].attrs.from, '628111@s.whatsapp.net')
-	const lid = makeService('555@lid')
+	const lid = makeService('628555@lid')
 	await lid.service.sendPresenceUpdate('available')
 	assert.equal(lid.sent.length, 1)
 })

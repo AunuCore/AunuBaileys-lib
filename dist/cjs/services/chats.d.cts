@@ -173,6 +173,18 @@ export interface TcTokenManagerDeps {
  */
 export declare const isTcTokenRegularUser: (value: unknown) => boolean;
 /**
+ * HB-1069 addendum 5: the attach-side domain for a token
+ * timestamp — the same judgement the load guard makes.
+ * The attach validators (presence, contacts, messages)
+ * accepted any timestamp under the 2100 ceiling, so a
+ * far-future or long-expired token a custom port answered
+ * attached forever, although the load guard would never
+ * read it back. A timestamp attaches only while the
+ * strict domain holds and the rolling bucket window has
+ * not expired it.
+ */
+export declare const isTcTokenTimestampLive: (timestamp: number, nowSeconds: number) => boolean;
+/**
  * HB-1069: the trusted-contact token manager — issuance and
  * read over the 'tctoken' namespace. The send-path attachment
  * itself lives with the message/presence senders, which call

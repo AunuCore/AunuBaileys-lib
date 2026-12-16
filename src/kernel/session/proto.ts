@@ -27,14 +27,33 @@ const intrinsicByteLength = (bytes: Uint8Array): number => {
 	}
 }
 
-const typedArraySubarray = Uint8Array.prototype.subarray as (
-	this: Uint8Array,
-	begin?: number,
-	end?: number
-) => Uint8Array
+// HB-1004 addendum 309: the intrinsic subarray builds its
+// result through Symbol.species — a Uint8Array subclass
+// whose species fabricates another buffer silently
+// substituted foreign bytes for the measured view, and
+// readProtoFields decoded the fabrication. Copy per index
+// into an owned allocation instead (the addendum 302/303
+// shape): no species, no subarray member, no shadowed
+// length is ever consulted — only the intrinsic byte length
+// and the view's own elements. Callers gate the intrinsic
+// length first, so an unmeasurable view copies as empty
+// here and is refused by its own gate.
+const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array => {
+	const length = intrinsicByteLength(bytes)
+	if (length < 0) {
+		return new Uint8Array(0)
+	}
 
-const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array =>
-	typedArraySubarray.call(bytes, begin, end)
+	const start = begin < 0 ? Math.max(length + begin, 0) : Math.min(begin, length)
+	const stop = end === undefined ? length : end < 0 ? Math.max(length + end, 0) : Math.min(end, length)
+	const count = Math.max(stop - start, 0)
+	const out = new Uint8Array(count)
+	for (let index = 0; index < count; index += 1) {
+		out[index] = bytes[start + index] as number
+	}
+
+	return out
+}
 
 // HB-1004 addendum 248: `instanceof` runs the getPrototypeOf
 // trap on host values — a revoked Proxy throws a raw

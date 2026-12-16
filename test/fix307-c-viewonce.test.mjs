@@ -36,8 +36,8 @@ const key16 = new Uint8Array(16).fill(9)
 
 const mkMsg = (media, id = 'm1') => ({
 	id,
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	viewOnce: 'v2',
@@ -87,7 +87,7 @@ test('HB-853: a corrupt-key copy neither evicts the intact copy nor blocks its r
 	assert.equal(result.data.length, 3)
 	assert.equal(calls.length, 1)
 	assert.equal(calls[0].mediaKey.length, 32, 'the download rode the intact remembered key')
-	const stored = downloader.recentMessages.get('111@s.whatsapp.net', 'm1')
+	const stored = downloader.recentMessages.get('628111@s.whatsapp.net', 'm1')
 	assert.equal(stored.content.image.mediaKey.length, 32, 'the intact copy survived in the recent store')
 })
 
@@ -149,7 +149,7 @@ test('HB-823: a raw download-port rejection is wrapped with a code and the reaso
 })
 
 test('HB-823: a raw re-fetch-port rejection is wrapped with a code and the reason kept', async () => {
-	const stub = { id: 'm9', chatId: '111@s.whatsapp.net', from: '111@s.whatsapp.net', fromMe: false, timestamp: 1700000000, content: {} }
+	const stub = { id: 'm9', chatId: '628111@s.whatsapp.net', from: '628111@s.whatsapp.net', fromMe: false, timestamp: 1700000000, content: {} }
 	const downloader = new ViewOnceDownloader(mediaLikePort, {
 		getMessage: async () => {
 			throw new Error('boom-refetch')

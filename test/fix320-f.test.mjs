@@ -501,7 +501,7 @@ test('HB-1035 add. 3: core ack binds chat, participant, recipient and type', asy
 			identityKey: (() => { const k = generateX25519KeyPair(); return { public: k.publicKey, private: k.privateKey } })(),
 			noiseKey: (() => { const k = generateX25519KeyPair(); return { public: k.publicKey, private: k.privateKey } })(),
 			registrationId: 4242,
-			me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+			me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 		},
 		reconnect: { enabled: false }
 	})
@@ -517,14 +517,14 @@ test('HB-1035 add. 3: core ack binds chat, participant, recipient and type', asy
 		const acks = rig.receivedNodes.filter((node) => node.tag === 'ack')
 		assert.equal(acks.length, 2, 'ghost chats draw no ack')
 		const byId = Object.fromEntries(acks.map((ack) => [ack.attrs.id, ack.attrs]))
-		assert.deepEqual(byId.G3, { class: 'message', id: 'G3', to: PEER, from: '12345@s.whatsapp.net' }, 'ghost echoes omitted')
+		assert.deepEqual(byId.G3, { class: 'message', id: 'G3', to: PEER, from: '6212345@s.whatsapp.net' }, 'ghost echoes omitted')
 		assert.deepEqual(byId.C1, {
 			class: 'message',
 			id: 'C1',
 			to: PEER,
 			participant: '628333@s.whatsapp.net',
 			type: 'text',
-			from: '12345@s.whatsapp.net'
+			from: '6212345@s.whatsapp.net'
 		})
 	} finally {
 		await client.end().catch(() => {})
@@ -598,6 +598,11 @@ test('HB-1018 add. 32: ghost me.id is refused at normalize, snapshot and payload
 	for (const id of ['abc@g.us', '999@evil.example', 'hello', 'not-a-number@s.whatsapp.net']) {
 		assert.equal(codeOf(() => normalizeCredentials(raw(id))), 'session/bad-credentials', id)
 	}
+	// Batch 3.0.26 amendment (item 61, HB-974 add. 60): the
+	// phone-domain identity carries a plain uint16 device
+	// part — '628111:3' is companion device 3; the old
+	// '628003' device text names device 628003, past the
+	// wire range the creds boundary refuses.
 	const good = normalizeCredentials(raw('628111:3@s.whatsapp.net'))
 	assert.equal(good.me.id, '628111:3@s.whatsapp.net')
 	assert.equal(codeOf(() => snapshotCredentials({ ...good, me: { id: 'abc@g.us' } })), 'session/bad-credentials')

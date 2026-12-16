@@ -56,6 +56,6 @@ test('HB-849 add. 22 control: user and newsletter targets are unchanged', async 
 	const { contacts, queries } = makeContacts()
 	assert.equal(await contacts.profilePictureUrl('628111@s.whatsapp.net'), VALID)
 	assert.equal(await contacts.profilePictureUrl('120363001@newsletter'), VALID)
-	await assert.rejects(contacts.profilePictureUrl('628-111@s.whatsapp.net'), hasCode('service/invalid-request'))
+	await assert.rejects(contacts.profilePictureUrl('628-628111@s.whatsapp.net'), hasCode('service/invalid-request'))
 	assert.equal(queries.length, 2)
 })

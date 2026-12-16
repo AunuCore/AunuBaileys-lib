@@ -28,7 +28,7 @@ const hasCode = (code) => (err) => err instanceof KernelError && err.code === co
 
 // ---- item 382: envelope flip between eviction verdict and store copy ----------
 
-const CHAT = '111@s.whatsapp.net'
+const CHAT = '628111@s.whatsapp.net'
 const MEDIA_KEY = new Uint8Array(32).fill(7)
 
 const goodMessage = () => ({

@@ -54,12 +54,18 @@ export {
 	broadcastListEventFromAction,
 	broadcastListRemoveSpec,
 	broadcastListSetSpec,
+	decodeLabelScheduleAction,
 	deriveAppStateKeyMaterial,
+	encodeLabelScheduleAction,
+	labelScheduleFromAction,
+	MAX_LABEL_SCHEDULE_WINDOWS,
 	validateBroadcastListId,
 	validateBroadcastListRecord,
 	type AppliedAppStateAction,
 	type BroadcastListRecord,
 	type BroadcastListRecordedAction,
+	type LabelScheduleAction,
+	type LabelScheduleWindow,
 	type AppStateCollectionState,
 	type AppStateFetchCollectionResult,
 	type AppStateFetchResult,
@@ -72,6 +78,11 @@ export { ChatsService, MAX_TC_TOKEN_BYTES, MAX_TC_TOKEN_INDEX_ENTRIES, MAX_TC_TO
 export { ContactsService, type ContactStatus, type OnWhatsAppResult } from './contacts.js'
 export { PresenceService, type PresenceType } from './presence.js'
 export {
+	NEWSLETTER_POST_REVOKE_ATTR,
+	NEWSLETTER_POST_EDIT_ATTR,
+	decodeBinaryNewsletterMetadata,
+	buildNewsletterPostRevokeNode,
+	buildNewsletterPostEditNode,
 	MAX_NEWSLETTER_BATCH,
 	MAX_NEWSLETTER_PICTURE_BYTES,
 	NEWSLETTER_BATCH_DEFAULT_DELAY_MS,
@@ -187,6 +198,8 @@ export {
 	MAX_UNCOUNTED_ASSOCIATED_ENTRIES,
 	MESSAGE_ASSOCIATION_TYPES,
 	PAIRED_MEDIA_ASSOCIATION_TYPE,
+	PAIRED_MEDIA_MOTION_PHOTO_CHILD,
+	PAIRED_MEDIA_MOTION_PHOTO_PARENT,
 	RICH_SUBMESSAGE_TYPE,
 	buildLivePhotoPairing,
 	buildMessageProto,
@@ -259,6 +272,7 @@ export {
 	type SenderKeyDistributionInput,
 	type StickerAudioInput,
 	type StickerInput,
+	type StatusMentionInput as StatusMentionNoticeInput,
 	type StickerPackInput,
 	type VideoInput,
 	type ViewOnceVersion,
@@ -267,7 +281,12 @@ export {
 export {
 	BIZ_REQUIRED_KINDS,
 	assertAddressable,
+	buildMemberLabelMetaNode,
 	buildOutgoing,
+	buildStatusMentionedUsersNode,
+	buildStatusMentionMetaNode,
+	contentStampsMessageSecret,
+	effectiveContentKindOf,
 	groupStatusOf,
 	mediaSpoilerOf,
 	relayOutgoing,
@@ -436,7 +455,8 @@ export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDI
 export { NEWSLETTER_STATUS_ATTRIBUTION_TYPE, applyChannelStatusAttribution, buildChannelStatusAckNode, buildChannelStatusAttribution, buildChannelStatusListNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, ChannelStatusService, makeNewsletterStatusSender, parseChannelStatusList, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusAttribution, type ChannelStatusEventMap, type ChannelStatusListEntry, type ChannelStatusPostInput, type ChannelStatusPostResult, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
 export { oggOpusDurationSamples, parseOggOpusPackets, repacketizeOggOpusToCode3, type OggOpusParse } from './ogg-opus.js'
 export { PDO_MAX_AGE_SECONDS, buildPdoResendKeys, buildPdoUnrecoverableEvent, classifyPdoResponse, correlatePdoResponse, isPdoMessageWithinAge, isPdoResponseFromPrimary, type PdoResendKey, type PdoResendKeyInput, type PdoResponseInput, type PdoResponseVerdict, type PdoUnrecoverableEvent, type PdoUnrecoverableReason } from './pdo-resend.js'
-export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionInput, type StatusMetadataInput } from './modern-constructors.js'
+export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionBuild,
+	type StatusMentionInput, type StatusMetadataInput } from './modern-constructors.js'
 export { HISTORY_SYNC_ON_DEMAND_FIELDS, HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT, HISTORY_SYNC_ON_DEMAND_MEMBER_NAME, HISTORY_SYNC_ON_DEMAND_REGISTRY, HISTORY_SYNC_ON_DEMAND_REQUEST_FIELD_NAME, HISTORY_SYNC_ON_DEMAND_TYPE_NAME, HISTORY_SYNC_RECORDED_FIELDS, HISTORY_SYNC_RECORDED_MESSAGE_TYPES, assertHistorySyncWireShapeKnown, buildHistorySyncOnDemandRequest, encodeHistorySyncOnDemandRequest, type HistorySyncOnDemandField, type HistorySyncOnDemandRequestDescriptor, type HistorySyncOnDemandRequestInput, type HistorySyncRecordedField, type HistorySyncRecordedMessageType } from './history-sync.js'
 export { HISTORY_SYNC_TYPES, decodeHistorySync, historyKeyToMessageKey, type HistoryConversation, type HistoryMessageKey, type HistoryPhoneNumberToLidMapping, type HistoryPushname, type HistorySyncDocument, type HistorySyncMsgEntry, type HistoryWebMessage } from './history-proto.js'
 export { HISTORY_SYNC_PAUSED_TIMEOUT_MS, HistorySyncService, MAX_HISTORY_SYNC_INFLATED_BYTES, PROCESSABLE_HISTORY_TYPES, processHistoryDocument, type HistorySyncDownloader, type HistorySyncRouteInput, type HistorySyncRouteTarget, type HistorySyncServiceOptions, type ProcessedHistory } from './history-pipeline.js'

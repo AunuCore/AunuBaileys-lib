@@ -122,7 +122,7 @@ test('HB-1018 add. 14: parseGroupNode/parseCommunityNode blank fields are absent
 
 	// controls: spaced display text and real identifiers survive
 	const realChildren = [
-		node('participant', { jid: USER, type: 'admin', phone_number: USER, lid: '123@lid' }),
+		node('participant', { jid: USER, type: 'admin', phone_number: USER, lid: '628123@lid' }),
 		node('description', { id: 'd1' }, [node('body', {}, 'Hello World')]),
 		node('linked_parent', { jid: COMMUNITY })
 	]
@@ -132,7 +132,7 @@ test('HB-1018 add. 14: parseGroupNode/parseCommunityNode blank fields are absent
 	assert.equal(real.description, 'Hello World')
 	assert.equal(real.descriptionId, 'd1')
 	assert.equal(real.linkedParent, COMMUNITY)
-	assert.deepEqual(real.participants, [{ id: USER, admin: 'admin', phoneNumber: USER, lid: '123@lid' }])
+	assert.deepEqual(real.participants, [{ id: USER, admin: 'admin', phoneNumber: USER, lid: '628123@lid' }])
 })
 
 test('HB-1018 add. 14: blank linkedParent does not kill communityFetchLinkedGroups', async () => {

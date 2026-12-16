@@ -15,8 +15,8 @@ import { ViewOnceDownloader } from '../dist/esm/services/view-once-download.js'
 const KEY = new Uint8Array(32).fill(7)
 const resend = () => ({
 	id: 'R1',
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1700000000,
 	content: {
@@ -39,16 +39,16 @@ test('item 81: a throwing getter on the resend spread fails structured, not raw'
 	// refusal skips this entry (the raw 'boom-from' never
 	// escapes) and the batch returns the remembered count.
 	assert.equal(downloader.onPlaceholderResend([hostile]), 0)
-	assert.equal(downloader.recentMessages.get('111@s.whatsapp.net', 'R1'), undefined)
+	assert.equal(downloader.recentMessages.get('628111@s.whatsapp.net', 'R1'), undefined)
 	const good = resend()
 	good.id = 'R2'
 	assert.equal(downloader.onPlaceholderResend([hostile, good]), 1, 'the good entry behind the hostile one is still remembered')
-	assert.equal(downloader.recentMessages.get('111@s.whatsapp.net', 'R2').content.image.url, 'https://mmg.whatsapp.net/x')
+	assert.equal(downloader.recentMessages.get('628111@s.whatsapp.net', 'R2').content.image.url, 'https://mmg.whatsapp.net/x')
 })
 
 test('item 81 control: a clean device-sent resend is still unwrapped and remembered', () => {
 	const downloader = new ViewOnceDownloader(async () => new Uint8Array([1]))
 	assert.equal(downloader.onPlaceholderResend([resend()]), 1)
-	const remembered = downloader.recentMessages.get('111@s.whatsapp.net', 'R1')
+	const remembered = downloader.recentMessages.get('628111@s.whatsapp.net', 'R1')
 	assert.equal(remembered.content.image.url, 'https://mmg.whatsapp.net/x')
 })

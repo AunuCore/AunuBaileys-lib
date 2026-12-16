@@ -44,7 +44,7 @@ const makePort = () => {
 		queries: [],
 		sent: [],
 		lastVars: undefined,
-		me: { id: '111@s.whatsapp.net' },
+		me: { id: '628111@s.whatsapp.net' },
 		sendNode(sent) {
 			port.sent.push(sent)
 		},
@@ -136,7 +136,7 @@ test('HB-1018 add. 9: whitespace name/metric/country/userId refused, internal sp
 
 	await assert.rejects(newsletter.fetchInsights(CHANNEL, [' ']), hasCode('service/invalid-request'))
 	await assert.rejects(newsletter.fetchPendingInvites(' ', 'ID'), hasCode('service/invalid-request'))
-	await assert.rejects(newsletter.fetchPendingInvites('6281@s.whatsapp.net', ' '), hasCode('service/invalid-request'))
+	await assert.rejects(newsletter.fetchPendingInvites('6281281@s.whatsapp.net', ' '), hasCode('service/invalid-request'))
 	await assert.rejects(newsletter.fetchPendingInvites('6281 @s.whatsapp.net', 'ID'), hasCode('service/invalid-request'))
 
 	// Display-text controls: internal spaces depart verbatim (the
@@ -145,7 +145,7 @@ test('HB-1018 add. 9: whitespace name/metric/country/userId refused, internal sp
 	await newsletter.fetchInsights(CHANNEL, ['daily views']).catch(() => {})
 	assert.equal(port.queries.length, queriesBefore + 1)
 	assert.deepEqual(port.lastVars.metric_ids, ['daily views'])
-	await newsletter.fetchPendingInvites('6281@s.whatsapp.net', 'United States').catch(() => {})
+	await newsletter.fetchPendingInvites('6281281@s.whatsapp.net', 'United States').catch(() => {})
 	assert.equal(port.lastVars.country, 'United States')
 })
 
@@ -201,13 +201,13 @@ test('HB-1018 add. 9: star messageId with whitespace never reaches the patcher',
 	})
 	for (const badId of [' ', 'MSG 1']) {
 		await assert.rejects(
-			chats.chatModify('6281@s.whatsapp.net', { star: { messageId: badId, starred: true } }),
+			chats.chatModify('6281281@s.whatsapp.net', { star: { messageId: badId, starred: true } }),
 			hasCode('service/invalid-request')
 		)
 	}
 
 	assert.equal(patches.length, 0)
-	await chats.chatModify('6281@s.whatsapp.net', { star: { messageId: 'MSG1', starred: true } })
+	await chats.chatModify('6281281@s.whatsapp.net', { star: { messageId: 'MSG1', starred: true } })
 	assert.equal(patches.length, 1)
 	assert.ok(patches[0].index.includes('MSG1'))
 })
@@ -276,13 +276,21 @@ test('HB-907 add. 1: a stored far-future window no longer vetoes the clamped sna
 	// A pre-fix / hand-written record already sitting in the backend.
 	await backend.set('default:pairing-window', JSON.stringify({ attempts: 5, windowStartedAt: future }))
 	const state = makeAuthStateFromStore(backend, {})
-	assert.deepEqual(await state.credsStore.loadPairingWindow(), { attempts: 5, windowStartedAt: future })
+	// Batch 3.0.26 amendment (item 129, HB-907 add. 3): the
+	// load domain now mirrors the save domain — a stored
+	// far-future window is a corrupt record at load, not a
+	// spent budget handed to the machine to clamp silently
+	// on every restart. The add. 1 substance stands at the
+	// save boundary: the corrupt stored start still counts
+	// as absent for the monotonic guard, so the clamped
+	// snapshot lands instead of dropping as stale.
+	await assert.rejects(state.credsStore.loadPairingWindow(), hasCode('auth-state/corrupt-record'))
 
 	// Restart: the machine clamps the future start to now in memory
 	// and persists that snapshot — it must land, not drop as stale.
 	let clock = Date.now()
 	const machine = new PairingMachine({ now: () => clock })
-	machine.restoreAttemptWindow(await state.credsStore.loadPairingWindow())
+	machine.restoreAttemptWindow({ attempts: 5, windowStartedAt: future })
 	assert.equal(machine.state, 'failed')
 	const clamped = machine.snapshotAttemptWindow()
 	assert.equal(clamped.attempts, 5)

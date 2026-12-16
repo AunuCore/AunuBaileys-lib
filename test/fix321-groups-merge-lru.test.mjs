@@ -29,8 +29,8 @@ test('HB-912 add. 8: a merged group becomes most-recent and survives the next ev
 			const bare = String(queriedNode.attrs.to).split('@')[0]
 			queriesByGroup.set(bare, (queriesByGroup.get(bare) ?? 0) + 1)
 			return iqResult([
-				node('group', { id: bare, subject: `S-${bare}`, creator: '111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
-					node('participant', { jid: '111@s.whatsapp.net', type: 'superadmin' })
+				node('group', { id: bare, subject: `S-${bare}`, creator: '628111@s.whatsapp.net', creation: '1700000000', size: '1' }, [
+					node('participant', { jid: '628111@s.whatsapp.net', type: 'superadmin' })
 				])
 			])
 		}

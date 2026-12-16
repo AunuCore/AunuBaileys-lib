@@ -86,7 +86,55 @@ export interface RichFooterActionPrimitive {
     url?: string;
     actionId?: string;
 }
-export type RichPrimitive = RichTextPrimitive | RichCodePrimitive | RichTablePrimitive | RichHtmlPrimitive | RichImagePrimitive | RichImageV2Primitive | RichHscrollPrimitive | RichSourcesPrimitive | RichTipPrimitive | RichSuggestionsPrimitive | RichFooterPrimitive | RichFooterActionPrimitive;
+/**
+ * HB-1066 addendum 1: the 3P-widget primitive family —
+ * a widget header, a calendar event list, a call to
+ * action, and a toast, carried by a layout view model
+ * inside the unified-response JSON payload (field 3
+ * data). The recorded type names are
+ * GenAI3PExtWidgetPrimitive with
+ * GenAI3PExtWidgetStandardHeader,
+ * GenAI3PExtCalendarEventList, GenAI3PExtWidgetCTA
+ * (state PENDING, kind OTHER by default), and
+ * GenAI3PExtWidgetToast facets, under
+ * GenAISingleLayoutViewModel /
+ * GenAIHScrollLayoutViewModel /
+ * GenAIActionRowLayoutViewModel layouts.
+ */
+export interface RichWidgetHeaderPrimitive {
+    kind: 'widgetHeader';
+    title: string;
+    subtitle?: string;
+}
+export interface RichWidgetCalendarEvent {
+    title: string;
+    startMs?: number;
+    endMs?: number;
+}
+export interface RichWidgetCalendarPrimitive {
+    kind: 'widgetCalendar';
+    events: RichWidgetCalendarEvent[];
+    /** Label of the calendar's call to action, when stated. */
+    ctaLabel?: string;
+}
+export interface RichWidgetCtaPrimitive {
+    kind: 'widgetCta';
+    label: string;
+    ctaKind?: string;
+    state?: string;
+}
+export interface RichWidgetToastPrimitive {
+    kind: 'widgetToast';
+    text: string;
+}
+export type RichWidgetFacetPrimitive = RichWidgetHeaderPrimitive | RichWidgetCalendarPrimitive | RichWidgetCtaPrimitive | RichWidgetToastPrimitive;
+export type RichWidgetLayout = 'single' | 'hscroll' | 'actionRow';
+export interface RichWidgetLayoutPrimitive {
+    kind: 'widgetLayout';
+    layout: RichWidgetLayout;
+    items: RichWidgetFacetPrimitive[];
+}
+export type RichPrimitive = RichWidgetFacetPrimitive | RichWidgetLayoutPrimitive | RichTextPrimitive | RichCodePrimitive | RichTablePrimitive | RichHtmlPrimitive | RichImagePrimitive | RichImageV2Primitive | RichHscrollPrimitive | RichSourcesPrimitive | RichTipPrimitive | RichSuggestionsPrimitive | RichFooterPrimitive | RichFooterActionPrimitive;
 /** One primitive (or one facet of a text primitive) that was validated but has no recorded wire shape yet. */
 export interface RichDeferred {
     /** Index of the owning primitive in the caller's list. */
@@ -110,6 +158,13 @@ export interface ParsedRichEdit {
     key: MessageKeyInput;
     content: ContentInput;
 }
+/**
+ * Parse a unified-response JSON payload back into the
+ * widget primitives it carries (HB-1066 addendum 1) —
+ * the decode half of the widget encode, validating the
+ * recorded type names and every facet at the boundary.
+ */
+export declare const parseRich3pWidgetData: (data: unknown) => RichPrimitive[];
 /**
  * Validates the whole primitive list and compiles the encodable part.
  * Text primitives become the rich shape's text sub-messages in caller

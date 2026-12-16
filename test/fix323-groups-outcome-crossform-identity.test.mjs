@@ -37,7 +37,7 @@ const outcomePort = (entries) => ({
 
 const PN = '628111@s.whatsapp.net'
 const PN_OTHER = '628222@s.whatsapp.net'
-const LID = '555@lid'
+const LID = '628555@lid'
 
 test('HB-852 add. 6: a LID-form answer credits the requested PN through its pairing field', async () => {
 	const bus = new TypedBus()

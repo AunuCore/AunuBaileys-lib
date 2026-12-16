@@ -429,7 +429,7 @@ test('HB-725 add.1: concurrent saves at the session cap cannot evict each other\
 
 test('HB-695 add.2: retired sender-key ids survive a restart over the same adapter backend', async () => {
 	const backend = new MemoryAuthKeyValueStore()
-	const stateKey = '120363012345678901@g.us:628222@s.whatsapp.net'
+	const stateKey = '120363012345678901@g.us:222@s.whatsapp.net'
 	const before = makeAuthStateFromStore(backend)
 	assert.equal(typeof before.signalStore.loadRetiredSenderKeyIds, 'function', 'the adapter implements the optional slot')
 	await before.signalStore.saveRetiredSenderKeyIds(stateKey, [101, 102])
@@ -451,7 +451,7 @@ test('HB-695 add.2: retired sender-key ids survive a restart over the same adapt
 test('HB-695 add.2: retired sender-key ids are durable on the single-file backend', async (t) => {
 	const dir = await tempDir(t)
 	const file = path.join(dir, 'auth.json')
-	const stateKey = '120363012345678901@g.us:628222@s.whatsapp.net'
+	const stateKey = '120363012345678901@g.us:222@s.whatsapp.net'
 	const first = useSingleFileAuthState(file)
 	await first.signalStore.saveRetiredSenderKeyIds(stateKey, [7, 8])
 	first.dispose()

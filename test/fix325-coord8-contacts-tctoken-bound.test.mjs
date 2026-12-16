@@ -71,7 +71,7 @@ test('item 341: a token read settling after the bound cannot take the picture ba
 })
 
 test('item 341 control: a prompt token read still attaches', async () => {
-	const tokenNode = { tag: 'tctoken', attrs: { t: '1765000000' }, content: new Uint8Array([1, 2, 3]) }
+	const tokenNode = { tag: 'tctoken', attrs: { t: `${Math.floor(Date.now() / 1000)}` }, content: new Uint8Array([1, 2, 3]) }
 	const { service, queries } = makeService(async () => tokenNode)
 	const url = await service.profilePictureUrl(PEER)
 	assert.equal(url, PICTURE_URL)

@@ -42,6 +42,7 @@
 // ESM/CJS build may load two copies of this module in one process).
 // The pause timer is owned by the service and cleared by dispose().
 
+import { createHash } from 'node:crypto'
 import { inflateSync } from 'node:zlib'
 
 import type { TypedBus } from '../bus/bus.js'
@@ -407,9 +408,20 @@ export const processHistoryDocument = (document: HistorySyncDocument): Processed
 	// intrinsically so the payload never aliases the
 	// document's arrays, and deduped by bytewise comparison
 	// inside a same-length bucket: no per-byte string is
-	// ever built.
+	// ever built. HB-982 addendum 154: the bucket's
+	// quadratic bytewise scan is now a hash key (below).
 	const pastParticipantsRaw = snapshotList(() => document.pastParticipants)
-	const pastParticipantsByLength = new Map<number, Uint8Array[]>()
+	// HB-982 addendum 154: the same-length bucket compared
+	// every record bytewise against every earlier record of
+	// its length — n distinct same-length records cost
+	// O(n²·L) byte comparisons, and a document of large
+	// near-identical records stalled the receive path for
+	// seconds. Dedupe now keys on (length, SHA-256): one
+	// hash pass per record, O(total bytes). The stored
+	// first copy is still compared bytewise on a hash hit,
+	// so the verdict stays exact even under a hash
+	// collision.
+	const pastParticipantsByHash = new Map<string, Uint8Array>()
 	const pastParticipants: Uint8Array[] = []
 	for (const entry of pastParticipantsRaw) {
 		if (!isBytesValue(entry) || intrinsicByteLength(entry) < 0) {
@@ -417,17 +429,21 @@ export const processHistoryDocument = (document: HistorySyncDocument): Processed
 		}
 
 		const copy = copyIntrinsicBytes(entry)
-		if (intrinsicByteLength(copy) !== intrinsicByteLength(entry)) {
+		const copyLength = intrinsicByteLength(copy)
+		if (copyLength !== intrinsicByteLength(entry)) {
 			continue
 		}
 
-		const bucket = pastParticipantsByLength.get(copy.length) ?? []
-		if (bucket.some((seen) => seen.every((byte, index) => byte === copy[index]))) {
+		const key = `${copyLength}:${createHash('sha256').update(copy).digest('hex')}`
+		const seen = pastParticipantsByHash.get(key)
+		if (seen !== undefined && seen.every((byte, index) => byte === copy[index])) {
 			continue
 		}
 
-		bucket.push(copy)
-		pastParticipantsByLength.set(copy.length, bucket)
+		if (seen === undefined) {
+			pastParticipantsByHash.set(key, copy)
+		}
+
 		pastParticipants.push(copy)
 	}
 	const result: ProcessedHistory = {
@@ -652,6 +668,24 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 	private recentPausedReported = false
 	private recentTimer: ReturnType<typeof setTimeout> | undefined
 	private disposed = false
+	/**
+	 * HB-1086: notifications are processed one at a time,
+	 * in arrival order. handleNotification used to run
+	 * concurrently with itself: two calls for one
+	 * notification both passed the gates, downloaded the
+	 * same blob, and emitted 'messaging-history.set'
+	 * twice; two different chunks could emit out of order
+	 * (a progress-100 chunk finishing first locked the
+	 * episode complete, then the older chunk opened a new
+	 * one and reported a false paused). The chain
+	 * serializes processing; the in-flight map coalesces
+	 * a duplicate of a notification still being processed
+	 * onto the same verdict, with no second download or
+	 * emit. Entries leave the map as their processing
+	 * settles, so nothing accumulates.
+	 */
+	private notificationChain: Promise<void> = Promise.resolve()
+	private readonly notificationsInFlight = new Map<string, Promise<boolean>>()
 
 	constructor(options: HistorySyncServiceOptions) {
 		// HB-1004 addendum 143: snapshot every option (and the
@@ -741,8 +775,108 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 	 * refused it. Download/decode failures propagate as structured
 	 * errors — the caller (the messages service) isolates them from
 	 * its receive pipeline.
+	 *
+	 * HB-1086: processing is serialized per instance and a
+	 * duplicate of an in-flight notification coalesces onto
+	 * the same verdict (see the chain fields) — the inner
+	 * pipeline below therefore never runs concurrently with
+	 * itself.
 	 */
 	async handleNotification(input: HistorySyncRouteInput): Promise<boolean> {
+		const key = this.notificationCoalesceKey(input)
+		if (key !== undefined) {
+			const inFlight = this.notificationsInFlight.get(key)
+			if (inFlight !== undefined) {
+				return inFlight
+			}
+		}
+
+		const run = this.notificationChain.then(() => this.handleNotificationInner(input))
+		// The chain itself never rejects: one notification's
+		// failure is its own caller's verdict, and the next
+		// notification still processes.
+		this.notificationChain = run.then(
+			() => undefined,
+			() => undefined
+		)
+		if (key !== undefined) {
+			this.notificationsInFlight.set(key, run)
+			void run.then(
+				() => {
+					if (this.notificationsInFlight.get(key) === run) {
+						this.notificationsInFlight.delete(key)
+					}
+				},
+				() => {
+					if (this.notificationsInFlight.get(key) === run) {
+						this.notificationsInFlight.delete(key)
+					}
+				}
+			)
+		}
+
+		return run
+	}
+
+	/**
+	 * HB-1086: the identity a duplicate notification shares
+	 * with the original — sync type plus every
+	 * chunk-identifying field the notification carries. A
+	 * notification with no chunk-identifying field (or one
+	 * whose fields cannot be read) does not coalesce; it
+	 * still serializes. Reads are guarded: a throwing
+	 * accessor yields no key here and takes the inner
+	 * pipeline's structured verdict there.
+	 */
+	private notificationCoalesceKey(input: HistorySyncRouteInput): string | undefined {
+		try {
+			if (!isRecord(input)) {
+				return undefined
+			}
+
+			const notification = input.notification
+			if (!isRecord(notification)) {
+				return undefined
+			}
+
+			const syncType = sanitizeCount(notification.syncType as number | undefined, 9)
+			if (syncType === undefined) {
+				return undefined
+			}
+
+			const parts: string[] = [`type:${syncType}`]
+			let identified = false
+			const chunkOrder = sanitizeCount(notification.chunkOrder as number | undefined, 1_000_000)
+			if (chunkOrder !== undefined) {
+				parts.push(`order:${chunkOrder}`)
+				identified = true
+			}
+
+			const sessionId = notification.peerDataRequestSessionId
+			if (typeof sessionId === 'string' && sessionId.length > 0) {
+				parts.push(`session:${sessionId}`)
+				identified = true
+			}
+
+			const directPath = notification.directPath
+			if (typeof directPath === 'string' && directPath.length > 0) {
+				parts.push(`path:${directPath}`)
+				identified = true
+			}
+
+			const inline = notification.initialHistBootstrapInlinePayload
+			if (isBytesValue(inline) && intrinsicByteLength(inline) > 0) {
+				parts.push(`inline:${createHash('sha256').update(copyIntrinsicBytes(inline)).digest('hex')}`)
+				identified = true
+			}
+
+			return identified ? parts.join('|') : undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	private async handleNotificationInner(input: HistorySyncRouteInput): Promise<boolean> {
 		if (this.disposed) {
 			return false
 		}

@@ -22,8 +22,8 @@ const key32 = (fill) => new Uint8Array(32).fill(fill)
 
 const mkMsg = (content, id = 'm1', extra = {}) => ({
 	id,
-	chatId: '111@s.whatsapp.net',
-	from: '111@s.whatsapp.net',
+	chatId: '628111@s.whatsapp.net',
+	from: '628111@s.whatsapp.net',
 	fromMe: false,
 	timestamp: 1_700_000_000,
 	content,
@@ -39,12 +39,12 @@ test('item 40: a disposed store refuses remember and serves nothing', () => {
 	const store = new RecentMessageStore()
 	store.remember(mkMsg({ conversation: 'a' }, 'a'))
 	store.dispose()
-	assert.equal(store.get('111@s.whatsapp.net', 'a'), undefined)
+	assert.equal(store.get('628111@s.whatsapp.net', 'a'), undefined)
 	assert.throws(() => store.remember(mkMsg({ conversation: 'b' }, 'b')), hasCode('runtime/recent-store-disposed'))
-	assert.equal(store.get('111@s.whatsapp.net', 'b'), undefined)
+	assert.equal(store.get('628111@s.whatsapp.net', 'b'), undefined)
 	store.start()
 	store.remember(mkMsg({ conversation: 'b' }, 'b'))
-	assert.ok(store.get('111@s.whatsapp.net', 'b'))
+	assert.ok(store.get('628111@s.whatsapp.net', 'b'))
 })
 
 test('item 40: a disposed downloader refuses downloads and resends', async () => {
@@ -67,7 +67,7 @@ test('item 78: an entry stamped ahead of the clock is stale, not fresh', () => {
 	const store = new RecentMessageStore({ now: () => now })
 	store.remember(mkMsg({ conversation: 'a' }, 'a'))
 	now = 1_700_000_000_000
-	assert.equal(store.get('111@s.whatsapp.net', 'a'), undefined)
+	assert.equal(store.get('628111@s.whatsapp.net', 'a'), undefined)
 	assert.equal(store.size, 0)
 })
 

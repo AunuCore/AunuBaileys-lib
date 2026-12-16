@@ -128,11 +128,15 @@ test('HB-1014: clearAll waits out queued collection saves instead of being resur
 })
 
 test('HB-1004 add. 46: StatusStore snapshots getter fields and never aliases caller objects', () => {
+	// Batch 3.0.26 amendment (item 114, HB-974 add. 63):
+	// a status author is a user address — the getter/alias
+	// fixtures ride digit user addresses instead of the
+	// old bare names the store now refuses.
 	// Content getter: a content object during validation,
 	// undefined afterwards — the validated snapshot is stored.
 	const store = makeStatusStore()
 	let contentReads = 0
-	const entry = { id: 's1', author: 'alice', timestamp: 5 }
+	const entry = { id: 's1', author: '628111@s.whatsapp.net', timestamp: 5 }
 	Object.defineProperty(entry, 'content', {
 		get() {
 			contentReads += 1
@@ -144,7 +148,7 @@ test('HB-1004 add. 46: StatusStore snapshots getter fields and never aliases cal
 
 	// Control: plain undefined content is still refused (HB-855).
 	assert.throws(
-		() => makeStatusStore().saveStatus({ id: 's1', author: 'alice', timestamp: 5, content: undefined }),
+		() => makeStatusStore().saveStatus({ id: 's1', author: '628111@s.whatsapp.net', timestamp: 5, content: undefined }),
 		hasCode('service/invalid-request')
 	)
 
@@ -156,36 +160,36 @@ test('HB-1004 add. 46: StatusStore snapshots getter fields and never aliases cal
 	Object.defineProperty(entry2, 'author', {
 		get() {
 			authorReads += 1
-			return authorReads === 1 ? 'alice' : 'mallory'
+			return authorReads === 1 ? '628111@s.whatsapp.net' : '628222@s.whatsapp.net'
 		}
 	})
 	store2.saveStatus(entry2)
-	store2.saveStatus({ id: 's1', author: 'alice', timestamp: 6, content: { text: 'y' } })
+	store2.saveStatus({ id: 's1', author: '628111@s.whatsapp.net', timestamp: 6, content: { text: 'y' } })
 	assert.equal(store2.size, 1)
-	assert.equal(store2.getStatuses('alice').length, 1)
-	assert.deepEqual(store2.getStatuses('alice')[0]?.content, { text: 'y' })
+	assert.equal(store2.getStatuses('628111@s.whatsapp.net').length, 1)
+	assert.deepEqual(store2.getStatuses('628111@s.whatsapp.net')[0]?.content, { text: 'y' })
 
 	// Plain alias: mutating the saved object (or a returned
 	// entry) afterwards does not rewrite the store.
 	const store3 = makeStatusStore()
-	const plain = { id: 's1', author: 'alice', timestamp: 5, content: { text: 'x' } }
+	const plain = { id: 's1', author: '628111@s.whatsapp.net', timestamp: 5, content: { text: 'x' } }
 	const returned = store3.saveStatus(plain)
-	plain.author = 'mallory'
+	plain.author = '628222@s.whatsapp.net'
 	plain.content.text = 'mutated'
-	returned.author = 'mallory'
+	returned.author = '628222@s.whatsapp.net'
 	returned.content.text = 'mutated'
 	store3.getStatuses()[0].content.text = 'mutated'
 	assert.deepEqual(
 		store3.getStatuses().map((stored) => `${stored.author}:${stored.content.text}`),
-		['alice:x']
+		['628111@s.whatsapp.net:x']
 	)
-	store3.saveStatus({ id: 's1', author: 'alice', timestamp: 6, content: { text: 'y' } })
+	store3.saveStatus({ id: 's1', author: '628111@s.whatsapp.net', timestamp: 6, content: { text: 'y' } })
 	assert.equal(store3.size, 1)
 
 	// extractStatusEntry snapshots id/timestamp before validating.
 	let idReads = 0
 	let timestampReads = 0
-	const message = { chatId: 'status@broadcast', from: 'alice', content: { text: 'x' } }
+	const message = { chatId: 'status@broadcast', from: '628111@s.whatsapp.net', content: { text: 'x' } }
 	Object.defineProperty(message, 'id', {
 		get() {
 			idReads += 1

@@ -201,10 +201,10 @@ const viewOnceMsg = (overrides = {}, envelope = {}) => ({
 
 test('HB-1004 add. 1: mutating the reaction key during prepare does not retarget the send', async () => {
 	const sentTo = []
-	const key = { chat: '111@s.whatsapp.net', id: 'MSG1' }
+	const key = { chat: '628111@s.whatsapp.net', id: 'MSG1' }
 	const reactions = new PhotoReactions({
 		upload: async (bytes) => {
-			key.chat = '999@s.whatsapp.net'
+			key.chat = '628999@s.whatsapp.net'
 			return descriptor(bytes)
 		},
 		send: async (chat) => {
@@ -213,7 +213,7 @@ test('HB-1004 add. 1: mutating the reaction key during prepare does not retarget
 		sleep: async () => {}
 	})
 	await reactions.sendStickerReaction(key, webpBytes())
-	assert.deepEqual(sentTo, ['111@s.whatsapp.net'])
+	assert.deepEqual(sentTo, ['628111@s.whatsapp.net'])
 	reactions.dispose()
 })
 

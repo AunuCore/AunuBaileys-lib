@@ -48,16 +48,16 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // the orphaned LID displaced the verified mapping.
 test('HB-1039 identity-unverified-claim-cannot-displace-after-one-sided-eviction', () => {
 	const m = new IdentityMap(2)
-	m.link('628111@s.whatsapp.net', '111@lid')
-	m.link('628222@s.whatsapp.net', '222@lid')
-	assert.equal(m.linkAltClaim('628111@s.whatsapp.net', '999@lid'), false)
-	m.link('628333@s.whatsapp.net', '333@lid')
-	assert.equal(m.linkAltClaim('628999@s.whatsapp.net', '111@lid'), false)
-	assert.equal(m.pnFor('111@lid'), '628111@s.whatsapp.net')
-	assert.equal(m.lidFor('628111@s.whatsapp.net'), '111@lid')
+	m.link('628111@s.whatsapp.net', '628111@lid')
+	m.link('628222@s.whatsapp.net', '628222@lid')
+	assert.equal(m.linkAltClaim('628111@s.whatsapp.net', '628999@lid'), false)
+	m.link('628333@s.whatsapp.net', '628333@lid')
+	assert.equal(m.linkAltClaim('628999@s.whatsapp.net', '628111@lid'), false)
+	assert.equal(m.pnFor('628111@lid'), '628111@s.whatsapp.net')
+	assert.equal(m.lidFor('628111@s.whatsapp.net'), '628111@lid')
 	// A genuinely new pair is still recordable after eviction pressure.
-	assert.equal(m.linkAltClaim('628444@s.whatsapp.net', '444@lid'), true)
-	assert.equal(m.pnFor('444@lid'), '628444@s.whatsapp.net')
+	assert.equal(m.linkAltClaim('628444@s.whatsapp.net', '628444@lid'), true)
+	assert.equal(m.pnFor('628444@lid'), '628444@s.whatsapp.net')
 })
 
 // HB-1004 addendum 160: snapshot reads and the constructor's bound
@@ -377,8 +377,8 @@ test('HB-1027 addendum 6 creds-me-id-leading-zero-refused', async () => {
 	})
 	const code = await codeOf(() => normalizeCredentials(raw('00123@s.whatsapp.net')))
 	assert.match(code, /session\//)
-	const ok = normalizeCredentials(raw('123@s.whatsapp.net'))
-	assert.equal(ok.me?.id, '123@s.whatsapp.net')
+	const ok = normalizeCredentials(raw('628123@s.whatsapp.net'))
+	assert.equal(ok.me?.id, '628123@s.whatsapp.net')
 })
 
 test('HB-1039 g29 no unhandled rejections', async () => {

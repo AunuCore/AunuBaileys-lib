@@ -180,17 +180,17 @@ test('HB-849 addendum 11: outbound participants are bound to canonical user addr
 	// participant departs on its own domain.
 	const outcomes = await groups.participantsUpdate(
 		'111@g.us',
-		['628222', '00628333:5@s.whatsapp.net', '12345@lid'],
+		['628222', '00628333:5@s.whatsapp.net', '6212345@lid'],
 		'add'
 	)
 	assert.deepEqual(participantsOf(port.queries[0]), [
 		'628222@s.whatsapp.net',
 		'628333@s.whatsapp.net',
-		'12345@lid'
+		'6212345@lid'
 	])
 	assert.deepEqual(
 		outcomes.map((outcome) => `${outcome.jid}:${outcome.status}`),
-		['628222@s.whatsapp.net:200', '628333@s.whatsapp.net:200', '12345@lid:200']
+		['628222@s.whatsapp.net:200', '628333@s.whatsapp.net:200', '6212345@lid:200']
 	)
 	const created = await groups.createGroup('Grup', ['628222'])
 	assert.equal(created.id, '111@g.us')
@@ -468,15 +468,15 @@ test('HB-657 addendum 8: a devices notification binds each device to the sender 
 	// Control: a LID sender's LID device passes; the same
 	// userpart on the phone-number domain does not.
 	port.inject(
-		notif({ from: '12345@lid', id: 'N4', type: 'devices' }, [
+		notif({ from: '6212345@lid', id: 'N4', type: 'devices' }, [
 			node('update', {}, [
-				node('device', { jid: '12345:2@lid' }),
-				node('device', { jid: '12345@s.whatsapp.net' })
+				node('device', { jid: '6212345:2@lid' }),
+				node('device', { jid: '6212345@s.whatsapp.net' })
 			])
 		])
 	)
 	assert.equal(calls.length, 2)
-	assert.deepEqual(calls[1].devices, ['12345:2@lid'])
-	assert.equal(calls[1].user, '12345@lid')
+	assert.deepEqual(calls[1].devices, ['6212345:2@lid'])
+	assert.equal(calls[1].user, '6212345@lid')
 	svc.dispose()
 })

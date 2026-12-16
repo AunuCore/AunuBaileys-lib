@@ -42,7 +42,7 @@ class FakePort {
 		this.queries = []
 		this.handlers = new Map()
 		this.responder = null
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode(sentNode) {
@@ -91,7 +91,7 @@ class FakePort {
 // ---- ContactsService.deleteSidelistEntry ------------------------------------
 
 const usyncListResult = () =>
-	iqResult([node('usync', {}, [node('list', {}, [node('user', { jid: '222@s.whatsapp.net' }, [])])])])
+	iqResult([node('usync', {}, [node('list', {}, [node('user', { jid: '628222@s.whatsapp.net' }, [])])])])
 
 test('deleteSidelistEntry: refuses a bad jid before any query', async () => {
 	const port = new FakePort()
@@ -106,7 +106,7 @@ test('deleteSidelistEntry: sends the recorded sidelist delete user element over 
 	const port = new FakePort()
 	port.responder = () => usyncListResult()
 	const contacts = new ContactsService(port)
-	await contacts.deleteSidelistEntry('222@s.whatsapp.net')
+	await contacts.deleteSidelistEntry('628222@s.whatsapp.net')
 	assert.equal(port.queries.length, 1)
 	const usyncNode = port.queries[0].content[0]
 	assert.equal(usyncNode.tag, 'usync')
@@ -115,7 +115,7 @@ test('deleteSidelistEntry: sends the recorded sidelist delete user element over 
 	assert.equal(queryElement.attrs.addressing_mode, 'lid')
 	const user = usyncNode.content[1].content[0]
 	assert.equal(user.tag, 'user')
-	assert.equal(user.attrs.jid, '222@s.whatsapp.net')
+	assert.equal(user.attrs.jid, '628222@s.whatsapp.net')
 	assert.equal(user.content[0].tag, 'sidelist')
 	assert.equal(user.content[0].attrs.type, 'delete')
 })
@@ -147,7 +147,7 @@ test('getAllCatalogProducts: walks the cursor chain and merges pages', async () 
 		return call === 1 ? catalogPage(['p1'], 'c2') : catalogPage(['p2'], undefined)
 	}
 	const business = new BusinessService(port)
-	const out = await business.getAllCatalogProducts('333@s.whatsapp.net')
+	const out = await business.getAllCatalogProducts('628333@s.whatsapp.net')
 	assert.deepEqual(
 		out.products.map((p) => p.id),
 		['p1', 'p2']
@@ -170,14 +170,14 @@ test('getAllCatalogProducts: stops at maxPages and at a repeating cursor, report
 		return catalogPage([`p${call}`], `c${call + 1}`)
 	}
 	const business = new BusinessService(port)
-	const bounded = await business.getAllCatalogProducts('333@s.whatsapp.net', { maxPages: 2 })
+	const bounded = await business.getAllCatalogProducts('628333@s.whatsapp.net', { maxPages: 2 })
 	assert.equal(bounded.pagesFetched, 2)
 	assert.equal(bounded.truncated, true)
 
 	const port2 = new FakePort()
 	port2.responder = () => catalogPage(['px'], 'same')
 	const business2 = new BusinessService(port2)
-	const repeated = await business2.getAllCatalogProducts('333@s.whatsapp.net')
+	const repeated = await business2.getAllCatalogProducts('628333@s.whatsapp.net')
 	assert.equal(repeated.pagesFetched, 2)
 	assert.equal(repeated.truncated, true)
 })
@@ -196,19 +196,19 @@ test('muteChatFor: refuses non-positive, fractional, oversize and wrong-typed du
 	const specs = []
 	const chats = new ChatsService(new FakePort(), undefined, { applyPatch: async (spec) => specs.push(spec) })
 	for (const bad of [0, -5, 1.5, Number.NaN, 31_622_401, '3600', null]) {
-		await assert.rejects(() => chats.muteChatFor('222@s.whatsapp.net', bad, 1_700_000_000), (err) => err.code === 'service/invalid-request')
+		await assert.rejects(() => chats.muteChatFor('628222@s.whatsapp.net', bad, 1_700_000_000), (err) => err.code === 'service/invalid-request')
 	}
 
-	await assert.rejects(() => chats.muteChatFor('222@s.whatsapp.net', 60, -1), (err) => err.code === 'service/invalid-request')
+	await assert.rejects(() => chats.muteChatFor('628222@s.whatsapp.net', 60, -1), (err) => err.code === 'service/invalid-request')
 	assert.equal(specs.length, 0)
 })
 
 test('muteChatFor: composes muteChat with end = now + duration', async () => {
 	const specs = []
 	const chats = new ChatsService(new FakePort(), undefined, { applyPatch: async (spec) => specs.push(spec) })
-	await chats.muteChatFor('222@s.whatsapp.net', 3600, 1_700_000_000)
+	await chats.muteChatFor('628222@s.whatsapp.net', 3600, 1_700_000_000)
 	assert.equal(specs.length, 1)
-	assert.deepEqual(specs[0].index, ['mute', '222@s.whatsapp.net'])
+	assert.deepEqual(specs[0].index, ['mute', '628222@s.whatsapp.net'])
 	const fields = readProtoFields(specs[0].actionInner)
 	assert.equal(fields.find((f) => f.field === 1)?.varint, 1n)
 	assert.equal(fields.find((f) => f.field === 2)?.varint, 1_700_003_600n)

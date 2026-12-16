@@ -486,6 +486,32 @@ const isSaneVersion = (value) => isArrayValue(value) &&
     value.length >= 1 &&
     value.length <= 8 &&
     value.every((part) => typeof part === 'number' && isSaneVersionComponent(part));
+/**
+ * HB-872 addendum 2: sanity is not plausibility. A poisoned or
+ * corrupt store carrying [2, 3000, 4000000000] — or a foreign
+ * shape like [3, 3000, 1] — passed the uint32 component gate,
+ * was adopted as the standing version, and then won the
+ * monotonic comparison forever: every later handshake carried
+ * a revision the server never issued, and no healthy fetch
+ * could ever displace it. A version this resolver may adopt
+ * must carry the wire shape [2, 3000, revision] (the shape
+ * both live sources construct, HB-1012 addendum 6) with a
+ * revision no further ahead of the bundled floor than the
+ * advance cap below. The cap is deliberately generous — the
+ * floor moves with every library release, and real revisions
+ * advance by small steps — while staying orders of magnitude
+ * below the uint32 ceiling a corrupt store wedges on.
+ * Anything outside the gate is not a version at all: the
+ * resolver falls back to the fetched/bundled floor instead of
+ * adopting it.
+ */
+const MAX_REVISION_ADVANCE = 100_000_000;
+const isPlausibleWaVersion = (value) => isSaneVersion(value) &&
+    value.length === 3 &&
+    value[0] === 2 &&
+    value[1] === 3000 &&
+    value[2] >= 1 &&
+    value[2] <= exports.BUNDLED_WA_VERSION[2] + MAX_REVISION_ADVANCE;
 const VERSION_FETCH_OPTION_KEYS = new Set(['fetchImpl', 'timeoutMs']);
 const VERSION_RESOLVER_OPTION_KEYS = new Set(['fetchLatest', 'storage']);
 const rejectUnknownVersionKeys = (record, known, what) => {
@@ -600,6 +626,14 @@ const fetchLatestWaWebVersion = async (options = {}) => {
             if (!isSaneVersionComponent(revision) || revision <= 0) {
                 continue;
             }
+            // HB-872 addendum 2: a revision past the
+            // plausibility cap is not a usable candidate
+            // either — reporting it as latest would hand
+            // the monotonic resolver a version it must
+            // refuse to adopt.
+            if (!isPlausibleWaVersion([2, 3000, revision])) {
+                continue;
+            }
             if (best === undefined || revision > best) {
                 best = revision;
             }
@@ -671,8 +705,11 @@ const fetchLatestBaileysVersion = async (options = {}) => {
             // revision, and the monotonic version memory then
             // wedged that never-issued version for the life of
             // the process. A candidate outside the known shape
-            // is not a version at all.
-            if (version[0] !== 2 || version[1] !== 3000) {
+            // is not a version at all. HB-872 addendum 2: the
+            // gate also bounds the revision's advance over the
+            // bundled floor, so an in-shape but impossible
+            // revision cannot win the scan either.
+            if (!isPlausibleWaVersion(version)) {
                 continue;
             }
             if (best === undefined || (0, version_store_js_1.compareVersions)(version, best) > 0) {
@@ -711,7 +748,7 @@ const fetchLatestWaVersion = async (options = {}) => {
         // version at all: it is discarded here instead of reaching
         // compareVersions, which would reject it with a structured
         // error and break this fetcher's never-throws contract.
-        const fresh = [fromWeb, fromPin].filter((candidate) => candidate.isLatest && isSaneVersion(candidate.version));
+        const fresh = [fromWeb, fromPin].filter((candidate) => candidate.isLatest && isPlausibleWaVersion(candidate.version));
         if (fresh.length === 0) {
             return fallbackLatest();
         }
@@ -755,11 +792,23 @@ const createConnectVersionResolver = (options = {}) => {
             memory = text;
         }
     };
-    const fetchLatest = fetchLatestOption ??
+    const fetchLatestRaw = fetchLatestOption ??
         (async () => {
             const latest = await (0, exports.fetchLatestWaVersion)();
             return latest.version;
         });
+    // HB-872 addendum 2: the fetch port's answer passes the
+    // plausibility gate before the store can persist it — an
+    // implausible fetch verdict used to be written into the
+    // monotonic memory and then win every later comparison.
+    // An implausible answer counts as no fresh version: the
+    // bundled floor stands in, so the store resolves to the
+    // newer of remembered and bundled, and the adoption gate
+    // below judges the remembered side.
+    const fetchLatest = async () => {
+        const fetched = await fetchLatestRaw();
+        return isPlausibleWaVersion(fetched) ? fetched : [...exports.BUNDLED_WA_VERSION];
+    };
     const store = (0, version_store_js_1.createVersionStore)({ storage, fetchLatest });
     // HB-872 addendum 1: the remembered floor. A store failure
     // (a malformed fetch verdict throwing inside resolve, a
@@ -779,7 +828,12 @@ const createConnectVersionResolver = (options = {}) => {
         // read now degrades to the standing floor.
         try {
             const version = await store.remembered();
-            if (isSaneVersion(version) && (0, version_store_js_1.compareVersions)(version, standing) > 0) {
+            // HB-872 addendum 2: adoption takes the
+            // plausibility gate, not mere sanity — a
+            // remembered [2, 3000, 4000000000] or [3, 3000, 1]
+            // used to become the standing floor here and
+            // wedge every later handshake.
+            if (isPlausibleWaVersion(version) && (0, version_store_js_1.compareVersions)(version, standing) > 0) {
                 standing = [...version];
             }
         }
@@ -792,7 +846,33 @@ const createConnectVersionResolver = (options = {}) => {
         resolve: async () => {
             try {
                 const resolved = await store.resolve();
-                if (isSaneVersion(resolved) && (0, version_store_js_1.compareVersions)(resolved, standing) > 0) {
+                // HB-872 addendum 2: an implausible store
+                // verdict (a poisoned memory winning the
+                // store's own monotonic comparison) is
+                // never adopted or returned — the resolver
+                // degrades to the plausible remembered
+                // floor, so a healthy fetch on the next
+                // connect can still win.
+                if (!isPlausibleWaVersion(resolved)) {
+                    // The store's comparison let the
+                    // poisoned memory swallow the fetch
+                    // verdict, so ask the (gated) fetch
+                    // port directly: a plausible fresh
+                    // version becomes the standing floor,
+                    // and only its absence degrades to
+                    // the bundled floor.
+                    try {
+                        const fetched = await fetchLatest();
+                        if (isPlausibleWaVersion(fetched) && (0, version_store_js_1.compareVersions)(fetched, standing) > 0) {
+                            standing = [...fetched];
+                        }
+                    }
+                    catch {
+                        // A failed fetch degrades to the floor below.
+                    }
+                    return rememberedFloor();
+                }
+                if ((0, version_store_js_1.compareVersions)(resolved, standing) > 0) {
                     standing = [...resolved];
                 }
                 return (0, version_store_js_1.compareVersions)(resolved, standing) >= 0 ? resolved : [...standing];

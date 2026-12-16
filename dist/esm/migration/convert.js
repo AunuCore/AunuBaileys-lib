@@ -26,16 +26,19 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js';
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { MAX_APP_STATE_COLLECTIONS, MAX_APP_STATE_SYNC_KEYS, MAX_EPOCH_SECONDS, normalizeCredentials, normalizeKeyMaterial, snapshotCredentials } from '../kernel/session/creds.js';
-import { assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, isKeyPairConsistent, isLowOrderCurvePoint } from '../signal/signal-store.js';
+import { assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, isCanonicalCurvePoint, isKeyPairConsistent, isLowOrderCurvePoint, MAX_EVICTED_RANGES } from '../signal/signal-store.js';
 // Collection budgets mirror the v3 store caps (invariant A): a source
 // directory larger than the target store is rejected per component
 // past the cap instead of being silently truncated by eviction.
 const MAX_PRE_KEY_FILES = 10_000;
-const MAX_SESSION_FILES = 1_000;
+const MAX_SESSION_FILES = 2_000;
 const MAX_SENDER_KEY_FILES = 1_000;
 const MAX_PEER_IDENTITIES = 10_000;
-const MAX_APP_STATE_KEYS = 256;
-const MAX_APP_STATE_VERSIONS = 256;
+// HB-975 addendum 75: the converter budgets mirror the creds
+// caps exactly — a 17th key reported moved here only vetoed
+// the whole migration at apply time.
+const MAX_APP_STATE_KEYS = MAX_APP_STATE_SYNC_KEYS;
+const MAX_APP_STATE_VERSIONS = MAX_APP_STATE_COLLECTIONS;
 /** HB-974 addendum 13: written ceiling on one app-state collection version counter. */
 const MAX_APP_STATE_VERSION = 2_147_483_647;
 const MAX_LID_MAPPINGS = 10_000;
@@ -69,7 +72,7 @@ const MAX_DIRECTORY_ENTRIES = 25_000;
 // aborted the whole conversion. Genuine records nest a handful of
 // levels; anything past this depth is rejected per file instead.
 const MAX_RECORD_DEPTH = 64;
-const MAX_APP_STATE_KEY_DATA_BYTES = 4096;
+const MAX_APP_STATE_KEY_DATA_BYTES = 32;
 const MAX_REPORT_ENTRIES = 2_000;
 // HB-975 addendum 10: the adapter-backed signal store caps its
 // collections (sessions 2,000; the other budgets above already match
@@ -484,6 +487,7 @@ const convertCreds = async (dir, report) => {
     }
     const rawCreds = { identityKey: identityPair, noiseKey: noisePair, registrationId };
     let meUser;
+    let meLidUser;
     const meRaw = raw['me'];
     if (meRaw !== undefined) {
         if (!isRecord(meRaw) || typeof meRaw['id'] !== 'string' || meRaw['id'].trim().length === 0 || /\s/.test(meRaw['id'])) {
@@ -491,6 +495,13 @@ const convertCreds = async (dir, report) => {
         }
         rawCreds.me = { id: meRaw['id'], ...(typeof meRaw['name'] === 'string' ? { name: meRaw['name'] } : {}) };
         meUser = meRaw['id'].split('@')[0]?.split(':')[0];
+        // HB-975 addendum 76: the LID-era own alias. The v3
+        // creds schema carries no me.lid field, but the alias
+        // still decides the own: sender-key slot below.
+        const meLidRaw = meRaw['lid'];
+        if (typeof meLidRaw === 'string' && meLidRaw.trim().length > 0 && !/\s/.test(meLidRaw)) {
+            meLidUser = meLidRaw.split('@')[0]?.split(':')[0];
+        }
     }
     const advRaw = raw['advSecretKey'];
     if (advRaw !== undefined) {
@@ -623,6 +634,13 @@ const convertCreds = async (dir, report) => {
             // one component the provider can simply re-mint.
             report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey key pair is inconsistent; the v3 provider will generate a fresh one');
         }
+        else if (!isCanonicalCurvePoint(pair.publicKey)) {
+            // HB-975 addendum 77: an alias spelling (bit 255
+            // set) proves as a pair — the engine masks it —
+            // but every destination refuses the non-canonical
+            // bytes, so it must not report moved.
+            report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey public key is not a canonical curve point; the v3 provider will generate a fresh one');
+        }
         else if (!signedPreKeySignatureVerifies(pair.publicKey, signature, creds.identityKey.publicKey)) {
             report.add('creds/signed-pre-key', 'rejected', 'legacy signedPreKey signature does not verify against the legacy identity key; the v3 provider will generate a fresh one');
         }
@@ -672,7 +690,14 @@ const convertCreds = async (dir, report) => {
                 // small-order point, not only the all-zero one — a
                 // non-zero small-order pin reported moved here only
                 // refused mid-apply, after creds had landed.
-                if (identifier === undefined || !keyBytes || keyBytes[0] !== 0x05 || isLowOrderCurvePoint(keyBytes.subarray(1))) {
+                // HB-975 addendum 71: the canonical domain binds
+                // here too — an alias pin reported moved only
+                // refused mid-apply, after creds had landed.
+                if (identifier === undefined ||
+                    !keyBytes ||
+                    keyBytes[0] !== 0x05 ||
+                    isLowOrderCurvePoint(keyBytes.subarray(1)) ||
+                    !isCanonicalCurvePoint(keyBytes.subarray(1))) {
                     rejected += 1;
                     continue;
                 }
@@ -725,7 +750,7 @@ const convertCreds = async (dir, report) => {
     if (metadataFields.some((field) => raw[field] !== undefined)) {
         report.add('creds/device-metadata', 'lost-accepted', 'device/platform metadata fields have no counterpart in the v3 credentials schema and are not needed to resume the session');
     }
-    return { creds, ...(signedPreKey ? { signedPreKey } : {}), peerIdentities, meUser, nextPreKeyId };
+    return { creds, ...(signedPreKey ? { signedPreKey } : {}), peerIdentities, meUser, meLidUser, nextPreKeyId };
 };
 /**
  * Reverse the predecessor session-file identifier encoding, then render
@@ -818,6 +843,13 @@ const convertPreKeyFile = async (dir, name, idText, result, report, seen) => {
     // account over one file.
     if (!isKeyPairConsistent(prefixedPublicKey(pair.publicKey), pair.privateKey)) {
         report.add(`pre-key/${keyId}`, 'rejected', 'pre-key file key pair is inconsistent', name);
+        return;
+    }
+    // HB-975 addendum 77: pair proof masks bit 255, so an
+    // alias public key proved consistent here and then
+    // refused mid-apply at the store's canonical gate.
+    if (!isCanonicalCurvePoint(pair.publicKey)) {
+        report.add(`pre-key/${keyId}`, 'rejected', 'pre-key file public key is not a canonical curve point', name);
         return;
     }
     seen.preKeyIds.add(keyId);
@@ -1008,7 +1040,9 @@ const senderKeyStateFromRecord = (value) => {
     // HB-975 addendum 67: every small-order point is refused the
     // same way — a receive-only state carrying one reported
     // moved here only refused mid-apply, after creds had landed.
-    if (isLowOrderCurvePoint(signingPublicKey.subarray(1))) {
+    // HB-975 addendum 71: an alias signing point is refused
+    // by the destination the same way (see the pin facet).
+    if (isLowOrderCurvePoint(signingPublicKey.subarray(1)) || !isCanonicalCurvePoint(signingPublicKey.subarray(1))) {
         return undefined;
     }
     const state = {
@@ -1075,8 +1109,25 @@ const senderKeyStateFromRecord = (value) => {
             // Keep the newest skipped keys (highest iterations): they
             // cover the most recent out-of-order deliveries, and the
             // provider cap makes the oldest ones unreachable anyway.
+            // HB-627 addendum 23: the dropped iterations are
+            // recorded as evicted — without the watermark a
+            // redelivery at a dropped iteration classified as
+            // a replay and vanished with no recovery signal.
             state.skippedMessageKeys.sort((a, b) => a.iteration - b.iteration);
+            const dropped = state.skippedMessageKeys.slice(0, state.skippedMessageKeys.length - MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
             state.skippedMessageKeys = state.skippedMessageKeys.slice(-MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
+            const ranges = [];
+            for (const entry of dropped) {
+                const last = ranges[ranges.length - 1];
+                if (last !== undefined && entry.iteration === last.through + 1) {
+                    last.through = entry.iteration;
+                }
+                else {
+                    ranges.push({ from: entry.iteration, through: entry.iteration });
+                }
+            }
+            state.skippedEvictedThrough = dropped[dropped.length - 1].iteration;
+            state.skippedEvictedRanges = ranges;
         }
     }
     // HB-975 addendum 61: shape is not consistency. A signing
@@ -1094,7 +1145,7 @@ const senderKeyStateFromRecord = (value) => {
     }
     return state;
 };
-const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, seen) => {
+const convertSenderKeyFile = async (dir, name, rest, ownUsers, result, report, seen) => {
     const separator = rest.indexOf('__');
     if (separator <= 0) {
         report.add(`sender-key/${rest}`, 'rejected', 'sender-key file name does not carry a group and sender', name);
@@ -1106,6 +1157,10 @@ const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, see
     }
     const groupId = rest.slice(0, separator);
     const sender = rest.slice(separator + 2);
+    // HB-975 addendum 78: a JID-shaped group id must carry
+    // the provider's canonical digit form — a leading-zero
+    // spelling landed under a state key no provider lookup
+    // can construct.
     // HB-975 addendum 16: the group id and sender name become the
     // provider's sender-key state key verbatim. Mirror the
     // provider's group-id shape (non-empty, bounded, no forbidden
@@ -1116,7 +1171,7 @@ const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, see
     if (groupId.length === 0 ||
         groupId.length > 256 ||
         STORE_KEY_FORBIDDEN_CHARS.test(groupId) ||
-        (groupId.includes('@') && !/^[^@]+@g\.us$/.test(groupId))) {
+        (groupId.includes('@') && !/^(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*))?@g\.us$/.test(groupId))) {
         report.add(`sender-key/${rest}`, 'rejected', 'sender-key file name does not carry a usable group id', name);
         return;
     }
@@ -1147,14 +1202,21 @@ const convertSenderKeyFile = async (dir, name, rest, meUser, result, report, see
     const senderName = senderAddress.slice(0, senderAddress.lastIndexOf('.'));
     // The peer form always carries the device explicitly (`name.device`,
     // defaulting to device 1), matching the key the provider queries.
-    const stateKey = meUser !== undefined && senderName === meUser ? `own:${groupId}` : `peer:${groupId}:${senderAddress}`;
+    // HB-975 addendum 76: every own alias (me.id, me.lid, and
+    // the converted mapping counterparts) names our chain —
+    // comparing me.id alone filed an own LID-era chain under
+    // a peer slot the provider never reads for own sends.
+    const stateKey = ownUsers.has(senderName) ? `own:${groupId}` : `peer:${groupId}:${senderAddress}`;
     if (seen.senderKeyStates.has(stateKey)) {
         report.add(`sender-key/${groupId}`, 'rejected', `another sender-key file already produced the store key "${stateKey}"; the first state is kept and this file does not overwrite it`, name);
         return;
     }
     seen.senderKeyStates.add(stateKey);
     result.senderKeys.push({ stateKey, state });
-    report.add(`sender-key/${groupId}`, 'moved', `group sender-key state carried over under store key "${stateKey}"`, name);
+    // HB-627 addendum 23: a truncation past the provider
+    // skipped-key cap names its dropped count in the report.
+    const droppedSkipped = (state.skippedEvictedRanges ?? []).reduce((total, range) => total + (range.through - range.from + 1), 0);
+    report.add(`sender-key/${groupId}`, 'moved', `group sender-key state carried over under store key "${stateKey}"${droppedSkipped > 0 ? `; ${droppedSkipped} oldest skipped keys past the provider cap were evicted and recorded in the eviction watermark` : ''}`, name);
 };
 /**
  * Decode the key id carried by an app-state-sync-key filename stem
@@ -1196,7 +1258,15 @@ const convertAppStateKeyFile = async (dir, name, keyId, result, report, seen) =>
     }
     const keyData = isRecord(read.value) ? bytesFromJsonValue(read.value['keyData']) : bytesFromJsonValue(read.value);
     const keyIdBytes = appStateKeyIdBytes(keyId);
-    if (!keyData || keyData.length === 0 || keyData.length > MAX_APP_STATE_KEY_DATA_BYTES || !keyIdBytes) {
+    // HB-975 addendum 75: the creds boundary holds keyData
+    // at exactly 32 non-zero bytes and the key id within
+    // its byte cap — a 64-byte keyData reported moved here
+    // only vetoed the whole migration at apply time.
+    if (!keyData ||
+        keyData.length !== MAX_APP_STATE_KEY_DATA_BYTES ||
+        keyData.every((byte) => byte === 0) ||
+        !keyIdBytes ||
+        keyIdBytes.length > 1024) {
         report.add(`app-state-sync-key/${keyId}`, 'rejected', 'app-state sync key file does not carry usable key data', name);
         return;
     }
@@ -1242,6 +1312,36 @@ const convertAppStateVersionFile = async (dir, name, collection, result, report)
         : undefined;
     if (versionRaw !== undefined && version === undefined) {
         report.add(`app-state-sync-version/${collection}`, 'rejected', 'app-state version is outside the safe-integer version domain', name);
+        return;
+    }
+    // HB-975 addendum 75: the record crosses only inside the
+    // creds domain applyMigration enforces — a collection
+    // name outside the creds pattern, a hash that is not
+    // 128 bytes, or an indexValueMap entry that is not a
+    // canonical 32-byte MAC pair reported moved here and
+    // then vetoed the whole migration at apply time. An
+    // absent version keeps the version-less carry-over only
+    // when the rest of the record is in domain; apply
+    // refuses a version-less record, so it rejects here.
+    const hashBytes = bytesFromJsonValue(read.value['hash']);
+    const indexValueMapRaw = read.value['indexValueMap'];
+    let indexValueMapValid = isRecord(indexValueMapRaw) && Object.keys(indexValueMapRaw).length <= 16_384;
+    if (indexValueMapValid) {
+        for (const mapKey of Object.keys(indexValueMapRaw)) {
+            const mapKeyBytes = bytesFromJsonValue(mapKey);
+            const mapValueBytes = bytesFromJsonValue(indexValueMapRaw[mapKey]);
+            if (!mapKeyBytes || mapKeyBytes.length !== 32 || mapKeyBytes.toString('base64') !== mapKey || !mapValueBytes || mapValueBytes.length !== 32) {
+                indexValueMapValid = false;
+                break;
+            }
+        }
+    }
+    if (!/^[a-z][a-z0-9_]{0,63}$/.test(collection) ||
+        version === undefined ||
+        !hashBytes ||
+        hashBytes.length !== 128 ||
+        !indexValueMapValid) {
+        report.add(`app-state-sync-version/${collection}`, 'rejected', 'app-state version record is outside the creds app-state domain (collection name, version, 128-byte hash, canonical MAC map)', name);
         return;
     }
     // HB-982 addendum 52: same depth guard as the session record.
@@ -1309,6 +1409,25 @@ const convertLidMappingFile = async (dir, name, pn, result, report, seen) => {
     seen.lidLids.add(lidJid);
     result.lidMappings.push({ pnJid, lidJid });
     report.add(`lid-mapping/${pn}`, 'moved', 'LID<->PN mapping carried over as conversion data; applied when the caller supplies an identity map', name);
+};
+/** HB-975 addendum 76: every user part naming this account — me.id, me.lid, and the converted LID<->PN counterparts of either. */
+const ownUserAliases = (credsOutcome, lidMappings) => {
+    const aliases = new Set();
+    if (credsOutcome.meUser !== undefined) {
+        aliases.add(credsOutcome.meUser);
+    }
+    if (credsOutcome.meLidUser !== undefined) {
+        aliases.add(credsOutcome.meLidUser);
+    }
+    for (const mapping of lidMappings) {
+        const pnUser = mapping.pnJid.split('@')[0]?.split(':')[0];
+        const lidUser = mapping.lidJid.split('@')[0]?.split(':')[0];
+        if (pnUser !== undefined && lidUser !== undefined && (aliases.has(pnUser) || aliases.has(lidUser))) {
+            aliases.add(pnUser);
+            aliases.add(lidUser);
+        }
+    }
+    return aliases;
 };
 /**
  * Convert a predecessor multi-file auth-state directory into a
@@ -1391,7 +1510,11 @@ export const convertLegacyAuthState = async (sourceDir) => {
             await convertSessionFile(sourceDir, name, stem.slice('session-'.length), result, report, seen);
         }
         else if (stem.startsWith('sender-key-')) {
-            await convertSenderKeyFile(sourceDir, name, stem.slice('sender-key-'.length), credsOutcome.meUser, result, report, seen);
+            // HB-975 addendum 76: the sorted enumeration converts
+            // lid-mapping files before sender-key files, so the
+            // mapping counterparts of the own aliases are known
+            // here; the post-loop re-key below covers any order.
+            await convertSenderKeyFile(sourceDir, name, stem.slice('sender-key-'.length), ownUserAliases(credsOutcome, result.lidMappings), result, report, seen);
         }
         else if (stem.startsWith('app-state-sync-key-')) {
             await convertAppStateKeyFile(sourceDir, name, stem.slice('app-state-sync-key-'.length), result, report, seen);
@@ -1406,6 +1529,26 @@ export const convertLegacyAuthState = async (sourceDir) => {
             report.add(`file/${name}`, 'lost-accepted', 'unrecognized auth-state file; process caches are rebuilt at runtime and nothing account-bearing is lost');
         }
     }
+    // HB-975 addendum 76: order-proof own-slot re-key — a
+    // sender-key state converted before its own-alias
+    // mapping was known still lands in the own: slot. A
+    // re-key colliding with an existing own state keeps
+    // the first own state and reports the collision.
+    const finalOwnUsers = ownUserAliases(credsOutcome, result.lidMappings);
+    const keptSenderKeys = [];
+    for (const senderKey of result.senderKeys) {
+        const peerMatch = /^peer:([^:]+):(.+)\.(\d+)$/.exec(senderKey.stateKey);
+        if (peerMatch && finalOwnUsers.has(peerMatch[2])) {
+            const ownKey = `own:${peerMatch[1]}`;
+            if (keptSenderKeys.some((kept) => kept.stateKey === ownKey)) {
+                report.add(`sender-key/${peerMatch[1]}`, 'rejected', `own sender-key state under the LID alias collides with the own state already kept under store key "${ownKey}"`);
+                continue;
+            }
+            senderKey.stateKey = ownKey;
+        }
+        keptSenderKeys.push(senderKey);
+    }
+    result.senderKeys = keptSenderKeys;
     result.preKeys.sort((a, b) => a.keyId - b.keyId);
     report.finalize();
     return result;
@@ -1608,17 +1751,22 @@ export const applyMigration = async (result, targets) => {
         !isKeyPairShape(noiseKeyRaw) ||
         typeof registrationIdRaw !== 'number' ||
         !Number.isInteger(registrationIdRaw) ||
-        registrationIdRaw < 0) {
-        badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
+        registrationIdRaw < 1) {
+        badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a positive integer registrationId');
     }
     let creds = (() => {
         try {
             return snapshotCredentials(credsRaw);
         }
         catch {
-            return badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
+            return badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a positive integer registrationId');
         }
     })();
+    // HB-975 addendum 74: registrationId 0 sits inside the
+    // creds domain but outside the signal store's [1, 16383]
+    // save domain — refusing it here keeps the refusal
+    // before the first write instead of mid-apply, after
+    // creds had landed.
     // The snapshot is the value that will be saved and seeded from;
     // re-check its shape so a getter that changed between the
     // validation read and the snapshot read cannot slip a short
@@ -1628,10 +1776,10 @@ export const applyMigration = async (result, targets) => {
         creds.noiseKey.publicKey.length !== 32 ||
         creds.noiseKey.privateKey.length !== 32 ||
         !Number.isInteger(creds.registrationId) ||
-        creds.registrationId < 0 ||
+        creds.registrationId < 1 ||
         !isKeyPairConsistent(creds.identityKey.publicKey, creds.identityKey.privateKey) ||
         !isKeyPairConsistent(creds.noiseKey.publicKey, creds.noiseKey.privateKey)) {
-        badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
+        badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a positive integer registrationId');
     }
     // HB-982 addendum 19: each collection's raw length is checked
     // against a coarse cap (4x its distinct cap, so duplicate
@@ -1759,6 +1907,15 @@ export const applyMigration = async (result, targets) => {
         if (Object.hasOwn(migratedAppStateCollections, collectionName)) {
             badResult('applyMigration needs result.appStateSyncVersions to carry each collection at most once', 'appStateSyncVersions');
         }
+        // HB-1015 addendum 38: a duplicated JSON key resolves
+        // last-wins under a plain parse — a doubled version
+        // landed as a basis the server never agreed, and a
+        // doubled indexValueMap dropped a MAC in silence.
+        // Every other stored-JSON boundary refuses dup keys
+        // as corruption; this parse takes the same scan.
+        if (storedJsonHasDuplicateKeys(serialized)) {
+            badResult('applyMigration needs every result.appStateSyncVersions serialized record to carry no duplicate JSON keys', 'appStateSyncVersions');
+        }
         let parsed;
         try {
             parsed = JSON.parse(serialized);
@@ -1770,6 +1927,15 @@ export const applyMigration = async (result, targets) => {
             badResult('applyMigration needs every result.appStateSyncVersions serialized record to be a JSON object', 'appStateSyncVersions');
         }
         const record = parsed;
+        // HB-1015 addendum 38: the record's key set is closed
+        // like the creds collection record's — an unknown key
+        // was rebuilt away in silence while the record read
+        // as a different state.
+        for (const recordKey of Object.keys(record)) {
+            if (recordKey !== 'version' && recordKey !== 'hash' && recordKey !== 'indexValueMap') {
+                badResult('applyMigration needs every result.appStateSyncVersions record to carry only version, hash and indexValueMap', 'appStateSyncVersions');
+            }
+        }
         const version = record['version'];
         // The predecessor serializes byte fields as base64
         // strings or BufferJSON objects; both decode through
@@ -1857,7 +2023,12 @@ export const applyMigration = async (result, targets) => {
         // inconsistent pair must refuse here — before any
         // write — not mid-apply.
         const pair = keyPair;
-        if (!isKeyPairConsistent(pair.publicKey, pair.privateKey)) {
+        // HB-975 addendum 77: pair proof masks bit 255 — an
+        // alias public key proved consistent and then
+        // refused at the store mid-apply. The canonical
+        // domain binds here, before any write.
+        const pairPublicU = pair.publicKey.length === 33 ? pair.publicKey.subarray(1) : pair.publicKey;
+        if (!isKeyPairConsistent(pair.publicKey, pair.privateKey) || !isCanonicalCurvePoint(pairPublicU)) {
             badResult('applyMigration needs every result.preKeys entry to carry a consistent key pair', 'preKeys');
         }
         preKeys.push({ keyId: keyId, keyPair: keyPair });
@@ -1881,7 +2052,10 @@ export const applyMigration = async (result, targets) => {
             badResult('applyMigration needs result.signedPreKey to carry a keyPair, an in-range integer keyId and a 64-byte signature when present', 'signedPreKey');
         }
         const pair = keyPair;
-        if (!isKeyPairConsistent(pair.publicKey, pair.privateKey)) {
+        // HB-975 addendum 77: the canonical domain binds the
+        // signed pre-key the same way (see preKeys above).
+        const signedPairPublicU = pair.publicKey.length === 33 ? pair.publicKey.subarray(1) : pair.publicKey;
+        if (!isKeyPairConsistent(pair.publicKey, pair.privateKey) || !isCanonicalCurvePoint(signedPairPublicU)) {
             badResult('applyMigration needs result.signedPreKey to carry a consistent key pair', 'signedPreKey');
         }
         // HB-975 addendum 59: pair consistency is not signature
@@ -1919,6 +2093,14 @@ export const applyMigration = async (result, targets) => {
             serialized.length > MAX_STORE_VALUE_LENGTH) {
             badResult('applyMigration needs every result.sessions entry to carry a non-empty address and serialized string', 'sessions');
         }
+        // HB-1015 addendum 37: duplicate keys in the stored
+        // text are refused here too — JSON.parse keeps the
+        // last value, so a dup-key text whose last-wins form
+        // is consistent would pass pre-validation and only
+        // fail at the store mid-apply.
+        if (storedJsonHasDuplicateKeys(serialized)) {
+            badResult('applyMigration needs every result.sessions entry to carry a consistent serialized session', 'sessions');
+        }
         // HB-975 addendum 12: the save-side deep-shape guard
         // (HB-625 addendum 19) binds here too, before writes.
         try {
@@ -1948,7 +2130,11 @@ export const applyMigration = async (result, targets) => {
             // small-order point — the zero-only check let a
             // non-zero small-order pin through to a mid-apply
             // refusal after creds had landed.
-            isLowOrderCurvePoint(identityKey.subarray(1))) {
+            // HB-975 addendum 71: the canonical domain (born
+            // after addendum 67) binds here too — an alias
+            // pin took the same mid-apply path.
+            isLowOrderCurvePoint(identityKey.subarray(1)) ||
+            !isCanonicalCurvePoint(identityKey.subarray(1))) {
             badResult('applyMigration needs every result.peerIdentities entry to carry a non-empty identifier and identity key bytes', 'peerIdentities');
         }
         peerIdentities.push({ identifier: identifier, identityKey: identityKey });
@@ -1961,12 +2147,32 @@ export const applyMigration = async (result, targets) => {
             badResult('applyMigration needs every result.senderKeys entry to carry a non-empty stateKey and a state object', 'senderKeys');
         }
         const state = stateRaw;
+        // HB-729 addendum 30: the rebuild below copies named
+        // fields only, so an unknown state key (a typo'd
+        // field name above all) used to vanish while the
+        // apply resolved — the closed key set refuses it
+        // here, before any write.
+        for (const stateField of readResult(() => Object.keys(state), 'senderKeys')) {
+            if (stateField !== 'keyId' &&
+                stateField !== 'iteration' &&
+                stateField !== 'chainKey' &&
+                stateField !== 'signingPublicKey' &&
+                stateField !== 'skippedMessageKeys' &&
+                stateField !== 'skippedEvictedThrough' &&
+                stateField !== 'skippedEvictedRanges' &&
+                stateField !== 'signingPrivateKey' &&
+                stateField !== 'distributionMessage') {
+                badResult('applyMigration needs every sender-key state to carry only recorded sender-key fields', 'senderKeys');
+            }
+        }
         const stateKeyId = readResult(() => state['keyId'], 'senderKeys');
         const iteration = readResult(() => state['iteration'], 'senderKeys');
         const chainKey = copyBytes(readResult(() => state['chainKey'], 'senderKeys'));
         const signingPublicKey = copyBytes(readResult(() => state['signingPublicKey'], 'senderKeys'));
         const signingPrivateKeyRaw = readResult(() => state['signingPrivateKey'], 'senderKeys');
         const distributionMessageRaw = readResult(() => state['distributionMessage'], 'senderKeys');
+        const skippedEvictedThroughRaw = readResult(() => state['skippedEvictedThrough'], 'senderKeys');
+        const skippedEvictedRangesRaw = readResult(() => state['skippedEvictedRanges'], 'senderKeys');
         const skippedRaw = readResult(() => state['skippedMessageKeys'], 'senderKeys');
         if (typeof stateKeyId !== 'number' ||
             !Number.isSafeInteger(stateKeyId) ||
@@ -1985,7 +2191,9 @@ export const applyMigration = async (result, targets) => {
             // refused by the store at save; refuse it here.
             // HB-975 addendum 67: every small-order signing point
             // is refused the same way (see peer identities).
+            // HB-975 addendum 71: alias signing points too.
             isLowOrderCurvePoint(signingPublicKey.subarray(1)) ||
+            !isCanonicalCurvePoint(signingPublicKey.subarray(1)) ||
             probeIsArray(skippedRaw) !== true) {
             badResult('applyMigration needs every sender-key state to carry ids, chain/signing keys and a skippedMessageKeys array', 'senderKeys');
         }
@@ -2064,6 +2272,57 @@ export const applyMigration = async (result, targets) => {
         }
         const signingPrivateKey = signingPrivateKeyRaw === undefined ? undefined : copyBytes(signingPrivateKeyRaw);
         const distributionMessage = distributionMessageRaw === undefined ? undefined : copyBytes(distributionMessageRaw);
+        // HB-729 addendum 30: the eviction watermark and
+        // ranges are lawful state fields both stores persist
+        // whole — the rebuild used to drop them, so a
+        // host-built result's replay classification silently
+        // reset at migration. Validate and carry them; the
+        // consistency assert below then judges their
+        // coherence against the retained skipped keys.
+        let skippedEvictedThrough;
+        if (skippedEvictedThroughRaw !== undefined) {
+            if (typeof skippedEvictedThroughRaw !== 'number' ||
+                !Number.isSafeInteger(skippedEvictedThroughRaw) ||
+                skippedEvictedThroughRaw < 0 ||
+                skippedEvictedThroughRaw > MAX_SENDER_ITERATION) {
+                badResult('applyMigration needs every sender-key skipped eviction watermark to be an iteration in domain', 'senderKeys');
+            }
+            skippedEvictedThrough = skippedEvictedThroughRaw;
+        }
+        let skippedEvictedRanges;
+        if (skippedEvictedRangesRaw !== undefined) {
+            if (probeIsArray(skippedEvictedRangesRaw) !== true) {
+                badResult('applyMigration needs every sender-key skipped eviction ranges field to be an array of ranges', 'senderKeys');
+            }
+            const rangesCount = readResult(() => skippedEvictedRangesRaw.length, 'senderKeys');
+            if (typeof rangesCount !== 'number' || !Number.isSafeInteger(rangesCount) || rangesCount < 0 || rangesCount > MAX_EVICTED_RANGES) {
+                badResult('applyMigration needs every sender-key skipped eviction ranges field to hold at most the written range cap', 'senderKeys');
+            }
+            skippedEvictedRanges = [];
+            let previousRangeThrough = -1;
+            for (let rangeIndex = 0; rangeIndex < rangesCount; rangeIndex += 1) {
+                const rangeEntry = readResult(() => skippedEvictedRangesRaw[rangeIndex], 'senderKeys');
+                const rangeFrom = isRecord(rangeEntry) ? readResult(() => rangeEntry['from'], 'senderKeys') : undefined;
+                const rangeThrough = isRecord(rangeEntry) ? readResult(() => rangeEntry['through'], 'senderKeys') : undefined;
+                const rangeKeys = isRecord(rangeEntry) ? readResult(() => Object.keys(rangeEntry), 'senderKeys') : [];
+                if (!isRecord(rangeEntry) ||
+                    rangeKeys.some((rangeKey) => rangeKey !== 'from' && rangeKey !== 'through') ||
+                    typeof rangeFrom !== 'number' ||
+                    !Number.isSafeInteger(rangeFrom) ||
+                    rangeFrom < 0 ||
+                    rangeFrom > MAX_SENDER_ITERATION ||
+                    typeof rangeThrough !== 'number' ||
+                    !Number.isSafeInteger(rangeThrough) ||
+                    rangeThrough < 0 ||
+                    rangeThrough > MAX_SENDER_ITERATION ||
+                    rangeFrom > rangeThrough ||
+                    rangeFrom <= previousRangeThrough) {
+                    badResult('applyMigration needs every sender-key skipped eviction range to be a sorted in-domain range', 'senderKeys');
+                }
+                previousRangeThrough = rangeThrough;
+                skippedEvictedRanges.push({ from: rangeFrom, through: rangeThrough });
+            }
+        }
         // HB-975 addendum 12: the store caps a distribution snapshot
         // at 4096 bytes and refuses inconsistent states (a skipped
         // key at or ahead of the chain iteration, a garbage or
@@ -2081,6 +2340,8 @@ export const applyMigration = async (result, targets) => {
             chainKey: chainKey,
             signingPublicKey: signingPublicKey,
             skippedMessageKeys,
+            ...(skippedEvictedThrough !== undefined ? { skippedEvictedThrough } : {}),
+            ...(skippedEvictedRanges !== undefined ? { skippedEvictedRanges } : {}),
             ...(signingPrivateKey ? { signingPrivateKey } : {}),
             ...(distributionMessage ? { distributionMessage } : {})
         };

@@ -20,10 +20,10 @@ const attributedGroup = () =>
 		{
 			id: '120363000000000111',
 			subject: 'Grup Atribusi',
-			creator: '999@lid',
+			creator: '628999@lid',
 			creator_pn: '628999@s.whatsapp.net',
 			creator_username: 'ownername',
-			s_o: '111@lid',
+			s_o: '628111@lid',
 			s_o_pn: '628111@s.whatsapp.net',
 			s_o_username: 'subjectsetter',
 			s_t: '1700000100',
@@ -40,7 +40,7 @@ const attributedGroup = () =>
 test('item 206: group metadata carries subject, description and owner attribution', () => {
 	const metadata = parseGroupNode(attributedGroup())
 	assert.equal(metadata.subject, 'Grup Atribusi')
-	assert.equal(metadata.subjectAuthor, '111@lid')
+	assert.equal(metadata.subjectAuthor, '628111@lid')
 	assert.equal(metadata.subjectAuthorPn, '628111@s.whatsapp.net')
 	assert.equal(metadata.subjectAuthorUsername, 'subjectsetter')
 	assert.equal(metadata.subjectSetAt, 1_700_000_100)
@@ -49,7 +49,7 @@ test('item 206: group metadata carries subject, description and owner attributio
 	assert.equal(metadata.descriptionAuthorPn, '628222@s.whatsapp.net')
 	assert.equal(metadata.descriptionAuthorUsername, 'descsetter')
 	assert.equal(metadata.descriptionSetAt, 1_700_000_200)
-	assert.equal(metadata.owner, '999@lid')
+	assert.equal(metadata.owner, '628999@lid')
 	assert.equal(metadata.ownerPn, '628999@s.whatsapp.net')
 	assert.equal(metadata.ownerUsername, 'ownername')
 })
@@ -71,13 +71,13 @@ test('item 206: community metadata carries the same attribution', () => {
 			{ id: '120363000000000111', subject: 'Komunitas', creator: '628999@s.whatsapp.net', creator_pn: '+62 8999', s_o: '628111@s.whatsapp.net', s_t: '1700000100' },
 			[
 				node('parent', {}),
-				node('description', { id: 'd1', participant: '111@lid', participant_pn: '628111@s.whatsapp.net', t: '1700000200' }, [node('body', {}, 'Deskripsi komunitas')])
+				node('description', { id: 'd1', participant: '628111@lid', participant_pn: '628111@s.whatsapp.net', t: '1700000200' }, [node('body', {}, 'Deskripsi komunitas')])
 			]
 		)
 	)
 	assert.equal(metadata.subjectAuthor, '628111@s.whatsapp.net')
 	assert.equal(metadata.subjectSetAt, 1_700_000_100)
-	assert.equal(metadata.descriptionAuthor, '111@lid')
+	assert.equal(metadata.descriptionAuthor, '628111@lid')
 	assert.equal(metadata.descriptionAuthorPn, '628111@s.whatsapp.net')
 	assert.equal(metadata.descriptionSetAt, 1_700_000_200)
 	assert.equal(metadata.ownerPn, '628999@s.whatsapp.net')
@@ -92,7 +92,7 @@ test('item 206: attribution survives the service fetch and the cache merge', asy
 	const bus = new TypedBus()
 	const groups = new GroupsService(port, bus)
 	const fetched = await groups.getGroupMetadata(GROUP)
-	assert.equal(fetched.subjectAuthor, '111@lid')
+	assert.equal(fetched.subjectAuthor, '628111@lid')
 	bus.emit('groups.update', { groups: [{ id: GROUP, subject: 'Subjek Baru', author: '628333@s.whatsapp.net' }] })
 	const merged = await groups.getGroupMetadata(GROUP)
 	assert.equal(merged.subject, 'Subjek Baru')

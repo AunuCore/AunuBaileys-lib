@@ -236,7 +236,7 @@ const node = (tag, attrs = {}, content) => {
 
 class FakePort {
 	constructor() {
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}

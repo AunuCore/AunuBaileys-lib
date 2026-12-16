@@ -16,7 +16,7 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js';
 import { hasLoneSurrogate } from '../kernel/safe-render.js';
 import { settleThenable } from '../kernel/thenable.js';
 import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseParticipantOutcomes } from './groups.js';
-import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, childrenNamed, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js';
+import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js';
 /**
  * HB-1004 addendum 207: shape probes on host values
  * (Array.isArray, instanceof, a callable's bind) throw
@@ -558,9 +558,25 @@ const strictGroupSize = (value) => {
  * one candidate's children is bounded.
  */
 const MAX_FIELD_CANDIDATE_CHILDREN = 1024;
+const fieldChildrenNamed = (node, tag, budget) => {
+    const children = [];
+    for (const entry of iterateChildren(node)) {
+        budget.remaining -= 1;
+        if (budget.remaining < 0) {
+            break;
+        }
+        if (entry.tag === tag) {
+            children.push(entry.node);
+            if (children.length >= MAX_FIELD_CANDIDATE_CHILDREN) {
+                break;
+            }
+        }
+    }
+    return children;
+};
 /** The first usable (non-blank) body text a description candidate states, if any. */
-const usableDescriptionBodyOf = (descNode) => {
-    for (const body of childrenNamed(descNode, 'body', MAX_FIELD_CANDIDATE_CHILDREN)) {
+const usableDescriptionBodyOf = (descNode, budget) => {
+    for (const body of fieldChildrenNamed(descNode, 'body', budget)) {
         const text = nonBlankText(textOf(body));
         if (text !== undefined) {
             return text;
@@ -601,6 +617,13 @@ examinedBudget) => {
     // own validation; presence tags keep their presence
     // reading, and a winning description body pairs only
     // with its own id.
+    // HB-1004 addendum 313: Math.trunc ran the budget's
+    // valueOf unguarded — a hostile budget object threw raw
+    // out of the exported parser (mirrors groups). Only a
+    // number budget is judged; NaN keeps its empty cap.
+    if (typeof participantBudget !== 'number') {
+        throw new KernelError('communities/invalid-response', 'community participant budget must be a number', {});
+    }
     const participantCap = Math.max(0, Math.min(MAX_PARTICIPANTS, Math.trunc(participantBudget) || 0));
     const seenTags = new Set();
     let descriptionWinner;
@@ -645,6 +668,9 @@ examinedBudget) => {
     // it — a node whose fields never settle (no parent, no
     // addressing mode) walked its whole content, however
     // long. Every child examined spends the budget now.
+    // HB-982 addendum 149: one inner-scan budget for every
+    // field candidate in this parse (see fieldChildrenNamed).
+    const fieldBudget = examinedBudget ?? { remaining: MAX_PARTICIPANT_EXAMINE };
     let childrenExamined = 0;
     for (const { tag, node: entry } of iterateChildren(community)) {
         childrenExamined += 1;
@@ -665,7 +691,7 @@ examinedBudget) => {
                     descriptionIdFallback = candidateId;
                 }
                 if (descriptionWinner === undefined) {
-                    const body = usableDescriptionBodyOf(entry);
+                    const body = usableDescriptionBodyOf(entry, fieldBudget);
                     if (body !== undefined) {
                         // HB-1078: the winning candidate's
                         // attribution rides with its body
@@ -896,10 +922,14 @@ examinedBudget) => {
         // presence reading; a present-but-unrecorded state
         // fabricates no ON (mirrors groups).
         joinApprovalMode: joinApprovalWinner ?? (seenTags.has('membership_approval_mode') && !joinApprovalStateSeen),
-        // A community node is marked by its <parent> child; a node
-        // that instead names a default sub-community or a linked
-        // parent is the same kind of node seen from the other side.
-        isCommunity: seenTags.has('parent') || seenTags.has('default_sub_community') || seenTags.has('linked_parent')
+        // HB-914 addendum 16: one isCommunity semantics in
+        // both parsers — a <parent> or <default_sub_community>
+        // child marks the community node itself; a
+        // <linked_parent> child marks a sub-group pointing at
+        // its parent, and counting it here made this parser
+        // call a sub-group a community while the group parser
+        // (correctly) did not.
+        isCommunity: seenTags.has('parent') || seenTags.has('default_sub_community')
     };
     // Only the two recorded member_add_mode texts state a mode; an
     // absent child keeps the restrictive 'admin' default, and a
@@ -1921,8 +1951,12 @@ export class CommunitiesService {
         }
         // HB-865 add. 3: an approved request changes the roster the
         // group cache serves; announce the applied subset.
+        // HB-1081 addendum 1: a 200 on a reject means the
+        // rejection applied, not that the roster changed —
+        // only an approve earns the roster event (mirrors
+        // the group request update).
         const applied = outcomes.filter((entry) => entry.status === '200');
-        if (applied.length > 0) {
+        if (action === 'approve' && applied.length > 0) {
             this.emitEvent('group-participants.update', {
                 id,
                 participants: applied.map((entry) => entry.jid),

@@ -561,7 +561,14 @@ test('HB-974 addendum 27: sticker guards bind url length and mention domain befo
 // ---- HB-982 addendum 89 + HB-878 addendum 18: caller-allowed url discipline ----
 
 test('HB-982 addendum 89: the caller-allowed url branch carries the locator cap (fix320-caller-allowed-url-length-cap)', async () => {
-	const stickerContent = (url) => ({ sticker: { url, mimetype: 'image/webp', fileSha256: HASH32, mediaKey: KEY32, fileLength: 10 } })
+	// Batch 3.0.26 amendment (item 27, HB-878 add. 26): a
+	// caller-allowed url must carry its directPath (the
+	// url's pathname) or the encoder refuses it as an
+	// unrelayable locator — the fixture carries it so the
+	// cap verdicts below stay the ones under test.
+	const stickerContent = (url) => ({
+		sticker: { url, directPath: new URL(url).pathname, mimetype: 'image/webp', fileSha256: HASH32, mediaKey: KEY32, fileLength: 10 }
+	})
 	const longUrl = 'https://media.example.test/v/' + 'a'.repeat(100000)
 	assert.throws(() => buildMessageProto(stickerContent(longUrl), { allowedMediaHosts: ['media.example.test'] }), hasCode('content/invalid-locator'))
 
@@ -579,7 +586,11 @@ test('HB-982 addendum 89: the caller-allowed url branch carries the locator cap 
 })
 
 test('HB-878 addendum 18: the caller-allowed url branch refuses port and userinfo (fix320-caller-allowed-url-port-userinfo)', () => {
-	const stickerContent = (url) => ({ sticker: { url, mimetype: 'image/webp', fileSha256: HASH32, mediaKey: KEY32, fileLength: 10 } })
+	// Item 27 amendment as above: carry the directPath so
+	// the port/userinfo verdicts stay the ones under test.
+	const stickerContent = (url) => ({
+		sticker: { url, directPath: new URL(url).pathname, mimetype: 'image/webp', fileSha256: HASH32, mediaKey: KEY32, fileLength: 10 }
+	})
 	const options = { allowedMediaHosts: ['media.example.test'] }
 
 	assert.throws(() => buildMessageProto(stickerContent('https://user:pass@media.example.test:8443/v/s1'), options), hasCode('content/invalid-locator'))

@@ -186,7 +186,7 @@ const baseResult = () => ({
 	],
 	appStateSyncKeys: [],
 	appStateSyncVersions: [],
-	lidMappings: [{ pnJid: '111@s.whatsapp.net', lidJid: '999@lid' }],
+	lidMappings: [{ pnJid: '628111@s.whatsapp.net', lidJid: '628999@lid' }],
 	report: []
 })
 

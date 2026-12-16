@@ -1891,7 +1891,12 @@ export class RecentMessageStore {
 			fail('recent-store-invalid-options', `RecentMessageStore ttlMs must be a positive finite number of milliseconds of at most ${MAX_RECENT_TTL_MS}`, { ttlMs })
 		}
 
-		if (nowInput !== undefined && typeof nowInput !== 'function') {
+		// HB-1004 addendum 315: a revoked clock passed the
+		// typeof gate and only failed at first remember —
+		// the construction verdict takes the liveness
+		// probe; a live clock that throws or leaves the
+		// epoch domain keeps the clockNow call-site verdict.
+		if (nowInput !== undefined && (typeof nowInput !== 'function' || !isLiveCallable(nowInput))) {
 			fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied')
 		}
 

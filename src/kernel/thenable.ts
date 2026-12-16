@@ -179,8 +179,18 @@ const adoptInner = <T>(result: T | PromiseLike<T>, seen: Set<object>, depth: num
 				}
 			)
 		} catch (err) {
-			reject(err)
-			return
+			// HB-676 addendum 154: native promise semantics
+			// lock in at the first callback — a thenable
+			// that fulfils and then throws has fulfilled,
+			// and the throw is discarded. The bare reject
+			// here won the race against the adoption
+			// microtask and reported a successful host
+			// result as a failure. Only a throw before any
+			// callback fired is a rejection.
+			if (!callbackFired) {
+				reject(err)
+				return
+			}
 		}
 
 		settleReturned(returned)

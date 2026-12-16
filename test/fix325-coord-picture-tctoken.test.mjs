@@ -37,7 +37,11 @@ const makeService = (opts = {}) => {
 	return { service, queries }
 }
 
-const tokenNode = () => ({ tag: 'tctoken', attrs: { t: '1765000000' }, content: new Uint8Array([1, 2, 3]) })
+// Batch 3.0.26 item 26: the token validator binds to a
+// live window — a fixed 2025 stamp is expired and the
+// token no longer rides. The fixture stamps the current
+// time (the fix325-coord2-tctoken-wiring pattern).
+const tokenNode = () => ({ tag: 'tctoken', attrs: { t: `${Math.floor(Date.now() / 1000)}` }, content: new Uint8Array([1, 2, 3]) })
 const pictureChildOf = (queries) => queries[0].content.find((child) => child.tag === 'picture')
 
 test('HB-1069 (picture slice): a regular-user picture query carries the stored token', async () => {
@@ -47,7 +51,7 @@ test('HB-1069 (picture slice): a regular-user picture query carries the stored t
 	const picture = pictureChildOf(queries)
 	assert.equal(picture.content?.length, 1, 'the token rides as the picture content')
 	assert.equal(picture.content[0].tag, 'tctoken')
-	assert.equal(picture.content[0].attrs.t, '1765000000')
+	assert.ok(Math.abs(Number(picture.content[0].attrs.t) - Math.floor(Date.now() / 1000)) <= 5, 'the live-window stamp rides verbatim')
 	assert.deepEqual([...picture.content[0].content], [1, 2, 3])
 	service.dispose()
 })

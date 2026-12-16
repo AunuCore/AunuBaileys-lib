@@ -71,6 +71,10 @@ const MAX_RICH_TEXT_LENGTH = 65536
 export const MAX_TABLE_ROWS = 256
 export const MAX_TABLE_CELLS = 64
 const MAX_HSCROLL_ITEMS = 64
+/** HB-1066 addendum 1: widget bounds — events per calendar list, facets per layout, and the epoch-ms ceiling for event stamps. */
+const MAX_WIDGET_EVENTS = 64
+const MAX_WIDGET_FACETS = 16
+const MAX_WIDGET_EPOCH_MS = 4_102_444_800_000
 const MAX_SOURCES = 32
 export const MAX_SUGGESTIONS = 32
 const MAX_CITATIONS = 64
@@ -179,7 +183,69 @@ export interface RichFooterActionPrimitive {
 	actionId?: string
 }
 
+/**
+ * HB-1066 addendum 1: the 3P-widget primitive family —
+ * a widget header, a calendar event list, a call to
+ * action, and a toast, carried by a layout view model
+ * inside the unified-response JSON payload (field 3
+ * data). The recorded type names are
+ * GenAI3PExtWidgetPrimitive with
+ * GenAI3PExtWidgetStandardHeader,
+ * GenAI3PExtCalendarEventList, GenAI3PExtWidgetCTA
+ * (state PENDING, kind OTHER by default), and
+ * GenAI3PExtWidgetToast facets, under
+ * GenAISingleLayoutViewModel /
+ * GenAIHScrollLayoutViewModel /
+ * GenAIActionRowLayoutViewModel layouts.
+ */
+export interface RichWidgetHeaderPrimitive {
+	kind: 'widgetHeader'
+	title: string
+	subtitle?: string
+}
+
+export interface RichWidgetCalendarEvent {
+	title: string
+	startMs?: number
+	endMs?: number
+}
+
+export interface RichWidgetCalendarPrimitive {
+	kind: 'widgetCalendar'
+	events: RichWidgetCalendarEvent[]
+	/** Label of the calendar's call to action, when stated. */
+	ctaLabel?: string
+}
+
+export interface RichWidgetCtaPrimitive {
+	kind: 'widgetCta'
+	label: string
+	ctaKind?: string
+	state?: string
+}
+
+export interface RichWidgetToastPrimitive {
+	kind: 'widgetToast'
+	text: string
+}
+
+export type RichWidgetFacetPrimitive =
+	| RichWidgetHeaderPrimitive
+	| RichWidgetCalendarPrimitive
+	| RichWidgetCtaPrimitive
+	| RichWidgetToastPrimitive
+
+export type RichWidgetLayout = 'single' | 'hscroll' | 'actionRow'
+
+export interface RichWidgetLayoutPrimitive {
+	kind: 'widgetLayout'
+	layout: RichWidgetLayout
+	items: RichWidgetFacetPrimitive[]
+}
+
 export type RichPrimitive =
+	| RichWidgetFacetPrimitive
+	| RichWidgetLayoutPrimitive
 	| RichTextPrimitive
 	| RichCodePrimitive
 	| RichTablePrimitive
@@ -438,6 +504,277 @@ const validateDeferredPrimitive = (kind: string, record: Record<string, unknown>
 	}
 }
 
+// ---- 3P-widget primitives (HB-1066 addendum 1) ------------------------------------
+
+const WIDGET_LAYOUT_TYPES: Record<RichWidgetLayout, string> = {
+	single: 'GenAISingleLayoutViewModel',
+	hscroll: 'GenAIHScrollLayoutViewModel',
+	actionRow: 'GenAIActionRowLayoutViewModel'
+}
+
+const reqWidgetEpochMs = (value: unknown, what: string): number | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > MAX_WIDGET_EPOCH_MS) {
+		fail('rich-invalid-primitive', `${what} must be an epoch-millisecond safe integer within the year-2100 ceiling when present`, { what })
+	}
+
+	return value as number
+}
+
+/** Validate one widget facet and return its normalized form. */
+const validateWidgetFacet = (kind: string, record: Record<string, unknown>, what: string): RichWidgetFacetPrimitive => {
+	switch (kind) {
+		case 'widgetHeader': {
+			const title = reqText(record['title'], `${what}.title`)
+			optText(record['subtitle'], `${what}.subtitle`)
+			return { kind: 'widgetHeader', title, ...(record['subtitle'] !== undefined ? { subtitle: record['subtitle'] as string } : {}) }
+		}
+		case 'widgetCalendar': {
+			const events: RichWidgetCalendarEvent[] = []
+			for (const entry of reqList(record['events'], `${what}.events`, MAX_WIDGET_EVENTS)) {
+				const event = reqRecord(entry, `${what}.events entry`)
+				const title = reqText(event['title'], `${what}.events.title`)
+				const startMs = reqWidgetEpochMs(event['startMs'], `${what}.events.startMs`)
+				const endMs = reqWidgetEpochMs(event['endMs'], `${what}.events.endMs`)
+				if (startMs !== undefined && endMs !== undefined && endMs < startMs) {
+					fail('rich-invalid-primitive', `${what}.events needs endMs at or after startMs`, { what })
+				}
+
+				events.push({
+					title,
+					...(startMs !== undefined ? { startMs } : {}),
+					...(endMs !== undefined ? { endMs } : {})
+				})
+			}
+
+			optText(record['ctaLabel'], `${what}.ctaLabel`)
+			return { kind: 'widgetCalendar', events, ...(record['ctaLabel'] !== undefined ? { ctaLabel: record['ctaLabel'] as string } : {}) }
+		}
+		case 'widgetCta': {
+			const label = reqText(record['label'], `${what}.label`)
+			optIdText(record['ctaKind'], `${what}.ctaKind`)
+			optIdText(record['state'], `${what}.state`)
+			return {
+				kind: 'widgetCta',
+				label,
+				...(record['ctaKind'] !== undefined ? { ctaKind: record['ctaKind'] as string } : {}),
+				...(record['state'] !== undefined ? { state: record['state'] as string } : {})
+			}
+		}
+		case 'widgetToast': {
+			return { kind: 'widgetToast', text: reqText(record['text'], `${what}.text`) }
+		}
+		default: {
+			return fail('rich-invalid-primitive', `unknown rich widget facet kind "${kind}"`, { what, kind })
+		}
+	}
+}
+
+const isWidgetFacetKind = (kind: string): boolean =>
+	kind === 'widgetHeader' || kind === 'widgetCalendar' || kind === 'widgetCta' || kind === 'widgetToast'
+
+/** Build one GenAI3PExtWidgetPrimitive JSON object from a facet group (at most one facet of each kind). */
+const buildWidgetPrimitiveJson = (facets: readonly RichWidgetFacetPrimitive[], what: string): Record<string, unknown> => {
+	const widget: Record<string, unknown> = { type: 'GenAI3PExtWidgetPrimitive' }
+	let body: Record<string, unknown> | undefined
+	for (const facet of facets) {
+		switch (facet.kind) {
+			case 'widgetHeader': {
+				if (widget['header'] !== undefined) {
+					fail('rich-invalid-primitive', `${what} carries two widget headers`, { what })
+				}
+
+				widget['header'] = {
+					type: 'GenAI3PExtWidgetStandardHeader',
+					title: facet.title,
+					...(facet.subtitle !== undefined ? { subtitle: facet.subtitle } : {})
+				}
+				break
+			}
+			case 'widgetCalendar': {
+				if (body !== undefined) {
+					fail('rich-invalid-primitive', `${what} carries two widget bodies`, { what })
+				}
+
+				body = {
+					type: 'GenAI3PExtCalendarEventList',
+					events: facet.events.map((event) => ({
+						title: event.title,
+						...(event.startMs !== undefined ? { startMs: event.startMs } : {}),
+						...(event.endMs !== undefined ? { endMs: event.endMs } : {})
+					}))
+				}
+				if (facet.ctaLabel !== undefined) {
+					// Label only: kind/state on the wire mark a
+					// standalone widgetCta facet, so the calendar's
+					// own call to action stays distinguishable.
+					body['cta'] = { type: 'GenAI3PExtWidgetCTA', label: facet.ctaLabel }
+				}
+
+				break
+			}
+			case 'widgetCta': {
+				body ??= {}
+				if (body['cta'] !== undefined) {
+					fail('rich-invalid-primitive', `${what} carries two widget calls to action`, { what })
+				}
+
+				body['cta'] = {
+					type: 'GenAI3PExtWidgetCTA',
+					label: facet.label,
+					kind: facet.ctaKind ?? 'OTHER',
+					state: facet.state ?? 'PENDING'
+				}
+				break
+			}
+			case 'widgetToast': {
+				if (widget['toast'] !== undefined) {
+					fail('rich-invalid-primitive', `${what} carries two widget toasts`, { what })
+				}
+
+				widget['toast'] = { type: 'GenAI3PExtWidgetToast', text: facet.text }
+				break
+			}
+		}
+	}
+
+	if (body !== undefined) {
+		widget['body'] = body
+	}
+
+	return widget
+}
+
+/** Encode validated widget view models into the unified-response JSON payload. */
+const buildWidgetDataJson = (viewModels: readonly { layout: RichWidgetLayout; facets: RichWidgetFacetPrimitive[] }[]): string =>
+	JSON.stringify({
+		viewModels: viewModels.map((viewModel) => ({
+			type: WIDGET_LAYOUT_TYPES[viewModel.layout],
+			primitives: [buildWidgetPrimitiveJson(viewModel.facets, 'widget view model')]
+		}))
+	})
+
+const parseWidgetPrimitiveJson = (value: unknown, what: string): RichWidgetFacetPrimitive[] => {
+	const widget = reqRecord(value, what)
+	if (widget['type'] !== 'GenAI3PExtWidgetPrimitive') {
+		fail('rich-invalid-primitive', `${what} is not a GenAI3PExtWidgetPrimitive`, { what })
+	}
+
+	const facets: RichWidgetFacetPrimitive[] = []
+	const header = widget['header']
+	if (header !== undefined) {
+		const headerRecord = reqRecord(header, `${what}.header`)
+		if (headerRecord['type'] !== 'GenAI3PExtWidgetStandardHeader') {
+			fail('rich-invalid-primitive', `${what}.header is not a GenAI3PExtWidgetStandardHeader`, { what })
+		}
+
+		facets.push(validateWidgetFacet('widgetHeader', headerRecord, `${what}.header`))
+	}
+
+	const body = widget['body']
+	if (body !== undefined) {
+		const bodyRecord = reqRecord(body, `${what}.body`)
+		let ctaFacet: RichWidgetCtaPrimitive | undefined
+		const cta = bodyRecord['cta']
+		if (cta !== undefined) {
+			const ctaRecord = reqRecord(cta, `${what}.body.cta`)
+			if (ctaRecord['type'] !== 'GenAI3PExtWidgetCTA') {
+				fail('rich-invalid-primitive', `${what}.body.cta is not a GenAI3PExtWidgetCTA`, { what })
+			}
+
+			ctaFacet = validateWidgetFacet('widgetCta', { label: ctaRecord['label'], ctaKind: ctaRecord['kind'], state: ctaRecord['state'] }, `${what}.body.cta`) as RichWidgetCtaPrimitive
+		}
+
+		if (bodyRecord['type'] === 'GenAI3PExtCalendarEventList') {
+			// A kind/state-bearing CTA is a standalone widgetCta
+			// facet; a label-only CTA is the calendar's ctaLabel.
+			const standaloneCta = ctaFacet !== undefined && (ctaFacet.ctaKind !== undefined || ctaFacet.state !== undefined)
+			facets.push(
+				validateWidgetFacet(
+					'widgetCalendar',
+					{ events: bodyRecord['events'], ...(ctaFacet !== undefined && !standaloneCta ? { ctaLabel: ctaFacet.label } : {}) },
+					`${what}.body`
+				)
+			)
+			if (ctaFacet !== undefined && standaloneCta) {
+				facets.push(ctaFacet)
+			}
+		} else if (ctaFacet !== undefined && Object.keys(bodyRecord).every((key) => key === 'cta')) {
+			facets.push(ctaFacet)
+		} else {
+			fail('rich-invalid-primitive', `${what}.body is not a recorded widget body`, { what })
+		}
+	}
+
+	const toast = widget['toast']
+	if (toast !== undefined) {
+		const toastRecord = reqRecord(toast, `${what}.toast`)
+		if (toastRecord['type'] !== 'GenAI3PExtWidgetToast') {
+			fail('rich-invalid-primitive', `${what}.toast is not a GenAI3PExtWidgetToast`, { what })
+		}
+
+		facets.push(validateWidgetFacet('widgetToast', toastRecord, `${what}.toast`))
+	}
+
+	if (facets.length === 0) {
+		fail('rich-invalid-primitive', `${what} carries no widget facet`, { what })
+	}
+
+	return facets
+}
+
+/**
+ * Parse a unified-response JSON payload back into the
+ * widget primitives it carries (HB-1066 addendum 1) —
+ * the decode half of the widget encode, validating the
+ * recorded type names and every facet at the boundary.
+ */
+export const parseRich3pWidgetData = (data: unknown): RichPrimitive[] => {
+	if (typeof data !== 'string' || data.length === 0 || data.length > MAX_RICH_TEXT_LENGTH * 4) {
+		fail('rich-invalid-primitive', 'a rich 3P-widget payload must be a non-empty JSON string within the cap')
+	}
+
+	let parsed: unknown
+	try {
+		parsed = JSON.parse(data as string)
+	} catch {
+		fail('rich-invalid-primitive', 'a rich 3P-widget payload is not readable JSON')
+	}
+
+	const root = reqRecord(parsed, 'rich 3P-widget payload')
+	const primitives: RichPrimitive[] = []
+	for (const entry of reqList(root['viewModels'], 'rich 3P-widget payload.viewModels', MAX_RICH_PRIMITIVES)) {
+		const viewModel = reqRecord(entry, 'rich 3P-widget payload.viewModels entry')
+		const layoutType = viewModel['type']
+		let layout: RichWidgetLayout
+		if (layoutType === WIDGET_LAYOUT_TYPES.single) {
+			layout = 'single'
+		} else if (layoutType === WIDGET_LAYOUT_TYPES.hscroll) {
+			layout = 'hscroll'
+		} else if (layoutType === WIDGET_LAYOUT_TYPES.actionRow) {
+			layout = 'actionRow'
+		} else {
+			return fail('rich-invalid-primitive', 'a rich 3P-widget view model is not a recorded layout', {})
+		}
+
+		const facets: RichWidgetFacetPrimitive[] = []
+		for (const primitive of reqList(viewModel['primitives'], 'rich 3P-widget payload.viewModels.primitives', MAX_WIDGET_FACETS)) {
+			facets.push(...parseWidgetPrimitiveJson(primitive, 'rich 3P-widget payload primitive'))
+		}
+
+		if (layout === 'single') {
+			primitives.push(...facets)
+		} else {
+			primitives.push({ kind: 'widgetLayout', layout, items: facets })
+		}
+	}
+
+	return primitives
+}
+
 // ---- compile ----------------------------------------------------------------------
 
 /**
@@ -469,6 +806,18 @@ export const compileRichMessage = (primitives: readonly RichPrimitive[]): Compil
 
 	const texts: string[] = []
 	const deferred: RichDeferred[] = []
+	// HB-1066 addendum 1: widget facets group into view
+	// models — consecutive facets form one single-layout
+	// widget; a widgetLayout primitive carries its own
+	// layout. Any other primitive closes the open group.
+	const widgetViewModels: { layout: RichWidgetLayout; facets: RichWidgetFacetPrimitive[] }[] = []
+	let openWidgetFacets: RichWidgetFacetPrimitive[] = []
+	const closeWidgetGroup = (): void => {
+		if (openWidgetFacets.length > 0) {
+			widgetViewModels.push({ layout: 'single', facets: openWidgetFacets })
+			openWidgetFacets = []
+		}
+	}
 	for (let index = 0; index < list.length; index += 1) {
 		const what = `primitives[${index}]`
 		const record = reqRecord(list[index], what)
@@ -477,6 +826,38 @@ export const compileRichMessage = (primitives: readonly RichPrimitive[]): Compil
 			fail('rich-invalid-primitive', `${what}.kind must be a non-empty string`, { what })
 		}
 
+		if (isWidgetFacetKind(kind as string)) {
+			openWidgetFacets.push(validateWidgetFacet(kind as string, record, what))
+			if (openWidgetFacets.length > MAX_WIDGET_FACETS) {
+				fail('rich-invalid-primitive', `${what} exceeds the ${MAX_WIDGET_FACETS}-facet widget bound`, { what })
+			}
+
+			continue
+		}
+
+		if (kind === 'widgetLayout') {
+			closeWidgetGroup()
+			const layout = record['layout']
+			if (layout !== 'single' && layout !== 'hscroll' && layout !== 'actionRow') {
+				fail('rich-invalid-primitive', `${what}.layout must be single, hscroll, or actionRow`, { what })
+			}
+
+			const facets: RichWidgetFacetPrimitive[] = []
+			for (const item of reqList(record['items'], `${what}.items`, MAX_WIDGET_FACETS)) {
+				const itemRecord = reqRecord(item, `${what}.items entry`)
+				const itemKindRaw = itemRecord['kind']
+				if (typeof itemKindRaw !== 'string' || !isWidgetFacetKind(itemKindRaw)) {
+					fail('rich-invalid-primitive', `${what}.items entries must be widget facets`, { what })
+				}
+
+				facets.push(validateWidgetFacet(itemKindRaw as string, itemRecord, `${what}.items`))
+			}
+
+			widgetViewModels.push({ layout: layout as RichWidgetLayout, facets })
+			continue
+		}
+
+		closeWidgetGroup()
 		if (kind === 'text') {
 			const text = reqText(record['text'], `${what}.text`)
 			const citations = record['citations']
@@ -499,8 +880,9 @@ export const compileRichMessage = (primitives: readonly RichPrimitive[]): Compil
 		deferred.push({ index, kind: kind as string, reason: DEFERRED_REASON })
 	}
 
+	closeWidgetGroup()
 	const [first, ...rest] = texts
-	if (first === undefined) {
+	if (first === undefined && widgetViewModels.length === 0) {
 		fail(
 			'rich-no-encodable-primitive',
 			'none of the supplied primitives has a recorded wire shape yet; refusing to build an empty rich message',
@@ -508,8 +890,16 @@ export const compileRichMessage = (primitives: readonly RichPrimitive[]): Compil
 		)
 	}
 
-	const rich: AiRichInput = { text: first as string }
-	if (rest.length > 0) {
+	const rich: AiRichInput = { text: (first as string | undefined) ?? '' }
+	if (widgetViewModels.length > 0) {
+		// The widget payload rides field 3; the text
+		// sub-messages state through the authoritative
+		// sub-message list (a widget-only message carries
+		// one type-only sub-message, the metadata-only
+		// shape the encoder records).
+		rich.submessages = texts.length > 0 ? texts.map((text) => ({ messageType: 2, messageText: text })) : [{ messageType: 2 }]
+		rich.unifiedResponse = { data: buildWidgetDataJson(widgetViewModels) }
+	} else if (rest.length > 0) {
 		rich.additionalTexts = rest
 	}
 

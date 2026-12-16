@@ -424,6 +424,26 @@ const validateMusicTrack = (value, kind, what, allowedHosts) => {
     optNonNegativeInt(field(record, 'durationSeconds', kind, `${what}.durationSeconds`), kind, `${what}.durationSeconds`);
 };
 // ---- builders: validate, then deferred refusal, per constructor ---------------------
+/**
+ * HB-729 addendum 40: the music options take a closed
+ * key set — a typo (`allowedHost`) used to pass
+ * silently, so the host allowlist never applied and
+ * the deferred verdict replaced the host refusal.
+ */
+const rejectUnknownMusicOptionKeys = (options, kind) => {
+    let keys;
+    try {
+        keys = Object.keys(options);
+    }
+    catch {
+        return fail('sticker-invalid-input', 'music options could not be read (an accessor threw)', { constructor: kind, what: 'options' });
+    }
+    for (const key of keys) {
+        if (key !== 'allowedHosts') {
+            fail('sticker-invalid-input', `music options received an unrecognised key: ${key.slice(0, 512)}`, { constructor: kind, what: 'options' });
+        }
+    }
+};
 export const buildMusicMessage = (input, options = {}) => {
     const kind = 'music-message';
     // HB-817: the options argument is validated at the boundary —
@@ -432,6 +452,7 @@ export const buildMusicMessage = (input, options = {}) => {
     if (options === null || typeof options !== 'object' || isArrayValue(options)) {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
+    rejectUnknownMusicOptionKeys(options, kind);
     validateMusicTrack(input, kind, 'music', field(options, 'allowedHosts', kind, 'options.allowedHosts'));
     return deferred(kind);
 };
@@ -441,6 +462,7 @@ export const buildMusicSticker = (input, options = {}) => {
     if (options === null || typeof options !== 'object' || isArrayValue(options)) {
         fail('sticker-invalid-input', 'music options must be an object when present', { constructor: kind, what: 'options' });
     }
+    rejectUnknownMusicOptionKeys(options, kind);
     const record = reqRecord(input, kind, 'musicSticker');
     reqText(field(record, 'stickerRef', kind, 'musicSticker.stickerRef'), kind, 'musicSticker.stickerRef', true);
     validateMusicTrack(field(record, 'music', kind, 'musicSticker.music'), kind, 'musicSticker.music', field(options, 'allowedHosts', kind, 'options.allowedHosts'));

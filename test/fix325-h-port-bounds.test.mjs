@@ -134,8 +134,8 @@ test('item 75: a hung view-once download port times out', async () => {
 	const downloader = new ViewOnceDownloader(never, { portTimeoutMs: 30 })
 	const message = {
 		id: 'm1',
-		chatId: '111@s.whatsapp.net',
-		from: '111@s.whatsapp.net',
+		chatId: '628111@s.whatsapp.net',
+		from: '628111@s.whatsapp.net',
 		fromMe: false,
 		timestamp: 1_700_000_000,
 		viewOnce: 'v2',
@@ -155,8 +155,8 @@ test('item 75: dispose settles a hung view-once download at once', async () => {
 	const downloader = new ViewOnceDownloader(never, { portTimeoutMs: 60_000 })
 	const message = {
 		id: 'm1',
-		chatId: '111@s.whatsapp.net',
-		from: '111@s.whatsapp.net',
+		chatId: '628111@s.whatsapp.net',
+		from: '628111@s.whatsapp.net',
 		fromMe: false,
 		timestamp: 1_700_000_000,
 		viewOnce: 'v2',

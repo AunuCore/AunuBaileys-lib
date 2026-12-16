@@ -17,6 +17,7 @@ import { KernelError, SessionError } from '../dist/esm/kernel/errors.js'
 import { PairingCodeManager, PairingMachine, generateX25519KeyPair, normalizeCredentials } from '../dist/esm/kernel/session/index.js'
 import { ReconnectTimer, backoffDelay } from '../dist/esm/kernel/transport/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
+import { stubSignalProvider } from './helpers/signal-provider.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const keepalive = setInterval(() => {}, 1000)
@@ -48,7 +49,7 @@ const registeredRaw = () => {
 		identityKey: { public: identity.publicKey, private: identity.privateKey },
 		noiseKey: { public: noise.publicKey, private: noise.privateKey },
 		registrationId: 4242,
-		me: { id: '12345@s.whatsapp.net', name: 'Rig User' }
+		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' }
 	}
 }
 
@@ -123,7 +124,7 @@ test('HB-1004 add. 248: payload key gate refuses revoked and Proxy-wrapped views
 		(err) => err instanceof KernelError && err.code === 'session/bad-credentials'
 	)
 	// Control: the healthy set composes.
-	assert.equal(composeClientPayload(normalizeCredentials(registeredRaw()), {}).username, 12345)
+	assert.equal(composeClientPayload(normalizeCredentials(registeredRaw()), {}).username, 6212345)
 })
 
 test('HB-1004 add. 248/249: KernelError construction and machine dispatch survive revoked values', () => {
@@ -242,11 +243,12 @@ test('HB-895 add. 10: an async ownPreKeyBundle rejection normalizes to prekey-bu
 			url: 'ws://rig.invalid',
 			initialCreds: unregisteredRaw(),
 			transportFactory: () => stubTransport(),
-			signalProvider: {
+			// HB-789 add. 4: full provider surface; the async rejection is the rig's.
+			signalProvider: stubSignalProvider({
 				ownPreKeyBundle: async () => {
 					throw failure
 				}
-			},
+			}),
 			reconnect: { enabled: false }
 		})
 		await assert.rejects(
@@ -262,9 +264,10 @@ test('HB-1004 add. 247/248: a bundle with revoked preKeys takes the structured b
 		url: 'ws://rig.invalid',
 		initialCreds: unregisteredRaw(),
 		transportFactory: () => stubTransport(),
-		signalProvider: {
+		// HB-789 add. 4: full provider surface; the revoked preKeys are the rig's.
+		signalProvider: stubSignalProvider({
 			ownPreKeyBundle: async () => validBundle({ preKeys: revoked([]) })
-		},
+		}),
 		reconnect: { enabled: false }
 	})
 	await assert.rejects(
@@ -315,7 +318,7 @@ test('HB-1004 add. 249: a handler throwing a revoked value reports handler-faile
 			const deadline = Date.now() + 5000
 			for (;;) {
 				try {
-					rig.connections.at(-1).sendNode({ tag: 'message', attrs: { id, from: '12345@s.whatsapp.net', type: 'chat' }, content: [] })
+					rig.connections.at(-1).sendNode({ tag: 'message', attrs: { id, from: '6212345@s.whatsapp.net', type: 'chat' }, content: [] })
 					return
 				} catch (err) {
 					if (Date.now() > deadline) {

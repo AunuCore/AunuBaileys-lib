@@ -35,7 +35,7 @@ import {
 
 const isCode = (code) => (err) => err instanceof KernelError && err.code === code
 
-const ME = '111@s.whatsapp.net'
+const ME = '628111@s.whatsapp.net'
 const PEER = '628111@s.whatsapp.net'
 const GROUP = '120363000000000@g.us'
 

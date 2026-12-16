@@ -85,7 +85,7 @@ const mediaConnResult = (hosts) =>
 class MediaFakePort {
 	constructor(hosts = ['mmg.whatsapp.net']) {
 		this.hosts = hosts
-		this.me = { id: '111@s.whatsapp.net', name: 'Tester' }
+		this.me = { id: '628111@s.whatsapp.net', name: 'Tester' }
 	}
 
 	sendNode() {}
@@ -524,7 +524,7 @@ test('HB-853 add. 4: an off-allowlist url alone fails as no-locator, not as a po
 // HB-1037 addendum 2 fixture amendment: a real VP8L container.
 const webpBytes = () => new Uint8Array(Buffer.from('524946461c000000574542505650384c0f0000002f09c002000000000000000000000000', 'hex'))
 
-const REACTION_KEY = { chat: '123@s.whatsapp.net', id: 'MSG1' }
+const REACTION_KEY = { chat: '628123@s.whatsapp.net', id: 'MSG1' }
 const completeDescriptor = (extra = {}) => ({
 	url: 'https://mmg.whatsapp.net/s',
 	mimetype: 'image/webp',

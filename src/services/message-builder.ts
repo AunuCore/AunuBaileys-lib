@@ -275,6 +275,32 @@ const isDigitChatTarget = (value: string): boolean => {
 	}
 }
 
+/**
+ * HB-737 addendum 8: the canonical spelling of a builder
+ * send target — leading zeros drop from each digit
+ * segment (the read path's canonicalReadChatId spelling),
+ * the device suffix stays. The verbatim spelling used to
+ * reach the sender port, so one peer held two identities
+ * across the builder and send paths.
+ */
+const canonicalChatTarget = (value: string): string => {
+	const interop = parseInteropJid(value)
+	if (interop !== undefined) {
+		return `${interop.integrator}-${interop.user.replace(/^0+(?=\d)/, '')}@${interop.server}`
+	}
+
+	const parsed = parseJid(value)
+	if (parsed === undefined) {
+		return value
+	}
+
+	const user = parsed.user
+		.split('-')
+		.map((segment) => segment.replace(/^0+(?=\d)/, ''))
+		.join('-')
+	return parsed.device === undefined ? `${user}@${parsed.server}` : `${user}:${parsed.device}@${parsed.server}`
+}
+
 const reqJid = (value: unknown): string => {
 	// HB-1018 add. 6: a whitespace-bearing target (' @lid')
 	// passed the includes('@') check and was handed to the
@@ -288,7 +314,7 @@ const reqJid = (value: unknown): string => {
 		fail('builder-invalid-input', 'send target must be a chat address in a known domain with a digit user part', { what: 'jid' })
 	}
 
-	return value as string
+	return canonicalChatTarget(value as string)
 }
 
 const sendVia = async (sender: BuilderSender | undefined, jidInput: unknown, built: BuiltBuilderMessage, options?: BuilderSendOptions): Promise<unknown> => {

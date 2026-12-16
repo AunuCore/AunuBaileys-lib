@@ -14,7 +14,7 @@ const { KernelError, TypedBus, UnconnectedSignalProvider, decodeNode, encodeNode
 const { decodeNode: decodeViaSubpath, encodeNode: encodeViaSubpath } = await import(packageName + '/codec')
 
 test('esm consumer: main entry exposes the kernel surface', () => {
-	const node = { tag: 'a', attrs: { zz: '123@s.whatsapp.net' } }
+	const node = { tag: 'a', attrs: { zz: '628123@s.whatsapp.net' } }
 	assert.deepEqual(decodeNode(encodeNode(node)), node)
 	assert.equal(typeof TypedBus, 'function')
 	assert.equal(typeof UnconnectedSignalProvider, 'function')
