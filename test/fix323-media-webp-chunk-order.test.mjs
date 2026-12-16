@@ -39,7 +39,7 @@ const vp8x = (flags) => {
 	return chunk('VP8X', data)
 }
 const vp8l = () => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 99 | (49 << 14), true)
 	return chunk('VP8L', data)

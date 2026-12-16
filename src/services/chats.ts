@@ -15,7 +15,9 @@
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import { classifyAddress } from '../identity/identity.js'
+import type { BinaryNode } from '../kernel/codec/node.js'
 import { parseJid } from '../kernel/codec/jid.js'
+import { TC_TOKEN_PRIVACY_XMLNS, TC_TOKEN_TYPE_TRUSTED_CONTACT, TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js'
 import { KernelError } from '../kernel/errors.js'
 import { copyIntrinsicBytes } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
@@ -25,7 +27,7 @@ import { parseInteropJid } from './interop.js'
 import { buildMessageProto, type ChatThemeInput, type ChatThemeWallpaperInput, type ContentInput } from './message-proto.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { isCleanIdentifier, unsupportedError } from './iq.js'
+import { SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, unsupportedError } from './iq.js'
 
 // HB-1004 addenda 232/233: function verdicts and
 // catch-block classifications must survive a revoked
@@ -414,10 +416,33 @@ export class ChatsService implements DomainService {
 	 * a host-injected patcher stays the host's lifecycle.
 	 */
 	private disposedFlag = false
+	/**
+	 * HB-631 addendum 14: the lifecycle epoch. The latch
+	 * alone cannot tell a call that began before a
+	 * dispose -> start cycle from one that began after
+	 * it — the latch is clear again in the new lifecycle,
+	 * so a pre-dispose call still in flight published its
+	 * emit (and its remaining keys' patches) into the
+	 * new lifecycle, regressing the host store to
+	 * pre-dispose values. Mutators pin the epoch at
+	 * their head; dispose and a revive start move it.
+	 */
+	private lifecycleEpoch = 0
 	private readonly ownsPatcher: boolean
 
 	private assertLive(): void {
 		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the chats service was disposed', {})
+		}
+	}
+
+	private epochCurrent(epochAtSend: number): boolean {
+		return this.lifecycleEpoch === epochAtSend
+	}
+
+	/** Refuse a patch that would depart from a dead lifecycle epoch. */
+	private assertEpoch(epochAtSend: number): void {
+		if (!this.epochCurrent(epochAtSend)) {
 			throw new KernelError('service/disposed', 'the chats service was disposed', {})
 		}
 	}
@@ -480,11 +505,20 @@ export class ChatsService implements DomainService {
 	}
 
 	start(): void {
+		// HB-631 addendum 14: only a revive moves the epoch —
+		// a redundant start on a live service must not kill
+		// in-flight calls with a disposed verdict.
+		if (!this.disposedFlag) {
+			return
+		}
+
 		this.disposedFlag = false
+		this.lifecycleEpoch += 1
 	}
 
 	dispose(): void {
 		this.disposedFlag = true
+		this.lifecycleEpoch += 1
 		if (this.ownsPatcher) {
 			try {
 				this.patcher.dispose()
@@ -495,8 +529,13 @@ export class ChatsService implements DomainService {
 		}
 	}
 
-	private async apply(spec: AppStatePatchSpec): Promise<void> {
+	private async apply(spec: AppStatePatchSpec, epochAtSend: number): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 14: a patch departs only under the
+		// epoch its call pinned — the remaining keys of a
+		// pre-dispose multi-key call must not depart into
+		// the lifecycle that replaced theirs.
+		this.assertEpoch(epochAtSend)
 		// HB-1004 addendum 200: the patcher is a host
 		// injection — a synchronous throw (or a hostile
 		// applyPatch slot) escaped raw before adoptThenable
@@ -526,8 +565,13 @@ export class ChatsService implements DomainService {
 	 * the modifications behind it in the same call (the
 	 * group-service shape).
 	 */
-	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
-		if (this.disposedFlag || this.busEmit === undefined) {
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K], epochAtSend: number): void {
+		// HB-631 addendum 14: an emit publishes only while
+		// its call's epoch stands — a patch that landed
+		// before a dispose -> start cycle keeps its result
+		// for its caller but announces nothing into the
+		// new lifecycle.
+		if (this.disposedFlag || !this.epochCurrent(epochAtSend) || this.busEmit === undefined) {
 			return
 		}
 
@@ -541,6 +585,9 @@ export class ChatsService implements DomainService {
 	/** Apply one chat modification: every key present is applied, in the order below. */
 	async chatModify(jid: string, mod: ChatModification): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 14: pin the lifecycle epoch — every
+		// patch and emit below departs only while it stands.
+		const epochAtSend = this.lifecycleEpoch
 		// HB-858: the chat JID is validated at the head — an empty
 		// (or non-string) JID used to flow raw into every patch
 		// index, so an empty-id patch was sent and reported as a
@@ -746,8 +793,8 @@ export class ChatsService implements DomainService {
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.archive,
 				actionInner: boolAction(archive)
-			})
-			this.emitEvent('chats.update', { chats: [{ id: chatId, archived: archive }] })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: [{ id: chatId, archived: archive }] }, epochAtSend)
 			applied = true
 		}
 
@@ -759,8 +806,8 @@ export class ChatsService implements DomainService {
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.pin,
 				actionInner: boolAction(pin)
-			})
-			this.emitEvent('chats.update', { chats: [{ id: chatId, pinned: pin }] })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: [{ id: chatId, pinned: pin }] }, epochAtSend)
 			applied = true
 		}
 
@@ -778,8 +825,8 @@ export class ChatsService implements DomainService {
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.mute,
 				actionInner: writer.finish()
-			})
-			this.emitEvent('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: [{ id: chatId, muteEnd: mute ?? null }] }, epochAtSend)
 			applied = true
 		}
 
@@ -791,8 +838,8 @@ export class ChatsService implements DomainService {
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.markRead,
 				actionInner: boolAction(markRead)
-			})
-			this.emitEvent('chats.update', { chats: [{ id: chatId, markRead }] })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: [{ id: chatId, markRead }] }, epochAtSend)
 			applied = true
 		}
 
@@ -809,10 +856,10 @@ export class ChatsService implements DomainService {
 					operation: 'SET',
 					actionField: SYNC_ACTION_FIELD.deleteChat,
 					actionInner: new Uint8Array(0)
-				})
+				}, epochAtSend)
 				// The deleteChat patch is the recorded wire path for a chat
 				// leaving the list: announce it as a deletion, not an update.
-				this.emitEvent('chats.delete', { ids: [chatId] })
+				this.emitEvent('chats.delete', { ids: [chatId] }, epochAtSend)
 			}
 			applied = true
 		}
@@ -829,8 +876,8 @@ export class ChatsService implements DomainService {
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.clearChat,
 				actionInner: new Uint8Array(0)
-			})
-			this.emitEvent('chats.update', { chats: [{ id: chatId, cleared: true }] })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: [{ id: chatId, cleared: true }] }, epochAtSend)
 			applied = true
 		}
 
@@ -842,8 +889,8 @@ export class ChatsService implements DomainService {
 				operation: 'SET',
 				actionField: SYNC_ACTION_FIELD.star,
 				actionInner: boolAction(star.starred)
-			})
-			this.emitEvent('chats.update', { chats: [{ id: chatId }] })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: [{ id: chatId }] }, epochAtSend)
 			applied = true
 		}
 
@@ -888,8 +935,15 @@ export class ChatsService implements DomainService {
 		}
 
 		const now = nowSeconds === undefined ? Math.floor(Date.now() / 1000) : nowSeconds
-		if (typeof now !== 'number' || !Number.isSafeInteger(now) || now < 0) {
-			throw new KernelError('service/invalid-request', 'muteChatFor nowSeconds must be a non-negative safe integer when present', {})
+		// HB-897 addendum 11: now=0 passed the old
+		// non-negative domain and composed a mute ending
+		// in 1970 — the very clock slip this method
+		// exists to prevent — which chatModify then
+		// emitted as a success. The clock domain is
+		// [1, MAX_MUTE_END_SECONDS], like every other
+		// epoch-second boundary here.
+		if (typeof now !== 'number' || !Number.isSafeInteger(now) || now < 1 || now > MAX_MUTE_END_SECONDS) {
+			throw new KernelError('service/invalid-request', 'muteChatFor nowSeconds must be a safe integer within the epoch domain when present', {})
 		}
 
 		return this.chatModify(jid, { mute: now + durationSeconds })
@@ -928,6 +982,10 @@ export class ChatsService implements DomainService {
 
 	private async favoritesPatch(jids: string[], operation: 'SET' | 'REMOVE'): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 14: pin the lifecycle epoch — a
+		// batch still in flight across a dispose -> start
+		// cycle sends no further batches and emits nothing.
+		const epochAtSend = this.lifecycleEpoch
 		// HB-982 addendum 66: a total cap binds the whole call —
 		// the per-patch batching below had no total bound, so a
 		// 25.600-entry list departed as 100 patches in one call.
@@ -1038,8 +1096,8 @@ export class ChatsService implements DomainService {
 				operation,
 				actionField: SYNC_ACTION_FIELD.favorites,
 				actionInner: writer.finish()
-			})
-			this.emitEvent('chats.update', { chats: batch.map((id) => ({ id })) })
+			}, epochAtSend)
+			this.emitEvent('chats.update', { chats: batch.map((id) => ({ id })) }, epochAtSend)
 		}
 	}
 
@@ -1129,5 +1187,717 @@ export class ChatsService implements DomainService {
 		}
 
 		return textEncoder.encode(encoded)
+	}
+}
+
+// ---- trusted-contact token manager (HB-1069, tc-token slice) --------------------------------
+//
+// The recorded privacy-token behaviour: a <tctoken t="...">
+// node carrying the token bytes attaches to 1:1 sends; tokens
+// are issued through the privacy iq (<tokens><token jid t
+// type="trusted_contact"/></tokens> in a set iq to the server
+// in the 'privacy' namespace) and stored per storage JID in
+// the 'tctoken' namespace with a '__index' sentinel listing
+// the storage JIDs. The rolling window is four 604800-second
+// buckets; a token older than the window is expired, and a
+// new token is issued when the sender timestamp is absent or
+// from an older bucket. Reads never throw (the host contract):
+// an unreadable or expired entry answers undefined and clears
+// the token while preserving the sender timestamp.
+
+/** HB-1069: the tc-token storage namespace (the donor keys namespace). */
+export const TC_TOKEN_NAMESPACE = 'tctoken'
+/** HB-1069: the index sentinel key inside the tc-token namespace. */
+export const TC_TOKEN_INDEX_KEY = '__index'
+/** HB-1069: one rolling bucket, in seconds (604800 = 7 days; the window keeps four). */
+export const TC_TOKEN_BUCKET_SECONDS = 604_800
+/** HB-1069 addendum 1: clock-skew allowance on a token timestamp — one bucket of drift is tolerated; further into the future a timestamp can never age out. */
+export const TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = TC_TOKEN_BUCKET_SECONDS
+/** HB-1069 addendum 2: distinct peers with tc-token work in flight (locks and issuances). */
+export const MAX_TC_TOKEN_IN_FLIGHT_PEERS = 256
+/** HB-1069: longest token bytes stored or attached. */
+export const MAX_TC_TOKEN_BYTES = 8192
+/** HB-1069: token nodes one issuance result examines. */
+export const MAX_TC_TOKEN_NODES_EXAMINED = 256
+/** HB-1069: storage JIDs the index sentinel remembers (oldest dropped). */
+export const MAX_TC_TOKEN_INDEX_ENTRIES = 4096
+
+/** The string key/value store the tc-token entries ride (the auth-state store shape). */
+export interface TcTokenStorePort {
+	get(key: string): Promise<string | undefined>
+	set(key: string, value: string): Promise<void>
+}
+
+/** One stored trusted-contact token. */
+export interface TcTokenEntry {
+	token: Uint8Array
+	/** Token timestamp (epoch seconds) the issuance stamped. */
+	timestamp: number
+	/** Sender timestamp (epoch seconds) of the last issuance, when known. */
+	senderTimestamp?: number
+}
+
+export interface TcTokenManagerDeps {
+	store: TcTokenStorePort
+	/** Session query for the issuance iq; without it issuance is a structured refusal. */
+	query?: (node: BinaryNode) => Promise<BinaryNode>
+	/** Clock override (ms); a non-finite reading falls back to the wall clock. */
+	now?: () => number
+	/**
+	 * Storage-JID resolver (the LID resolution the donor keys
+	 * storage by). A failure or an unusable answer falls back
+	 * to the canonical JID itself.
+	 */
+	resolveStorageJid?: (jid: string) => Promise<string | undefined> | string | undefined
+	/**
+	 * Issuance-JID resolver: with issueToLid false the LID
+	 * resolves to its PN, with true the PN resolves to its
+	 * LID. A failure falls back to the canonical JID.
+	 */
+	resolveIssuanceJid?: (jid: string, issueToLid: boolean) => Promise<string | undefined> | string | undefined
+	/** Issue tokens to the LID form instead of the PN form (default false). */
+	issueToLid?: boolean
+}
+
+const TC_TOKEN_BOT_PHONE = /^1313555\d{4}$|^131655500\d{2}$/
+const TC_TOKEN_CANONICAL_USERPART = /^(?:0|[1-9][0-9]{0,31})$/
+
+/** The canonical user address a value names (device-stripped), or undefined. */
+const canonicalTcUserAddressOf = (value: unknown): string | undefined => {
+	if (!isCleanIdentifier(value)) {
+		return undefined
+	}
+
+	const kind = classifyAddress(value)
+	if (kind !== 'user-pn' && kind !== 'user-lid') {
+		return undefined
+	}
+
+	const parsed = parseJid(value)
+	return parsed !== undefined && TC_TOKEN_CANONICAL_USERPART.test(parsed.user) ? `${parsed.user}@${parsed.server}` : undefined
+}
+
+/**
+ * HB-1069: the regular-user gate — PN/LID/hosted user domains
+ * only, never the PSA ('0'), the recorded bot phone ranges, or
+ * a bot-domain address.
+ */
+export const isTcTokenRegularUser = (value: unknown): boolean => {
+	const address = canonicalTcUserAddressOf(value)
+	if (address === undefined) {
+		return false
+	}
+
+	const parsed = parseJid(address)
+	if (parsed === undefined || parsed.user === '0') {
+		return false
+	}
+
+	return !TC_TOKEN_BOT_PHONE.test(parsed.user)
+}
+
+const tcTokenBucketOf = (epochSeconds: number): number => Math.floor(epochSeconds / TC_TOKEN_BUCKET_SECONDS)
+
+const strictTcTimestamp = (value: unknown, nowSeconds: number): number | undefined => {
+	let candidate: number | undefined
+	if (typeof value === 'number') {
+		candidate = Number.isSafeInteger(value) && value > 0 && value <= 4_102_444_800 ? value : undefined
+	} else if (typeof value === 'string' && /^[0-9]{1,12}$/.test(value)) {
+		const parsed = Number(value)
+		candidate = Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 4_102_444_800 ? parsed : undefined
+	}
+
+	// HB-1069 addendum 1: a timestamp beyond the skew
+	// allowance is refused like a malformed one — the
+	// bucket-age comparison alone can never expire it, so
+	// a far-future token attached forever and suppressed
+	// issuance forever.
+	if (candidate === undefined || candidate > nowSeconds + TC_TOKEN_MAX_FUTURE_SKEW_SECONDS) {
+		return undefined
+	}
+
+	return candidate
+}
+
+interface StoredTcTokenEntry {
+	token?: string
+	timestamp?: number
+	senderTimestamp?: number
+}
+
+const encodeTcTokenEntry = (entry: StoredTcTokenEntry): string => JSON.stringify(entry)
+
+const decodeTcTokenEntry = (raw: string | undefined, nowSeconds: number): StoredTcTokenEntry | undefined => {
+	if (raw === undefined || raw.length === 0 || raw.length > 65_536) {
+		return undefined
+	}
+
+	let parsed: unknown
+	try {
+		parsed = JSON.parse(raw)
+	} catch {
+		return undefined
+	}
+
+	if (!isRecordValue(parsed)) {
+		return undefined
+	}
+
+	const entry: StoredTcTokenEntry = {}
+	const token = parsed['token']
+	if (typeof token === 'string' && token.length > 0) {
+		entry.token = token
+	}
+
+	const timestamp = strictTcTimestamp(parsed['timestamp'], nowSeconds)
+	if (timestamp !== undefined) {
+		entry.timestamp = timestamp
+	}
+
+	const senderTimestamp = strictTcTimestamp(parsed['senderTimestamp'], nowSeconds)
+	if (senderTimestamp !== undefined) {
+		entry.senderTimestamp = senderTimestamp
+	}
+
+	return entry
+}
+
+const base64ToBytes = (value: string): Uint8Array | undefined => {
+	try {
+		const binary = atob(value)
+		if (binary.length === 0 || binary.length > MAX_TC_TOKEN_BYTES) {
+			return undefined
+		}
+
+		const bytes = new Uint8Array(binary.length)
+		for (let index = 0; index < binary.length; index += 1) {
+			bytes[index] = binary.charCodeAt(index)
+		}
+
+		return bytes
+	} catch {
+		return undefined
+	}
+}
+
+const bytesToBase64 = (bytes: Uint8Array): string => {
+	let binary = ''
+	for (const byte of bytes) {
+		binary += String.fromCharCode(byte)
+	}
+
+	return btoa(binary)
+}
+
+/**
+ * HB-1069: the trusted-contact token manager — issuance and
+ * read over the 'tctoken' namespace. The send-path attachment
+ * itself lives with the message/presence senders, which call
+ * buildTcTokenNode; this manager owns the token lifecycle.
+ */
+export class TcTokenManager {
+	private readonly storeGet: TcTokenStorePort['get']
+	private readonly storeSet: TcTokenStorePort['set']
+	private readonly query: TcTokenManagerDeps['query']
+	private readonly nowFn: () => number
+	private readonly resolveStorageJid: TcTokenManagerDeps['resolveStorageJid']
+	private readonly resolveIssuanceJid: TcTokenManagerDeps['resolveIssuanceJid']
+	private readonly issueToLid: boolean
+	private readonly inFlight = new Map<string, Promise<boolean>>()
+	// HB-1069 addendum 2: the read-modify-write cycles
+	// (entry store, expiry clear, index update) serialize
+	// per peer and on one index chain — concurrent stores
+	// used to lose index entries and let an older token
+	// overwrite a newer one.
+	private readonly peerLocks = new Map<string, Promise<void>>()
+	private indexLock: Promise<void> = Promise.resolve()
+
+	private async withPeerLock<T>(storageJid: string, run: () => Promise<T>): Promise<T> {
+		if (!this.peerLocks.has(storageJid) && this.peerLocks.size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
+			throw new KernelError('service/send-failed', 'too many tc-token peers already have work in flight', {
+				limit: MAX_TC_TOKEN_IN_FLIGHT_PEERS
+			})
+		}
+
+		const previous = this.peerLocks.get(storageJid) ?? Promise.resolve()
+		const settled = previous.then(
+			() => run(),
+			() => run()
+		)
+		const tracked = settled.then(
+			() => undefined,
+			() => undefined
+		)
+		this.peerLocks.set(storageJid, tracked)
+		try {
+			return await settled
+		} finally {
+			if (this.peerLocks.get(storageJid) === tracked) {
+				this.peerLocks.delete(storageJid)
+			}
+		}
+	}
+
+	private async withIndexLock<T>(run: () => Promise<T>): Promise<T> {
+		const settled = this.indexLock.then(
+			() => run(),
+			() => run()
+		)
+		this.indexLock = settled.then(
+			() => undefined,
+			() => undefined
+		)
+		return settled
+	}
+
+	constructor(deps: TcTokenManagerDeps) {
+		if (!isRecordValue(deps)) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager requires a deps object with a store', {})
+		}
+
+		const store = deps.store
+		const readStoreSlot = (name: string): unknown => {
+			try {
+				return isRecordValue(store) ? (store as unknown as Record<string, unknown>)[name] : undefined
+			} catch {
+				return undefined
+			}
+		}
+		const getSlot = readStoreSlot('get')
+		const setSlot = readStoreSlot('set')
+		if (!isLiveCallable(getSlot) || typeof getSlot !== 'function' || !isLiveCallable(setSlot) || typeof setSlot !== 'function') {
+			throw new KernelError('service/invalid-request', 'TcTokenManager requires a store with get and set functions', {})
+		}
+
+		try {
+			this.storeGet = (getSlot as TcTokenStorePort['get']).bind(store)
+			this.storeSet = (setSlot as TcTokenStorePort['set']).bind(store)
+		} catch {
+			throw new KernelError('service/invalid-request', 'TcTokenManager store slots could not be bound', {})
+		}
+
+		if (deps.query !== undefined && (typeof deps.query !== 'function' || !isLiveCallable(deps.query))) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager query must be a function when supplied', {})
+		}
+
+		if (deps.now !== undefined && (typeof deps.now !== 'function' || !isLiveCallable(deps.now))) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager now must be a function when supplied', {})
+		}
+
+		if (deps.resolveStorageJid !== undefined && (typeof deps.resolveStorageJid !== 'function' || !isLiveCallable(deps.resolveStorageJid))) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager resolveStorageJid must be a function when supplied', {})
+		}
+
+		if (deps.resolveIssuanceJid !== undefined && (typeof deps.resolveIssuanceJid !== 'function' || !isLiveCallable(deps.resolveIssuanceJid))) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager resolveIssuanceJid must be a function when supplied', {})
+		}
+
+		if (deps.issueToLid !== undefined && typeof deps.issueToLid !== 'boolean') {
+			throw new KernelError('service/invalid-request', 'TcTokenManager issueToLid must be a boolean when supplied', {})
+		}
+
+		this.query = deps.query
+		this.nowFn = deps.now ?? Date.now
+		this.resolveStorageJid = deps.resolveStorageJid
+		this.resolveIssuanceJid = deps.resolveIssuanceJid
+		this.issueToLid = deps.issueToLid ?? false
+	}
+
+	private nowSeconds(): number {
+		const value = this.nowFn()
+		const ms = Number.isFinite(value) ? value : Date.now()
+		return Math.floor(ms / 1000)
+	}
+
+	private storageKey(storageJid: string): string {
+		return `${TC_TOKEN_NAMESPACE}:${storageJid}`
+	}
+
+	private async storageJidOf(jid: string): Promise<string> {
+		if (this.resolveStorageJid !== undefined) {
+			try {
+				const resolved = canonicalTcUserAddressOf(await adoptThenable(this.resolveStorageJid(jid)))
+				if (resolved !== undefined) {
+					return resolved
+				}
+			} catch {
+				// A resolver failure falls back to the JID itself.
+			}
+		}
+
+		return jid
+	}
+
+	private async readStoredEntry(storageJid: string): Promise<StoredTcTokenEntry | undefined> {
+		try {
+			return decodeTcTokenEntry(await adoptThenable(this.storeGet(this.storageKey(storageJid))), this.nowSeconds())
+		} catch {
+			return undefined
+		}
+	}
+
+	/**
+	 * HB-1069 addendum 4: the write-path read. A store
+	 * read that fails is a verdict, not an absent entry —
+	 * the lenient read above flattened both into
+	 * undefined, so one transient failure inside a write
+	 * critical section became a destructive write from an
+	 * empty snapshot (index rewritten peer-only, an older
+	 * token overwriting a newer one, a preserved sender
+	 * timestamp erased). A corrupt stored value still
+	 * decodes as absent; only the store's own failure
+	 * refuses the write.
+	 */
+	private async readStoredEntryForWrite(storageJid: string): Promise<StoredTcTokenEntry | undefined> {
+		let raw: string | undefined
+		try {
+			raw = await adoptThenable(this.storeGet(this.storageKey(storageJid)))
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/send-failed', 'the tc-token store could not be read', {})
+		}
+
+		try {
+			return decodeTcTokenEntry(raw, this.nowSeconds())
+		} catch {
+			return undefined
+		}
+	}
+
+	private async writeStoredEntry(storageJid: string, entry: StoredTcTokenEntry): Promise<void> {
+		try {
+			await adoptThenable(this.storeSet(this.storageKey(storageJid), encodeTcTokenEntry(entry)))
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/send-failed', 'the tc-token store could not be written', {})
+		}
+	}
+
+	private async updateIndex(storageJid: string): Promise<void> {
+		// HB-1069 addendum 2: the index read-modify-write
+		// runs on the index chain, so two peers storing at
+		// once cannot each write back an index missing the
+		// other.
+		return this.withIndexLock(() => this.updateIndexLocked(storageJid))
+	}
+
+	private async updateIndexLocked(storageJid: string): Promise<void> {
+		let index: string[] = []
+		// HB-1069 addendum 4: a failed index read refuses
+		// the index write — flattening it into an empty
+		// index rewrote the index peer-only and orphaned
+		// every other peer's token from the sweep. A
+		// corrupt stored index still reads as absent.
+		let raw: unknown
+		try {
+			raw = await adoptThenable(this.storeGet(this.storageKey(TC_TOKEN_INDEX_KEY)))
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/send-failed', 'the tc-token index could not be read', {})
+		}
+
+		try {
+			if (typeof raw === 'string' && raw.length > 0 && raw.length <= 1_048_576) {
+				const parsed: unknown = JSON.parse(raw)
+				if (isArrayValue(parsed)) {
+					for (const entry of parsed as unknown[]) {
+						if (typeof entry === 'string' && canonicalTcUserAddressOf(entry) !== undefined && !index.includes(entry)) {
+							index.push(entry)
+						}
+					}
+				}
+			}
+		} catch {
+			index = []
+		}
+
+		if (!index.includes(storageJid)) {
+			index.push(storageJid)
+		}
+
+		while (index.length > MAX_TC_TOKEN_INDEX_ENTRIES) {
+			index.shift()
+		}
+
+		try {
+			await adoptThenable(this.storeSet(this.storageKey(TC_TOKEN_INDEX_KEY), JSON.stringify(index)))
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/send-failed', 'the tc-token index could not be written', {})
+		}
+	}
+
+	/**
+	 * Read one peer's stored token. Never throws: a
+	 * non-regular peer, an unreadable entry and an expired
+	 * token all answer undefined; an expired token is
+	 * cleared while its sender timestamp is preserved.
+	 */
+	async readTcToken(jid: string): Promise<TcTokenEntry | undefined> {
+		try {
+			if (!isTcTokenRegularUser(jid)) {
+				return undefined
+			}
+
+			const canonical = canonicalTcUserAddressOf(jid) as string
+			const storageJid = await this.storageJidOf(canonical)
+			const stored = await this.readStoredEntry(storageJid)
+			if (stored === undefined || stored.token === undefined) {
+				return undefined
+			}
+
+			const token = base64ToBytes(stored.token)
+			const timestamp = stored.timestamp
+			const expired =
+				timestamp === undefined || timestamp < (tcTokenBucketOf(this.nowSeconds()) - 3) * TC_TOKEN_BUCKET_SECONDS
+			if (token === undefined || expired) {
+				// HB-1069 addendum 2: the expiry clear is a
+				// write like any other — it runs under the
+				// peer lock and re-reads, so a token stored
+				// concurrently is neither clobbered by the
+				// clear nor hidden behind it.
+				try {
+					return await this.withPeerLock(storageJid, async () => {
+						// HB-1069 addendum 4: the clear's re-read is a
+						// write-path read — a failed read flattened
+						// into absent wrote {} and erased the sender
+						// timestamp this clear preserves. The throw
+						// lands in the read contract's catch below:
+						// no write, answer undefined.
+						const reread = await this.readStoredEntryForWrite(storageJid)
+						if (reread !== undefined && reread.token !== undefined) {
+							const rereadToken = base64ToBytes(reread.token)
+							const rereadTimestamp = reread.timestamp
+							const rereadExpired =
+								rereadTimestamp === undefined ||
+								rereadTimestamp < (tcTokenBucketOf(this.nowSeconds()) - 3) * TC_TOKEN_BUCKET_SECONDS
+							if (rereadToken !== undefined && !rereadExpired) {
+								return {
+									token: rereadToken,
+									timestamp: rereadTimestamp as number,
+									...(reread.senderTimestamp !== undefined ? { senderTimestamp: reread.senderTimestamp } : {})
+								}
+							}
+						}
+
+						// Clear the token, preserve the sender timestamp.
+						await this.writeStoredEntry(storageJid, {
+							...(reread?.senderTimestamp !== undefined ? { senderTimestamp: reread.senderTimestamp } : {})
+						})
+						return undefined
+					})
+				} catch {
+					// The read contract never throws.
+					return undefined
+				}
+			}
+
+			return {
+				token,
+				timestamp: timestamp as number,
+				...(stored.senderTimestamp !== undefined ? { senderTimestamp: stored.senderTimestamp } : {})
+			}
+		} catch {
+			return undefined
+		}
+	}
+
+	/**
+	 * Build the <tctoken> attach node for one peer's stored
+	 * token, or undefined when no live token is stored.
+	 * Never throws (the read contract).
+	 */
+	async buildTcTokenNode(jid: string): Promise<BinaryNode | undefined> {
+		const entry = await this.readTcToken(jid)
+		if (entry === undefined) {
+			return undefined
+		}
+
+		return { tag: TC_TOKEN_WIRE_TAG, attrs: { t: String(entry.timestamp) }, content: new Uint8Array(entry.token) }
+	}
+
+	/**
+	 * Store the token an issuance result carried. The
+	 * fallback JID (the storage JID the issuance was for)
+	 * wins over the token node's own jid attribute; the
+	 * incoming timestamp is required and a newer timestamp
+	 * wins over the stored one. Answers whether a token
+	 * was stored.
+	 */
+	async storeTcTokenFromResult(result: BinaryNode, fallbackJid: string): Promise<boolean> {
+		if (!isTcTokenRegularUser(fallbackJid)) {
+			return false
+		}
+
+		const storageJid = await this.storageJidOf(canonicalTcUserAddressOf(fallbackJid) as string)
+		const tokensNode = childOf(result, 'tokens')
+		if (tokensNode === undefined) {
+			return false
+		}
+
+		let stored = false
+		let examined = 0
+		for (const { tag, node: tokenNode } of iterateChildren(tokensNode)) {
+			examined += 1
+			if (examined > MAX_TC_TOKEN_NODES_EXAMINED) {
+				break
+			}
+
+			if (tag !== 'token' || attrOf(tokenNode, 'type') !== TC_TOKEN_TYPE_TRUSTED_CONTACT) {
+				continue
+			}
+
+			const timestamp = strictTcTimestamp(attrOf(tokenNode, 't'), this.nowSeconds())
+			if (timestamp === undefined) {
+				continue
+			}
+
+			let bytes: Uint8Array | undefined
+			try {
+				const content: unknown = tokenNode.content
+				if (isByteArray(content) && content.length > 0 && content.length <= MAX_TC_TOKEN_BYTES) {
+					bytes = new Uint8Array(content)
+				} else if (typeof content === 'string' && content.length > 0) {
+					bytes = base64ToBytes(content)
+				}
+			} catch {
+				bytes = undefined
+			}
+
+			if (bytes === undefined) {
+				continue
+			}
+
+			// HB-1069 addendum 2: the newer-wins check and
+			// the write are one critical section per peer —
+			// a concurrent older store used to pass the
+			// check against the same stale read and land
+			// last.
+			const landed = await this.withPeerLock(storageJid, async () => {
+				// HB-1069 addendum 4: the newer-wins re-read is a
+				// write-path read — a failed read flattened into
+				// absent let an older token overwrite a newer
+				// one with no concurrency at all.
+				const existing = await this.readStoredEntryForWrite(storageJid)
+				if (existing?.timestamp !== undefined && existing.timestamp > timestamp) {
+					return false
+				}
+
+				await this.writeStoredEntry(storageJid, {
+					token: bytesToBase64(bytes),
+					timestamp,
+					senderTimestamp: timestamp
+				})
+				await this.updateIndex(storageJid)
+				return true
+			})
+			if (landed) {
+				stored = true
+			}
+		}
+
+		return stored
+	}
+
+	/**
+	 * Issue a fresh token for one peer when the rolling
+	 * bucket says one is due (no sender timestamp, or the
+	 * sender bucket is older than the current bucket).
+	 * Concurrent calls for one peer share one issuance.
+	 * Answers whether a token was issued and stored.
+	 */
+	async issueTcTokenIfNeeded(jid: string): Promise<boolean> {
+		if (!isTcTokenRegularUser(jid)) {
+			return false
+		}
+
+		const canonical = canonicalTcUserAddressOf(jid) as string
+		const storageJid = await this.storageJidOf(canonical)
+		const existing = this.inFlight.get(storageJid)
+		if (existing !== undefined) {
+			return existing
+		}
+
+		// HB-1069 addendum 2: distinct peers with an
+		// issuance in flight are bounded like the locks.
+		if (this.inFlight.size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
+			throw new KernelError('service/send-failed', 'too many tc-token issuances are already in flight', {
+				limit: MAX_TC_TOKEN_IN_FLIGHT_PEERS
+			})
+		}
+
+		const run = this.issueTcToken(canonical, storageJid)
+		this.inFlight.set(storageJid, run)
+		try {
+			return await run
+		} finally {
+			this.inFlight.delete(storageJid)
+		}
+	}
+
+	private async issueTcToken(canonical: string, storageJid: string): Promise<boolean> {
+		const stored = await this.readStoredEntry(storageJid)
+		const nowSeconds = this.nowSeconds()
+		const senderTimestamp = stored?.senderTimestamp
+		const due = senderTimestamp === undefined || tcTokenBucketOf(nowSeconds) > tcTokenBucketOf(senderTimestamp)
+		if (!due) {
+			return false
+		}
+
+		if (this.query === undefined) {
+			throw new KernelError('service/invalid-request', 'tc-token issuance requires a query port', {})
+		}
+
+		let issuanceJid = canonical
+		if (this.resolveIssuanceJid !== undefined) {
+			try {
+				const resolved = canonicalTcUserAddressOf(await adoptThenable(this.resolveIssuanceJid(canonical, this.issueToLid)))
+				if (resolved !== undefined) {
+					issuanceJid = resolved
+				}
+			} catch {
+				// A resolver failure falls back to the JID itself.
+			}
+		}
+
+		const node: BinaryNode = {
+			tag: 'iq',
+			attrs: { to: SERVER_JID, type: 'set', xmlns: TC_TOKEN_PRIVACY_XMLNS },
+			content: [
+				{
+					tag: 'tokens',
+					attrs: {},
+					content: [{ tag: 'token', attrs: { jid: issuanceJid, t: String(nowSeconds), type: TC_TOKEN_TYPE_TRUSTED_CONTACT } }]
+				}
+			]
+		}
+		let result: BinaryNode
+		try {
+			result = await adoptThenable(this.query(node))
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/send-failed', 'the tc-token issuance query failed', {})
+		}
+
+		if (!result || typeof result !== 'object' || result.tag !== 'iq') {
+			throw new KernelError('service/invalid-response', 'the tc-token issuance received no usable iq response', {})
+		}
+
+		return this.storeTcTokenFromResult(result, storageJid)
 	}
 }

@@ -19,6 +19,7 @@ import {
 	classifyNodeError
 } from '../dist/esm/kernel/session/pairing-code.js'
 import { buildOutgoing } from '../dist/esm/services/content.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { buildExternalAdReplyContext } from '../dist/esm/services/external-ad-reply.js'
 import { isCleanIdentifier } from '../dist/esm/services/iq.js'
 import { buildSocialPreview } from '../dist/esm/services/link-preview.js'
@@ -175,7 +176,7 @@ const chunkBytes = (fourCC, data) => {
 }
 const vp8lWebP = () => {
 	const bits = 63 | (63 << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const body = chunkBytes('VP8L', data)
@@ -621,7 +622,8 @@ test('HB-1018 add. 47: C1/bidi/zero-width sticker mentions and channel ids are r
 	const upload = async (bytes) => ({
 		url: 'https://mmg.whatsapp.net/v/sticker',
 		fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-		fileEncSha256: new Uint8Array(32).fill(2),
+		// Batch 3.0.25 amendment (item 76): real enc hash.
+		fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(3), 'sticker', bytes),
 		mediaKey: new Uint8Array(32).fill(3),
 		directPath: '/v/sticker',
 		fileLength: 100

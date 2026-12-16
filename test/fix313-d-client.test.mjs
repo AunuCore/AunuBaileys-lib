@@ -756,10 +756,22 @@ const payloadCreds = (identityLength) => {
 }
 
 const registrationMaterial = (skeyLength, sigLength) => {
+	// Batch 3.0.25 amendment (HB-945 add. 2): the composer
+	// now also refuses all-zero / low-order public keys, so
+	// the control material is a genuine key truncated to
+	// the stated length — the length gate stays the facet
+	// under test, and the exact-length controls compose.
+	const genuine = payloadGenuinePair().publicKey
 	const publicKey = new Uint8Array(skeyLength)
 	// HB-625 addendum 10: the 33-byte form carries the 0x05
 	// type prefix as part of its shape.
-	if (skeyLength === 33) publicKey[0] = 0x05
+	if (skeyLength === 33) {
+		publicKey[0] = 0x05
+		publicKey.set(genuine, 1)
+	} else {
+		publicKey.set(genuine.subarray(0, skeyLength))
+	}
+
 	return { signedPreKey: { keyId: 7, publicKey, signature: new Uint8Array(sigLength) } }
 }
 
@@ -779,10 +791,11 @@ test('HB-945: composeClientPayload rejects wrong-length key material with a stru
 	assert.equal(composed.devicePairingData.eIdent.length, 33)
 	assert.equal(composed.devicePairingData.eSkeyVal.length, 33)
 	assert.equal(composed.devicePairingData.eSkeySig.length, 64)
-	const composed33 = composeClientPayload(payloadCreds(32), {}, registrationMaterial(33, 64))
+	const material33 = registrationMaterial(33, 64)
+	const composed33 = composeClientPayload(payloadCreds(32), {}, material33)
 	// The 33-byte type-prefixed input rides verbatim.
 	assert.equal(composed33.devicePairingData.eSkeyVal.length, 33)
-	assert.deepEqual([...composed33.devicePairingData.eSkeyVal], [5, ...Array(32).fill(0)], 'the 0x05 type prefix rides verbatim')
+	assert.deepEqual([...composed33.devicePairingData.eSkeyVal], [...material33.signedPreKey.publicKey], 'the 0x05 type prefix rides verbatim')
 })
 
 // ---- HB-963: SessionWatchdogService interval clamp -------------------------------

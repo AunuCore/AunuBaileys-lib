@@ -34,6 +34,65 @@ export interface ReviewAndPayPayload {
  * for the optional order amounts filled in). All sums are BigInt.
  */
 export declare const validateReviewAndPayParams: (value: unknown) => ReviewAndPayPayload;
+/**
+ * HB-1074 recorded shape: the `bottom_sheet` object rides
+ * `nativeFlowMessage.messageParamsJson` and folds every
+ * button into one sheet-opening button. Its recorded keys
+ * are `list_title` and `button_title` (the caller's
+ * option title/text), `in_thread_buttons_limit`, and one
+ * divider index per folded button. The divider key name
+ * and the folded buttons' inner params are not recorded
+ * beyond that phrase, so the builder carries each folded
+ * button's own params object verbatim beside its
+ * `divider_index` and the catalog states the bound; the
+ * opener button's name is likewise unrecorded, so the
+ * flow builder takes it from the caller instead of
+ * inventing one.
+ */
+export interface BottomSheetButtonInput {
+    /** The folded button's own params object, carried verbatim into the sheet. */
+    params: Record<string, unknown>;
+    /** Divider index recorded for this button; defaults to the button's position. */
+    dividerIndex?: number;
+}
+export interface BottomSheetInput {
+    /** Sheet list title (the recorded optionTitle). */
+    listTitle: string;
+    /** Opener button title (the recorded optionText). */
+    buttonTitle: string;
+    /** How many buttons stay in-thread before the sheet folds the rest; defaults to 0 (all folded). */
+    inThreadButtonsLimit?: number;
+    buttons: BottomSheetButtonInput[];
+}
+export interface BottomSheetParams {
+    list_title: string;
+    button_title: string;
+    in_thread_buttons_limit: number;
+    buttons: Array<Record<string, unknown>>;
+}
+/** Validate one parsed bottom_sheet params object against the recorded keys (HB-1074). */
+export declare const validateBottomSheetParams: (value: unknown) => BottomSheetParams;
+export interface BottomSheetBuildResult {
+    /** Canonical messageParamsJson carrying the bottom_sheet object. */
+    messageParamsJson: string;
+    params: BottomSheetParams;
+}
+/** Build the canonical bottom_sheet messageParamsJson from typed input (HB-1074). */
+export declare const buildBottomSheetParams: (input: BottomSheetInput) => BottomSheetBuildResult;
+export interface BottomSheetFlowBuildResult extends BottomSheetBuildResult {
+    /** The one sheet-opening button the folded buttons collapse into. */
+    buttons: ValidatedNativeFlowButton[];
+}
+/**
+ * Fold typed buttons into the one-opener bottom-sheet flow
+ * (HB-1074): the opener carries the caller's recorded
+ * button name (unrecorded in the ledger, so never
+ * defaulted here) and empty params; every folded button
+ * rides the bottom_sheet params.
+ */
+export declare const buildBottomSheetFlow: (input: BottomSheetInput & {
+    openerButtonName: string;
+}) => BottomSheetFlowBuildResult;
 export interface ValidatedNativeFlowButton {
     name: string;
     /** Canonical JSON string form of the button params (object input is serialized). */
@@ -49,6 +108,8 @@ export interface ValidatedNativeFlow {
     wrappers: string[];
     /** The normalized payload, present exactly when the sole button is review_and_pay. */
     reviewAndPay?: ReviewAndPayPayload;
+    /** The normalized bottom_sheet params, present exactly when messageParamsJson carries one (HB-1074). */
+    bottomSheet?: BottomSheetParams;
 }
 /**
  * Relay gate for native-flow messages (D-1483-B): unwrap the recorded

@@ -13,7 +13,7 @@
 // reported in the result's `deferred` list, never encoded with an
 // invented field and never dropped silently.
 import { KernelError } from '../kernel/errors.js';
-import { copyIntrinsicBytes } from '../kernel/safe-render.js';
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { buildMessageProto } from './message-proto.js';
 const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
@@ -27,6 +27,49 @@ const isRecord = (value) => {
     }
     catch {
         return false;
+    }
+};
+// HB-1004 addendum 282: the shape probes themselves
+// throw on a revoked proxy — a value that cannot answer
+// its own shape is simply not that shape, so the
+// structured verdict speaks instead of the raw
+// TypeError (the addendum 234/236 discipline this
+// surface had not taken).
+const isBytes = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelError = (value) => {
+    try {
+        return value instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * HB-729 addendum 18: a typo'd input key (`titel`) was
+ * silently dropped — keys outside the recorded set
+ * refuse at the boundary, the rejectUnknownThemeKeys
+ * discipline.
+ */
+const SOCIAL_PREVIEW_KEYS = new Set(['text', 'url', 'title', 'description', 'jpegThumbnail', 'videoEndCard']);
+const rejectUnknownPreviewKeys = (record) => {
+    let keys = [];
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        fail('social-preview-invalid-input', 'social preview input could not be read (an accessor threw)');
+    }
+    for (const key of keys) {
+        if (!SOCIAL_PREVIEW_KEYS.has(key)) {
+            fail('social-preview-invalid-input', `social preview input received an unrecognised key: ${key}`, { key });
+        }
     }
 };
 // HB-1018 addenda 20/25: a locator carries no whitespace and no
@@ -47,7 +90,11 @@ const hostRead = (read, what) => {
         return read();
     }
     catch (error) {
-        if (error instanceof KernelError) {
+        // HB-1004 addendum 282: the KernelError probe is
+        // guarded — a getter throwing a revoked proxy
+        // made the bare instanceof throw a fresh raw
+        // TypeError in place of the structured verdict.
+        if (isKernelError(error)) {
             throw error;
         }
         return fail('social-preview-invalid-input', `${what} could not be read (an accessor threw)`, { what });
@@ -79,6 +126,7 @@ export const buildSocialPreview = (input) => {
         return fail('social-preview-invalid-input', 'social preview input must be an object');
     }
     const record = input;
+    rejectUnknownPreviewKeys(record);
     const text = reqText(hostRead(() => record['text'], 'socialPreview.text'), 'socialPreview.text');
     const url = reqText(hostRead(() => record['url'], 'socialPreview.url'), 'socialPreview.url', true);
     let parsed;
@@ -113,8 +161,23 @@ export const buildSocialPreview = (input) => {
     // downstream with a different code than the plain control.
     const jpegThumbnail = hostRead(() => record['jpegThumbnail'], 'socialPreview.jpegThumbnail');
     if (jpegThumbnail !== undefined) {
-        if (!(jpegThumbnail instanceof Uint8Array)) {
+        if (!isBytes(jpegThumbnail)) {
             return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
+                what: 'socialPreview.jpegThumbnail'
+            });
+        }
+        // HB-982 addendum 124: the intrinsic length is
+        // judged BEFORE the copy — a 64 MiB thumbnail
+        // used to be copied whole ahead of its 1 MiB
+        // verdict.
+        const thumbnailLength = intrinsicByteLength(jpegThumbnail);
+        if (thumbnailLength <= 0) {
+            return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
+                what: 'socialPreview.jpegThumbnail'
+            });
+        }
+        if (thumbnailLength > MAX_PREVIEW_THUMBNAIL_BYTES) {
+            return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail exceeds the thumbnail byte cap', {
                 what: 'socialPreview.jpegThumbnail'
             });
         }
@@ -122,18 +185,10 @@ export const buildSocialPreview = (input) => {
         // intrinsic copy, like the chats surface (addendum
         // 151) — a Proxy-wrapped thumbnail passed instanceof
         // and then threw a raw TypeError from the plain
-        // length read. An unmeasurable view copies as empty
-        // and meets the verdict below; the cap is checked
-        // on the copy, whose length is the true length
-        // (HB-982 addendum 42).
+        // length read.
         const thumbnailCopy = copyIntrinsicBytes(jpegThumbnail);
-        if (thumbnailCopy.length === 0) {
+        if (thumbnailCopy.length !== thumbnailLength) {
             return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
-                what: 'socialPreview.jpegThumbnail'
-            });
-        }
-        if (thumbnailCopy.length > MAX_PREVIEW_THUMBNAIL_BYTES) {
-            return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail exceeds the thumbnail byte cap', {
                 what: 'socialPreview.jpegThumbnail'
             });
         }

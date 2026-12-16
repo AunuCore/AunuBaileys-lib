@@ -31,6 +31,8 @@ export interface PhotoReactionsOptions {
     /** Injectable wait between reactions; tests pass an instant one. */
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
+    /** Bound on each host-port await (convert, upload, send) in ms; defaults to 120000 (HB-1043 addendum 11). */
+    portTimeoutMs?: number;
 }
 export interface StickerReactionOptions {
     /** How many reactions to place in total (they cycle through the distinct stickers). Sanitised to 1..30. Default: the number of distinct stickers. */
@@ -48,11 +50,12 @@ export declare class PhotoReactions {
     /** In-flight prepares by sticker hash (HB-998), cleaned up as each settles. */
     private readonly prepareInFlight;
     private readonly options;
+    private readonly portTimeoutMs;
     private disposed;
     /** HB-996 addendum 1: pacing sleeps in flight, owned by this instance — dispose() clears their timers and settles them at once. The dispose signal races an injected sleep the instance cannot cancel. */
     private readonly pendingSleeps;
-    private resolveDisposedSignal;
-    private readonly disposedSignal;
+    /** HB-1043 addendum 26: dispose waiters are registrations each await removes as it settles — the previous shared disposedSignal promise kept every await's .then reaction (and its reject closure) for the instance's whole life. */
+    private readonly disposedWaiters;
     constructor(options: PhotoReactionsOptions);
     /** Number of distinct sticker uploads currently cached. */
     get cachedUploads(): number;
@@ -72,6 +75,16 @@ export declare class PhotoReactions {
      * (its own timer stays the injector's to own) and the
      * caller settles immediately either way.
      */
+    /**
+     * HB-1043 addendum 11: one host-port await under a
+     * time bound, racing the dispose signal — a port
+     * that never settles used to hang the caller
+     * forever, and a dispose landing mid-await settled
+     * nothing. The timer is owned here and cleared as
+     * the port settles; a late settlement is consumed
+     * by the race handlers, never orphaned.
+     */
+    private awaitPortBounded;
     private sleepInterruptible;
     /**
      * HB-698 addendum 25: the disposed verdict is re-asserted

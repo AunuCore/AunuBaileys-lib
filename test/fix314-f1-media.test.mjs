@@ -49,6 +49,7 @@ import { TypedBus } from '../dist/esm/bus/bus.js'
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { ProtoWriter } from '../dist/esm/kernel/session/proto.js'
 import { HistorySyncService } from '../dist/esm/services/history-pipeline.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { MediaService } from '../dist/esm/services/media.js'
 import { getMediaType, inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
 import { PhotoReactions } from '../dist/esm/services/photo-reactions.js'
@@ -530,7 +531,9 @@ const completeDescriptor = (extra = {}) => ({
 	// HB-957 addendum 2 fixture amendment: the hash of the
 	// bytes the port receives (webpBytes() is deterministic).
 	fileSha256: sha256(webpBytes()),
-	fileEncSha256: new Uint8Array(32).fill(4),
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+	fileEncSha256: computeMediaEncSha256(KEY, 'sticker', webpBytes()),
 	mediaKey: KEY,
 	mediaKeyTimestamp: 1_700_000_000,
 	...extra
@@ -665,7 +668,10 @@ const makeWebp = (total) => {
 	setU32(4, total - 8)
 	setStr(8, 'WEBP')
 	setStr(12, 'VP8L')
-	setU32(16, 5)
+	// Batch 3.0.25 amendment (item 210): VP8L data carries a
+	// byte past the 5-byte header; the XTRA chunk still starts
+	// at 26 (no pad byte with an even payload).
+	setU32(16, 6)
 	out[20] = 0x2f
 	setStr(26, 'XTRA')
 	setU32(30, total - 26 - 8)

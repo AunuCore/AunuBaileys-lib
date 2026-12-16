@@ -27,6 +27,8 @@ export interface BuildStickerOptions {
     isLottie?: boolean;
     /** JIDs to mention via the sticker's contextInfo. */
     mentions?: string[];
+    /** Bound on each host-port await (upload, send) in ms; defaults to 120000 (HB-1043 addendum 11). */
+    portTimeoutMs?: number;
 }
 /** The uploaded-media descriptor a host upload answers with — the shape MediaService.uploadMedia returns. */
 export interface StickerUploadedMedia {

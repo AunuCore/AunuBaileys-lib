@@ -35,9 +35,17 @@ test('HB-974 add. 30: an astronomical sync mark is refused at snapshot', () => {
 })
 
 test('HB-974 add. 30 control: marks at and below the 2100 ceiling pass', () => {
+	// HB-974 add. 47 (batch 3.0.25): a mark at the 2100
+	// ceiling is far-future against any real clock and
+	// heals (dropped) instead of persisting forever; a
+	// mark past the ceiling stays refused, and a real
+	// mark still passes untouched.
 	const at = normalizeCredentials(rawCreds({ lastAccountSyncTimestamp: 4_102_444_800 }))
-	assert.equal(at.lastAccountSyncTimestamp, 4_102_444_800)
+	assert.equal(at.lastAccountSyncTimestamp, undefined)
 	assert.throws(() => normalizeCredentials(rawCreds({ lastAccountSyncTimestamp: 4_102_444_801 })), isBadCreds)
+	const nowMark = Math.floor(Date.now() / 1000)
+	const current = normalizeCredentials(rawCreds({ lastAccountSyncTimestamp: nowMark }))
+	assert.equal(current.lastAccountSyncTimestamp, nowMark)
 	const normal = normalizeCredentials(rawCreds({ lastAccountSyncTimestamp: 1_700_000_000 }))
 	assert.equal(snapshotCredentials(normal).lastAccountSyncTimestamp, 1_700_000_000)
 })

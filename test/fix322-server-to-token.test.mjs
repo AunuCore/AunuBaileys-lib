@@ -11,6 +11,14 @@
 // substituted, and proves response binding still resolves the
 // housekeeping queries (the rig answers from the JID-pair
 // spelling, binding strips '@' on both sides).
+//
+// Batch 3.0.25 amendment (HB-1035 addendum 32): the bare
+// server address now encodes as the donor JID pair with an
+// empty user (`fa 00 03`) — diag. 11 proved the server
+// accepts the form without regression (syncd resolved,
+// offline batch delivered); addendum 38 refuted it as the
+// ping discriminator, so it lands as donor alignment. The
+// decoded `to` therefore reads '@s.whatsapp.net'.
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -86,16 +94,17 @@ test('HB-1035 add. 14: the real client ping frame is byte-identical to the healt
 		const ping = rig.receivedNodes[index]
 		const frame = rig.receivedFrames[index]
 		assert.ok(frame, 'the rig recorded the raw ping frame')
-		assert.equal(ping.attrs.to, 's.whatsapp.net', 'the decoded ping addresses the token-form server')
-		// Healthy template: 00 f8 0a 19 | 08 fc16 <id> | 11 03 |
-		// 04 29 | 16 57 | f8 01 | f8 01 56. The client id is
-		// 'v3q-' + 18 hex chars (22 bytes, BINARY_8 form fc 16).
+		assert.equal(ping.attrs.to, '@s.whatsapp.net', 'the decoded ping addresses the JID-pair server')
+		// Donor template (add. 32): 00 f8 0a 19 | 08 fc16 <id> |
+		// 11 fa 00 03 | 04 29 | 16 57 | f8 01 | f8 01 56. The
+		// client id is 'v3q-' + 18 hex chars (22 bytes,
+		// BINARY_8 form fc 16).
 		const id = ping.attrs.id
 		assert.match(id, /^v3q-[0-9a-f]{18}$/, 'the ping carries a generated client id')
 		const expected = Buffer.concat([
 			Buffer.from([0x00, 0xf8, 0x0a, 0x19, 0x08, 0xfc, 0x16]),
 			Buffer.from(id, 'utf8'),
-			Buffer.from([0x11, 0x03, 0x04, 0x29, 0x16, 0x57, 0xf8, 0x01, 0xf8, 0x01, 0x56])
+			Buffer.from([0x11, 0xfa, 0x00, 0x03, 0x04, 0x29, 0x16, 0x57, 0xf8, 0x01, 0xf8, 0x01, 0x56])
 		])
 		assert.deepEqual(Buffer.from(frame), expected, 'ping frame matches the healthy byte template')
 		// Housekeeping resolved through the same binding: the
@@ -103,7 +112,7 @@ test('HB-1035 add. 14: the real client ping frame is byte-identical to the healt
 		await waitFor(() => client.creds().lastPropHash === 'hash-1', 'props hash persisted')
 		const passive = rig.receivedNodes.find((node) => node.tag === 'iq' && node.attrs?.xmlns === 'passive')
 		assert.ok(passive, 'passive iq reached the rig')
-		assert.equal(passive.attrs.to, 's.whatsapp.net')
+		assert.equal(passive.attrs.to, '@s.whatsapp.net')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()

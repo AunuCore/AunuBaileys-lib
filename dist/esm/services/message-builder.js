@@ -24,7 +24,7 @@ import { adoptThenable } from '../kernel/thenable.js';
 import { buildOutgoing, snapshotPlainValue } from './content.js';
 import { parseInteropJid } from './interop.js';
 import {} from './message-proto.js';
-import { compileRichMessage } from './rich-message.js';
+import { MAX_RICH_PRIMITIVES, MAX_SUGGESTIONS, MAX_TABLE_CELLS, MAX_TABLE_ROWS, compileRichMessage } from './rich-message.js';
 // ---- errors, bounds, sender port ---------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
@@ -38,6 +38,13 @@ const MAX_BUILDER_TEXT_LENGTH = 65536;
 const MAX_BUILDER_LABEL_LENGTH = 256;
 const MAX_CARD_DEFERRED = 64;
 const DEFERRED_REASON = 'this facet is recorded in the builder description but no wire shape for it is recorded in spec/content-catalog.md; encoding it would require inventing wire fields';
+/**
+ * HB-1043 addendum 27: the default bound on one builder
+ * send handoff — mirrors the relay port default
+ * (DEFAULT_RELAY_TIMEOUT_MS in relay-extras.ts).
+ */
+export const BUILDER_SEND_TIMEOUT_MS = 30_000;
+const MAX_BUILDER_TIMER_MS = 2_147_483_647;
 /**
  * Build one builder message through the ONE shared outbound builder
  * (HB-616 addendum 2): the secret buildOutgoing stamps is pinned on
@@ -211,8 +218,31 @@ const reqJid = (value) => {
     }
     return value;
 };
-const sendVia = async (sender, jidInput, built) => {
+const sendVia = async (sender, jidInput, built, options) => {
     const jid = reqJid(jidInput);
+    // HB-1043 addendum 27: the handoff bound is read once
+    // and sanitized at the boundary (positive safe integer,
+    // timer ceiling), like every other port timeout in the
+    // tree.
+    let timeoutMs = BUILDER_SEND_TIMEOUT_MS;
+    if (options !== undefined) {
+        if (!options || typeof options !== 'object' || isArrayValue(options)) {
+            return fail('builder-invalid-input', 'builder send options must be an object when supplied', { what: 'sendOptions' });
+        }
+        let timeoutOption;
+        try {
+            timeoutOption = options.timeoutMs;
+        }
+        catch {
+            return fail('builder-invalid-input', 'builder send options could not be read (an accessor threw)', { what: 'sendOptions' });
+        }
+        if (timeoutOption !== undefined) {
+            if (typeof timeoutOption !== 'number' || !Number.isSafeInteger(timeoutOption) || timeoutOption < 1) {
+                return fail('builder-invalid-input', 'builder send timeoutMs must be a positive safe integer when supplied', { what: 'timeoutMs' });
+            }
+            timeoutMs = Math.min(MAX_BUILDER_TIMER_MS, timeoutOption);
+        }
+    }
     if (sender === undefined) {
         return fail('builder-no-sender', 'this builder was created without a sender port; call build() and deliver the content yourself');
     }
@@ -258,12 +288,29 @@ const sendVia = async (sender, jidInput, built) => {
     // orphan facet (addendum 84) but a raw sender throw
     // still escaped with no code. A structured sender
     // failure keeps its own code.
+    // HB-1043 addendum 27: the handoff is BOUNDED, like
+    // sendViaPort's — a sender that never settles used to
+    // park builder.send() forever with no verdict. Expiry
+    // is a may-still-deliver timeout (the frame may have
+    // left); the abandoned call stays subscribed through
+    // the race, and the timer is cleared on every settle.
+    let timer;
     try {
-        return await adoptThenable(send.call(sender, jid, built.content, {
-            legacyInteractive: true,
-            mentionFormat: 'keep',
-            ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
-        }));
+        return await Promise.race([
+            adoptThenable(send.call(sender, jid, built.content, {
+                legacyInteractive: true,
+                mentionFormat: 'keep',
+                ...(built.messageSecret !== undefined ? { messageSecret: built.messageSecret } : {})
+            })),
+            new Promise((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new KernelError('content/builder-sender-timeout', `this builder sender port did not settle within ${timeoutMs} ms and may still deliver`, {
+                        timeoutMs,
+                        mayStillDeliver: true
+                    }));
+                }, timeoutMs);
+            })
+        ]);
     }
     catch (error) {
         if (isKernelErrorValue(error)) {
@@ -272,6 +319,11 @@ const sendVia = async (sender, jidInput, built) => {
         return fail('builder-sender-failed', 'this builder sender port failed', {
             reason: safeErrorMessage(error)
         });
+    }
+    finally {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+        }
     }
 };
 /**
@@ -295,12 +347,23 @@ export class AIRichBuilder {
         this.state.footer = reqText(footer, 'footer');
         return this;
     }
+    // HB-982 addendum 138: primitives are capped at add
+    // time — an unbounded list used to accumulate until
+    // build() refused it (or memory did). The text is
+    // validated first, then the cap judges the push,
+    // mirroring the button builder's add-time cap.
+    pushPrimitive(primitive) {
+        if (this.state.primitives.length >= MAX_RICH_PRIMITIVES) {
+            fail('builder-invalid-input', `a rich message carries at most ${MAX_RICH_PRIMITIVES} primitives`, { what: 'primitives' });
+        }
+        this.state.primitives.push(primitive);
+    }
     addText(text) {
-        this.state.primitives.push({ kind: 'text', text: reqText(text, 'text') });
+        this.pushPrimitive({ kind: 'text', text: reqText(text, 'text') });
         return this;
     }
     addCode(language, code) {
-        this.state.primitives.push({ kind: 'code', code: reqText(code, 'code'), language: reqText(language, 'language') });
+        this.pushPrimitive({ kind: 'code', code: reqText(code, 'code'), language: reqText(language, 'language') });
         return this;
     }
     addTable(rows) {
@@ -317,17 +380,31 @@ export class AIRichBuilder {
             if (!isArrayValue(rows)) {
                 fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
             }
-            copied = rows.map((row) => {
-                if (!isArrayValue(row)) {
-                    return fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
+            // HB-982 addendum 138: the walk is bounded by
+            // the compiler's own table caps at add time —
+            // a 200,000-row table used to be copied whole
+            // before build() refused it. Cap+1 reads
+            // refuse; the walk never copies past a cap.
+            copied = [];
+            for (const row of rows) {
+                if (copied.length >= MAX_TABLE_ROWS) {
+                    fail('builder-invalid-input', `a table carries at most ${MAX_TABLE_ROWS} rows`, { what: 'rows' });
                 }
-                return [...row].map((cell) => {
-                    if (typeof cell !== 'string') {
-                        return fail('builder-invalid-input', 'table cells must be strings', { what: 'rows' });
+                if (!isArrayValue(row)) {
+                    fail('builder-invalid-input', 'table rows must be an array of string arrays', { what: 'rows' });
+                }
+                const cells = [];
+                for (const cell of row) {
+                    if (cells.length >= MAX_TABLE_CELLS) {
+                        fail('builder-invalid-input', `a table row carries at most ${MAX_TABLE_CELLS} cells`, { what: 'rows' });
                     }
-                    return cell;
-                });
-            });
+                    if (typeof cell !== 'string') {
+                        fail('builder-invalid-input', 'table cells must be strings', { what: 'rows' });
+                    }
+                    cells.push(cell);
+                }
+                copied.push(cells);
+            }
         }
         catch (err) {
             if (isKernelErrorValue(err)) {
@@ -335,7 +412,7 @@ export class AIRichBuilder {
             }
             return fail('builder-invalid-input', 'table rows could not be read (an accessor threw)', { what: 'rows' });
         }
-        this.state.primitives.push({ kind: 'table', rows: copied });
+        this.pushPrimitive({ kind: 'table', rows: copied });
         return this;
     }
     addSuggest(suggestions) {
@@ -348,12 +425,18 @@ export class AIRichBuilder {
             if (!isArrayValue(suggestions)) {
                 fail('builder-invalid-input', 'suggestions must be an array of strings', { what: 'suggestions' });
             }
-            copied = [...suggestions].map((suggestion) => {
-                if (typeof suggestion !== 'string') {
-                    return fail('builder-invalid-input', 'suggestions must be strings', { what: 'suggestions' });
+            // HB-982 addendum 138: bounded by the
+            // compiler's suggestion cap at add time.
+            copied = [];
+            for (const suggestion of suggestions) {
+                if (copied.length >= MAX_SUGGESTIONS) {
+                    fail('builder-invalid-input', `a suggestions primitive carries at most ${MAX_SUGGESTIONS} suggestions`, { what: 'suggestions' });
                 }
-                return suggestion;
-            });
+                if (typeof suggestion !== 'string') {
+                    fail('builder-invalid-input', 'suggestions must be strings', { what: 'suggestions' });
+                }
+                copied.push(suggestion);
+            }
         }
         catch (err) {
             if (isKernelErrorValue(err)) {
@@ -361,7 +444,7 @@ export class AIRichBuilder {
             }
             return fail('builder-invalid-input', 'suggestions could not be read (an accessor threw)', { what: 'suggestions' });
         }
-        this.state.primitives.push({ kind: 'suggestions', suggestions: copied });
+        this.pushPrimitive({ kind: 'suggestions', suggestions: copied });
         return this;
     }
     build() {
@@ -378,8 +461,8 @@ export class AIRichBuilder {
         deferred.push(...compiled.deferred);
         return buildForBuilder(this, compiled.content, deferred);
     }
-    async send(jid) {
-        return sendVia(this.sender, jid, this.build());
+    async send(jid, options) {
+        return sendVia(this.sender, jid, this.build(), options);
     }
 }
 /**
@@ -490,8 +573,8 @@ export class ButtonBuilder {
         }
         return card;
     }
-    async send(jid) {
-        return sendVia(this.sender, jid, this.build());
+    async send(jid, options) {
+        return sendVia(this.sender, jid, this.build(), options);
     }
 }
 /**
@@ -561,8 +644,8 @@ export class ButtonV2Builder {
         const content = { buttons };
         return buildForBuilder(this, content, deferred);
     }
-    async send(jid) {
-        return sendVia(this.sender, jid, this.build());
+    async send(jid, options) {
+        return sendVia(this.sender, jid, this.build(), options);
     }
 }
 /**
@@ -597,118 +680,133 @@ export class CarouselBuilder {
         if (!isArrayValue(cards)) {
             fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' });
         }
-        // HB-982 addendum 14: bounded snapshot — the cap is
-        // checked while reading, so 20,000 cards are refused
-        // after cap+1 element reads instead of snapshotting,
-        // validating and deep-copying every card first.
-        const room = MAX_CAROUSEL_CARDS - this.state.cards.length;
-        const snapshot = [];
-        for (const card of cards) {
-            snapshot.push(card);
-            if (snapshot.length > room) {
-                fail('builder-invalid-input', `a carousel carries at most ${MAX_CAROUSEL_CARDS} cards`, { what: 'cards' });
-            }
-        }
-        if (snapshot.length === 0) {
-            fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' });
-        }
-        // HB-1003: validating only `content` let a forged card
-        // without `deferred` into the state, where build() spread
-        // it into a raw TypeError, and a non-string imageUrl
-        // satisfied build()'s media rule by merely being defined.
-        // Validate the whole card shape here and store a snapshot
-        // copy, so later mutation of the caller's object cannot
-        // reintroduce either failure at build() time.
-        const validated = [];
-        for (const card of snapshot) {
-            if (!isRecord(card)) {
-                fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' });
-            }
-            const record = card;
-            const rawContent = record['content'];
-            if (!isRecord(rawContent)) {
-                fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' });
-            }
-            const rawDeferred = record['deferred'];
-            if (!isArrayValue(rawDeferred)) {
-                fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' });
-            }
-            // HB-982 addendum 14: deferred facets per card are a
-            // handful by construction; cap the snapshot at the
-            // rich-submessage bound instead of accepting 100,000.
-            // HB-1003 addendum 1: each entry is shape-validated and
-            // snapshotted like the card content beside it — a null
-            // or malformed entry used to ride into build() output
-            // verbatim, and the caller's live entry object let a
-            // post-addCard mutation rewrite the next build.
-            const deferred = [];
-            for (const entry of rawDeferred) {
-                if (!isRecord(entry)) {
-                    fail('builder-invalid-input', 'carousel card deferred entries must be records from ButtonBuilder.toCard()', { what: 'cards.deferred' });
-                }
-                const entryRecord = entry;
-                const entryIndex = entryRecord['index'];
-                const entryKind = entryRecord['kind'];
-                const entryReason = entryRecord['reason'];
-                if (typeof entryIndex !== 'number' ||
-                    !Number.isSafeInteger(entryIndex) ||
-                    entryIndex < -1 ||
-                    typeof entryKind !== 'string' ||
-                    entryKind.trim().length === 0 ||
-                    entryKind.length > MAX_BUILDER_LABEL_LENGTH ||
-                    typeof entryReason !== 'string' ||
-                    entryReason.trim().length === 0 ||
-                    entryReason.length > MAX_BUILDER_TEXT_LENGTH) {
-                    fail('builder-invalid-input', 'carousel card deferred entries need a safe-integer index and non-empty kind/reason strings', { what: 'cards.deferred' });
-                }
-                deferred.push({ index: entryIndex, kind: entryKind, reason: entryReason });
-                if (deferred.length > MAX_CARD_DEFERRED) {
-                    fail('builder-invalid-input', `a carousel card carries at most ${MAX_CARD_DEFERRED} deferred facets`, { what: 'cards.deferred' });
+        // HB-1004 addendum 299: the snapshot and validation
+        // walks run under one guard — a hostile card (a
+        // throwing iterator, element getter or field getter)
+        // used to escape raw from addCard. An unreadable
+        // card set takes the structured refusal; the
+        // builder state is untouched because validated
+        // cards are only stored after the whole walk.
+        try {
+            // HB-982 addendum 14: bounded snapshot — the cap is
+            // checked while reading, so 20,000 cards are refused
+            // after cap+1 element reads instead of snapshotting,
+            // validating and deep-copying every card first.
+            const room = MAX_CAROUSEL_CARDS - this.state.cards.length;
+            const snapshot = [];
+            for (const card of cards) {
+                snapshot.push(card);
+                if (snapshot.length > room) {
+                    fail('builder-invalid-input', `a carousel carries at most ${MAX_CAROUSEL_CARDS} cards`, { what: 'cards' });
                 }
             }
-            const stored = {
-                // HB-1004 add. 55: a deep snapshot, not the
-                // caller's live content — mutating the card
-                // after addCard used to rewrite what the next
-                // build() encoded.
-                content: snapshotPlainValue(rawContent),
-                deferred
+            if (snapshot.length === 0) {
+                fail('builder-invalid-input', 'addCard needs a non-empty array of cards', { what: 'cards' });
+            }
+            // HB-1003: validating only `content` let a forged card
+            // without `deferred` into the state, where build() spread
+            // it into a raw TypeError, and a non-string imageUrl
+            // satisfied build()'s media rule by merely being defined.
+            // Validate the whole card shape here and store a snapshot
+            // copy, so later mutation of the caller's object cannot
+            // reintroduce either failure at build() time.
+            const validated = [];
+            for (const card of snapshot) {
+                if (!isRecord(card)) {
+                    fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' });
+                }
+                const record = card;
+                const rawContent = record['content'];
+                if (!isRecord(rawContent)) {
+                    fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard()', { what: 'cards' });
+                }
+                const rawDeferred = record['deferred'];
+                if (!isArrayValue(rawDeferred)) {
+                    fail('builder-invalid-input', 'carousel cards must come from ButtonBuilder.toCard(): deferred must be an array', { what: 'cards.deferred' });
+                }
+                // HB-982 addendum 14: deferred facets per card are a
+                // handful by construction; cap the snapshot at the
+                // rich-submessage bound instead of accepting 100,000.
+                // HB-1003 addendum 1: each entry is shape-validated and
+                // snapshotted like the card content beside it — a null
+                // or malformed entry used to ride into build() output
+                // verbatim, and the caller's live entry object let a
+                // post-addCard mutation rewrite the next build.
+                const deferred = [];
+                for (const entry of rawDeferred) {
+                    if (!isRecord(entry)) {
+                        fail('builder-invalid-input', 'carousel card deferred entries must be records from ButtonBuilder.toCard()', { what: 'cards.deferred' });
+                    }
+                    const entryRecord = entry;
+                    const entryIndex = entryRecord['index'];
+                    const entryKind = entryRecord['kind'];
+                    const entryReason = entryRecord['reason'];
+                    if (typeof entryIndex !== 'number' ||
+                        !Number.isSafeInteger(entryIndex) ||
+                        entryIndex < -1 ||
+                        typeof entryKind !== 'string' ||
+                        entryKind.trim().length === 0 ||
+                        entryKind.length > MAX_BUILDER_LABEL_LENGTH ||
+                        typeof entryReason !== 'string' ||
+                        entryReason.trim().length === 0 ||
+                        entryReason.length > MAX_BUILDER_TEXT_LENGTH) {
+                        fail('builder-invalid-input', 'carousel card deferred entries need a safe-integer index and non-empty kind/reason strings', { what: 'cards.deferred' });
+                    }
+                    deferred.push({ index: entryIndex, kind: entryKind, reason: entryReason });
+                    if (deferred.length > MAX_CARD_DEFERRED) {
+                        fail('builder-invalid-input', `a carousel card carries at most ${MAX_CARD_DEFERRED} deferred facets`, { what: 'cards.deferred' });
+                    }
+                }
+                const stored = {
+                    // HB-1004 add. 55: a deep snapshot, not the
+                    // caller's live content — mutating the card
+                    // after addCard used to rewrite what the next
+                    // build() encoded.
+                    content: snapshotPlainValue(rawContent),
+                    deferred
+                };
+                const imageUrl = record['imageUrl'];
+                if (imageUrl !== undefined) {
+                    stored.imageUrl = reqUrl(imageUrl, 'cards.imageUrl');
+                }
+                validated.push(stored);
+            }
+            // HB-795 add. 23: the same card added twice (in one
+            // addCard call or across calls) rendered twice in the
+            // built carousel. Cards dedupe by structural content
+            // — first copy wins. An unkeyable card is never
+            // merged with another.
+            const cardKeyOf = (card) => {
+                try {
+                    return JSON.stringify([card.content, card.imageUrl ?? ''], (_key, val) => (val instanceof Uint8Array ? [...val] : val));
+                }
+                catch {
+                    return undefined;
+                }
             };
-            const imageUrl = record['imageUrl'];
-            if (imageUrl !== undefined) {
-                stored.imageUrl = reqUrl(imageUrl, 'cards.imageUrl');
-            }
-            validated.push(stored);
-        }
-        // HB-795 add. 23: the same card added twice (in one
-        // addCard call or across calls) rendered twice in the
-        // built carousel. Cards dedupe by structural content
-        // — first copy wins. An unkeyable card is never
-        // merged with another.
-        const cardKeyOf = (card) => {
-            try {
-                return JSON.stringify([card.content, card.imageUrl ?? ''], (_key, val) => (val instanceof Uint8Array ? [...val] : val));
-            }
-            catch {
-                return undefined;
-            }
-        };
-        const seenCards = new Set();
-        for (const existing of this.state.cards) {
-            const key = cardKeyOf(existing);
-            if (key !== undefined) {
-                seenCards.add(key);
-            }
-        }
-        for (const card of validated) {
-            const key = cardKeyOf(card);
-            if (key !== undefined) {
-                if (seenCards.has(key)) {
-                    continue;
+            const seenCards = new Set();
+            for (const existing of this.state.cards) {
+                const key = cardKeyOf(existing);
+                if (key !== undefined) {
+                    seenCards.add(key);
                 }
-                seenCards.add(key);
             }
-            this.state.cards.push(card);
+            for (const card of validated) {
+                const key = cardKeyOf(card);
+                if (key !== undefined) {
+                    if (seenCards.has(key)) {
+                        continue;
+                    }
+                    seenCards.add(key);
+                }
+                this.state.cards.push(card);
+            }
+        }
+        catch (err) {
+            if (isKernelErrorValue(err)) {
+                throw err;
+            }
+            return fail('builder-invalid-input', 'cards could not be read (an accessor threw)', { what: 'cards' });
         }
         return this;
     }
@@ -740,8 +838,8 @@ export class CarouselBuilder {
         const content = { interactive };
         return buildForBuilder(this, content, deferred);
     }
-    async send(jid) {
-        return sendVia(this.sender, jid, this.build());
+    async send(jid, options) {
+        return sendVia(this.sender, jid, this.build(), options);
     }
 }
 // ---- toolkit ---------------------------------------------------------------------------------

@@ -168,7 +168,7 @@ const mkPatcher = () => {
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))

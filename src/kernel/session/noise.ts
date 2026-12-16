@@ -61,14 +61,34 @@ const intrinsicByteLength = (bytes: Uint8Array): number => {
 // on a genuine view passed the intrinsic length gates and
 // then threw a raw TypeError out of framing and the
 // transport cipher constructor.
-const typedArraySubarray = Uint8Array.prototype.subarray as (
-	this: Uint8Array,
-	begin?: number,
-	end?: number
-) => Uint8Array
+// HB-1004 addendum 303: the intrinsic subarray still builds
+// its result through Symbol.species — a subclass whose
+// species fabricates another buffer silently substituted
+// foreign bytes for the measured view (frameMessage wrote a
+// sound header over a fabricated body, the transport cipher
+// keyed itself on fabricated key bytes). Copy per index
+// into an owned allocation instead (the addendum 274/302
+// shape): no species, no subarray member, no shadowed
+// length is ever consulted — only the intrinsic byte length
+// and the view's own elements. Every caller gates the
+// intrinsic length first, so an unmeasurable view copies as
+// empty here and is refused by its own gate.
+const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array => {
+	const length = intrinsicByteLength(bytes)
+	if (length < 0) {
+		return new Uint8Array(0)
+	}
 
-const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array =>
-	typedArraySubarray.call(bytes, begin, end)
+	const start = begin < 0 ? Math.max(length + begin, 0) : Math.min(begin, length)
+	const stop = end === undefined ? length : end < 0 ? Math.max(length + end, 0) : Math.min(end, length)
+	const count = Math.max(stop - start, 0)
+	const out = new Uint8Array(count)
+	for (let index = 0; index < count; index += 1) {
+		out[index] = bytes[start + index] as number
+	}
+
+	return out
+}
 
 // HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
 // must survive a revoked Proxy — `Array.isArray` and `instanceof`
@@ -137,6 +157,27 @@ const hostRead = <T>(read: () => T, code: string, message: string): T => {
 	}
 }
 
+// HB-729 addendum 27: the Noise surfaces read their known
+// option keys and dropped the rest in silence — a typo'd
+// partial-frame deadline fell back to 30 s, a typo'd cert
+// clock pin fell back to the wall clock, a typo'd transport
+// counter resumed at zero. Unknown keys refuse with the
+// surface's structured verdict; the enumeration itself is
+// guarded against a throwing ownKeys trap (the addendum 23
+// shape).
+const rejectUnknownNoiseKeys = (record: object, known: ReadonlySet<string>, code: string, what: string): void => {
+	const keys = hostRead(() => Object.keys(record), code, `${what} could not be read (an accessor threw)`)
+	if (keys.length > 64) {
+		throw new SessionError(code, `${what} carries too many keys`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			throw new SessionError(code, `${what} received an unrecognised key: ${safeStringify(key)}`, { key: key.slice(0, 64) })
+		}
+	}
+}
+
 /** Protocol name of the handshake suite, NUL-padded to the 32-byte hash width. Wire fact. */
 const PROTOCOL_NAME = Buffer.from('Noise_XX_25519_AESGCM_SHA256\0\0\0\0', 'utf8')
 
@@ -176,6 +217,12 @@ export const PINNED_CERT_ROOT = Object.freeze({
 
 /** Largest frame payload accepted on the receive path. */
 export const MAX_FRAME_SIZE = 10 * 1024 * 1024
+
+/** HB-1023 addendum 1: zero-length headers tolerated in a row before the stream counts as broken framing. */
+const MAX_CONSECUTIVE_ZERO_HEADERS = 8
+
+/** HB-974 addendum 53: epoch-seconds ceiling (year 2100) for the certificate verification clock. */
+const MAX_CERT_EPOCH_SECONDS = 4_102_444_800
 const MAX_WIRE_LENGTH = 0xffffff
 
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
@@ -322,6 +369,8 @@ export class FrameReassembler {
 	private partialTimer: ReturnType<typeof setTimeout> | undefined
 	private expiredError: SessionError | undefined
 	private disposed = false
+	/** HB-1023 addendum 1: consecutive zero-length headers dropped since the last complete frame. */
+	private zeroHeaders = 0
 
 	constructor(options: FrameReassemblerOptions = {}) {
 		if (!options || typeof options !== 'object' || isArrayValue(options)) {
@@ -329,6 +378,8 @@ export class FrameReassembler {
 			// object from a JS host is a structured failure (S-1850).
 			throw new SessionError('bad-frame-options', 'FrameReassembler options must be an object')
 		}
+
+		rejectUnknownNoiseKeys(options, new Set(['partialFrameTimeoutMs', 'onPartialFrameTimeout']), 'bad-frame-options', 'FrameReassembler options')
 
 		// HB-1004 addendum 149: a throwing options getter is a
 		// malformed options record, refused structured like
@@ -394,7 +445,28 @@ export class FrameReassembler {
 
 			const size = this.peekLength()
 			if (size === 0) {
+				// HB-1023 addendum 1: a zero-length header is
+				// not a frame and earns no liveness — dropping
+				// it used to leave buffered at 0, so no
+				// partial deadline ever armed and a peer
+				// dripping [0,0,0] pinned the session open
+				// forever. A bounded run of them is a framing
+				// failure; a complete frame re-arms the bound.
 				this.drop(3)
+				this.zeroHeaders += 1
+				if (this.zeroHeaders > MAX_CONSECUTIVE_ZERO_HEADERS) {
+					// HB-1023 addendum 2: capture the count
+					// before clearBuffer() resets it — the
+					// message used to report "0 consecutive"
+					// for the flood that tripped the bound.
+					const zeroHeaders = this.zeroHeaders
+					this.clearBuffer()
+					throw new SessionError('bad-frame', `incoming stream carried ${zeroHeaders} consecutive zero-length frame headers without a frame`, {
+						fatal: true,
+						zeroHeaders
+					})
+				}
+
 				continue
 			}
 
@@ -415,6 +487,7 @@ export class FrameReassembler {
 
 			this.drop(3)
 			frames.push(this.take(size))
+			this.zeroHeaders = 0
 		}
 
 		this.updatePartialDeadline(frames.length > 0)
@@ -450,6 +523,7 @@ export class FrameReassembler {
 		this.scratchStart = 0
 		this.scratchLength = 0
 		this.buffered = 0
+		this.zeroHeaders = 0
 	}
 
 	/**
@@ -512,17 +586,20 @@ export class FrameReassembler {
 		if (this.onPartialFrameTimeout) {
 			try {
 				const result: unknown = this.onPartialFrameTimeout(error)
-				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-					const then = (result as { then?: unknown }).then
-					if (isLiveFunction(then)) {
-						// An async callback is legal for a void type; its
-						// rejection must not orphan from the timer
-						// (HB-676 add. 25).
-						// HB-676 addendum 68: settle whatever then()
-						// returns as well as the callback result.
-						settleThenable(result)
-					}
-				}
+				// An async callback is legal for a void type; its
+				// rejection must not orphan from the timer
+				// (HB-676 add. 25).
+				// HB-676 addendum 68: settle whatever then()
+				// returns as well as the callback result.
+				// HB-676 addendum 145: settle directly, with
+				// no pre-read of `then` — the pre-read
+				// consumed a flipping getter's one function
+				// answer and the helper's own read then saw
+				// a non-thenable, so the callback's then()
+				// was never called and its rejection
+				// orphaned. The helper's single read is the
+				// only read; plain results settle trivially.
+				settleThenable(result)
 			} catch {
 				// The timeout callback must not take the process down as
 				// an uncaught exception from a timer; the owner surfaces
@@ -699,6 +776,8 @@ export class TransportCipher {
 			})
 		}
 
+		rejectUnknownNoiseKeys(initialCounters, new Set(['send', 'receive']), 'bad-counter', 'transport initial counters')
+
 		const sendStart = hostRead(() => initialCounters.send, 'bad-counter', 'transport initial counters could not be read (an accessor threw)')
 		const receiveStart = hostRead(() => initialCounters.receive, 'bad-counter', 'transport initial counters could not be read (an accessor threw)')
 		this.sendCounter = requireCounterStart(sendStart ?? 0, 'send')
@@ -850,7 +929,33 @@ export const verifyCertChain = (
 		throw new SessionError('bad-certificate', 'certificate chain must carry leaf and intermediate certificates with byte details and signatures')
 	}
 
-	const now = Number.isFinite(nowSeconds) ? Math.floor(nowSeconds) : Math.floor(Date.now() / 1000)
+	// HB-974 addendum 55: the root override takes its domain
+	// here too — a fractional/NaN serial or a non-32-byte
+	// root key used to surface as cert-issuer-serial /
+	// cert-intermediate-signature, blaming the peer's chain
+	// for the caller's own root material.
+	if (!Number.isSafeInteger(rootSerial) || rootSerial < 0) {
+		throw new SessionError('bad-certificate', 'certificate root serial must be a safe integer at or above zero', {
+			rootSerial: safeStringify(rootSerial)
+		})
+	}
+
+	if (intrinsicByteLength(rootPublicKey) !== 32) {
+		throw new SessionError('bad-certificate', 'certificate root public key must be exactly 32 bytes')
+	}
+
+	// HB-974 addendum 53: the verification clock takes the
+	// epoch-seconds domain — 0 or a negative reading made
+	// `notAfter <= now` unreachable and silently disabled
+	// expiry, and a non-finite reading quietly substituted
+	// the wall clock. Out of domain refuses structured.
+	if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 1 || nowSeconds > MAX_CERT_EPOCH_SECONDS) {
+		throw new SessionError('bad-certificate', `certificate verification clock must be epoch seconds in [1, ${MAX_CERT_EPOCH_SECONDS}]`, {
+			now: safeStringify(nowSeconds)
+		})
+	}
+
+	const now = nowSeconds
 	// HB-1004 addendum 193: copy through the intrinsic view
 	// accessors — Buffer.from over a Proxy-wrapped view (which
 	// passes the instanceof gate above) escaped as a raw Error
@@ -1017,6 +1122,13 @@ export class NoiseInitiator {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
 		}
 
+		rejectUnknownNoiseKeys(
+			options,
+			new Set(['identity', 'ephemeral', 'prologue', 'clientPayload', 'certRootPublicKey', 'certRootSerial', 'certNowSeconds']),
+			'bad-noise-options',
+			'NoiseInitiator options'
+		)
+
 		// HB-901 + HB-1004 add. 5/35: read every field once and copy
 		// the validated value out of caller reach. A getter that
 		// answered validly for validation and differently at flight
@@ -1042,9 +1154,25 @@ export class NoiseInitiator {
 			!clientPayload ||
 			typeof clientPayload !== 'object' ||
 			isArrayValue(clientPayload) ||
-			(certRootPublicKey !== undefined && (!isByteArray(certRootPublicKey) || intrinsicByteLength(certRootPublicKey) < 0))
+			(certRootPublicKey !== undefined && (!isByteArray(certRootPublicKey) || intrinsicByteLength(certRootPublicKey) !== 32))
 		) {
 			throw new SessionError('bad-noise-options', 'NoiseInitiator requires an options object with identity, prologue and clientPayload')
+		}
+
+		// HB-974 addendum 53: the injected cert clock is
+		// domain-checked at construction too, so a 0/negative
+		// pin fails here instead of disabling expiry at
+		// verify time.
+		if (certNowSeconds !== undefined && (!Number.isSafeInteger(certNowSeconds) || certNowSeconds < 1 || certNowSeconds > MAX_CERT_EPOCH_SECONDS)) {
+			throw new SessionError('bad-noise-options', `certNowSeconds must be epoch seconds in [1, ${MAX_CERT_EPOCH_SECONDS}] when supplied`)
+		}
+
+		// HB-974 addendum 55: the root serial override takes
+		// the same construction domain — a fractional serial
+		// used to construct cleanly and then refuse every
+		// genuine chain as cert-issuer-serial.
+		if (certRootSerial !== undefined && (!Number.isSafeInteger(certRootSerial) || certRootSerial < 0)) {
+			throw new SessionError('bad-noise-options', 'certRootSerial must be a safe integer at or above zero when supplied')
 		}
 
 		this.identity = identity
@@ -1170,6 +1298,8 @@ export class NoiseResponder {
 		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
+
+		rejectUnknownNoiseKeys(options, new Set(['identity', 'ephemeral', 'prologue', 'certChain']), 'bad-noise-options', 'NoiseResponder options')
 
 		// HB-901 + HB-1004 add. 35/42: snapshot identity, ephemeral,
 		// prologue and certChain once at construction — a certChain

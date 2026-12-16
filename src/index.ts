@@ -73,6 +73,7 @@ export {
 	type FetchLatestWaVersionOptions,
 	type LatestWaVersion,
 	type PairingChallenge,
+	type ParticipatingSync,
 	type PublicCredentialsView,
 	type RegistrationMaterial,
 	type SessionPort,

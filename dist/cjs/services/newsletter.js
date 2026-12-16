@@ -193,7 +193,11 @@ const canonicalNewsletterJid = (value, message) => {
  * forwardingScore 1).
  */
 const normalizeForwardedNewsletterInfo = (info) => {
-    if (typeof info !== 'object' || info === null || Array.isArray(info)) {
+    // HB-1004 addendum 294: the bare Array.isArray probe threw
+    // raw on a revoked info proxy — the guarded probe answers
+    // false and the snapshot reads below take the structured
+    // refusal instead.
+    if (typeof info !== 'object' || info === null || isArrayValue(info)) {
         throw new errors_js_1.KernelError('service/invalid-request', 'forwarded newsletter info must be an object', {});
     }
     // HB-1004 add. 20: snapshot every field exactly once. The
@@ -225,7 +229,7 @@ const normalizeForwardedNewsletterInfo = (info) => {
     // every other channel boundary — a leading-zero spelling used
     // to ride into the normalised result as a ghost channel.
     const canonicalJid = canonicalNewsletterJid(newsletterJid, 'forwarded newsletter info needs a channel JID');
-    reqNonBlank(newsletterName, 'forwarded newsletter info needs a non-empty channel name');
+    reqDisplayText(newsletterName, 'forwarded newsletter info needs a non-empty channel name');
     const normalized = {
         newsletterJid: canonicalJid,
         newsletterName,
@@ -237,7 +241,7 @@ const normalizeForwardedNewsletterInfo = (info) => {
         normalized.contentType = contentType;
     }
     if (accessibilityText !== undefined) {
-        reqNonBlank(accessibilityText, 'forwarded newsletter accessibilityText must be a non-empty string when present');
+        reqDisplayText(accessibilityText, 'forwarded newsletter accessibilityText must be a non-empty string when present');
         normalized.accessibilityText = accessibilityText;
     }
     return normalized;
@@ -341,6 +345,46 @@ const MAX_NEWSLETTER_TEXT_LENGTH = 4096;
 /** HB-1018 addendum 96 display alphabet (see groups): C0/DEL/C1 controls and bidi embedding/override/isolate controls state no display text; tab/newline description formatting stays legal. */
 const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 /**
+ * HB-982 addendum 140 / HB-1018 addendum 99 (newsletter slice):
+ * outbound display text takes the same bound the metadata
+ * parser applies inbound — the 4096 cap and the display
+ * alphabet. A name is trim-nonempty display text; a
+ * description may be the empty clear shape, so its bound is
+ * the cap and alphabet alone.
+ */
+const reqDisplayText = (value, message) => {
+    const text = reqNonBlank(value, message);
+    if (text.length > MAX_NEWSLETTER_TEXT_LENGTH || DISPLAY_TEXT_FORBIDDEN.test(text)) {
+        throw new errors_js_1.KernelError('service/invalid-request', message, {});
+    }
+    return text;
+};
+const assertDisplayTextBound = (value, message) => {
+    if (value.length > MAX_NEWSLETTER_TEXT_LENGTH || DISPLAY_TEXT_FORBIDDEN.test(value)) {
+        throw new errors_js_1.KernelError('service/invalid-request', message, {});
+    }
+};
+/** HB-1018 addendum 98: longest country label the pending-invites request carries. */
+const MAX_COUNTRY_LENGTH = 256;
+/**
+ * HB-1018 addendum 98: a caller-supplied user address binds
+ * canonically at the boundary — user domains only (PN/LID),
+ * canonical decimal userpart, device suffix dropped. A
+ * group address or a bare digit string names no user and
+ * is refused; the wire carries the canonical spelling.
+ */
+const canonicalUserJid = (value, message) => {
+    if (typeof value !== 'string') {
+        throw new errors_js_1.KernelError('service/invalid-request', message, {});
+    }
+    const kind = (0, identity_js_1.classifyAddress)(value);
+    const parsed = kind === 'user-pn' || kind === 'user-lid' ? (0, jid_js_1.parseJid)(value) : undefined;
+    if (parsed === undefined || !CANONICAL_NEWSLETTER_USER.test(parsed.user)) {
+        throw new errors_js_1.KernelError('service/invalid-request', message, {});
+    }
+    return `${parsed.user}@${parsed.server}`;
+};
+/**
  * Strict non-negative integer parse for server-supplied values
  * that are surfaced to the host as facts (HB-888, mirroring the
  * HB-856/HB-859 helper in notifications.ts): unlike sanitizeInt,
@@ -431,8 +475,17 @@ const userJidField = (value) => {
     if (kind !== 'user-pn' && kind !== 'user-lid') {
         return undefined;
     }
-    const user = value.slice(0, value.lastIndexOf('@')).split(':')[0] ?? '';
-    return /^\d+$/.test(user) ? value : undefined;
+    // HB-849 addendum 29: the digit check alone surfaced the
+    // value verbatim — a leading-zero, device-form or
+    // >32-digit spelling surfaced as a ghost userId no
+    // canonical lookup could match, and the pending-invite
+    // dedupe split one person across spellings. The field
+    // binds to the canonical decimal userpart (a device
+    // suffix drops into the canonical form, like
+    // channelJidField above); a non-canonical spelling is
+    // omitted.
+    const parsed = (0, jid_js_1.parseJid)(value);
+    return parsed !== undefined && CANONICAL_NEWSLETTER_USER.test(parsed.user) ? `${parsed.user}@${parsed.server}` : undefined;
 };
 /** Viewer roles the metadata record carries (HB-888 addendum 3). */
 const RECORDED_VIEWER_ROLES = new Set(['ADMIN', 'GUEST', 'OWNER', 'SUBSCRIBER']);
@@ -532,7 +585,14 @@ const parseNewsletterMetadata = (raw) => {
     // other unbound field in this parser.
     const displayTextValue = (value) => {
         const text = textValue(value) ?? stringValue(value);
-        return text !== undefined && text.length <= MAX_NEWSLETTER_TEXT_LENGTH && !DISPLAY_TEXT_FORBIDDEN.test(text) ? text : undefined;
+        // HB-1018 addendum 104: a trim-empty text states
+        // nothing — a blank thread name used to win over the
+        // flat name behind it and a blank description
+        // surfaced as fact. Blank counts as absent, so the
+        // per-field fallback answers.
+        return text !== undefined && text.trim().length > 0 && text.length <= MAX_NEWSLETTER_TEXT_LENGTH && !DISPLAY_TEXT_FORBIDDEN.test(text)
+            ? text
+            : undefined;
     };
     // Each field resolves independently: a thread field that is present
     // wins, and one that is absent falls back to the flat field, so a
@@ -624,8 +684,19 @@ const parseNewsletterMetadata = (raw) => {
     // value sets, not free text — an unrecorded value is
     // omitted (the role gate downstream fails closed on a
     // missing role) instead of surfacing as fact.
-    const muteState = viewer ? stringValue(viewerMuteRaw) : stringValue(rawMuteStateRaw);
-    if (muteState !== undefined && RECORDED_MUTE_STATES.has(muteState)) {
+    // HB-609 addendum 94: the presence of a viewer record
+    // shadowed the flat mute_state wholesale — a viewer record
+    // carrying only a role dropped a stated mute fact. Mute
+    // resolves per-field like every other field here: a bound
+    // viewer value wins, else the flat value answers.
+    const viewerMute = stringValue(viewerMuteRaw);
+    const flatMute = stringValue(rawMuteStateRaw);
+    const muteState = viewerMute !== undefined && RECORDED_MUTE_STATES.has(viewerMute)
+        ? viewerMute
+        : flatMute !== undefined && RECORDED_MUTE_STATES.has(flatMute)
+            ? flatMute
+            : undefined;
+    if (muteState !== undefined) {
         metadata.muteState = muteState;
     }
     const viewerRole = viewer ? stringValue(viewerRoleRaw) : undefined;
@@ -876,6 +947,23 @@ class NewsletterService {
     bus;
     name = 'newsletter';
     iq;
+    // HB-631 addendum 6 (newsletter slice): dispose() was a
+    // no-op — a disposed service kept querying and emitting.
+    // The latch refuses every public surface after dispose
+    // and silences emits; start() clears it (the chats
+    // shape).
+    disposedFlag = false;
+    /**
+     * HB-631 addendum 16: the lifecycle epoch. The latch
+     * refuses calls started after a dispose, but a
+     * mutator in flight across a dispose -> start cycle
+     * emitted into the new lifecycle (regressing the
+     * host store), and a batch kept executing its
+     * remaining items there. Mutators and the batch pin
+     * the epoch at their head; dispose and a revive
+     * start move it.
+     */
+    lifecycleEpoch = 0;
     /**
      * HB-975 addendum 66 (service side): the bus emit slot,
      * snapshotted and bound at construction — every emit site
@@ -931,10 +1019,36 @@ class NewsletterService {
         }
         this.iq = new iq_js_1.IqClient(port);
     }
-    start() { }
-    dispose() { }
-    emitEvent(event, payload) {
-        if (this.busEmit === undefined) {
+    start() {
+        // HB-631 addendum 16: only a revive moves the epoch.
+        if (!this.disposedFlag) {
+            return;
+        }
+        this.disposedFlag = false;
+        this.lifecycleEpoch += 1;
+    }
+    dispose() {
+        this.disposedFlag = true;
+        this.lifecycleEpoch += 1;
+    }
+    epochCurrent(epochAtSend) {
+        return this.lifecycleEpoch === epochAtSend;
+    }
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the newsletter service has been disposed', {});
+        }
+    }
+    emitEvent(event, payload, epochAtSend) {
+        // HB-631 addendum 6: no emit leaves a disposed
+        // service — including an emit after an await whose
+        // dispose landed mid-flight.
+        // HB-631 addendum 16: nor does an emit from a dead
+        // epoch publish into the lifecycle that replaced
+        // it — the write already landed server-side and
+        // stays its caller's result, but the host store
+        // must not regress over the new lifecycle's facts.
+        if (this.disposedFlag || !this.epochCurrent(epochAtSend) || this.busEmit === undefined) {
             return;
         }
         try {
@@ -945,6 +1059,7 @@ class NewsletterService {
         }
     }
     async getNewsletterMetadata(jid) {
+        this.assertLive();
         // HB-961: an undefined/empty jid was dropped by
         // JSON.stringify inside queryMex, so the query departed
         // without a target and resolved with another channel's
@@ -1009,6 +1124,7 @@ class NewsletterService {
      * deviation as the invite resolve, D-1504-A).
      */
     async fetchInsights(jid, metrics) {
+        this.assertLive();
         const channelJid = canonicalNewsletterJid(jid, 'fetchInsights requires a channel JID');
         if (!isArrayValue(metrics)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'fetchInsights requires at least one metric id', {});
@@ -1067,10 +1183,17 @@ class NewsletterService {
                 // A metric label may carry internal spaces (HB-1018
                 // add. 9 display-text shape); cap its length and refuse
                 // control bytes (HB-982 add. 17 / HB-1018 add. 24).
+                // HB-1018 addendum 105: the C0/DEL-only gate
+                // let bidi/C1/lone-surrogate labels depart
+                // while the response parser binds the same
+                // metric to the full clean alphabet. The
+                // request side takes the full alphabet too
+                // (internal spaces stay legal).
                 typeof metric === 'string' &&
                     metric.trim().length > 0 &&
                     metric.length <= 256 &&
-                    !/[\u0000-\u001f\u007f]/.test(metric)) {
+                    !(0, safe_render_js_1.hasLoneSurrogate)(metric) &&
+                    !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(metric)) {
                     metricId = metric;
                 }
                 else {
@@ -1112,20 +1235,41 @@ class NewsletterService {
      * same documented deviation as fetchInsights above.
      */
     async fetchPendingInvites(userId, country, limit) {
-        reqNonBlankId(userId, 'fetchPendingInvites requires a user id');
+        this.assertLive();
+        // HB-1018 addendum 98: the user id took only the
+        // clean-identifier gate, so a group address or a bare
+        // digit string departed as the invite target, and the
+        // country label departed at any length with any
+        // alphabet. The user binds canonically (device form
+        // canonicalises); the country takes the label cap
+        // and the display alphabet.
+        const canonicalUser = canonicalUserJid(userId, 'fetchPendingInvites requires a user id');
         reqNonBlank(country, 'fetchPendingInvites requires a country parameter');
-        const raw = await this.iq.queryMex({ user_id: userId, country, limit: (0, iq_js_1.sanitizeLimit)(limit, 25, 100) }, QUERY_IDS.metadata, DATA_PATHS.pendingInvites);
+        if (country.length > MAX_COUNTRY_LENGTH || DISPLAY_TEXT_FORBIDDEN.test(country)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'fetchPendingInvites country must be a display label within the length cap', {});
+        }
+        const raw = await this.iq.queryMex({ user_id: canonicalUser, country, limit: (0, iq_js_1.sanitizeLimit)(limit, 25, 100) }, QUERY_IDS.metadata, DATA_PATHS.pendingInvites);
         return (0, exports.parseNewsletterPendingInvites)(raw);
     }
     async createNewsletter(name, description) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: an undefined name was dropped by JSON.stringify,
         // so the create departed with an input naming nothing; a
         // present-but-wrong-typed description rode the same hole.
         // An absent description stays the explicit null the wire
         // shape already records.
-        reqNonBlank(name, 'createNewsletter requires a non-empty string name');
+        // HB-982 addendum 140: the outbound name/description
+        // took no cap and no display alphabet — a 100.000-char
+        // name and a bidi-bearing description departed whole.
+        // Both take the display bound the group gates apply.
+        reqDisplayText(name, 'createNewsletter requires a non-empty string name');
         if (description !== undefined && (typeof description !== 'string' || (0, safe_render_js_1.hasLoneSurrogate)(description))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'createNewsletter description must be a string when present', {});
+        }
+        if (description !== undefined) {
+            assertDisplayTextBound(description, 'createNewsletter description must be display text within the length cap');
         }
         const raw = await this.iq.queryMex({ input: { name, description: description ?? null } }, QUERY_IDS.create, DATA_PATHS.create);
         // HB-882 addendum 1: a parse failure after the create
@@ -1145,17 +1289,21 @@ class NewsletterService {
                 cause: isKernelErrorValue(error) ? error.code : 'unknown'
             });
         }
-        this.emitEvent('newsletter.status', { jid: metadata.id, status: 'created' });
+        this.emitEvent('newsletter.status', { jid: metadata.id, status: 'created' }, epochAtSend);
         return metadata;
     }
     async deleteNewsletter(jid) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: same unguarded newsletter_id as followNewsletter below.
         const channelJid = canonicalNewsletterJid(jid, 'deleteNewsletter requires a channel JID');
         await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.delete, DATA_PATHS.delete);
-        this.emitEvent('newsletter.status', { jid: channelJid, status: 'deleted' });
+        this.emitEvent('newsletter.status', { jid: channelJid, status: 'deleted' }, epochAtSend);
     }
     /** D-1698-C: fetch every channel the account is subscribed to, via the recorded subscribed-list Mex query. */
     async fetchSubscribedNewsletters() {
+        this.assertLive();
         const raw = await this.iq.queryMex({}, QUERY_IDS.subscribed, DATA_PATHS.subscribed);
         return (0, exports.parseNewsletterSubscribedList)(raw);
     }
@@ -1166,6 +1314,10 @@ class NewsletterService {
      * reported in that channel's outcome and never aborts the batch.
      */
     async newsletterBatchAction(action, jids, options) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch — the
+        // batch stops at the lifecycle boundary below.
+        const epochAtSend = this.lifecycleEpoch;
         // The action is caller-supplied and TypeScript cannot police a
         // plain-JS caller: an unrecorded value must be refused here,
         // because the dispatch below has no branch for it and would
@@ -1271,10 +1423,26 @@ class NewsletterService {
         let sleepOption;
         let delayOption;
         try {
+            // HB-729 addendum 21 (newsletter slice): a typo'd
+            // option key (delayMS) fell silently to the
+            // default pacing while the caller believed its
+            // own applied. Unknown keys refuse up front.
+            if (options !== undefined) {
+                for (const key of Object.keys(options)) {
+                    if (key !== 'delayMs' && key !== 'sleep') {
+                        throw new errors_js_1.KernelError('service/invalid-request', `newsletterBatchAction received an unknown option: "${(0, errors_js_1.safeStringify)(key)}"`, {
+                            key: (0, errors_js_1.safeStringify)(key)
+                        });
+                    }
+                }
+            }
             sleepOption = options?.sleep;
             delayOption = options?.delayMs;
         }
-        catch {
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
             throw new errors_js_1.KernelError('service/invalid-request', 'newsletterBatchAction options could not be read', {});
         }
         // HB-1004 addendum 258: the typeof verdict accepted a
@@ -1312,6 +1480,33 @@ class NewsletterService {
                     throw new errors_js_1.KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${(0, errors_js_1.safeStringify)(action)}"`, {});
             }
         };
+        // HB-1043 addendum 10: the injected sleep was awaited
+        // bare — a sleep that never settles hung the batch
+        // forever with every collected outcome stranded. The
+        // sleep races a bound derived from the known delay
+        // (the delay plus a bounded slack); the batch owns
+        // the timer and clears it the moment the race settles.
+        // A timeout is the channel's batch-sleep-failed
+        // outcome, exactly like a rejecting sleep.
+        const sleepBounded = async () => {
+            const slackMs = Math.min(5000, Math.max(50, delayMs));
+            let timer;
+            try {
+                await Promise.race([
+                    (0, thenable_js_1.adoptThenable)(sleep(delayMs)),
+                    new Promise((_resolve, reject) => {
+                        timer = setTimeout(() => {
+                            reject(new errors_js_1.KernelError('service/batch-sleep-failed', 'the batch sleep did not settle within its bound', {}));
+                        }, delayMs + slackMs);
+                    })
+                ]);
+            }
+            finally {
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                }
+            }
+        };
         const outcomes = [];
         for (const [index, jid] of uniqueJidList.entries()) {
             if (index > 0 && delayMs > 0) {
@@ -1323,12 +1518,22 @@ class NewsletterService {
                 // the failure as its own outcome and the batch
                 // continues, per this method's contract.
                 try {
-                    await (0, thenable_js_1.adoptThenable)(sleep(delayMs));
+                    await sleepBounded();
                 }
                 catch (error) {
                     outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? error.code : 'service/batch-sleep-failed' });
                     continue;
                 }
+            }
+            // HB-631 addendum 16: the batch stops at the
+            // lifecycle boundary — an item whose turn comes
+            // after a dispose -> start cycle is not executed
+            // in the new lifecycle; it carries the disposed
+            // outcome the dispose-without-restart control
+            // already produced.
+            if (!this.epochCurrent(epochAtSend)) {
+                outcomes.push({ jid, ok: false, errorCode: 'service/disposed' });
+                continue;
             }
             try {
                 await runOne(jid);
@@ -1341,6 +1546,9 @@ class NewsletterService {
         return outcomes;
     }
     async updateNewsletter(jid, updates) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: an undefined/empty jid was dropped by
         // JSON.stringify, so the update departed without a
         // newsletter_id; an undefined update value (a name or
@@ -1359,7 +1567,9 @@ class NewsletterService {
             // point. (An empty description/picture stays legal: both
             // are recorded clear/remove shapes.)
             if (field === 'name') {
-                reqNonBlank(value, 'updateNewsletter requires a non-empty string name');
+                // HB-982 addendum 140: the rename takes the
+                // display bound at the same choke point.
+                reqDisplayText(value, 'updateNewsletter requires a non-empty string name');
             }
             // HB-1018 addendum 67: a lone-surrogate description
             // is the create hole through the update choke point
@@ -1374,6 +1584,12 @@ class NewsletterService {
             if (field === 'description' && typeof value !== 'string') {
                 throw new errors_js_1.KernelError('service/invalid-request', 'updateNewsletter description must be a string when present', {});
             }
+            // HB-982 addendum 140: a present description takes
+            // the display cap and alphabet (the empty clear
+            // shape passes both).
+            if (field === 'description' && typeof value === 'string') {
+                assertDisplayTextBound(value, 'updateNewsletter description must be display text within the length cap');
+            }
         }
         await this.iq.queryMex({ newsletter_id: channelJid, updates: { ...updates, settings: null } }, QUERY_IDS.updateMetadata, DATA_PATHS.update);
         // Picture updates carry base64 image bytes on the wire; the
@@ -1382,16 +1598,19 @@ class NewsletterService {
         if ('picture' in settings) {
             settings['picture'] = typeof settings['picture'] === 'string' && settings['picture'].length === 0 ? 'removed' : 'updated';
         }
-        this.emitEvent('newsletter-settings.update', { jid: channelJid, settings });
+        this.emitEvent('newsletter-settings.update', { jid: channelJid, settings }, epochAtSend);
     }
     async updateNewsletterName(jid, name) {
+        this.assertLive();
         return this.updateNewsletter(jid, { name });
     }
     async updateNewsletterDescription(jid, description) {
+        this.assertLive();
         return this.updateNewsletter(jid, { description });
     }
     /** Picture updates carry the image bytes base64-encoded (wire fact). */
     async updateNewsletterPicture(jid, imageBytes) {
+        this.assertLive();
         // HB-1004 addendum 188: the gate read the plain .length,
         // so a 0-byte view with a shadowed length uploaded
         // fabricated bytes and a Proxy-wrapped view threw raw
@@ -1415,39 +1634,55 @@ class NewsletterService {
         return this.updateNewsletter(jid, { picture: Buffer.from((0, safe_render_js_1.copyIntrinsicBytes)(imageBytes)).toString('base64') });
     }
     async removeNewsletterPicture(jid) {
+        this.assertLive();
         return this.updateNewsletter(jid, { picture: '' });
     }
     async followNewsletter(jid) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: an undefined/empty jid was dropped by
         // JSON.stringify inside queryMex, so the query departed
         // without a target, resolved, and emitted a success event
         // for a channel that was never named.
         const channelJid = canonicalNewsletterJid(jid, 'followNewsletter requires a channel JID');
         await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.follow, DATA_PATHS.follow);
-        this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'follow' });
+        this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'follow' }, epochAtSend);
     }
     async unfollowNewsletter(jid) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: same unguarded newsletter_id as followNewsletter above.
         const channelJid = canonicalNewsletterJid(jid, 'unfollowNewsletter requires a channel JID');
         await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow);
-        this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'unfollow' });
+        this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'unfollow' }, epochAtSend);
     }
     async muteNewsletter(jid) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: same unguarded newsletter_id as followNewsletter above.
         const channelJid = canonicalNewsletterJid(jid, 'muteNewsletter requires a channel JID');
         await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.mute, DATA_PATHS.mute);
         // HB-669: every other channel state mutation in this class
         // emits after the Mex call succeeds; mute must too, so stores
         // tracking muteState do not keep the stale value.
-        this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'ON' } });
+        this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'ON' } }, epochAtSend);
     }
     async unmuteNewsletter(jid) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-961: same unguarded newsletter_id as followNewsletter above.
         const channelJid = canonicalNewsletterJid(jid, 'unmuteNewsletter requires a channel JID');
         await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unmute, DATA_PATHS.unmute);
-        this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'OFF' } });
+        this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'OFF' } }, epochAtSend);
     }
     async reactToMessage(jid, messageId, reaction) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // Shape validation at the boundary (HB-765): an empty or
         // non-string messageId would be sent as a missing/empty
         // server_id attr (the encoder drops non-string attrs
@@ -1495,6 +1730,18 @@ class NewsletterService {
         if (reaction !== undefined && (0, safe_render_js_1.hasLoneSurrogate)(reaction)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'reactToMessage reaction must be well-formed text when present', {});
         }
+        // HB-1018 addendum 97: the reaction took no length cap
+        // and no display alphabet — an overlong or
+        // control/bidi-bearing code departed verbatim as the
+        // reaction. It takes the display bound at the same
+        // gate.
+        // HB-1018 addendum 106: a whitespace-only reaction
+        // passed the '' gate and departed as a blank set —
+        // a present reaction is trim-nonempty (removal stays
+        // the undefined case only).
+        if (reaction !== undefined && (reaction.trim().length === 0 || reaction.length > MAX_NEWSLETTER_TEXT_LENGTH || DISPLAY_TEXT_FORBIDDEN.test(reaction))) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'reactToMessage reaction must be display text within the length cap when present', {});
+        }
         const result = await (0, thenable_js_1.adoptThenable)(this.port.query({
             tag: 'message',
             attrs: {
@@ -1514,9 +1761,12 @@ class NewsletterService {
             jid: channelJid,
             messageId,
             ...(reaction ? { reaction } : {})
-        });
+        }, epochAtSend);
     }
     async fetchMessages(jid, count) {
+        this.assertLive();
+        // HB-631 addendum 16: pin the lifecycle epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-887: the jid went out verbatim as the query's `to` —
         // the encoder drops a non-string attribute and forwards an
         // empty string untouched, so a malformed address departed
@@ -1591,7 +1841,7 @@ class NewsletterService {
                 break;
             }
         }
-        this.emitEvent('newsletter.view', { jid: channelJid, count: refs.length });
+        this.emitEvent('newsletter.view', { jid: channelJid, count: refs.length }, epochAtSend);
         return refs;
     }
     /**
@@ -1602,6 +1852,7 @@ class NewsletterService {
      * invite-specific query id is recorded; see the catalog entry).
      */
     async newsletterJidFromInvite(invite) {
+        this.assertLive();
         const code = (0, exports.extractNewsletterInviteCode)(invite);
         const raw = await this.iq.queryMex({ input: { key: code, type: 'INVITE' } }, QUERY_IDS.metadata, DATA_PATHS.metadataByInvite);
         return (0, exports.parseNewsletterMetadata)(raw).id;
@@ -1614,6 +1865,7 @@ class NewsletterService {
      * structurally instead of being silently dropped.
      */
     async sendForwardChannel(jid, content, info, sender) {
+        this.assertLive();
         const channelJid = canonicalNewsletterJid(jid, 'sendForwardChannel requires a channel JID');
         // HB-902: the guard only refused an undefined sender, so a
         // null sender reached `sender.send` and surfaced as a raw
@@ -1645,6 +1897,7 @@ class NewsletterService {
         }
     }
     async getSubscribers(jid) {
+        this.assertLive();
         // HB-961: same unguarded newsletter_id as followNewsletter above.
         const channelJid = canonicalNewsletterJid(jid, 'getSubscribers requires a channel JID');
         const raw = await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.subscribers, DATA_PATHS.subscribers);

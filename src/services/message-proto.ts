@@ -14,7 +14,8 @@ import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { parseInteropJid } from './interop.js'
-import { DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
+import { computeMediaMetadata } from './media-inspect.js'
+import { computeMediaEncSha256, DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 
 // ---- errors and input guards ----------------------------------------------
@@ -40,20 +41,59 @@ const USER_SERVERS: ReadonlySet<string> = new Set(['s.whatsapp.net', 'hosted', '
  * applies (HB-974 addendum 27) instead of a looser copy that
  * only lands its verdict after an upload.
  */
+// HB-953 addendum 7: the key encoder's digit bindings
+// carried no segment cap and no chat length cap — a
+// 40-digit chat encoded into a message key no real message
+// can match, while the keep-binding and every send gate
+// refuse the same target. The bindings take the capped
+// segment discipline (at most 32 significant digits,
+// leading zeros stripped first) and the 256 address-length
+// cap the send path enforces.
+const MAX_DIGIT_ADDRESS_LENGTH = 256
+const isCappedDigitSegment = (segment: string): boolean =>
+	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
+
 export const isDigitUserAddress = (value: string): boolean => {
+	if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
+		return false
+	}
+
 	const parsed = parseJid(value)
-	return parsed !== undefined && USER_SERVERS.has(parsed.server) && /^\d+$/.test(parsed.user)
+	return parsed !== undefined && USER_SERVERS.has(parsed.server) && isCappedDigitSegment(parsed.user)
 }
 
 const isInteropChatAddress = (value: string): boolean => {
+	if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
+		return false
+	}
+
 	const parsed = parseInteropJid(value)
-	return parsed !== undefined && /^\d+$/.test(parsed.user)
+	return parsed !== undefined && isCappedDigitSegment(parsed.user)
 }
 
 /** An author address: a digit user, or the recorded interop form an interop author carries. */
 const isDigitAuthorAddress = (value: string): boolean => isDigitUserAddress(value) || isInteropChatAddress(value)
 
+/** A digit group address (HB-982 addendum 141): fields naming a group — an invite's group, a distribution's group — bind to the group domain, not to any chat domain. */
+const isDigitGroupAddress = (value: string): boolean => {
+	if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
+		return false
+	}
+
+	const parsed = parseJid(value)
+	if (parsed === undefined || parsed.server !== 'g.us') {
+		return false
+	}
+
+	const segments = parsed.user.split('-')
+	return segments.length <= 2 && segments.every(isCappedDigitSegment)
+}
+
 const isDigitChatAddress = (value: string): boolean => {
+	if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
+		return false
+	}
+
 	if (isInteropChatAddress(value)) {
 		return true
 	}
@@ -69,11 +109,14 @@ const isDigitChatAddress = (value: string): boolean => {
 		case 'lid':
 		case 'hosted.lid':
 		case 'newsletter':
-			return /^\d+$/.test(parsed.user)
-		case 'g.us':
-			return /^\d+(-\d+)?$/.test(parsed.user)
+			return isCappedDigitSegment(parsed.user)
+		case 'g.us': {
+			const segments = parsed.user.split('-')
+			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+		}
+
 		case 'broadcast':
-			return parsed.user === 'status' || /^\d+$/.test(parsed.user)
+			return parsed.user === 'status' || isCappedDigitSegment(parsed.user)
 		default:
 			return false
 	}
@@ -167,9 +210,28 @@ const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 // record kept the mangled original — the sent text and the
 // stored text silently diverged. Well-formedness binds at this
 // one encoder boundary every content string shares.
+// HB-982 addendum 142: length binds at the same boundary. A
+// content string is display text, an address, a code or a
+// JSON params blob — 256K characters leaves generous
+// headroom over every recorded shape while bounding the
+// materialisation one field can force; the total proto cap
+// below bounds their sum. Past these caps the only refusal
+// used to be the writer's session-class field-length error
+// from inside a content boundary.
+const MAX_CONTENT_STRING_LENGTH = 262_144
+/** Total encoded-size ceiling of one built message proto (HB-982 addendum 142): collections are capped per dimension, but 256 capped cards of uncapped text still materialised multi-MiB protos. Two MiB sits past every recorded shape's legitimate size and well inside the writer's per-field ceiling. */
+const MAX_MESSAGE_PROTO_BYTES = 2_097_152
+
 const reqString = (value: unknown, what: string): string => {
 	if (typeof value !== 'string' || value.length === 0 || hasLoneSurrogate(value)) {
 		fail('invalid-string', `${what} must be a non-empty string`, { what })
+	}
+
+	if ((value as string).length > MAX_CONTENT_STRING_LENGTH) {
+		fail('invalid-string', `${what} must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+			what,
+			length: (value as string).length
+		})
 	}
 
 	return value as string
@@ -182,6 +244,13 @@ const optString = (value: unknown, what: string): string | undefined => {
 
 	if (typeof value !== 'string' || hasLoneSurrogate(value)) {
 		fail('invalid-string', `${what} must be a string when present`, { what })
+	}
+
+	if ((value as string).length > MAX_CONTENT_STRING_LENGTH) {
+		fail('invalid-string', `${what} must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+			what,
+			length: (value as string).length
+		})
 	}
 
 	return value as string
@@ -255,6 +324,17 @@ const reqBytes = (value: unknown, what: string, exactLength?: number): Uint8Arra
 
 	if (exactLength !== undefined && trueByteLength(value as Uint8Array) !== exactLength) {
 		fail('invalid-bytes', `${what} must be exactly ${exactLength} bytes`, {
+			what,
+			length: trueByteLength(value as Uint8Array)
+		})
+	}
+
+	// HB-982 addendum 142: a single bytes field larger than
+	// the total proto cap can never encode — refuse it here
+	// with the content verdict instead of copying it whole
+	// into a proto the total cap then rejects.
+	if (trueByteLength(value as Uint8Array) > MAX_MESSAGE_PROTO_BYTES) {
+		fail('invalid-bytes', `${what} must be at most ${MAX_MESSAGE_PROTO_BYTES} bytes`, {
 			what,
 			length: trueByteLength(value as Uint8Array)
 		})
@@ -334,6 +414,36 @@ const optTimestampMs = (value: unknown, what: string): number | undefined => {
 	return result
 }
 
+/** Required epoch-millisecond field (HB-982 addendum 141): the reqCount sites naming an epoch took the bare safe-integer domain, so a value no peer can read as a time encoded verbatim beside siblings the wire ceiling already bound. */
+const reqTimestampMs = (value: unknown, what: string): number => {
+	const result = optTimestampMs(value, what)
+	if (result === undefined) {
+		fail('invalid-number', `${what} is required`, { what })
+	}
+
+	return result as number
+}
+
+/** Required digit group address (HB-982 addendum 141). */
+const reqGroupAddress = (value: unknown, what: string): string => {
+	const address = reqString(value, what)
+	if (!isDigitGroupAddress(address)) {
+		fail('invalid-address', `${what} must be a digit group address`, { what })
+	}
+
+	return address
+}
+
+/** Optional digit user address (HB-982 addendum 141). */
+const optUserAddress = (value: unknown, what: string): string | undefined => {
+	const address = optString(value, what)
+	if (address !== undefined && !isDigitUserAddress(address)) {
+		fail('invalid-address', `${what} must be a digit user address when present`, { what })
+	}
+
+	return address
+}
+
 const optUint32 = (value: unknown, what: string): number | undefined => {
 	const result = optCount(value, what)
 	if (result !== undefined && result > MAX_UINT32) {
@@ -359,6 +469,139 @@ const optDimension = (value: unknown, what: string): number | undefined => {
 // into the proto whole and past 10 MiB leaked a
 // session-class field-length error.
 const MAX_WAVEFORM_BYTES = 1024
+
+/**
+ * The seconds a media builder stamps (HB-1073): an explicit
+ * caller seconds always wins; without one, the duration
+ * computed from the caller's media bytes stamps when the
+ * computation proves one — its 64 MiB input cap and the
+ * stampable whole-second domain [1, 4294967295] are the
+ * computation's own, so bytes past the cap or outside the
+ * domain stamp nothing, exactly as uncomputable bytes do.
+ * A mediaBytes that is not a byte array at all is a caller
+ * shape error and refuses structured, like every other
+ * byte field at this boundary.
+ */
+const mediaSecondsOf = (explicitSeconds: unknown, mediaBytes: unknown, what: string): number | undefined => {
+	const explicit = optUint32(explicitSeconds, what)
+	if (explicit !== undefined) {
+		return explicit
+	}
+
+	if (mediaBytes === undefined) {
+		return undefined
+	}
+
+	if (!isBytesValue(mediaBytes)) {
+		fail('invalid-bytes', `${what} mediaBytes must be a Uint8Array when present`, { what })
+	}
+
+	return computeMediaMetadata(mediaBytes).seconds
+}
+
+/**
+ * The dimensions a video builder stamps (HB-1073
+ * addendum 8): the seconds wiring stamped the computed
+ * duration but left width/height purely caller-stated —
+ * a builder holding bytes that prove 640×480 encoded no
+ * dimensions when the caller stated none, and stamped a
+ * contradicting 1×1 verbatim when the caller stated one.
+ * An absent dimension stamps the computed one; a stated
+ * dimension the bytes refute refuses structured (the
+ * HB-1041 addendum 6 discipline), because the builder
+ * holds the refuting bytes in hand. A mediaBytes that
+ * is not a byte array refuses like the seconds path.
+ */
+const mediaDimensionsOf = (
+	explicitWidth: unknown,
+	explicitHeight: unknown,
+	mediaBytes: unknown
+): { width: number | undefined; height: number | undefined } => {
+	const width = optDimension(explicitWidth, 'video.width')
+	const height = optDimension(explicitHeight, 'video.height')
+	if (mediaBytes === undefined) {
+		return { width, height }
+	}
+
+	if (!isBytesValue(mediaBytes)) {
+		fail('invalid-bytes', 'video mediaBytes must be a Uint8Array when present', { what: 'video' })
+	}
+
+	const computed = computeMediaMetadata(mediaBytes)
+	if (computed.width !== undefined && width !== undefined && width !== computed.width) {
+		fail('invalid-number', 'video.width contradicts the width computed from mediaBytes', { what: 'video.width' })
+	}
+
+	if (computed.height !== undefined && height !== undefined && height !== computed.height) {
+		fail('invalid-number', 'video.height contradicts the height computed from mediaBytes', { what: 'video.height' })
+	}
+
+	return { width: width ?? computed.width, height: height ?? computed.height }
+}
+
+/**
+ * HB-957 addendum 6: the mediaBytes a builder holds are
+ * the refuting evidence for its own hash and length
+ * claims, like the dimensions of HB-1073 addendum 8 —
+ * the builder stamped computed seconds/dimensions from
+ * these bytes while a fileSha256, fileLength or
+ * fileEncSha256 the same bytes refute encoded verbatim
+ * into a proto no downloader could ever verify. Read
+ * once, guarded: an unreadable or non-bytes mediaBytes
+ * is the caller shape error the seconds path refuses.
+ * Returns an intrinsic copy so the claims are judged
+ * against the bytes as read, never a live view a
+ * getter could rewrite between the judgements.
+ */
+const mediaBytesOf = (media: MediaInput): Uint8Array | undefined => {
+	let mediaBytes: unknown
+	try {
+		mediaBytes = (media as { mediaBytes?: unknown }).mediaBytes
+	} catch {
+		fail('invalid-bytes', 'media.mediaBytes could not be read', { what: 'media.mediaBytes' })
+	}
+
+	if (mediaBytes === undefined) {
+		return undefined
+	}
+
+	if (!isBytesValue(mediaBytes) || trueByteLength(mediaBytes) <= 0) {
+		fail('invalid-bytes', 'media.mediaBytes must be a non-empty Uint8Array when present', { what: 'media.mediaBytes' })
+	}
+
+	return new Uint8Array(mediaBytes as Uint8Array)
+}
+
+/** HB-957 addendum 6: judge the hash/length claims of one media core against the bytes the builder holds (see mediaBytesOf). Absent claims are not judged; present ones the bytes refute refuse structured. */
+const verifyMediaBytesClaims = (
+	mediaBytes: Uint8Array | undefined,
+	kind: MediaCoreKind,
+	claims: { fileSha256?: Uint8Array | undefined; fileLength?: number | undefined; mediaKey?: Uint8Array | undefined; fileEncSha256?: Uint8Array | undefined }
+): void => {
+	if (mediaBytes === undefined) {
+		return
+	}
+
+	if (claims.fileLength !== undefined && claims.fileLength !== mediaBytes.length) {
+		fail('invalid-number', 'media.fileLength contradicts the length of mediaBytes', { what: 'media.fileLength' })
+	}
+
+	if (claims.fileSha256 !== undefined) {
+		const digest = new Uint8Array(createHash('sha256').update(mediaBytes).digest())
+		if (!digest.every((byte, index) => byte === (claims.fileSha256 as Uint8Array)[index])) {
+			fail('invalid-bytes', 'media.fileSha256 contradicts the SHA-256 of mediaBytes', { what: 'media.fileSha256' })
+		}
+	}
+
+	if (claims.fileEncSha256 !== undefined && claims.mediaKey !== undefined) {
+		const expected = computeMediaEncSha256(claims.mediaKey, kind, mediaBytes)
+		if (!expected.every((byte, index) => byte === (claims.fileEncSha256 as Uint8Array)[index])) {
+			fail('invalid-bytes', 'media.fileEncSha256 contradicts the encrypted SHA-256 of mediaBytes under media.mediaKey', {
+				what: 'media.fileEncSha256'
+			})
+		}
+	}
+}
 
 const optWaveformBytes = (value: unknown, what: string): Uint8Array | undefined => {
 	const waveform = optBytes(value, what)
@@ -537,11 +780,47 @@ export interface ForwardedNewsletterInfo {
 	forwardingScore?: number
 }
 
+/**
+ * One status attribution entry (D-1704-C addendum 2): the
+ * recorded attribution type of a status post, carried on the
+ * wire as a StatusAttribution sub-message (type field 1)
+ * inside ContextInfo field 65. The recorded type domain is
+ * the schema enum (0..8) plus the newsletter-status type 9
+ * the channel-status publish carries.
+ */
+export interface StatusAttributionInput {
+	type: number
+}
+
+/**
+ * The recorded feature-eligibility facet (D-1704-C addendum
+ * 2): whether the status may be reshared, carried on the
+ * wire as the FeatureEligibilities sub-message (canBeReshared
+ * field 4) inside ContextInfo field 49.
+ */
+export interface FeatureEligibilitiesInput {
+	canBeReshared?: boolean
+}
+
+/**
+ * The channel-status attribution a content value carries
+ * (D-1704-C addendum 2): the statusAttributions entries plus
+ * the feature eligibilities, merged onto the content by the
+ * channel-status publish surface and encoded here into the
+ * content's ContextInfo (fields 65 and 49).
+ */
+export interface ChannelStatusAttributionInput {
+	statusAttributions?: StatusAttributionInput[]
+	featureEligibilities?: FeatureEligibilitiesInput
+}
+
 interface Contextual {
 	mentions?: string[]
 	quoted?: QuotedRef
 	/** The sender's group member label (HB-1052), carried on the wire as ContextInfo field 62. */
 	memberLabel?: MemberLabelInput
+	/** The channel-status attribution (D-1704-C addendum 2), carried on the wire as ContextInfo fields 65 and 49. */
+	channelStatusAttribution?: ChannelStatusAttributionInput
 	forwardedNewsletter?: ForwardedNewsletterInfo
 	/**
 	 * Group status mark (D-2387-A, recorded fact): on the wire this
@@ -600,6 +879,16 @@ export interface ImageInput extends MediaInput {
 
 export interface VideoInput extends MediaInput {
 	seconds?: number
+	/**
+	 * The media bytes themselves, when the caller holds them
+	 * (HB-1073): a local computation source only, never a
+	 * wire field. Without an explicit seconds the encoder
+	 * stamps the duration computed from these bytes (MP4
+	 * mvhd), bounded by the computation's 64 MiB cap and
+	 * its stampable domain; an explicit seconds always wins,
+	 * and bytes that compute nothing stamp no seconds.
+	 */
+	mediaBytes?: Uint8Array
 	gifPlayback?: boolean
 	height?: number
 	width?: number
@@ -610,6 +899,17 @@ export interface VideoInput extends MediaInput {
 
 export interface AudioInput extends MediaInput {
 	seconds?: number
+	/**
+	 * The media bytes themselves, when the caller holds them
+	 * (HB-1073): a local computation source only, never a
+	 * wire field. Without an explicit seconds the encoder
+	 * stamps the duration computed from these bytes (MP3 /
+	 * AMR / MP4 / Ogg-Opus), bounded by the computation's
+	 * 64 MiB cap and its stampable domain; an explicit
+	 * seconds always wins, and bytes that compute nothing
+	 * stamp no seconds.
+	 */
+	mediaBytes?: Uint8Array
 	ptt?: boolean
 	waveform?: Uint8Array
 }
@@ -774,10 +1074,51 @@ export interface ProductInput extends Contextual {
 	image?: MediaInput
 }
 
+export interface AiRichUnifiedResponse {
+	/** GenAI unified-response payload as a JSON string (field 1). */
+	data?: string
+	/** The same payload gzip-compressed (field 2). */
+	gzipData?: Uint8Array
+}
+
+/**
+ * One rich sub-message (HB-1066): messageType 1,
+ * messageText 3, and the recorded per-kind metadata
+ * payloads — gridImage 2, image 4, code 5, table 6,
+ * dynamic 7, latex 8, map 9, contentItems 10. The
+ * metadata payloads ride as their recorded sub-message
+ * bytes: this layer allocates the fields and preserves
+ * them byte-exact across generate↔relay without
+ * inventing inner shapes the catalog has not recorded.
+ */
+export interface AiRichSubmessage {
+	messageType?: number
+	messageText?: string
+	gridImage?: Uint8Array
+	image?: Uint8Array
+	code?: Uint8Array
+	table?: Uint8Array
+	dynamic?: Uint8Array
+	latex?: Uint8Array
+	map?: Uint8Array
+	contentItems?: Uint8Array
+}
+
 export interface AiRichInput extends Contextual {
 	text: string
 	/** Further text sub-messages, in order, after the primary text sub-message. The rich shape carries repeated sub-messages; the surface keeps the first one as `text` so single-text values stay unchanged. */
 	additionalTexts?: string[]
+	/**
+	 * The full sub-message list (HB-1066), metadata
+	 * included. When present it is authoritative:
+	 * `additionalTexts` must be absent, and `text`
+	 * mirrors the first text sub-message ('' when the
+	 * response carries metadata only). Parse always
+	 * surfaces it beside the derived text fields.
+	 */
+	submessages?: AiRichSubmessage[]
+	/** The unified-response payload (field 3, HB-1066). */
+	unifiedResponse?: AiRichUnifiedResponse
 }
 
 /**
@@ -890,6 +1231,15 @@ export interface RichTagCardSubmessage {
 	/** Recorded sub-message type (2 = text). Defaults to 2 when a text is carried. */
 	messageType?: number
 	messageText?: string
+	/** Recorded per-kind metadata payloads (HB-1066), carried as their sub-message bytes. */
+	gridImage?: Uint8Array
+	image?: Uint8Array
+	code?: Uint8Array
+	table?: Uint8Array
+	dynamic?: Uint8Array
+	latex?: Uint8Array
+	map?: Uint8Array
+	contentItems?: Uint8Array
 }
 
 /**
@@ -912,6 +1262,14 @@ export interface RichTagCardInput {
 	caps?: (string | number)[]
 	/** Bot JID stamped into the inner forward info; defaults to the recorded bot address. */
 	botJid?: string
+	/** Bot metadata disclaimer text (field 11, HB-1067); the recorded envelope stamps it even when empty. */
+	messageDisclaimerText?: string
+	/** Bot metadata response id (field 26, HB-1067). */
+	botResponseId?: string
+	/** Bot metadata prompt-template key (field 47 → BotPromptTemplateMetadata.promptKey 1, HB-1065/HB-1068). */
+	promptKey?: string
+	/** The unified-response payload on the inner rich message (field 3, HB-1066). */
+	unifiedResponse?: AiRichUnifiedResponse
 }
 
 export interface ForwardInput {
@@ -1209,18 +1567,98 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'appStateSyncKeyRequest'
 ])
 
+/** Contextual facet names that may sit at the content root beside the shape key (HB-729 addendum 26). */
+const ROOT_FACET_KEYS: ReadonlySet<string> = new Set(['mentions', 'quoted', 'channelStatusAttribution', 'forwardedNewsletter', 'groupStatus'])
+
 /** The single shape key of a content value; malformed unions are rejected structurally. */
 export const contentKindOf = (content: ContentInput): string => {
 	if (!isRecord(content)) {
 		fail('invalid-content', 'content must be an object with exactly one shape key')
 	}
 
-	const keys = Object.keys(content as Record<string, unknown>).filter((key) => CONTENT_KEYS.has(key))
+	// HB-1004 addendum 300: the key walk itself is guarded —
+	// a proxy whose ownKeys trap throws used to escape this
+	// boundary as a raw error without a content/* code.
+	let allKeys: string[] = []
+	try {
+		allKeys = Object.keys(content as Record<string, unknown>)
+	} catch {
+		fail('invalid-content', 'content could not be read (an accessor threw)')
+	}
+
+	const keys = allKeys.filter((key) => CONTENT_KEYS.has(key))
 	if (keys.length !== 1) {
 		fail('invalid-content', `content must carry exactly one known shape key, got ${keys.length}`, { keys })
 	}
 
+	// Foreign root keys are refused at the encode pin
+	// (HB-729 addendum 26), not here: this probe also runs
+	// ahead of verdicts that outrank the encode refusal —
+	// a re-send under a spent id with uncanonicalisable
+	// content must read as the duplicate-id conflict it
+	// is (HB-737 addendum 6), never as a key complaint.
+
 	return keys[0] as string
+}
+
+/**
+ * Pin the content's top level for encoding (HB-1004
+ * addendum 300): the shape slot and the root attribution
+ * are read exactly once, under a guard — a throwing slot
+ * getter used to escape encodeShape's per-case reads as
+ * a raw error, and a flipping getter could answer the
+ * kind check and the encoder differently. Only the top
+ * level is pinned: the slot's own fields keep their
+ * per-site guards (the addendum-110 pinning pattern),
+ * whose verdicts name the field that refused.
+ */
+const pinContentForEncode = (content: ContentInput, kind: string): ContentInput => {
+	try {
+		const record = content as Record<string, unknown>
+		// HB-729 addendum 26: a foreign key beside the shape
+		// key (a typo'd facet above all) used to vanish
+		// silently — the encode succeeded and the stanza
+		// simply never carried what the caller asked for.
+		// Unknown root keys refuse by name at this encode
+		// boundary; the Contextual facet names are the
+		// recorded root facets beside the shape key.
+		for (const key of Object.keys(record)) {
+			if (key !== kind && !ROOT_FACET_KEYS.has(key)) {
+				fail('invalid-content', `content received an unrecognised key: ${key}`, { key })
+			}
+		}
+
+		const slot = record[kind]
+		const pinned: Record<string, unknown> = { [kind]: slot }
+		// HB-729 addendum 26: a Contextual facet at the root
+		// beside a record slot belongs inside that record —
+		// the pin carries only the slot, so a root facet
+		// here would vanish silently; refuse it by name.
+		// Beside the string slot (text) the root facets ARE
+		// the shape's contextual fields and ride along.
+		for (const facet of ROOT_FACET_KEYS) {
+			const value = record[facet]
+			if (value === undefined) {
+				continue
+			}
+
+			if (typeof slot === 'string' || facet === 'channelStatusAttribution') {
+				pinned[facet] = value
+			} else {
+				fail('invalid-content', `content.${facet} belongs inside the ${kind} shape, not at the content root`, { key: facet })
+			}
+		}
+
+		return pinned as ContentInput
+	} catch (err) {
+		// The facet refusal above is already structured;
+		// only a raw accessor throw takes the generic verdict.
+		if (err instanceof KernelError) {
+			throw err
+		}
+
+		return fail('invalid-content', 'content could not be read (an accessor threw)')
+	}
 }
 
 // ---- low-level field helpers ------------------------------------------------
@@ -1337,6 +1775,45 @@ const CHAT_THEME_WALLPAPER_KEYS: ReadonlySet<string> = new Set([
 	'mediaKey',
 	'fileEncSha256',
 	'fileSha256'
+])
+
+/**
+ * Reject keys a shape record does not name (HB-729
+ * addendum 26): a foreign or typo'd key inside a shape
+ * used to vanish from the encode while the send reported
+ * success. The key walk is guarded like the theme twin
+ * below, and the refusal names the key.
+ */
+const rejectUnknownShapeKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[] = []
+	try {
+		keys = Object.keys(record)
+	} catch {
+		fail('invalid-content', `${what} could not be read`, { what })
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			fail('invalid-content', `${what} received an unrecognised key: ${key}`, { what, key })
+		}
+	}
+}
+
+/** Location record keys: its own facets plus the Contextual surface every contextual shape may carry. */
+const LOCATION_KEYS: ReadonlySet<string> = new Set([
+	'latitude',
+	'longitude',
+	'name',
+	'address',
+	'accuracyInMeters',
+	'caption',
+	'live',
+	'mentions',
+	'quoted',
+	'memberLabel',
+	'channelStatusAttribution',
+	'forwardedNewsletter',
+	'groupStatus'
 ])
 
 const rejectUnknownThemeKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
@@ -1655,6 +2132,17 @@ const fDouble = (fields: ProtoField[], field: number): number | undefined => {
 
 // ---- shared sub-message builders ---------------------------------------------
 
+/**
+ * Cap on message-key identifiers (HB-982 addendum 84),
+ * mirroring the receive boundary's identifier cap: a key
+ * id past it names no bound target. The encode side
+ * refuses past it too (HB-982 addendum 137) — a giant id
+ * used to encode, send and commit while this tree's own
+ * parser emptied it on read-back, so the key we emitted
+ * could never match a real message.
+ */
+const MAX_MESSAGE_KEY_IDENTIFIER_LENGTH = 1024
+
 const validateQuoted = (value: unknown): QuotedRef => {
 	const quoted = reqRecord(value, 'quoted')
 	const id = quoted['id']
@@ -1667,6 +2155,7 @@ const validateQuoted = (value: unknown): QuotedRef => {
 	if (
 		typeof id !== 'string' ||
 		id.length === 0 ||
+		id.length > MAX_MESSAGE_KEY_IDENTIFIER_LENGTH ||
 		/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id) ||
 		typeof chat !== 'string' ||
 		chat.length === 0 ||
@@ -1698,6 +2187,8 @@ interface ContextPatch {
 	mentions?: string[]
 	quoted?: QuotedRef
 	memberLabel?: MemberLabelInput
+	statusAttributions?: StatusAttributionInput[]
+	featureEligibilities?: FeatureEligibilitiesInput
 	isForwarded?: boolean
 	forwardingScore?: number
 	forwardedNewsletter?: ForwardedNewsletterInfo
@@ -1807,6 +2298,119 @@ const validateForwardedNewsletter = (value: unknown): ForwardedNewsletterInfo =>
 	return result
 }
 
+/** Cap on status attribution entries one context carries (D-1704-C addendum 2): the list is caller-built, so it takes the rich-collection bound. */
+const MAX_STATUS_ATTRIBUTIONS = 64
+
+/** Highest recorded status attribution type: the schema enum runs 0..8 and the newsletter-status type is 9 (D-1704-C addendum 2). */
+const MAX_STATUS_ATTRIBUTION_TYPE = 9
+
+const STATUS_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set(['statusAttributions', 'featureEligibilities'])
+const STATUS_ATTRIBUTION_ENTRY_KEYS: ReadonlySet<string> = new Set(['type'])
+const FEATURE_ELIGIBILITIES_KEYS: ReadonlySet<string> = new Set(['canBeReshared'])
+
+const rejectUnknownAttributionKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[] = []
+	try {
+		keys = Object.keys(record)
+	} catch {
+		fail('invalid-status-attribution', `${what} could not be read`, { what })
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			fail('invalid-status-attribution', `${what} received an unrecognised key: ${key}`, { what, key })
+		}
+	}
+}
+
+/**
+ * Validate a caller-supplied channel-status attribution for
+ * encoding (D-1704-C addendum 2). Only the recorded facets
+ * encode: statusAttributions entries carrying a type inside
+ * the recorded enum domain (a safe integer, 0..9) and a
+ * featureEligibilities record whose canBeReshared is a
+ * boolean. Anything else — an unrecorded key, an out-of-domain
+ * type, an attribution naming no facet at all — refuses
+ * structured instead of encoding a different attribution
+ * than the caller asked for.
+ */
+const validateChannelStatusAttribution = (value: unknown, what: string): ChannelStatusAttributionInput => {
+	const record = reqRecord(value, what)
+	rejectUnknownAttributionKeys(record, STATUS_ATTRIBUTION_KEYS, what)
+	const result: ChannelStatusAttributionInput = {}
+	const attributionsRaw = record['statusAttributions']
+	if (attributionsRaw !== undefined) {
+		if (!isArrayValue(attributionsRaw) || attributionsRaw.length === 0) {
+			fail('invalid-status-attribution', `${what}.statusAttributions must be a non-empty array when present`, { what })
+		}
+
+		checkCollectionCap((attributionsRaw as unknown[]).length, MAX_STATUS_ATTRIBUTIONS, 'invalid-status-attribution', `${what}.statusAttributions`)
+		const attributions: StatusAttributionInput[] = []
+		for (const entryRaw of attributionsRaw as unknown[]) {
+			const entry = reqRecord(entryRaw, `${what}.statusAttributions[]`)
+			rejectUnknownAttributionKeys(entry, STATUS_ATTRIBUTION_ENTRY_KEYS, `${what}.statusAttributions[]`)
+			const type = entry['type']
+			if (typeof type !== 'number' || !Number.isSafeInteger(type) || type < 0 || type > MAX_STATUS_ATTRIBUTION_TYPE) {
+				fail('invalid-status-attribution', `${what}.statusAttributions[].type must be a safe integer inside the recorded attribution type domain (0..${MAX_STATUS_ATTRIBUTION_TYPE})`, {
+					what
+				})
+			}
+
+			attributions.push({ type: type as number })
+		}
+
+		result.statusAttributions = attributions
+	}
+
+	const eligibilitiesRaw = record['featureEligibilities']
+	if (eligibilitiesRaw !== undefined) {
+		const eligibilities = reqRecord(eligibilitiesRaw, `${what}.featureEligibilities`)
+		rejectUnknownAttributionKeys(eligibilities, FEATURE_ELIGIBILITIES_KEYS, `${what}.featureEligibilities`)
+		const canBeReshared = eligibilities['canBeReshared']
+		if (canBeReshared !== undefined && typeof canBeReshared !== 'boolean') {
+			fail('invalid-status-attribution', `${what}.featureEligibilities.canBeReshared must be a boolean when present`, { what })
+		}
+
+		result.featureEligibilities = canBeReshared !== undefined ? { canBeReshared: canBeReshared as boolean } : {}
+	}
+
+	if (result.statusAttributions === undefined && result.featureEligibilities === undefined) {
+		fail('invalid-status-attribution', `${what} must carry statusAttributions or featureEligibilities`, { what })
+	}
+
+	return result
+}
+
+/** Encode one status attribution entry: type (1). */
+const buildStatusAttributionBytes = (input: StatusAttributionInput): Uint8Array => new ProtoWriter().varintField(1, input.type).finish()
+
+/** Encode the feature eligibilities sub-message: canBeReshared (4), only when stated. */
+const buildFeatureEligibilitiesBytes = (input: FeatureEligibilitiesInput): Uint8Array => {
+	const writer = new ProtoWriter()
+	if (input.canBeReshared !== undefined) {
+		writer.boolField(4, input.canBeReshared)
+	}
+
+	return writer.finish()
+}
+
+/**
+ * Parse one status attribution entry (D-1704-C addendum 2).
+ * A type outside the recorded enum domain reads as malformed
+ * (undefined), like a ghost mention: the message itself is
+ * sound, only the attribution entry is not.
+ */
+const parseStatusAttribution = (bytes: Uint8Array): StatusAttributionInput | undefined => {
+	const type = fNum(readProtoFields(bytes), 1)
+	return type !== undefined && type <= MAX_STATUS_ATTRIBUTION_TYPE ? { type } : undefined
+}
+
+/** Parse the feature eligibilities sub-message: canBeReshared (4) surfaces only when stated. */
+const parseFeatureEligibilities = (bytes: Uint8Array): FeatureEligibilitiesInput => {
+	const canBeReshared = fBool(readProtoFields(bytes), 4)
+	return canBeReshared !== undefined ? { canBeReshared } : {}
+}
+
 const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefined => {
 	// Two recorded context facets carry field NAMES but no recorded
 	// field NUMBER anywhere in the tree's sources. Encoding either
@@ -1869,8 +2473,21 @@ const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefine
 		any = true
 	}
 
+	if (patch.featureEligibilities !== undefined) {
+		writer.bytesField(49, buildFeatureEligibilitiesBytes(patch.featureEligibilities))
+		any = true
+	}
+
 	if (patch.memberLabel !== undefined) {
 		writer.bytesField(62, buildMemberLabelBytes(patch.memberLabel))
+		any = true
+	}
+
+	if (patch.statusAttributions !== undefined) {
+		for (const attribution of patch.statusAttributions) {
+			writer.bytesField(65, buildStatusAttributionBytes(attribution))
+		}
+
 		any = true
 	}
 
@@ -1890,6 +2507,17 @@ const contextPatchOf = (input: Contextual, extra?: ContextPatch): ContextPatch =
 
 	if ((input as Record<string, unknown>)['memberLabel'] !== undefined) {
 		patch.memberLabel = validateMemberLabelInput((input as Record<string, unknown>)['memberLabel'], 'memberLabel')
+	}
+
+	if ((input as Record<string, unknown>)['channelStatusAttribution'] !== undefined) {
+		const attribution = validateChannelStatusAttribution((input as Record<string, unknown>)['channelStatusAttribution'], 'channelStatusAttribution')
+		if (attribution.statusAttributions !== undefined) {
+			patch.statusAttributions = attribution.statusAttributions
+		}
+
+		if (attribution.featureEligibilities !== undefined) {
+			patch.featureEligibilities = attribution.featureEligibilities
+		}
 	}
 
 	if ((input as Record<string, unknown>)['forwardedNewsletter'] !== undefined) {
@@ -1986,6 +2614,11 @@ const parseContextInfo = (bytes: Uint8Array | undefined, depth = 0): ContextPatc
 		// form, and committing it stored a quote reference
 		// to a conversation that does not exist.
 		const ghostKey =
+			// HB-982 addendum 137: an overlong quoted id is
+			// the same ghost — parseMessageKey empties ids
+			// past the cap, and a quoted reference retained
+			// at 5.000 characters matched nothing either.
+			quoted.id.length > MAX_MESSAGE_KEY_IDENTIFIER_LENGTH ||
 			[quoted.id, quoted.chat, quoted.sender].some(
 				(part) => part.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(part)
 			) ||
@@ -2049,6 +2682,45 @@ const parseContextInfo = (bytes: Uint8Array | undefined, depth = 0): ContextPatc
 		}
 	}
 
+	// D-1704-C addendum 2: ContextInfo field 49 carries the
+	// feature eligibilities and the repeated field 65 the
+	// status attributions. Malformed facets degrade like the
+	// member label above — an unreadable eligibilities
+	// sub-message drops, an attribution entry outside the
+	// recorded type domain drops, and the surplus past the
+	// encoder's cap drops without spending the parent parse.
+	const eligibilitiesBytes = fBytes(fields, 49)
+	if (eligibilitiesBytes !== undefined) {
+		try {
+			patch.featureEligibilities = parseFeatureEligibilities(eligibilitiesBytes)
+		} catch {
+			// The eligibilities facet is unreadable; the
+			// message itself stands without it.
+		}
+	}
+
+	const attributions: StatusAttributionInput[] = []
+	for (const entryBytes of fAllBytes(fields, 65)) {
+		if (attributions.length >= MAX_STATUS_ATTRIBUTIONS) {
+			break
+		}
+
+		let attribution: StatusAttributionInput | undefined
+		try {
+			attribution = parseStatusAttribution(entryBytes)
+		} catch {
+			attribution = undefined
+		}
+
+		if (attribution !== undefined) {
+			attributions.push(attribution)
+		}
+	}
+
+	if (attributions.length > 0) {
+		patch.statusAttributions = attributions
+	}
+
 	return patch
 }
 
@@ -2065,6 +2737,13 @@ const applyContext = <T extends Contextual>(target: T, patch: ContextPatch): T =
 		target.memberLabel = patch.memberLabel
 	}
 
+	if (patch.statusAttributions !== undefined || patch.featureEligibilities !== undefined) {
+		target.channelStatusAttribution = {
+			...(patch.statusAttributions !== undefined ? { statusAttributions: patch.statusAttributions } : {}),
+			...(patch.featureEligibilities !== undefined ? { featureEligibilities: patch.featureEligibilities } : {})
+		}
+	}
+
 	return target
 }
 
@@ -2074,13 +2753,237 @@ const applyContext = <T extends Contextual>(target: T, patch: ContextPatch): T =
 const MAX_RICH_TAG_CARD_CAPS = 64
 /** Recorded default bot address stamped into the card's forward info. */
 const RICH_TAG_CARD_DEFAULT_BOT_JID = '0@bot'
+/** Caps on the unified-response payload (HB-1066): a JSON document or its gzip form, never an unbounded blob. */
+const MAX_UNIFIED_RESPONSE_DATA_CHARS = 1_000_000
+const MAX_UNIFIED_RESPONSE_GZIP_BYTES = 1024 * 1024
+/** Cap on one rich sub-message metadata payload (HB-1066). */
+const MAX_RICH_METADATA_BYTES = 256 * 1024
+/** Caps on the bot-metadata text fields (HB-1065/HB-1067/HB-1068). */
+const MAX_BOT_DISCLAIMER_CHARS = 4096
+const MAX_BOT_RESPONSE_ID_CHARS = 256
+const MAX_BOT_PROMPT_KEY_CHARS = 256
+
+type RichMetadataKey = 'gridImage' | 'image' | 'code' | 'table' | 'dynamic' | 'latex' | 'map' | 'contentItems'
+
+const RICH_METADATA_FIELDS: ReadonlyArray<readonly [RichMetadataKey, number]> = [
+	['gridImage', 2],
+	['image', 4],
+	['code', 5],
+	['table', 6],
+	['dynamic', 7],
+	['latex', 8],
+	['map', 9],
+	['contentItems', 10]
+]
+
+/** Validate one unified-response payload for encoding (HB-1066). */
+const validateUnifiedResponse = (value: unknown, what: string): AiRichUnifiedResponse => {
+	const record = reqRecord(value, what)
+	const normalized: AiRichUnifiedResponse = {}
+	const data = record['data']
+	if (data !== undefined) {
+		if (typeof data !== 'string' || data.length === 0 || data.length > MAX_UNIFIED_RESPONSE_DATA_CHARS || hasLoneSurrogate(data)) {
+			fail('invalid-rich', `${what}.data must be a non-empty JSON string within the unified-response cap`, { what })
+		}
+
+		try {
+			JSON.parse(data as string)
+		} catch {
+			fail('invalid-rich', `${what}.data must be parseable JSON`, { what })
+		}
+
+		normalized.data = data as string
+	}
+
+	const gzipData = record['gzipData']
+	if (gzipData !== undefined) {
+		if (!(gzipData instanceof Uint8Array) || trueByteLength(gzipData) === 0 || trueByteLength(gzipData) > MAX_UNIFIED_RESPONSE_GZIP_BYTES) {
+			fail('invalid-rich', `${what}.gzipData must be non-empty bytes within the unified-response cap`, { what })
+		}
+
+		normalized.gzipData = new Uint8Array(gzipData as Uint8Array)
+	}
+
+	if (normalized.data === undefined && normalized.gzipData === undefined) {
+		fail('invalid-rich', `${what} needs a data or gzipData payload`, { what })
+	}
+
+	return normalized
+}
+
+const buildUnifiedResponseBytes = (unified: AiRichUnifiedResponse): Uint8Array => {
+	const writer = new ProtoWriter()
+	if (unified.data !== undefined) {
+		writer.stringField(1, unified.data)
+	}
+
+	if (unified.gzipData !== undefined) {
+		writer.bytesField(2, unified.gzipData)
+	}
+
+	return writer.finish()
+}
+
+/** Parse one unified-response payload; an out-of-domain field reads as absent (HB-1066). */
+const parseUnifiedResponse = (bytes: Uint8Array): AiRichUnifiedResponse | undefined => {
+	const fields = readProtoFields(bytes)
+	const parsed: AiRichUnifiedResponse = {}
+	const data = fString(fields, 1)
+	if (data !== undefined && data.length > 0 && data.length <= MAX_UNIFIED_RESPONSE_DATA_CHARS && !hasLoneSurrogate(data)) {
+		parsed.data = data
+	}
+
+	const gzipData = fBytes(fields, 2)
+	if (gzipData !== undefined && trueByteLength(gzipData) > 0 && trueByteLength(gzipData) <= MAX_UNIFIED_RESPONSE_GZIP_BYTES) {
+		parsed.gzipData = gzipData
+	}
+
+	return parsed.data === undefined && parsed.gzipData === undefined ? undefined : parsed
+}
+
+/** Validate one rich sub-message's metadata payloads for encoding (HB-1066). */
+const validateRichMetadata = (sub: Record<string, unknown>, what: string): Partial<AiRichSubmessage> => {
+	const metadata: Partial<AiRichSubmessage> = {}
+	for (const [key] of RICH_METADATA_FIELDS) {
+		const value = sub[key]
+		if (value === undefined) {
+			continue
+		}
+
+		if (!(value instanceof Uint8Array) || trueByteLength(value) === 0 || trueByteLength(value) > MAX_RICH_METADATA_BYTES) {
+			fail('invalid-rich', `${what}.${key} must be non-empty bytes within the rich metadata cap`, { what })
+		}
+
+		metadata[key] = new Uint8Array(value as Uint8Array)
+	}
+
+	return metadata
+}
+
+const buildRichSubmessageBytes = (sub: AiRichSubmessage): Uint8Array => {
+	const writer = new ProtoWriter().varintField(1, sub.messageType ?? 2)
+	for (const [key, field] of RICH_METADATA_FIELDS) {
+		const value = sub[key]
+		if (value !== undefined) {
+			writer.bytesField(field, value)
+		}
+	}
+
+	if (sub.messageText !== undefined) {
+		writer.stringField(3, sub.messageText)
+	}
+
+	return writer.finish()
+}
+
+/** Parse one rich sub-message, metadata included; an out-of-domain metadata payload reads as absent (HB-1066). */
+const parseRichSubmessage = (bytes: Uint8Array): AiRichSubmessage => {
+	const fields = readProtoFields(bytes)
+	const entry: AiRichSubmessage = {}
+	const type = fNum(fields, 1)
+	if (type !== undefined) {
+		entry.messageType = type
+	}
+
+	const text = fString(fields, 3)
+	// HB-609 addendum 78: a present-but-empty text field is
+	// the ghost spelling the encoder refuses — it names no
+	// text, so the entry carries none (a metadata payload
+	// beside it stays sound on its own).
+	if (text !== undefined && text.length > 0) {
+		entry.messageText = text
+	}
+
+	for (const [key, field] of RICH_METADATA_FIELDS) {
+		const value = fBytes(fields, field)
+		if (value !== undefined && trueByteLength(value) > 0 && trueByteLength(value) <= MAX_RICH_METADATA_BYTES) {
+			entry[key] = value
+		}
+	}
+
+	return entry
+}
+
+/** A rich sub-message is sound when it carries a type, a text, or a metadata payload (HB-1066). */
+const isSoundRichSubmessage = (sub: AiRichSubmessage): boolean =>
+	sub.messageType !== undefined ||
+	(sub.messageText !== undefined && sub.messageText.length > 0) ||
+	RICH_METADATA_FIELDS.some(([key]) => sub[key] !== undefined)
+
+/**
+ * Recorded rich sub-message type values (HB-1075): the
+ * catalog records TEXT 2 and CODE 5 (its golden vector);
+ * the table/latex/image sub-message type values are not
+ * recorded, so their builders below take the type from
+ * the caller instead of inventing one. The donor's typed
+ * inner shapes (tokenized code, table rows, latex source,
+ * reelItem, carousel) stay deferred until byte-verified
+ * vectors exist — HB-1075's own adoption condition — and
+ * what is allocated here is the recorded-bytes sub-message
+ * surface for code/table/latex/inlineImage with parity
+ * vectors in the catalog.
+ */
+export const RICH_SUBMESSAGE_TYPE = Object.freeze({ TEXT: 2, CODE: 5 } as const)
+
+const validateRecordedRichBytes = (value: unknown, what: string): Uint8Array => {
+	if (!(value instanceof Uint8Array) || trueByteLength(value) === 0 || trueByteLength(value) > MAX_RICH_METADATA_BYTES) {
+		fail('invalid-rich', `${what} must be non-empty recorded sub-message bytes within the rich metadata cap`, { what })
+	}
+
+	// Recorded bytes are a sub-message: well-formed
+	// protobuf is the one verdict this layer can honestly
+	// apply without inventing the inner shape.
+	try {
+		readProtoFields(value as Uint8Array)
+	} catch {
+		fail('invalid-rich', `${what} must be a well-formed recorded sub-message`, { what })
+	}
+
+	return new Uint8Array(value as Uint8Array)
+}
+
+const validateRichSubmessageType = (value: unknown, what: string): number => {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 0x7fffffff) {
+		fail('invalid-rich', `${what} must be a recorded sub-message type value`, { what })
+	}
+
+	return value as number
+}
+
+/** Build a code sub-message from its recorded bytes (HB-1075; type 5 is the catalog-recorded value). */
+export const richCodeSubmessage = (recordedBytes: Uint8Array): AiRichSubmessage => ({
+	messageType: RICH_SUBMESSAGE_TYPE.CODE,
+	code: validateRecordedRichBytes(recordedBytes, 'rich code sub-message')
+})
+
+/** Build a table sub-message from its recorded bytes (HB-1075); the type value is caller-recorded. */
+export const richTableSubmessage = (recordedBytes: Uint8Array, messageType: number): AiRichSubmessage => ({
+	messageType: validateRichSubmessageType(messageType, 'rich table sub-message type'),
+	table: validateRecordedRichBytes(recordedBytes, 'rich table sub-message')
+})
+
+/** Build a latex sub-message from its recorded bytes (HB-1075); the type value is caller-recorded. */
+export const richLatexSubmessage = (recordedBytes: Uint8Array, messageType: number): AiRichSubmessage => ({
+	messageType: validateRichSubmessageType(messageType, 'rich latex sub-message type'),
+	latex: validateRecordedRichBytes(recordedBytes, 'rich latex sub-message')
+})
+
+/** Build an inline-image sub-message from its recorded bytes (HB-1075; rides the recorded image field 4). */
+export const richInlineImageSubmessage = (recordedBytes: Uint8Array, messageType: number): AiRichSubmessage => ({
+	messageType: validateRichSubmessageType(messageType, 'rich inline-image sub-message type'),
+	image: validateRecordedRichBytes(recordedBytes, 'rich inline-image sub-message')
+})
 
 interface NormalizedRichTagCard {
-	submessages: { messageType: number; messageText?: string }[]
+	submessages: AiRichSubmessage[]
 	botJid: string
 	modelNameOverride?: string
 	invokerJid?: string
 	caps?: number[]
+	messageDisclaimerText?: string
+	botResponseId?: string
+	promptKey?: string
+	unifiedResponse?: AiRichUnifiedResponse
 }
 
 const normalizeRichTagCardCap = (cap: unknown, index: number): number => {
@@ -2103,7 +3006,7 @@ const normalizeRichTagCardCap = (cap: unknown, index: number): number => {
 const validateRichTagCardInput = (value: unknown): NormalizedRichTagCard => {
 	const record = reqRecord(value, 'richTagCard')
 	const subsRaw = record['submessages']
-	let submessages: { messageType: number; messageText?: string }[]
+	let submessages: AiRichSubmessage[]
 	if (isArrayValue(subsRaw) && subsRaw.length > 0) {
 		submessages = subsRaw.map((entry, index) => {
 			const sub = reqRecord(entry, `richTagCard.submessages[${index}]`)
@@ -2117,11 +3020,12 @@ const validateRichTagCardInput = (value: unknown): NormalizedRichTagCard => {
 				fail('invalid-rich-tag-card', `richTagCard.submessages[${index}].messageText must be a string`, { index })
 			}
 
-			if (typeRaw === undefined && textRaw === undefined) {
-				fail('invalid-rich-tag-card', `richTagCard.submessages[${index}] carries neither a type nor a text`, { index })
+			const metadata = validateRichMetadata(sub, `richTagCard.submessages[${index}]`)
+			if (typeRaw === undefined && textRaw === undefined && Object.keys(metadata).length === 0) {
+				fail('invalid-rich-tag-card', `richTagCard.submessages[${index}] carries neither a type, a text, nor metadata`, { index })
 			}
 
-			const normalized: { messageType: number; messageText?: string } = { messageType: (typeRaw as number | undefined) ?? 2 }
+			const normalized: AiRichSubmessage = { messageType: (typeRaw as number | undefined) ?? 2, ...metadata }
 			if (textRaw !== undefined) {
 				normalized.messageText = textRaw as string
 			}
@@ -2187,6 +3091,51 @@ const validateRichTagCardInput = (value: unknown): NormalizedRichTagCard => {
 		normalized.botJid = botJid as string
 	}
 
+	// HB-1067: the bot-metadata disclaimer (field 11) is
+	// stamped even when empty by the recorded envelope,
+	// so the empty string is a stated value here, not a
+	// missing one.
+	const messageDisclaimerText = record['messageDisclaimerText']
+	if (messageDisclaimerText !== undefined) {
+		if (typeof messageDisclaimerText !== 'string' || messageDisclaimerText.length > MAX_BOT_DISCLAIMER_CHARS || hasLoneSurrogate(messageDisclaimerText)) {
+			fail('invalid-rich-tag-card', 'richTagCard.messageDisclaimerText must be a string within the disclaimer cap')
+		}
+
+		normalized.messageDisclaimerText = messageDisclaimerText as string
+	}
+
+	const botResponseId = record['botResponseId']
+	if (botResponseId !== undefined) {
+		if (
+			typeof botResponseId !== 'string' ||
+			botResponseId.length === 0 ||
+			botResponseId.length > MAX_BOT_RESPONSE_ID_CHARS ||
+			KEY_IDENTIFIER_MALFORMED.test(botResponseId)
+		) {
+			fail('invalid-rich-tag-card', 'richTagCard.botResponseId must be a non-empty identifier string')
+		}
+
+		normalized.botResponseId = botResponseId as string
+	}
+
+	const promptKey = record['promptKey']
+	if (promptKey !== undefined) {
+		if (
+			typeof promptKey !== 'string' ||
+			promptKey.length === 0 ||
+			promptKey.length > MAX_BOT_PROMPT_KEY_CHARS ||
+			KEY_IDENTIFIER_MALFORMED.test(promptKey)
+		) {
+			fail('invalid-rich-tag-card', 'richTagCard.promptKey must be a non-empty identifier string')
+		}
+
+		normalized.promptKey = promptKey as string
+	}
+
+	if (record['unifiedResponse'] !== undefined) {
+		normalized.unifiedResponse = validateUnifiedResponse(record['unifiedResponse'], 'richTagCard.unifiedResponse')
+	}
+
 	return normalized
 }
 
@@ -2208,18 +3157,36 @@ const buildBotMetadataBytes = (card: NormalizedRichTagCard): Uint8Array => {
 		writer.bytesField(10, new ProtoWriter().stringField(3, card.modelNameOverride).finish())
 	}
 
+	// HB-1067: disclaimer text (field 11) and response
+	// id (field 26) ride the same metadata.
+	if (card.messageDisclaimerText !== undefined) {
+		writer.stringField(11, card.messageDisclaimerText)
+	}
+
 	if (card.caps !== undefined) {
 		const packed = joinBytes(card.caps.map((cap) => varintChunk(cap)))
 		writer.bytesField(13, new ProtoWriter().bytesField(1, packed).finish())
+	}
+
+	if (card.botResponseId !== undefined) {
+		writer.stringField(26, card.botResponseId)
+	}
+
+	// HB-1065/HB-1068: prompt template metadata (field
+	// 47) carries the prompt key at its field 1.
+	if (card.promptKey !== undefined) {
+		writer.bytesField(47, new ProtoWriter().stringField(1, card.promptKey).finish())
 	}
 
 	return writer.finish()
 }
 
 /** Parse the card's bot metadata back into tag fields (capabilities return as numbers). */
-const parseBotMetadata = (bytes: Uint8Array): Pick<RichTagCardInput, 'modelNameOverride' | 'invokerJid' | 'caps'> => {
+const parseBotMetadata = (
+	bytes: Uint8Array
+): Pick<RichTagCardInput, 'modelNameOverride' | 'invokerJid' | 'caps' | 'messageDisclaimerText' | 'botResponseId' | 'promptKey'> => {
 	const fields = readProtoFields(bytes)
-	const parsed: Pick<RichTagCardInput, 'modelNameOverride' | 'invokerJid' | 'caps'> = {}
+	const parsed: Pick<RichTagCardInput, 'modelNameOverride' | 'invokerJid' | 'caps' | 'messageDisclaimerText' | 'botResponseId' | 'promptKey'> = {}
 	const invokerJid = fString(fields, 5)
 	if (invokerJid !== undefined) {
 		parsed.invokerJid = invokerJid
@@ -2230,6 +3197,34 @@ const parseBotMetadata = (bytes: Uint8Array): Pick<RichTagCardInput, 'modelNameO
 		const modelNameOverride = fString(readProtoFields(modelBytes), 3)
 		if (modelNameOverride !== undefined) {
 			parsed.modelNameOverride = modelNameOverride
+		}
+	}
+
+	// HB-1067: disclaimer (11) and response id (26)
+	// parse under the same domain the encoder takes —
+	// out-of-domain reads as absent.
+	const messageDisclaimerText = fString(fields, 11)
+	if (messageDisclaimerText !== undefined && messageDisclaimerText.length <= MAX_BOT_DISCLAIMER_CHARS && !hasLoneSurrogate(messageDisclaimerText)) {
+		parsed.messageDisclaimerText = messageDisclaimerText
+	}
+
+	const botResponseId = fString(fields, 26)
+	if (
+		botResponseId !== undefined &&
+		botResponseId.length > 0 &&
+		botResponseId.length <= MAX_BOT_RESPONSE_ID_CHARS &&
+		!KEY_IDENTIFIER_MALFORMED.test(botResponseId)
+	) {
+		parsed.botResponseId = botResponseId
+	}
+
+	// HB-1065/HB-1068: prompt template metadata (47)
+	// carries the prompt key at its field 1.
+	const promptTemplateBytes = fBytes(fields, 47)
+	if (promptTemplateBytes !== undefined) {
+		const promptKey = fString(readProtoFields(promptTemplateBytes), 1)
+		if (promptKey !== undefined && promptKey.length > 0 && promptKey.length <= MAX_BOT_PROMPT_KEY_CHARS && !KEY_IDENTIFIER_MALFORMED.test(promptKey)) {
+			parsed.promptKey = promptKey
 		}
 	}
 
@@ -2278,7 +3273,10 @@ const buildMessageKey = (value: unknown, what: string): Uint8Array => {
 	// HB-1018 add. 5: as in validateQuoted, whitespace in a key
 	// part is a ghost address/id, not a key — the length-only
 	// guard encoded it verbatim.
-	if (typeof chat !== 'string' || chat.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chat) || typeof id !== 'string' || id.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)) {
+	// HB-982 addendum 137: the id takes the identifier cap
+	// on encode too — past it the key names no target this
+	// tree's own parser would keep.
+	if (typeof chat !== 'string' || chat.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chat) || typeof id !== 'string' || id.length === 0 || id.length > MAX_MESSAGE_KEY_IDENTIFIER_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id)) {
 		fail('invalid-message-key', `${what} needs a complete key: non-empty chat and id strings without whitespace`, { what })
 	}
 
@@ -2314,25 +3312,34 @@ const buildMessageKey = (value: unknown, what: string): Uint8Array => {
 }
 
 /**
- * Cap on parsed message-key identifiers (HB-982 addendum
- * 84), mirroring the receive boundary's identifier cap: a
- * key id past it names no bound target, so the parse
- * answers the empty id every key gate already treats as
- * unknown — instead of emitting a 200.000-character id
- * verbatim to the service bus, retaining it in the
- * committed record, and handing it to host store lookups.
- * The chat and participant identifiers take the same cap:
- * an overlong one is no address a gate could bind.
+ * The parse side of the identifier cap: a key id past it
+ * names no bound target, so the parse answers the empty
+ * id every key gate already treats as unknown — instead
+ * of emitting a 200.000-character id verbatim to the
+ * service bus, retaining it in the committed record, and
+ * handing it to host store lookups. The chat and
+ * participant identifiers take the same cap: an overlong
+ * one is no address a gate could bind.
  */
-const MAX_MESSAGE_KEY_IDENTIFIER_LENGTH = 1024
+
+/**
+ * Key-identifier hygiene (HB-1034 addendum 3): the same
+ * whitespace/control/bidi refusal the builder applies —
+ * an id carrying any of it names no message a host
+ * could match, and a bidi-bearing id is a display
+ * spoofing vector in host UIs. The parse side answers
+ * the empty id for a malformed one, exactly as for an
+ * overlong one.
+ */
+const KEY_IDENTIFIER_MALFORMED = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 
 const parseMessageKey = (bytes: Uint8Array): MessageKeyInput => {
 	const fields = readProtoFields(bytes)
 	const rawChat = fString(fields, 1) ?? ''
 	const rawId = fString(fields, 3) ?? ''
 	const key: MessageKeyInput = {
-		chat: rawChat.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH ? rawChat : '',
-		id: rawId.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH ? rawId : ''
+		chat: rawChat.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH && !KEY_IDENTIFIER_MALFORMED.test(rawChat) ? rawChat : '',
+		id: rawId.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH && !KEY_IDENTIFIER_MALFORMED.test(rawId) ? rawId : ''
 	}
 	const fromMe = fBool(fields, 2)
 	if (fromMe !== undefined) {
@@ -2340,11 +3347,541 @@ const parseMessageKey = (bytes: Uint8Array): MessageKeyInput => {
 	}
 
 	const participant = fString(fields, 4)
-	if (participant !== undefined && participant.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH) {
-		key.participant = participant
+	if (participant !== undefined) {
+		// HB-1034 addendum 2: a stated participant that is
+		// malformed or overlong names no author — the parse
+		// answers the empty participant every author gate
+		// refuses, instead of dropping the field into an
+		// absent participant the gates wave through.
+		key.participant =
+			participant.length <= MAX_MESSAGE_KEY_IDENTIFIER_LENGTH && !KEY_IDENTIFIER_MALFORMED.test(participant) ? participant : ''
 	}
 
 	return key
+}
+
+// ---- message association + uncounted associated lists (HB-1049 addenda 1-2) ----
+
+/**
+ * Recorded MessageAssociation.AssociationType values
+ * (HB-1049 addendum 1): the ledger verifies three named
+ * anchors — STICKER_ANNOTATION 11, MOTION_PHOTO 12,
+ * POLL_ADD_OPTION 20 — and the paired-media facet's type
+ * 24, whose name the ledger does not record. The table
+ * carries only the named anchors; a caller may also pass
+ * a raw non-negative enum value, exactly as the recorded
+ * donor surface validates names against its table.
+ */
+// Frozen copy pattern (HB-988): the builder consults the
+// private table; mutating the export must not retarget a
+// name's wire value process-wide.
+const MESSAGE_ASSOCIATION_TYPES_INTERNAL: Readonly<Record<string, number>> = {
+	STICKER_ANNOTATION: 11,
+	MOTION_PHOTO: 12,
+	POLL_ADD_OPTION: 20
+}
+export const MESSAGE_ASSOCIATION_TYPES: Readonly<Record<string, number>> = Object.freeze({ ...MESSAGE_ASSOCIATION_TYPES_INTERNAL })
+
+/** The paired-media association type the HB-1049 parent facet records (unnamed in the ledger). */
+export const PAIRED_MEDIA_ASSOCIATION_TYPE = 24
+
+export interface MessageAssociationInput {
+	/** Association type: a recorded name or a raw enum value. */
+	type: string | number
+	/** Key of the parent message this message associates to. */
+	parent: MessageKeyInput
+}
+
+/** The recorded messageContextInfo.messageAssociation record shape. */
+export interface MessageAssociationRecord {
+	associationType: number
+	parentMessageKey: MessageKeyInput
+}
+
+const normalizeAssociationType = (value: unknown, what: string): number => {
+	if (typeof value === 'number') {
+		if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fffffff) {
+			fail('invalid-association', `${what} must be a non-negative enum value within range`, { what })
+		}
+
+		return value as number
+	}
+
+	if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(MESSAGE_ASSOCIATION_TYPES_INTERNAL, value)) {
+		return MESSAGE_ASSOCIATION_TYPES_INTERNAL[value as string] as number
+	}
+
+	return fail('invalid-association', `${what} must be a recorded association type name or a raw enum value`, { what })
+}
+
+/**
+ * Validate one generic message association (HB-1049
+ * addendum 1): the type resolves through the recorded
+ * table, the parent key takes the full message-key
+ * verdict, and an association naming an album parent is
+ * refused — the recorded surface rejects the
+ * albumParentKey conflict instead of letting two parent
+ * mechanisms claim one child.
+ */
+export const validateMessageAssociation = (input: unknown, content?: ContentInput): MessageAssociationRecord => {
+	const record = reqRecord(input, 'messageAssociation')
+	const associationType = normalizeAssociationType(record['type'], 'messageAssociation.type')
+	// Reuse the key encoder's verdict without keeping its
+	// bytes: the record surface is what this layer can
+	// honestly allocate (see buildMessageProto).
+	buildMessageKey(record['parent'], 'messageAssociation.parent')
+	const parent = record['parent'] as MessageKeyInput
+	if (content !== undefined && typeof content === 'object' && content !== null && 'album' in content) {
+		fail('invalid-association', 'a message association cannot name an album parent; album membership is its own parent mechanism', {})
+	}
+
+	return {
+		associationType,
+		parentMessageKey: {
+			chat: parent.chat,
+			id: parent.id,
+			...(parent.fromMe !== undefined ? { fromMe: parent.fromMe } : {}),
+			...(parent.participant !== undefined ? { participant: parent.participant } : {})
+		}
+	}
+}
+
+/**
+ * Parse a decoded record's messageContextInfo.messageAssociation
+ * (HB-1049 addendum 1). Record-level, like the envelope
+ * facets whose byte field numbers this tree does not
+ * record: a malformed association reads as absent, never
+ * a throw on wire data.
+ */
+export const parseMessageAssociationRecord = (record: unknown): MessageAssociationRecord | undefined => {
+	if (!isRecord(record)) {
+		return undefined
+	}
+
+	const contextInfo = (record as Record<string, unknown>)['messageContextInfo']
+	if (!isRecord(contextInfo)) {
+		return undefined
+	}
+
+	const association = (contextInfo as Record<string, unknown>)['messageAssociation']
+	if (!isRecord(association)) {
+		return undefined
+	}
+
+	const associationRecord = association as Record<string, unknown>
+	const type = associationRecord['associationType']
+	if (typeof type !== 'number' || !Number.isSafeInteger(type) || type < 0 || type > 0x7fffffff) {
+		return undefined
+	}
+
+	const parentRaw = associationRecord['parentMessageKey']
+	if (!isRecord(parentRaw)) {
+		return undefined
+	}
+
+	const parentRecord = parentRaw as Record<string, unknown>
+	const chat = parentRecord['remoteJid'] ?? parentRecord['chat']
+	const id = parentRecord['id']
+	if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0) {
+		return undefined
+	}
+
+	const parent: MessageKeyInput = { chat: chat as string, id: id as string }
+	if (typeof parentRecord['fromMe'] === 'boolean') {
+		parent.fromMe = parentRecord['fromMe'] as boolean
+	}
+
+	if (typeof parentRecord['participant'] === 'string' && (parentRecord['participant'] as string).length > 0) {
+		parent.participant = parentRecord['participant'] as string
+	}
+
+	return { associationType: type as number, parentMessageKey: parent }
+}
+
+/** One live-photo (motion photo) pairing (HB-1049 addendum 1). */
+export interface LivePhotoPairing {
+	/** The association the video child carries: MOTION_PHOTO against the cover parent. */
+	association: MessageAssociationRecord
+	/** Presentation offset of the motion segment in milliseconds, when the caller records one. */
+	motionPhotoPresentationOffsetMs?: number
+}
+
+/** Largest presentation offset a live-photo pairing may record (one hour of motion segment headroom). */
+const MAX_MOTION_PHOTO_OFFSET_MS = 3_600_000
+
+/**
+ * Build the live-photo pairing for a cover parent
+ * (HB-1049 addendum 1): the native form sends the cover
+ * image as parent and the video as a MOTION_PHOTO child
+ * associated to it. The motion_jpeg container form (XMP
+ * APP1 segment plus appended MP4) records segment names
+ * only in the ledger — its packet bytes are not recorded,
+ * so this layer allocates the pairing surface and the
+ * catalog states the container bound.
+ */
+export const buildLivePhotoPairing = (parent: MessageKeyInput, motionPhotoPresentationOffsetMs?: number): LivePhotoPairing => {
+	const association = validateMessageAssociation({ type: 'MOTION_PHOTO', parent })
+	if (
+		motionPhotoPresentationOffsetMs !== undefined &&
+		(typeof motionPhotoPresentationOffsetMs !== 'number' ||
+			!Number.isSafeInteger(motionPhotoPresentationOffsetMs) ||
+			motionPhotoPresentationOffsetMs < 0 ||
+			motionPhotoPresentationOffsetMs > MAX_MOTION_PHOTO_OFFSET_MS)
+	) {
+		fail('invalid-association', 'motionPhotoPresentationOffsetMs must be a safe integer within the offset cap when supplied', {})
+	}
+
+	return {
+		association,
+		...(motionPhotoPresentationOffsetMs !== undefined ? { motionPhotoPresentationOffsetMs } : {})
+	}
+}
+
+/**
+ * One entry of an UnCountedAssociatedMessageList
+ * (HB-1049 addendum 2): a WebMessageInfo (key 1, message
+ * 2, messageTimestamp 3, status 4, participant 5,
+ * pushName 19, messageSecret 49 — the layout the history
+ * layer records). The message rides as its recorded
+ * proto bytes so generate and relay stay byte-identical;
+ * `uncountedEntryFromContent` builds them through the one
+ * shared encoder.
+ */
+export interface UnCountedAssociatedEntry {
+	key: MessageKeyInput
+	messageBytes?: Uint8Array
+	messageTimestamp?: number
+	status?: number
+	participant?: string
+	pushName?: string
+	messageSecret?: Uint8Array
+}
+
+export interface UnCountedAssociatedMessageList {
+	entries: UnCountedAssociatedEntry[]
+	parentMessage?: MessageKeyInput
+	associationType?: number
+}
+
+/** Local v3 bounds for one uncounted associated list (invariant A: the wire carries no count, the surface still caps). */
+export const MAX_UNCOUNTED_ASSOCIATED_ENTRIES = 512
+const MAX_UNCOUNTED_ENTRY_BYTES = 1024 * 1024
+
+const validateUnCountedEntry = (value: unknown, what: string): UnCountedAssociatedEntry => {
+	const record = reqRecord(value, what)
+	buildMessageKey(record['key'], `${what}.key`)
+	const key = record['key'] as MessageKeyInput
+	const entry: UnCountedAssociatedEntry = {
+		key: {
+			chat: key.chat,
+			id: key.id,
+			...(key.fromMe !== undefined ? { fromMe: key.fromMe } : {}),
+			...(key.participant !== undefined ? { participant: key.participant } : {})
+		}
+	}
+
+	const messageBytes = record['messageBytes']
+	if (messageBytes !== undefined) {
+		if (!(messageBytes instanceof Uint8Array) || trueByteLength(messageBytes) === 0 || trueByteLength(messageBytes) > MAX_UNCOUNTED_ENTRY_BYTES) {
+			fail('invalid-uncounted-list', `${what}.messageBytes must be non-empty bytes within the entry cap`, { what })
+		}
+
+		// The recorded bytes must be a well-formed message:
+		// the shared parser is the verdict, so a relay of
+		// this entry can never carry bytes generate refuses.
+		try {
+			parseMessageProto(messageBytes as Uint8Array)
+		} catch {
+			fail('invalid-uncounted-list', `${what}.messageBytes must be a well-formed message proto`, { what })
+		}
+
+		entry.messageBytes = new Uint8Array(messageBytes as Uint8Array)
+	}
+
+	const timestamp = record['messageTimestamp']
+	if (timestamp !== undefined) {
+		if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp < 0) {
+			fail('invalid-uncounted-list', `${what}.messageTimestamp must be a non-negative safe integer when supplied`, { what })
+		}
+
+		entry.messageTimestamp = timestamp as number
+	}
+
+	const status = record['status']
+	if (status !== undefined) {
+		if (typeof status !== 'number' || !Number.isSafeInteger(status) || status < 0 || status > 0x7fffffff) {
+			fail('invalid-uncounted-list', `${what}.status must be a non-negative enum value when supplied`, { what })
+		}
+
+		entry.status = status as number
+	}
+
+	const participant = record['participant']
+	if (participant !== undefined) {
+		if (typeof participant !== 'string' || participant.length === 0 || !isDigitAuthorAddress(participant)) {
+			fail('invalid-uncounted-list', `${what}.participant must be a user address when supplied`, { what })
+		}
+
+		entry.participant = participant as string
+	}
+
+	const pushName = record['pushName']
+	if (pushName !== undefined) {
+		if (typeof pushName !== 'string' || pushName.length === 0 || pushName.length > 256 || CONTROL_OR_SPACE.test(pushName)) {
+			fail('invalid-uncounted-list', `${what}.pushName must be a non-empty string within the cap when supplied`, { what })
+		}
+
+		entry.pushName = pushName as string
+	}
+
+	const messageSecret = record['messageSecret']
+	if (messageSecret !== undefined) {
+		entry.messageSecret = reqBytes(messageSecret, `${what}.messageSecret`, 32)
+	}
+
+	return entry
+}
+
+const buildUnCountedEntryBytes = (entry: UnCountedAssociatedEntry): Uint8Array => {
+	const writer = new ProtoWriter().bytesField(1, buildMessageKey(entry.key, 'uncounted entry key'))
+	if (entry.messageBytes !== undefined) {
+		writer.bytesField(2, entry.messageBytes)
+	}
+
+	if (entry.messageTimestamp !== undefined) {
+		writer.varintField(3, entry.messageTimestamp)
+	}
+
+	if (entry.status !== undefined) {
+		writer.varintField(4, entry.status)
+	}
+
+	if (entry.participant !== undefined) {
+		writer.stringField(5, entry.participant)
+	}
+
+	if (entry.pushName !== undefined) {
+		writer.stringField(19, entry.pushName)
+	}
+
+	if (entry.messageSecret !== undefined) {
+		writer.bytesField(49, entry.messageSecret)
+	}
+
+	return writer.finish()
+}
+
+const parseUnCountedEntry = (bytes: Uint8Array): UnCountedAssociatedEntry | undefined => {
+	let fields: ProtoField[]
+	try {
+		fields = readProtoFields(bytes)
+	} catch {
+		return undefined
+	}
+
+	const keyBytes = fBytes(fields, 1)
+	if (keyBytes === undefined) {
+		return undefined
+	}
+
+	const key = parseMessageKey(keyBytes)
+	if (key.chat.length === 0 || key.id.length === 0) {
+		return undefined
+	}
+
+	const entry: UnCountedAssociatedEntry = { key }
+	const messageBytes = fBytes(fields, 2)
+	if (messageBytes !== undefined && trueByteLength(messageBytes) > 0 && trueByteLength(messageBytes) <= MAX_UNCOUNTED_ENTRY_BYTES) {
+		entry.messageBytes = messageBytes
+	}
+
+	const timestamp = fNum(fields, 3)
+	if (timestamp !== undefined) {
+		entry.messageTimestamp = timestamp
+	}
+
+	const status = fNum(fields, 4)
+	if (status !== undefined) {
+		entry.status = status
+	}
+
+	const participant = fString(fields, 5)
+	if (participant !== undefined && participant.length > 0) {
+		entry.participant = participant
+	}
+
+	const pushName = fString(fields, 19)
+	if (pushName !== undefined && pushName.length > 0 && pushName.length <= 256) {
+		entry.pushName = pushName
+	}
+
+	const messageSecret = fBytes(fields, 49)
+	if (messageSecret !== undefined && trueByteLength(messageSecret) === 32) {
+		entry.messageSecret = messageSecret
+	}
+
+	return entry
+}
+
+/** Build one uncounted entry from a content value through the shared encoder (generate↔relay parity). */
+export const uncountedEntryFromContent = (key: MessageKeyInput, content: ContentInput): UnCountedAssociatedEntry => {
+	return validateUnCountedEntry({ key, messageBytes: buildMessageProto(content) }, 'uncounted entry')
+}
+
+/**
+ * Encode an UnCountedAssociatedMessageList (HB-1049
+ * addendum 2 recorded layout: repeated messages 1,
+ * parentMessage 2, associationType 3).
+ */
+export const buildUnCountedAssociatedMessageList = (input: UnCountedAssociatedMessageList): Uint8Array => {
+	const record = reqRecord(input, 'uncountedAssociatedMessageList')
+	const rawEntries = record['entries']
+	if (!isArrayValue(rawEntries) || rawEntries.length === 0 || rawEntries.length > MAX_UNCOUNTED_ASSOCIATED_ENTRIES) {
+		fail('invalid-uncounted-list', `an uncounted associated list needs 1..${MAX_UNCOUNTED_ASSOCIATED_ENTRIES} entries`, {})
+	}
+
+	const writer = new ProtoWriter()
+	for (let index = 0; index < (rawEntries as unknown[]).length; index += 1) {
+		const entry = validateUnCountedEntry((rawEntries as unknown[])[index], `entries[${index}]`)
+		writer.bytesField(1, buildUnCountedEntryBytes(entry))
+	}
+
+	if (record['parentMessage'] !== undefined) {
+		writer.bytesField(2, buildMessageKey(record['parentMessage'], 'uncountedAssociatedMessageList.parentMessage'))
+	}
+
+	if (record['associationType'] !== undefined) {
+		writer.varintField(3, normalizeAssociationType(record['associationType'], 'uncountedAssociatedMessageList.associationType'))
+	}
+
+	return writer.finish()
+}
+
+/** Parse an UnCountedAssociatedMessageList; an entry without a sound key is dropped, never a throw on wire data. */
+export const parseUnCountedAssociatedMessageList = (bytes: Uint8Array): UnCountedAssociatedMessageList | undefined => {
+	if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) === 0) {
+		return undefined
+	}
+
+	let fields: ProtoField[]
+	try {
+		fields = readProtoFields(bytes)
+	} catch {
+		return undefined
+	}
+
+	const entries: UnCountedAssociatedEntry[] = []
+	for (const entryBytes of fAllBytes(fields, 1).slice(0, MAX_UNCOUNTED_ASSOCIATED_ENTRIES)) {
+		const entry = parseUnCountedEntry(entryBytes)
+		if (entry !== undefined) {
+			entries.push(entry)
+		}
+	}
+
+	if (entries.length === 0) {
+		return undefined
+	}
+
+	const list: UnCountedAssociatedMessageList = { entries }
+	const parentBytes = fBytes(fields, 2)
+	if (parentBytes !== undefined) {
+		const parent = parseMessageKey(parentBytes)
+		if (parent.chat.length > 0 && parent.id.length > 0) {
+			list.parentMessage = parent
+		}
+	}
+
+	const associationType = fNum(fields, 3)
+	if (associationType !== undefined && associationType <= 0x7fffffff) {
+		list.associationType = associationType
+	}
+
+	return list
+}
+
+export interface UnCountedAssociatedMessageBytesList {
+	/** The recorded message bytes, one per associated message. */
+	messageBytesList: Uint8Array[]
+	parentMessage?: MessageKeyInput
+	associationType?: number
+}
+
+/**
+ * Encode the WithMessageBytes variant (HB-1049 addendum
+ * 2): the ledger records the variant as the bytes-list
+ * sibling of the container above; its parent/type
+ * numbering follows the sibling's recorded layout, which
+ * the catalog states as this variant's bound.
+ */
+export const buildUnCountedAssociatedMessageBytesList = (input: UnCountedAssociatedMessageBytesList): Uint8Array => {
+	const record = reqRecord(input, 'uncountedAssociatedMessageBytesList')
+	const rawList = record['messageBytesList']
+	if (!isArrayValue(rawList) || rawList.length === 0 || rawList.length > MAX_UNCOUNTED_ASSOCIATED_ENTRIES) {
+		fail('invalid-uncounted-list', `an uncounted associated bytes list needs 1..${MAX_UNCOUNTED_ASSOCIATED_ENTRIES} entries`, {})
+	}
+
+	const writer = new ProtoWriter()
+	for (let index = 0; index < (rawList as unknown[]).length; index += 1) {
+		const entryBytes = (rawList as unknown[])[index]
+		if (!(entryBytes instanceof Uint8Array) || trueByteLength(entryBytes) === 0 || trueByteLength(entryBytes) > MAX_UNCOUNTED_ENTRY_BYTES) {
+			fail('invalid-uncounted-list', `messageBytesList[${index}] must be non-empty bytes within the entry cap`, { index })
+		}
+
+		try {
+			parseMessageProto(entryBytes as Uint8Array)
+		} catch {
+			fail('invalid-uncounted-list', `messageBytesList[${index}] must be a well-formed message proto`, { index })
+		}
+
+		writer.bytesField(1, entryBytes as Uint8Array)
+	}
+
+	if (record['parentMessage'] !== undefined) {
+		writer.bytesField(2, buildMessageKey(record['parentMessage'], 'uncountedAssociatedMessageBytesList.parentMessage'))
+	}
+
+	if (record['associationType'] !== undefined) {
+		writer.varintField(3, normalizeAssociationType(record['associationType'], 'uncountedAssociatedMessageBytesList.associationType'))
+	}
+
+	return writer.finish()
+}
+
+/** Parse the WithMessageBytes variant; malformed entries drop, never a throw on wire data. */
+export const parseUnCountedAssociatedMessageBytesList = (bytes: Uint8Array): UnCountedAssociatedMessageBytesList | undefined => {
+	if (!(bytes instanceof Uint8Array) || trueByteLength(bytes) === 0) {
+		return undefined
+	}
+
+	let fields: ProtoField[]
+	try {
+		fields = readProtoFields(bytes)
+	} catch {
+		return undefined
+	}
+
+	const messageBytesList = fAllBytes(fields, 1)
+		.slice(0, MAX_UNCOUNTED_ASSOCIATED_ENTRIES)
+		.filter((entryBytes) => trueByteLength(entryBytes) > 0 && trueByteLength(entryBytes) <= MAX_UNCOUNTED_ENTRY_BYTES)
+	if (messageBytesList.length === 0) {
+		return undefined
+	}
+
+	const list: UnCountedAssociatedMessageBytesList = { messageBytesList }
+	const parentBytes = fBytes(fields, 2)
+	if (parentBytes !== undefined) {
+		const parent = parseMessageKey(parentBytes)
+		if (parent.chat.length > 0 && parent.id.length > 0) {
+			list.parentMessage = parent
+		}
+	}
+
+	const associationType = fNum(fields, 3)
+	if (associationType !== undefined && associationType <= 0x7fffffff) {
+		list.associationType = associationType
+	}
+
+	return list
 }
 
 // ---- media field writers ------------------------------------------------------
@@ -2456,6 +3993,16 @@ const MAX_MEDIA_FILE_NAME_LENGTH = 255
 const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024
 /** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
 const MAX_EPOCH_SECONDS = 4_102_444_800
+
+/** Optional epoch-seconds field (HB-982 addendum 141): the seconds-domain twin of optTimestampMs. */
+const optEpochSeconds = (value: unknown, what: string): number | undefined => {
+	const result = optCount(value, what)
+	if (result !== undefined && result > MAX_EPOCH_SECONDS) {
+		fail('invalid-number', `${what} must be within the wire epoch domain when present`, { what })
+	}
+
+	return result
+}
 
 const isPlainMediaFileName = (fileName: string): boolean =>
 	fileName.length > 0 &&
@@ -2570,6 +4117,18 @@ const writeMediaCore = (
 	if (mediaKey === undefined && !plaintextPair) {
 		fail('invalid-media-key', 'media requires a media key or the plaintext hash pair', { what: 'media.mediaKey' })
 	}
+
+	// HB-957 addendum 6: claims the held bytes refute
+	// refuse here, before a byte of the core is written
+	// (see verifyMediaBytesClaims). The plaintext pair
+	// needs no separate enc judgement: its fileEncSha256
+	// equals the fileSha256 the bytes just proved.
+	verifyMediaBytesClaims(mediaBytesOf(media), kind, {
+		fileSha256,
+		...(fileLength !== undefined ? { fileLength } : {}),
+		...(mediaKey !== undefined ? { mediaKey } : {}),
+		...(fileEncSha256 !== undefined ? { fileEncSha256 } : {})
+	})
 
 	writer.stringField(fields.url, url)
 	writer.stringField(fields.mimetype, mimetype)
@@ -2752,7 +4311,12 @@ const readMediaCore = (
 		// fDimension/fUint32 apply. Parsing it whole left the
 		// media unrelayable — the encode cap refused the
 		// preview and the legitimate media failed with it.
-		if (value !== undefined && trueByteLength(value) <= MAX_JPEG_THUMBNAIL_BYTES) {
+		// HB-982 addenda 130/139: a 0-byte wire thumbnail is
+		// the same out-of-domain shape at the floor — the
+		// encoder refuses empty preview bytes, so keeping
+		// it failed the whole relay over a preview that
+		// carries nothing.
+		if (value !== undefined && trueByteLength(value) > 0 && trueByteLength(value) <= MAX_JPEG_THUMBNAIL_BYTES) {
 			parsed.jpegThumbnail = value
 		}
 	}
@@ -2764,15 +4328,78 @@ const readMediaCore = (
 
 const sha256Hex = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
 
+/** Structural-identity key for encoded bytes (HB-982 addendum 142): the dedup key used to be the byte list joined into a string several times the card's own size; a digest carries the same identity at fixed cost. */
+const sha256BytesHex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+
+/**
+ * Content kinds whose wire shape carries no ContextInfo slot
+ * (D-1704-C addendum 2): a channel-status attribution on one
+ * of these has nowhere recorded to encode, so it refuses by
+ * name instead of dropping silently.
+ */
+const ATTRIBUTIONLESS_KINDS: ReadonlySet<string> = new Set([
+	'pollVote',
+	'secretEncryptedMessage',
+	'scheduledCallCreation',
+	'scheduledCallEdit',
+	'reaction',
+	'pin',
+	'richTagCard',
+	'sharePhoneNumber',
+	'requestPhoneNumber',
+	'forward',
+	'delete',
+	'disappearingSetting',
+	'limitSharing',
+	'appStateSyncKeyRequest',
+	'chatTheme',
+	'memberLabel',
+	'senderKeyDistribution'
+])
+
 const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth = 0, allowedMediaHosts?: ReadonlySet<string>): Uint8Array => {
 	checkDepth(depth)
 	const kind = contentKindOf(content)
+	// HB-1004 addendum 300: every per-case slot read below
+	// hits the pinned top level, never the caller's live
+	// getters.
+	content = pinContentForEncode(content, kind)
+	// D-1704-C addendum 2: the channel-status publish surface
+	// merges its attribution onto the content ROOT (beside the
+	// shape key), not inside the shape input the context
+	// readers below receive — read it here once and fold it
+	// into the patch every context-carrying shape encodes, so
+	// the publish path actually puts fields 65/49 on the wire.
+	const rootAttributionRaw = (content as Record<string, unknown>)['channelStatusAttribution']
+	if (rootAttributionRaw !== undefined) {
+		if (ATTRIBUTIONLESS_KINDS.has(kind)) {
+			fail('invalid-status-attribution', `content of kind "${kind}" carries no context slot for a channel-status attribution`, { kind })
+		}
+
+		const attribution = validateChannelStatusAttribution(rootAttributionRaw, 'channelStatusAttribution')
+		forwardPatch = {
+			...forwardPatch,
+			...(attribution.statusAttributions !== undefined ? { statusAttributions: attribution.statusAttributions } : {}),
+			...(attribution.featureEligibilities !== undefined ? { featureEligibilities: attribution.featureEligibilities } : {})
+		}
+	}
+
 	const writer = new ProtoWriter()
 	switch (kind) {
 		case 'text': {
 			const text = (content as { text: unknown }).text
 			if (typeof text !== 'string' || text.length === 0 || hasLoneSurrogate(text)) {
 				fail('invalid-text', 'text content must be a non-empty string')
+			}
+
+			// HB-982 addendum 142: the plain-text slot reads
+			// outside reqString, so the string cap binds
+			// here too — an 11 MiB text used to reach the
+			// writer and refuse with a session-class error.
+			if ((text as string).length > MAX_CONTENT_STRING_LENGTH) {
+				fail('invalid-text', `text content must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+					length: (text as string).length
+				})
 			}
 
 			if (forwardPatch !== undefined) {
@@ -2868,7 +4495,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			reqRecord(input, 'video')
 			const inner = new ProtoWriter()
 			writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, allowedMediaHosts, 'video')
-			const seconds = optUint32(input.seconds, 'video.seconds')
+			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'video.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -2877,12 +4504,14 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.boolField(8, true)
 			}
 
-			const height = optDimension(input.height, 'video.height')
+			// HB-1073 addendum 8: absent dimensions stamp
+			// the computed ones; stated dimensions the
+			// bytes refute refuse (mediaDimensionsOf).
+			const { width, height } = mediaDimensionsOf(input.width, input.height, input.mediaBytes)
 			if (height !== undefined) {
 				inner.varintField(9, height)
 			}
 
-			const width = optDimension(input.width, 'video.width')
 			if (width !== undefined) {
 				inner.varintField(10, width)
 			}
@@ -2904,7 +4533,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			reqRecord(input, 'audio')
 			const inner = new ProtoWriter()
 			writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
-			const seconds = optUint32(input.seconds, 'audio.seconds')
+			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'audio.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -3027,9 +4656,9 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.stringField(6, joinLink)
 			}
 
-			const startTime = reqCount(record['startTime'], 'event.startTime')
+			const startTime = reqTimestampMs(record['startTime'], 'event.startTime')
 			inner.varintField(7, BigInt(startTime))
-			const endTime = optCount(record['endTime'], 'event.endTime')
+			const endTime = optTimestampMs(record['endTime'], 'event.endTime')
 			if (endTime !== undefined) {
 				// HB-974 addendum 9: an end before its start
 				// is not an event window — it encoded
@@ -3196,7 +4825,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const inner = new ProtoWriter()
 			// Schema fields, exactly as recorded: 1 = scheduled
 			// timestamp (ms, int64), 2 = call type enum, 3 = title.
-			inner.varintField(1, BigInt(reqCount(record['scheduledTimestampMs'], 'scheduledCallCreation.scheduledTimestampMs')))
+			inner.varintField(1, BigInt(reqTimestampMs(record['scheduledTimestampMs'], 'scheduledCallCreation.scheduledTimestampMs')))
 			const callType = record['callType']
 			if (callType !== undefined) {
 				if (callType !== 'voice' && callType !== 'video') {
@@ -3361,6 +4990,10 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 		case 'location': {
 			const input = (content as { location: LocationInput }).location
 			const record = reqRecord(input, 'location')
+			// HB-729 addendum 26: a foreign key inside the
+			// shape record (a typo'd facet) refuses by name
+			// instead of vanishing from the encode.
+			rejectUnknownShapeKeys(record, LOCATION_KEYS, 'location')
 			const latitude = reqFinite(record['latitude'], 'location.latitude')
 			const longitude = reqFinite(record['longitude'], 'location.longitude')
 			if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
@@ -3369,6 +5002,18 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 
 			const accuracy = optCount(record['accuracyInMeters'], 'location.accuracyInMeters')
 			if (optBool(record['live'], 'location.live') === true) {
+				// HB-729 addendum 26: the live wire shape has
+				// no name/address slot — stating them used to
+				// encode a location silently missing the
+				// facets the caller asked for.
+				if (record['name'] !== undefined) {
+					fail('invalid-location', 'location.name has no slot in a live location', { what: 'location.name' })
+				}
+
+				if (record['address'] !== undefined) {
+					fail('invalid-location', 'location.address has no slot in a live location', { what: 'location.address' })
+				}
+
 				const chunks: Uint8Array[] = [fixed64Field(1, latitude), fixed64Field(2, longitude)]
 				if (accuracy !== undefined) {
 					chunks.push(new ProtoWriter().varintField(3, accuracy).finish())
@@ -3386,6 +5031,13 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 
 				writer.bytesField(18, joinBytes(chunks))
 				return writer.finish()
+			}
+
+			// HB-729 addendum 26: the static wire shape has
+			// no caption slot — stating one used to drop it
+			// silently.
+			if (record['caption'] !== undefined) {
+				fail('invalid-location', 'location.caption has no slot in a static location', { what: 'location.caption' })
 			}
 
 			const chunks: Uint8Array[] = [fixed64Field(1, latitude), fixed64Field(2, longitude)]
@@ -3462,9 +5114,9 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const input = (content as { groupInvite: GroupInviteInput }).groupInvite
 			const record = reqRecord(input, 'groupInvite')
 			const inner = new ProtoWriter()
-				.stringField(1, reqString(record['groupJid'], 'groupInvite.groupJid'))
+				.stringField(1, reqGroupAddress(record['groupJid'], 'groupInvite.groupJid'))
 				.stringField(2, reqString(record['inviteCode'], 'groupInvite.inviteCode'))
-			const inviteExpiration = optCount(record['inviteExpiration'], 'groupInvite.inviteExpiration')
+			const inviteExpiration = optEpochSeconds(record['inviteExpiration'], 'groupInvite.inviteExpiration')
 			if (inviteExpiration !== undefined) {
 				inner.varintField(3, BigInt(inviteExpiration))
 			}
@@ -3541,7 +5193,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			}
 
 			const inner = new ProtoWriter().bytesField(1, snapshot.finish())
-			const businessOwnerJid = optString(record['businessOwnerJid'], 'product.businessOwnerJid')
+			const businessOwnerJid = optUserAddress(record['businessOwnerJid'], 'product.businessOwnerJid')
 			if (businessOwnerJid !== undefined) {
 				inner.stringField(2, businessOwnerJid)
 			}
@@ -3563,31 +5215,97 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 		case 'aiRichResponse': {
 			const input = (content as { aiRichResponse: AiRichInput }).aiRichResponse
 			const record = reqRecord(input, 'aiRichResponse')
-			const texts: unknown[] = [record['text']]
-			const extra = record['additionalTexts']
-			if (extra !== undefined) {
-				if (!isArrayValue(extra)) {
-					fail('invalid-shape', 'aiRichResponse.additionalTexts must be an array of strings when present')
-				}
-
-				for (const entry of extra as unknown[]) {
-					texts.push(entry)
-					checkCollectionCap(texts.length, MAX_RICH_SUBMESSAGES, 'invalid-rich', 'aiRichResponse')
-				}
-			}
-
-			if (texts.length > MAX_RICH_SUBMESSAGES) {
-				fail('invalid-rich', `aiRichResponse carries at most ${MAX_RICH_SUBMESSAGES} text sub-messages, got ${texts.length}`, {
-					count: texts.length
-				})
-			}
-
 			const inner = new ProtoWriter().varintField(1, 1)
-			for (const [index, text] of texts.entries()) {
-				const sub = new ProtoWriter()
-					.varintField(1, 2)
-					.stringField(3, reqString(text, index === 0 ? 'aiRichResponse.text' : `aiRichResponse.additionalTexts[${index - 1}]`))
-				inner.bytesField(2, sub.finish())
+			// HB-1066: a stated sub-message list is
+			// authoritative (metadata included); the
+			// text/additionalTexts surface is the legacy
+			// spelling of a text-only list.
+			const subsRaw = record['submessages']
+			if (subsRaw !== undefined) {
+				if (!isArrayValue(subsRaw) || subsRaw.length === 0) {
+					fail('invalid-rich', 'aiRichResponse.submessages must be a non-empty array when present')
+				}
+
+				// Parse surfaces submessages beside the
+				// derived text fields; on encode the list
+				// is authoritative and a stated
+				// additionalTexts must mirror the derived
+				// texts exactly, never diverge from them.
+				const derivedTexts: string[] = []
+				for (const entry of subsRaw as unknown[]) {
+					const subRecord = isRecord(entry) ? entry : undefined
+					const subText = subRecord?.['messageText']
+					if (typeof subText === 'string' && subText.length > 0) {
+						derivedTexts.push(subText)
+					}
+				}
+
+				const statedExtra = record['additionalTexts']
+				if (statedExtra !== undefined) {
+					const mirrors =
+						isArrayValue(statedExtra) &&
+						statedExtra.length === Math.max(derivedTexts.length - 1, 0) &&
+						(statedExtra as unknown[]).every((value, index) => value === derivedTexts[index + 1])
+					if (!mirrors) {
+						fail('invalid-rich', 'aiRichResponse.additionalTexts must mirror the sub-message texts when submessages are stated')
+					}
+				}
+
+				checkCollectionCap((subsRaw as unknown[]).length, MAX_RICH_SUBMESSAGES, 'invalid-rich', 'aiRichResponse.submessages')
+				for (const [index, entry] of (subsRaw as unknown[]).entries()) {
+					const sub = reqRecord(entry, `aiRichResponse.submessages[${index}]`)
+					const typeRaw = sub['messageType']
+					const textRaw = sub['messageText']
+					if (typeRaw !== undefined && (!Number.isInteger(typeRaw) || (typeRaw as number) < 0)) {
+						fail('invalid-rich', `aiRichResponse.submessages[${index}].messageType must be a non-negative integer`, { index })
+					}
+
+					if (textRaw !== undefined && (typeof textRaw !== 'string' || textRaw.length === 0 || hasLoneSurrogate(textRaw))) {
+						fail('invalid-rich', `aiRichResponse.submessages[${index}].messageText must be a non-empty string`, { index })
+					}
+
+					const metadata = validateRichMetadata(sub, `aiRichResponse.submessages[${index}]`)
+					if (typeRaw === undefined && textRaw === undefined && Object.keys(metadata).length === 0) {
+						fail('invalid-rich', `aiRichResponse.submessages[${index}] carries neither a type, a text, nor metadata`, { index })
+					}
+
+					const normalized: AiRichSubmessage = { messageType: (typeRaw as number | undefined) ?? 2, ...metadata }
+					if (textRaw !== undefined) {
+						normalized.messageText = textRaw as string
+					}
+
+					inner.bytesField(2, buildRichSubmessageBytes(normalized))
+				}
+			} else {
+				const texts: unknown[] = [record['text']]
+				const extra = record['additionalTexts']
+				if (extra !== undefined) {
+					if (!isArrayValue(extra)) {
+						fail('invalid-shape', 'aiRichResponse.additionalTexts must be an array of strings when present')
+					}
+
+					for (const entry of extra as unknown[]) {
+						texts.push(entry)
+						checkCollectionCap(texts.length, MAX_RICH_SUBMESSAGES, 'invalid-rich', 'aiRichResponse')
+					}
+				}
+
+				if (texts.length > MAX_RICH_SUBMESSAGES) {
+					fail('invalid-rich', `aiRichResponse carries at most ${MAX_RICH_SUBMESSAGES} text sub-messages, got ${texts.length}`, {
+						count: texts.length
+					})
+				}
+
+				for (const [index, text] of texts.entries()) {
+					const sub = new ProtoWriter()
+						.varintField(1, 2)
+						.stringField(3, reqString(text, index === 0 ? 'aiRichResponse.text' : `aiRichResponse.additionalTexts[${index - 1}]`))
+					inner.bytesField(2, sub.finish())
+				}
+			}
+
+			if (record['unifiedResponse'] !== undefined) {
+				inner.bytesField(3, buildUnifiedResponseBytes(validateUnifiedResponse(record['unifiedResponse'], 'aiRichResponse.unifiedResponse')))
 			}
 
 			withContext(inner, 4, input, forwardPatch, depth)
@@ -3598,12 +5316,11 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const card = validateRichTagCardInput((content as { richTagCard: RichTagCardInput }).richTagCard)
 			const rich = new ProtoWriter().varintField(1, 1)
 			for (const sub of card.submessages) {
-				const subWriter = new ProtoWriter().varintField(1, sub.messageType)
-				if (sub.messageText !== undefined) {
-					subWriter.stringField(3, sub.messageText)
-				}
+				rich.bytesField(2, buildRichSubmessageBytes(sub))
+			}
 
-				rich.bytesField(2, subWriter.finish())
+			if (card.unifiedResponse !== undefined) {
+				rich.bytesField(3, buildUnifiedResponseBytes(card.unifiedResponse))
 			}
 
 			// The recorded forward stamp: score 1, forwarded, the bot
@@ -3769,7 +5486,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 
 			const audioWriter = new ProtoWriter()
 			writeMediaCore(audioWriter, audio as unknown as AudioInput, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
-			const seconds = optUint32(audio['seconds'], 'stickerAudio.audio.seconds')
+			const seconds = mediaSecondsOf(audio['seconds'], audio['mediaBytes'], 'stickerAudio.audio.seconds')
 			if (seconds !== undefined) {
 				audioWriter.varintField(5, seconds)
 			}
@@ -3847,7 +5564,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				}
 
 				const stickerBytes = stickerWriter.finish()
-				const stickerKey = fileName !== undefined ? `name:${fileName}` : `bytes:${[...stickerBytes].join(',')}`
+				const stickerKey = fileName !== undefined ? `name:${fileName}` : `bytes:${sha256BytesHex(stickerBytes)}`
 				if (seenStickers.has(stickerKey)) {
 					continue
 				}
@@ -4062,7 +5779,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const input = (content as { senderKeyDistribution: SenderKeyDistributionInput }).senderKeyDistribution
 			const record = reqRecord(input, 'senderKeyDistribution')
 			const inner = new ProtoWriter()
-				.stringField(1, reqString(record['groupId'], 'senderKeyDistribution.groupId'))
+				.stringField(1, reqGroupAddress(record['groupId'], 'senderKeyDistribution.groupId'))
 				.bytesField(2, reqBytes(record['distribution'], 'senderKeyDistribution.distribution'))
 			writer.bytesField(2, inner.finish())
 			return writer.finish()
@@ -4204,9 +5921,14 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
 		// guessing; first copy wins.
 		const seenCards = new Set<string>()
 		let cardCount = 0
+		// HB-982 addendum 142: the cards' running total is
+		// capped as they encode — the per-dimension count
+		// cap alone let 256 cards of large text materialise
+		// a multi-MiB proto before any refusal.
+		let cardsBytesTotal = 0
 		for (const card of cardsRaw as InteractiveInput[]) {
 			const cardBytes = encodeInteractive(card, undefined, false, depth + 1)
-			const cardKey = [...cardBytes].join(',')
+			const cardKey = sha256BytesHex(cardBytes)
 			if (seenCards.has(cardKey)) {
 				continue
 			}
@@ -4214,6 +5936,14 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
 			seenCards.add(cardKey)
 			cardCount++
 			checkCollectionCap(cardCount, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards')
+			cardsBytesTotal += cardBytes.length
+			if (cardsBytesTotal > MAX_MESSAGE_PROTO_BYTES) {
+				fail('message-too-large', `interactive.cards exceed the ${MAX_MESSAGE_PROTO_BYTES}-byte message cap`, {
+					what: 'interactive.cards',
+					length: cardsBytesTotal
+				})
+			}
+
 			carousel.bytesField(1, cardBytes)
 		}
 
@@ -4500,6 +6230,13 @@ const writeMediaPreviewCore = (
 			fail('invalid-number', `media.fileLength must name a downloadable blob of 1 to ${MAX_MEDIA_FILE_LENGTH} bytes`, { what: 'media.fileLength' })
 		}
 
+		// HB-957 addendum 6: the preview core carries
+		// no hashes, but its fileLength is the same
+		// claim the full core judges — a length the
+		// held bytes refute refuses here too, so a
+		// relayed preview never restates it.
+		verifyMediaBytesClaims(mediaBytesOf(media), kind, { fileLength })
+
 		if (fields.fileLength !== undefined) {
 			writer.varintField(fields.fileLength, BigInt(fileLength))
 		}
@@ -4514,6 +6251,9 @@ const writeMediaPreviewCore = (
 const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | undefined, depth: number): Uint8Array => {
 	checkDepth(depth)
 	const kind = contentKindOf(content)
+	// HB-1004 addendum 300: the preview encoder's slot
+	// reads take the same pinned top level as encodeShape.
+	content = pinContentForEncode(content, kind)
 	const writer = new ProtoWriter()
 	switch (kind) {
 		case 'image': {
@@ -4544,7 +6284,7 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			reqRecord(input, 'video')
 			const inner = new ProtoWriter()
 			writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4, caption: 7, jpegThumbnail: 16 }, 'video')
-			const seconds = optUint32(input.seconds, 'video.seconds')
+			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'video.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -4553,12 +6293,14 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 				inner.boolField(8, true)
 			}
 
-			const height = optDimension(input.height, 'video.height')
+			// HB-1073 addendum 8: absent dimensions stamp
+			// the computed ones; stated dimensions the
+			// bytes refute refuse (mediaDimensionsOf).
+			const { width, height } = mediaDimensionsOf(input.width, input.height, input.mediaBytes)
 			if (height !== undefined) {
 				inner.varintField(9, height)
 			}
 
-			const width = optDimension(input.width, 'video.width')
 			if (width !== undefined) {
 				inner.varintField(10, width)
 			}
@@ -4576,7 +6318,7 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			reqRecord(input, 'audio')
 			const inner = new ProtoWriter()
 			writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4 }, 'audio')
-			const seconds = optUint32(input.seconds, 'audio.seconds')
+			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'audio.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -4690,7 +6432,7 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			}
 
 			const inner = new ProtoWriter().bytesField(1, snapshot.finish())
-			const businessOwnerJid = optString(record['businessOwnerJid'], 'product.businessOwnerJid')
+			const businessOwnerJid = optUserAddress(record['businessOwnerJid'], 'product.businessOwnerJid')
 			if (businessOwnerJid !== undefined) {
 				inner.stringField(2, businessOwnerJid)
 			}
@@ -4745,7 +6487,7 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 
 			const audioWriter = new ProtoWriter()
 			writeMediaPreviewCore(audioWriter, audio as unknown as AudioInput, { mimetype: 2, fileLength: 4 }, 'audio')
-			const seconds = optUint32(audio['seconds'], 'stickerAudio.audio.seconds')
+			const seconds = mediaSecondsOf(audio['seconds'], audio['mediaBytes'], 'stickerAudio.audio.seconds')
 			if (seconds !== undefined) {
 				audioWriter.varintField(5, seconds)
 			}
@@ -4911,6 +6653,17 @@ export interface MessageBuildOptions {
 	 * explicit hosts. Hostnames only; at most 64.
 	 */
 	allowedMediaHosts?: readonly string[]
+	/**
+	 * Generic message association (HB-1049 addendum 1): the
+	 * recorded surface names messageContextInfo.messageAssociation
+	 * {associationType, parentMessageKey}, but no field number
+	 * for it (or its inner fields) is recorded in this tree's
+	 * sources, so the byte encoder refuses the facet by name
+	 * instead of inventing numbers — the forwarded-newsletter
+	 * precedent. The validated record surface is
+	 * validateMessageAssociation / parseMessageAssociationRecord.
+	 */
+	association?: MessageAssociationInput
 }
 
 const VIEW_ONCE_FIELD: Record<ViewOnceVersion, number> = { v1: 37, v2: 55, v2ext: 59 }
@@ -5008,6 +6761,24 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 	}
 
 	checkDepth(depth)
+	// HB-1004 addendum 300: pin the content top level once
+	// at this public boundary — the association validation,
+	// the encoder and the richTagCard read below all judge
+	// the same pinned values, and a throwing slot/ownKeys
+	// accessor refuses here with a content/* code instead
+	// of escaping raw from whichever read came first.
+	content = pinContentForEncode(content, contentKindOf(content))
+	// HB-1049 addendum 1: the association is validated
+	// first (type table, parent-key verdict, album
+	// conflict), then refused by name — its context field
+	// numbers are recorded nowhere in this tree, and
+	// encoding invented numbers would put bytes on the
+	// wire no recorded shape justifies.
+	if (options.association !== undefined) {
+		validateMessageAssociation(options.association, content)
+		fail('association-wire-unrecorded', 'messageAssociation field numbers are not recorded in spec/content-catalog.md; the association surface is record-level until they are', {})
+	}
+
 	// HB-878 addendum 10: snapshot the caller's extra media
 	// hosts once — hostname-shaped strings only, capped.
 	let allowedMediaHosts: ReadonlySet<string> | undefined
@@ -5029,6 +6800,15 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 	}
 
 	let bytes = encodeShape(content, undefined, depth, allowedMediaHosts)
+	// HB-982 addendum 142: the built proto's total size is
+	// capped at this boundary with the content verdict —
+	// per-dimension collection caps and per-string caps
+	// bound the parts, this bounds their sum.
+	if (bytes.length > MAX_MESSAGE_PROTO_BYTES) {
+		fail('message-too-large', `the built message exceeds the ${MAX_MESSAGE_PROTO_BYTES}-byte message cap`, {
+			length: bytes.length
+		})
+	}
 	// The validated copy is the one stamped (HB-1004 addendum 71):
 	// validating the caller's array and then encoding it let a
 	// shadowed length write the stamp's length prefix.
@@ -5072,6 +6852,14 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 		// view-once message arrives as ephemeral(viewOnce(content)).
 		const wrapped = new ProtoWriter().bytesField(1, bytes).finish()
 		bytes = new ProtoWriter().bytesField(EPHEMERAL_FIELD, wrapped).finish()
+	}
+
+	// HB-982 addendum 142: the wrappers above add their own
+	// bytes, so the total cap is judged on the final form.
+	if (bytes.length > MAX_MESSAGE_PROTO_BYTES) {
+		fail('message-too-large', `the built message exceeds the ${MAX_MESSAGE_PROTO_BYTES}-byte message cap`, {
+			length: bytes.length
+		})
 	}
 
 	return bytes
@@ -5405,8 +7193,10 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			const jpegThumbnail = fBytes(inner, 16)
 			// HB-982 addendum 100: same decode bound as the media
 			// core — an over-cap preview reads as absent so the
-			// extended text relays.
-			if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
+			// extended text relays. HB-982 addendum 139: the
+			// 0-byte floor reads as absent too, mirroring the
+			// media core.
+			if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) > 0 && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
 				parsed.jpegThumbnail = jpegThumbnail
 			}
 
@@ -6612,11 +8402,52 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		// response with no sound text at all committed as
 		// { text: '' } no relay could send. Ghost texts
 		// drop; no sound text means no rich content.
-		const texts = subs.map((sub) => fString(readProtoFields(sub), 3) ?? '').filter((text) => text.length > 0)
-		if (texts.length > 0) {
-			const parsed: AiRichInput = { text: texts[0]! }
+		// HB-1066 extends soundness: a sub-message with a
+		// metadata payload is content even without text,
+		// and the unified-response payload (field 3)
+		// surfaces beside the derived text fields.
+		// A TEXT-typed sub-message with no text and no
+		// metadata carries nothing this shape can surface:
+		// the derived text would be '' with no sub-message
+		// list beside it, a record the encoder refuses
+		// (HB-609 addendum 78 ghost parity). Non-text types
+		// stay sound by their type/metadata surface.
+		const parsedSubs = subs
+			.map((sub) => parseRichSubmessage(sub))
+			.filter(
+				(sub) =>
+					isSoundRichSubmessage(sub) &&
+					!(
+						sub.messageType === 2 &&
+						sub.messageText === undefined &&
+						!RICH_METADATA_FIELDS.some(([key]) => sub[key] !== undefined)
+					)
+			)
+		const unifiedBytes = fBytes(inner, 3)
+		const unifiedResponse = unifiedBytes !== undefined ? parseUnifiedResponse(unifiedBytes) : undefined
+		const texts = parsedSubs
+			.map((sub) => sub.messageText ?? '')
+			.filter((text) => text.length > 0)
+		if (parsedSubs.length > 0 || unifiedResponse !== undefined) {
+			const parsed: AiRichInput = { text: texts[0] ?? '' }
 			if (texts.length > 1) {
 				parsed.additionalTexts = texts.slice(1)
+			}
+
+			// The sub-message list surfaces only when it
+			// carries more than the derived texts — a
+			// metadata payload or a non-text type — so a
+			// plain text response keeps its legacy shape
+			// across generate↔relay.
+			const carriesMore = parsedSubs.some(
+				(sub) => (sub.messageType !== undefined && sub.messageType !== 2) || RICH_METADATA_FIELDS.some(([key]) => sub[key] !== undefined)
+			)
+			if (carriesMore) {
+				parsed.submessages = parsedSubs
+			}
+
+			if (unifiedResponse !== undefined) {
+				parsed.unifiedResponse = unifiedResponse
 			}
 
 			applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth))
@@ -6637,37 +8468,34 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			const rich = readProtoFields(richBytes)
 			const subEntries = fAllBytes(rich, 2)
 			checkCollectionCap(subEntries.length, MAX_RICH_SUBMESSAGES, 'invalid-rich', 'richTagCard.submessages')
-			const subs = subEntries.map((subBytes) => {
-				const sub = readProtoFields(subBytes)
-				const entry: RichTagCardSubmessage = {}
-				const type = fNum(sub, 1)
-				if (type !== undefined) {
-					entry.messageType = type
-				}
-
-				const text = fString(sub, 3)
-				if (text !== undefined) {
-					entry.messageText = text
-				}
-
-				return entry
-			})
+			const subs = subEntries.map((subBytes) => parseRichSubmessage(subBytes))
 			// HB-609 addendum 78: a submessage carrying
 			// neither a type nor a text is a ghost the
 			// encoder refuses, and the single-text
 			// convenience form needs a non-empty text —
 			// an empty one keeps the submessages form,
-			// which the encoder accepts.
-			const soundSubs = subs.filter((entry) => entry.messageType !== undefined || entry.messageText !== undefined)
+			// which the encoder accepts. HB-1066: a
+			// metadata payload is sound content too.
+			const soundSubs = subs.filter(isSoundRichSubmessage)
 			if (soundSubs.length === 0) {
 				return fail('unknown-shape', 'message proto carries no content shape known to this layer')
 			}
 
 			const parsed: RichTagCardInput = {}
-			if (soundSubs.length === 1 && soundSubs[0]!.messageType === 2 && soundSubs[0]!.messageText !== undefined && soundSubs[0]!.messageText.length > 0) {
-				parsed.text = soundSubs[0]!.messageText
+			const only = soundSubs.length === 1 ? soundSubs[0]! : undefined
+			const onlyHasMetadata = only !== undefined && RICH_METADATA_FIELDS.some(([key]) => only[key] !== undefined)
+			if (only !== undefined && !onlyHasMetadata && only.messageType === 2 && only.messageText !== undefined && only.messageText.length > 0) {
+				parsed.text = only.messageText
 			} else {
 				parsed.submessages = soundSubs
+			}
+
+			const unifiedBytes = fBytes(rich, 3)
+			if (unifiedBytes !== undefined) {
+				const unifiedResponse = parseUnifiedResponse(unifiedBytes)
+				if (unifiedResponse !== undefined) {
+					parsed.unifiedResponse = unifiedResponse
+				}
 			}
 
 			const contextBytes = fBytes(rich, 4)

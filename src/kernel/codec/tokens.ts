@@ -29,6 +29,17 @@ export const TAG = Object.freeze({
 	PACKED_MAX: 127
 } as const)
 
+/**
+ * HB-1069: the trusted-contact token wire names (the tc-token
+ * slice): the <tctoken> attach tag and the trusted_contact token
+ * type the privacy issuance names. Both strings already ride the
+ * dictionaries below; these consts name them for the services
+ * that build the stanzas.
+ */
+export const TC_TOKEN_WIRE_TAG = 'tctoken'
+export const TC_TOKEN_TYPE_TRUSTED_CONTACT = 'trusted_contact'
+export const TC_TOKEN_PRIVACY_XMLNS = 'privacy'
+
 /** Single-byte dictionary: the byte value is the array index. Index 0 is the empty string (never a valid token). */
 export const SINGLE_TOKENS: readonly string[] = Object.freeze([
 	'', 'xmlstreamstart', 'xmlstreamend', 's.whatsapp.net', 'type', 'participant',

@@ -10,6 +10,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { buildMessageProto } from '../dist/esm/services/message-proto.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import {
 	buildSoundSticker,
 	computeSoundSha256,
@@ -55,9 +56,11 @@ const riffWrap = (chunks) => {
 }
 
 /** A minimal lossless WebP carrying a VP8L chunk for the given canvas. */
+// Batch 3.0.25 amendment (item 210): the VP8L payload
+// carries one image-data byte past its 5-byte header.
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6)
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	return riffWrap([chunkBytes('VP8L', data)])
@@ -71,7 +74,7 @@ const vp8xWebP = (width, height) => {
 	new DataView(heightBytes.buffer).setUint32(0, height - 1, true)
 	vp8x.set(heightBytes.subarray(0, 3), 7)
 	const bits = (width - 1) | ((height - 1) << 14)
-	const vp8l = new Uint8Array(5)
+	const vp8l = new Uint8Array(6)
 	vp8l[0] = 0x2f
 	new DataView(vp8l.buffer).setUint32(1, bits, true)
 	return riffWrap([chunkBytes('VP8X', vp8x), chunkBytes('VP8L', vp8l)])
@@ -193,6 +196,9 @@ const sha256Of = (bytes) => new Uint8Array(createHash('sha256').update(bytes).di
 const sha = new Uint8Array(32).fill(0x11)
 const enc = new Uint8Array(32).fill(0x22)
 const mkey = new Uint8Array(32).fill(0x33)
+// Batch 3.0.25 amendment (item 76): upload answers carry
+// the enc hash their mediaKey produces over the bytes.
+const encOf = (bytes, mediaType) => computeMediaEncSha256(mkey, mediaType, bytes)
 const uploadDescriptor = {
 	url: 'https://mmg.whatsapp.net/m/abc',
 	fileSha256: sha,
@@ -207,7 +213,7 @@ const makePorts = () => {
 	const sent = []
 	const upload = async (bytes, mediaType) => {
 		uploads.push({ bytes, mediaType })
-		return { ...uploadDescriptor, fileSha256: sha256Of(bytes) }
+		return { ...uploadDescriptor, fileSha256: sha256Of(bytes), fileEncSha256: encOf(bytes, mediaType) }
 	}
 	const sender = {
 		send: async (jid, content) => {
@@ -301,7 +307,7 @@ test('sendSoundSticker stamps, uploads sticker+ptt and sends content that encode
 				url: 'https://mmg.whatsapp.net/m/abc',
 				mimetype: 'image/webp',
 				fileSha256: sha256Of(uploads[0].bytes),
-				fileEncSha256: enc,
+				fileEncSha256: encOf(uploads[0].bytes, 'sticker'),
 				mediaKey: mkey,
 				directPath: '/m/abc',
 				fileLength: uploads[0].bytes.length,
@@ -316,7 +322,7 @@ test('sendSoundSticker stamps, uploads sticker+ptt and sends content that encode
 				url: 'https://mmg.whatsapp.net/m/abc',
 				mimetype: 'audio/ogg; codecs=opus',
 				fileSha256: sha256Of(audio),
-				fileEncSha256: enc,
+				fileEncSha256: encOf(audio, 'ptt'),
 				mediaKey: mkey,
 				directPath: '/m/abc',
 				fileLength: audio.length,
@@ -336,7 +342,7 @@ test('D-1768-A: a newsletter target passes the newsletter flag to both uploads; 
 	const calls = []
 	const recordingUpload = async (bytes, mediaType, options) => {
 		calls.push({ mediaType, options })
-		return { ...uploadDescriptor, fileSha256: sha256Of(bytes) }
+		return { ...uploadDescriptor, fileSha256: sha256Of(bytes), fileEncSha256: encOf(bytes, mediaType) }
 	}
 	const sent = []
 	const sender = {

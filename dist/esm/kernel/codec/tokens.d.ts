@@ -18,6 +18,16 @@ export declare const TAG: Readonly<{
     readonly NIBBLE_8: 255;
     readonly PACKED_MAX: 127;
 }>;
+/**
+ * HB-1069: the trusted-contact token wire names (the tc-token
+ * slice): the <tctoken> attach tag and the trusted_contact token
+ * type the privacy issuance names. Both strings already ride the
+ * dictionaries below; these consts name them for the services
+ * that build the stanzas.
+ */
+export declare const TC_TOKEN_WIRE_TAG = "tctoken";
+export declare const TC_TOKEN_TYPE_TRUSTED_CONTACT = "trusted_contact";
+export declare const TC_TOKEN_PRIVACY_XMLNS = "privacy";
 /** Single-byte dictionary: the byte value is the array index. Index 0 is the empty string (never a valid token). */
 export declare const SINGLE_TOKENS: readonly string[];
 /** Double-byte dictionaries: encoded as a DICTIONARY_n tag byte followed by the index byte. */

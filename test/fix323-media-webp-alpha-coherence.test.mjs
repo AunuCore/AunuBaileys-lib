@@ -41,6 +41,10 @@ const vp8x = (flags) => {
 }
 const vp8 = () => {
 	const data = new Uint8Array(10)
+	// Batch 3.0.25 amendment (items 111/210): the frame tag
+	// carries show_frame and a frame size covering the
+	// 10-byte payload (3 + 7).
+	data[0] = 0x10 | (7 << 5)
 	data[3] = 0x9d
 	data[4] = 0x01
 	data[5] = 0x2a
@@ -49,12 +53,15 @@ const vp8 = () => {
 	return chunk('VP8 ', data)
 }
 const vp8l = (alphaUsed) => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 99 | (49 << 14) | (alphaUsed ? 1 << 28 : 0), true)
 	return chunk('VP8L', data)
 }
-const alph = () => chunk('ALPH', new Uint8Array([0, 1, 2, 3]))
+// HB-1037 addendum 13: the ALPH header is judged — a
+// VP8L-compressed plane (compression 1) is coherent by
+// header; a raw plane would need width*height bytes.
+const alph = () => chunk('ALPH', new Uint8Array([0x01, 1, 2, 3]))
 
 test('item 47: lossy alpha claims are judged against ALPH presence, position, and count', () => {
 	// Flag set, no ALPH: a lossy image carries no alpha of its own.

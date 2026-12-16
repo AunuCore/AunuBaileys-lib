@@ -87,6 +87,8 @@ const safeErrorMessage = (error: unknown): string => {
 }
 
 const MINUTE_MS = 60_000
+/** HB-676 addendum 123: timed-out port calls retained per chat are capped — a port that never settles used to grow the zombie map without bound, one entry per chat forever. HB-676 addendum 138: the cap is enforced at the pump, never by eviction — evicting the oldest zombie dropped its chat's serial-slot guard while the call still ran, and the chat's next send started concurrently with it. At the cap the pump starts nothing new until a zombie settles, so a slot is released only by its own call's settle. */
+const MAX_ZOMBIES = 1_000
 const MAX_CHAT_TIMESTAMPS = 1_000
 /** Chat-id length cap at the queue gate (HB-982 addendum 93), mirroring the send path's caller-string cap: an overlong chat id is no address the send port could ever accept. */
 const MAX_CHAT_ID_LENGTH = 256
@@ -339,6 +341,9 @@ export class SendQueue {
 	 * does; entries for other chats proceed meanwhile.
 	 */
 	private readonly zombies = new Map<string, Promise<void>>()
+	/** HB-676 addendum 123: resolved when a new entry arrives while the pump waits on zombies, so an entry for an unblocked chat is not stranded behind another chat's hung port call. Recreated per wait. */
+	private arrivalSignal: Promise<void> = Promise.resolve()
+	private resolveArrival: (() => void) | undefined
 
 	constructor(port: SendQueuePort, options: SendQueueOptions = {}) {
 		if (!isLiveFunction(port)) {
@@ -367,6 +372,26 @@ export class SendQueue {
 		let nowOption: SendQueueOptions['now']
 		let sleepOption: SendQueueOptions['sleep']
 		try {
+			// HB-729 addendum 22: an unrecognised option key
+			// is refused, not dropped — a misspelt pacing
+			// or timeout key used to construct a queue with
+			// the weaker default pacing in silence.
+			const knownOptionKeys = new Set([
+				'minDelayMs',
+				'perChatDelayMs',
+				'maxPerMinute',
+				'maxQueueSize',
+				'canonicalizeChatId',
+				'portTimeoutMs',
+				'now',
+				'sleep'
+			])
+			for (const key of Object.keys(options)) {
+				if (!knownOptionKeys.has(key)) {
+					fail('send-queue-invalid-options', `SendQueue options received an unrecognised key: ${key}`, { key })
+				}
+			}
+
 			minDelayMs = options.minDelayMs
 			perChatDelayMs = options.perChatDelayMs
 			maxPerMinute = options.maxPerMinute
@@ -423,6 +448,11 @@ export class SendQueue {
 		return this.disposed
 	}
 
+	/** Timed-out port calls still in flight (HB-676 addendum 123): observability for the zombie cap. */
+	get zombieCount(): number {
+		return this.zombies.size
+	}
+
 	/**
 	 * Enqueue one message. The returned promise settles with the send
 	 * port's own result or failure for this entry.
@@ -474,6 +504,11 @@ export class SendQueue {
 
 		return new Promise<unknown>((resolve, reject) => {
 			this.entries.push({ chatId, content: snapshot, resolve, reject })
+			// HB-676 addendum 123: wake a pump waiting on
+			// zombies — this entry may name an unblocked
+			// chat and must not wait for another chat's
+			// hung port call to settle.
+			this.resolveArrival?.()
 			void this.pump()
 		})
 	}
@@ -567,6 +602,12 @@ export class SendQueue {
 					() => undefined,
 					() => undefined
 				)
+				// HB-676 addendum 138: no eviction here — the
+				// pump never starts an entry while the map
+				// sits at MAX_ZOMBIES, so this set can reach
+				// the cap but never pass it, and every zombie
+				// keeps its chat's serial slot until its own
+				// settle below releases it.
 				this.zombies.set(key, settled)
 				void settled.then(() => {
 					if (this.zombies.get(key) === settled) {
@@ -636,7 +677,15 @@ export class SendQueue {
 			this.portTimer = undefined
 			const portReject = this.portReject
 			this.portReject = undefined
-			portReject?.(new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'))
+			// HB-676 addendum 123: the cut-short in-flight
+			// call may still deliver, exactly like a timeout
+			// verdict — disposal cannot cancel the port call
+			// either, and a blind retry would duplicate it.
+			portReject?.(
+				new KernelError('runtime/send-queue-disposed', 'this send queue has been disposed; the in-flight send may still be delivered', {
+					mayStillDeliver: true
+				})
+			)
 		}
 
 		const waiting = this.entries.splice(0, this.entries.length)
@@ -688,7 +737,16 @@ export class SendQueue {
 				for (let index = 0; index < this.entries.length; index += 1) {
 					const candidate = this.entries[index] as QueueEntry
 					candidate.pacingKey ??= this.pacingKey(candidate.chatId)
-					if (!this.zombies.has(candidate.pacingKey)) {
+					// HB-676 addendum 138: at the zombie cap
+					// nothing new starts — a started entry
+					// that times out would need a zombie slot
+					// past the cap, and freeing one by
+					// eviction released a live call's serial
+					// slot. The wait below already sleeps
+					// until a zombie settles, so the cap
+					// costs liveness only while MAX_ZOMBIES
+					// port calls are genuinely still running.
+					if (this.zombies.size < MAX_ZOMBIES && !this.zombies.has(candidate.pacingKey)) {
 						pickedIndex = index
 						break
 					}
@@ -702,8 +760,17 @@ export class SendQueue {
 					// Everything left waits on a zombie (or the
 					// queue is empty but a zombie is still in
 					// flight, so idle() must not settle yet):
-					// sleep until one settles or dispose cuts in.
-					await Promise.race([...this.zombies.values(), this.disposedSignal])
+					// sleep until one settles, a new entry
+					// arrives (HB-676 addendum 123 — it may
+					// name an unblocked chat), or dispose cuts
+					// in. The arrival signal is armed before
+					// the race so an arrival during setup
+					// cannot be missed.
+					this.arrivalSignal = new Promise<void>((resolve) => {
+						this.resolveArrival = resolve
+					})
+					await Promise.race([...this.zombies.values(), this.disposedSignal, this.arrivalSignal])
+					this.resolveArrival = undefined
 					continue
 				}
 
@@ -920,7 +987,33 @@ export class SendQueue {
 		if (this.sleep !== undefined) {
 			// HB-676 addendum 47: adopt before racing so a then()
 			// returning a rejected promise cannot orphan it.
-			return Promise.race([adoptThenable(this.sleep(ms)), this.disposedSignal])
+			// Addendum 136: the injected sleep also races a
+			// duration bound (the messages service's
+			// ms×2+1000 pattern) — the stagnation guards in
+			// waitForSlot only run after the sleep returns,
+			// so a sleep that never settles froze the pump
+			// (and idle()) forever with dispose() the only
+			// rescue. Expiry fails the entry structurally;
+			// the bound timer is queue-owned and cleared on
+			// every settle, so no timer survives the wait.
+			const boundMs = Math.min(ms * 2 + 1_000, MAX_TIMER_MS)
+			let boundTimer: ReturnType<typeof setTimeout> | undefined
+			const bound = new Promise<never>((_resolve, reject) => {
+				boundTimer = setTimeout(() => {
+					reject(
+						new KernelError('runtime/send-queue-wait-failed', `the injected pacing sleep did not settle within its bound for a ${ms}ms wait`, {
+							waitMs: ms,
+							timeoutMs: boundMs
+						})
+					)
+				}, boundMs)
+			})
+			void bound.catch(() => undefined)
+			return Promise.race([adoptThenable(this.sleep(ms)), this.disposedSignal, bound]).finally(() => {
+				if (boundTimer !== undefined) {
+					clearTimeout(boundTimer)
+				}
+			})
 		}
 
 		return new Promise<void>((resolve) => {

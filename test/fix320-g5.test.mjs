@@ -268,7 +268,7 @@ const upload = (media) => media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaTy
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))
@@ -301,7 +301,9 @@ test('HB-1018 add. 56: lone-surrogate media locators, mimetype and media-conn au
 	const image = (mimetype) => ({ imageMessage: { mediaKey: new Uint8Array(32).fill(7), fileSha256: new Uint8Array(32).fill(9), directPath: '/mms/image/xyz', mimetype } })
 	const loneMime = inspectMediaDownload(image(`image/jpeg${LONE}`))
 	assert.equal(loneMime.status, 'ready')
-	assert.equal(loneMime.media.mimetype, undefined)
+	// HB-974 add. 54: a broken mimetype substitutes the media
+	// type's plain default instead of leaving the verdict bare.
+	assert.equal(loneMime.media.mimetype, 'image/jpeg')
 	assert.equal(inspectMediaDownload(image('image/jpeg')).media.mimetype, 'image/jpeg')
 
 	// A lone-surrogate media-conn auth used to reach encodeURIComponent

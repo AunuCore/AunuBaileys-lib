@@ -274,10 +274,14 @@ test('HB-952: controls — valid identifiers still depart and parse', async () =
 	const business = new BusinessService(port)
 	const catalog = await business.getCatalog(JID)
 	assert.equal(catalog.products.length, 1)
-	assert.equal(port.queries[0].content[0].attrs.jid, JID)
+	// HB-1072: the recorded Mex catalog read departs first; this
+	// responder does not answer it, so the iq read answers as
+	// the fallback.
+	assert.equal(port.queries[0].attrs.xmlns, 'w:mex')
+	assert.equal(port.queries[1].content[0].attrs.jid, JID)
 	const order = await business.getOrderDetails('ord-1')
 	assert.equal(order.price.total, 100)
-	assert.equal(port.queries[1].content[0].attrs.id, 'ord-1')
+	assert.equal(port.queries[2].content[0].attrs.id, 'ord-1')
 })
 
 // ---- HB-954: participantsUpdate action guard ------------------------------------------

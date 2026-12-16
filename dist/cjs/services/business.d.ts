@@ -18,6 +18,11 @@ export interface CatalogCollection {
     id: string;
     name: string;
     products: CatalogProduct[];
+    /** HB-1072: the recorded Mex collections status facet (status_info), when the Mex read answered. */
+    status?: {
+        status: string;
+        canAppeal: boolean;
+    };
 }
 export interface ProductInput {
     name?: string;
@@ -49,9 +54,11 @@ export declare class BusinessService implements DomainService {
     private readonly bus?;
     readonly name = "business";
     private readonly iq;
+    private disposedFlag;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
+    private assertLive;
     getCatalog(jid: string, limit?: number, cursor?: string): Promise<{
         products: CatalogProduct[];
         nextPageCursor?: string;

@@ -132,8 +132,10 @@ const vp8x = (flags) => {
 	data[7] = 11
 	return chunk('VP8X', data)
 }
+// Batch 3.0.25 amendment (item 210): one image-data
+// byte past the VP8L header.
 const vp8l = () => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6)
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 9 | (11 << 14), true)
 	return chunk('VP8L', data)

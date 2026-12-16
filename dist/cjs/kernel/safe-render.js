@@ -7,7 +7,7 @@
 // safeErrorMessage); this module holds the byte-length and
 // error-field reads. Every helper here answers without throwing.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.safeErrorContext = exports.safeErrorCode = exports.copyIntrinsicBytes = exports.intrinsicByteLength = exports.sliceWellFormed = exports.toWellFormedText = exports.hasLoneSurrogate = void 0;
+exports.safeErrorContext = exports.safeErrorCode = exports.copyIntrinsicBytes = exports.intrinsicBytesView = exports.intrinsicByteLength = exports.sliceWellFormed = exports.toWellFormedText = exports.hasLoneSurrogate = void 0;
 // HB-1018 addenda 56-76: a lone surrogate is not text any peer can
 // have sent — UTF-8 decoding never produces one — so a string
 // carrying one is host corruption or a manufactured truncation.
@@ -61,6 +61,24 @@ const intrinsicByteLength = (bytes) => {
 exports.intrinsicByteLength = intrinsicByteLength;
 const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'buffer')?.get;
 const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteOffset')?.get;
+/**
+ * A plain view over the intrinsic bytes (same buffer, no copy),
+ * for header-only walks that must not materialise a peer
+ * document. Undefined when the view is unmeasurable.
+ */
+const intrinsicBytesView = (bytes) => {
+    try {
+        const length = (0, exports.intrinsicByteLength)(bytes);
+        if (length < 0 || !typedArrayBufferGetter || !typedArrayByteOffsetGetter) {
+            return undefined;
+        }
+        return new Uint8Array(typedArrayBufferGetter.call(bytes), typedArrayByteOffsetGetter.call(bytes), length);
+    }
+    catch {
+        return undefined;
+    }
+};
+exports.intrinsicBytesView = intrinsicBytesView;
 /** A copy of the view's intrinsic bytes, ignoring any shadowed length claim. */
 const copyIntrinsicBytes = (bytes) => {
     // HB-1004 addendum 270: the copy used to ride the view's

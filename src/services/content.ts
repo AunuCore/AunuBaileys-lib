@@ -415,7 +415,21 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	// a constructed or relayed shape is never rewritten behind the caller.
 	let effective = content
 	if (legacyInteractive === false) {
-		effective = convertLegacyInteractive(content)
+		try {
+			effective = convertLegacyInteractive(content)
+		} catch (error) {
+			// HB-1004 addendum 300: the conversion reads the
+			// caller's content before the encoder's pinned
+			// boundary — a throwing accessor there escaped
+			// buildOutgoing raw. Structured verdicts pass
+			// through; anything else is the unreadable-
+			// content refusal.
+			if (isKernelErrorValue(error)) {
+				throw error
+			}
+
+			throw new KernelError('content/invalid-content', 'content could not be read (an accessor threw)', {})
+		}
 	}
 
 	if (mentionReconciler !== undefined) {
@@ -484,14 +498,38 @@ export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutg
 	let aiLabelOpt: BuildOutgoingOptions['aiLabel']
 	let ephemeralOpt: BuildOutgoingOptions['ephemeral']
 	let secureMetaOpt: BuildOutgoingOptions['secureMetaServiceLabel']
+	let mentionReconcilerOpt: BuildOutgoingOptions['mentionReconciler']
+	let chatJidOpt: BuildOutgoingOptions['chatJid']
+	let mentionFormatOpt: BuildOutgoingOptions['mentionFormat']
 	try {
 		secret = options.messageSecret ?? parsed.messageSecret
 		viewOnceOpt = options.viewOnce ?? parsed.viewOnce
 		aiLabelOpt = options.aiLabel ?? parsed.aiLabel
 		ephemeralOpt = options.ephemeral ?? parsed.ephemeral
 		secureMetaOpt = options.secureMetaServiceLabel
+		// HB-745 addendum 1: the mention facet of
+		// BuildOutgoingOptions rides the relay like every
+		// other option — it used to be accepted by the type
+		// and silently dropped, so a relayed message never
+		// reconciled mentions the generate path would have
+		// rewritten (invariant D parity break).
+		mentionReconcilerOpt = options.mentionReconciler
+		chatJidOpt = options.chatJid
+		mentionFormatOpt = options.mentionFormat
 	} catch {
 		throw new KernelError('content/invalid-options', 'relayOutgoing options could not be read (an accessor threw)', {})
+	}
+
+	if (mentionReconcilerOpt !== undefined) {
+		merged.mentionReconciler = mentionReconcilerOpt
+	}
+
+	if (chatJidOpt !== undefined) {
+		merged.chatJid = chatJidOpt
+	}
+
+	if (mentionFormatOpt !== undefined) {
+		merged.mentionFormat = mentionFormatOpt
 	}
 	if (secret !== undefined) {
 		merged.messageSecret = secret

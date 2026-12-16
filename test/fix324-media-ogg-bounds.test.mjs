@@ -145,7 +145,13 @@ test('item 110: a multistream packet probes its shared duration and is never reg
 	const stream = streamOf([MULTI], [PRESKIP + 960], multiHead())
 	assert.equal(parseOggOpusPackets(stream).complete, true)
 	assert.equal(oggOpusDurationSamples(stream), 960)
-	assert.equal(repacketizeOggOpusToCode3(stream), stream, 'the multistream stream is returned untouched')
+	// HB-801 addendum 12: the untouched path returns a
+	// copy — the caller's buffer is never handed back, so
+	// a later mutation cannot poison the returned stream.
+	// The bytes stay untouched; the identity does not.
+	const untouched = repacketizeOggOpusToCode3(stream)
+	assert.notEqual(untouched, stream, 'the multistream stream is not the caller buffer')
+	assert.deepEqual(untouched, stream, 'the multistream stream bytes are returned untouched')
 })
 
 test('item 110: multistream sub-packets that disagree or do not split prove no duration', () => {

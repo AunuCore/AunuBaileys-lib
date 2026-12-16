@@ -728,7 +728,13 @@ test('HB-1004 add. 39: result.creds/signedPreKey are read once by applyMigration
 test('HB-1004 add. 39: Mongo/Redis methods are snapshotted at construction', async () => {
 	const docs = new Map()
 	const collection = {
-		updateOne: async (filter, update) => docs.set(filter._id, update.$set.value),
+		// HB-1015 add. 30/32 (batch 3.0.25): the write ack
+		// must be driver-shaped — a Map (Map.set's return)
+		// is no usable acknowledgement.
+		updateOne: async (filter, update) => {
+			docs.set(filter._id, update.$set.value)
+			return { acknowledged: true, matchedCount: 0, upsertedCount: 1, modifiedCount: 0 }
+		},
 		deleteOne: async () => undefined,
 		find: () => ({ toArray: async () => [...docs].map(([_id, value]) => ({ _id, value })) })
 	}
@@ -739,7 +745,12 @@ test('HB-1004 add. 39: Mongo/Redis methods are snapshotted at construction', asy
 
 	const stored = new Map()
 	const client = {
-		set: async (key, value) => stored.set(key, value),
+		// HB-1015 add. 28 (batch 3.0.25): a Redis SET ack
+		// is 'OK' or void — Map.set's Map return refuses.
+		set: async (key, value) => {
+			stored.set(key, value)
+			return 'OK'
+		},
 		del: async () => undefined,
 		keys: async () => [...stored.keys()]
 	}

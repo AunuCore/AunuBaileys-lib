@@ -171,7 +171,7 @@ const riffWrap = (chunks) => {
 	return out
 }
 const vp8l = (w, h) => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, (w - 1) | ((h - 1) << 14), true)
 	return riffWrap([chunkBytes('VP8L', data)])
@@ -308,11 +308,13 @@ test('HB-633 add. 7: a mimetype outside its mediaType domain is dropped from the
 	// and locator (fix321 media-inspect envelope rules).
 	const image = inspectMediaDownload({ imageMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'text/html', fileLength: 10, fileSha256: HASH } })
 	assert.equal(image.status, 'ready')
-	assert.equal(image.media?.mimetype, undefined)
+	// HB-974 add. 54: an out-of-domain mimetype substitutes
+	// the media type's plain default.
+	assert.equal(image.media?.mimetype, 'image/jpeg')
 
 	const sticker = inspectMediaDownload({ stickerMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: '../../evil.sh', fileSha256: HASH } })
 	assert.equal(sticker.status, 'ready')
-	assert.equal(sticker.media?.mimetype, undefined)
+	assert.equal(sticker.media?.mimetype, 'image/webp')
 
 	const audio = inspectMediaDownload({ audioMessage: { mediaKey: KEY, url: 'https://mmg.whatsapp.net/v/x', mimetype: 'audio/ogg; codecs=opus', fileSha256: HASH } })
 	assert.equal(audio.media?.mimetype, 'audio/ogg; codecs=opus', 'parameters ride with a fitting base type')
@@ -589,7 +591,10 @@ test('HB-729 add. 8: only a literal true history verdict counts as handled', asy
 
 	const handled = await run(true)
 	assert.equal(handled.decrypts, 1, 'a handled notification dedupes its redelivery (control)')
-	assert.equal(handled.redeliveryReceipts.length, 1)
+	// Batch 3.0.25 amendment (HB-561 add. 1): the deduped
+	// redelivery of the receipted notification draws no
+	// second receipt.
+	assert.equal(handled.redeliveryReceipts.length, 0)
 })
 
 // ---- HB-953 addendum 2 -------------------------------------------------------

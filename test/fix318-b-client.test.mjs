@@ -89,16 +89,21 @@ const qrClient = async (qrTimeoutMs = 30) => {
 	return { rig, client, qrs }
 }
 
-const closeInfo = (client) =>
+const closeInfo = (client, timeoutMs = 5000) =>
 	Promise.race([
 		new Promise((resolve) => client.events.on('close', resolve)),
-		new Promise((_, reject) => setTimeout(() => reject(new Error('close never fired')), 5000))
+		new Promise((_, reject) => setTimeout(() => reject(new Error('close never fired')), timeoutMs))
 	])
 
 test('HB-1028: a ref chain past the reissue cap closes 408 instead of crashing the timer', async () => {
 	const { rig, client, qrs } = await qrClient()
 	try {
-		const closed = closeInfo(client)
+		// Batch 3.0.25 amendment (HB-542 add. 4): the QR
+		// lifetime now floors at 1000 ms, so the 30 ms pin
+		// rotates at 1 s per ref — seven budgeted emissions
+		// plus the exhausting tick need ~7 s, past the
+		// default 5 s close window.
+		const closed = closeInfo(client, 20000)
 		await pushNode(
 			rig,
 			pairDeviceStanza('7001', ['ref-1', 'ref-2', 'ref-3', 'ref-4', 'ref-5', 'ref-6', 'ref-7', 'ref-8'])

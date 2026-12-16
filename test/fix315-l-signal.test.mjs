@@ -112,8 +112,9 @@ test('HB-636 add. 16: an empty session record is corrupt-session, not a generic 
 	})
 	const provider = new EngineSignalProvider(injectedStore)
 	await provider.identityKeyPair()
-	// C2: no record at all keeps the generic encrypt failure.
-	await assert.rejects(provider.encryptForPeer('peer', new Uint8Array([1])), hasCode('signal/encrypt-failed'))
+	// C2: no record at all is the named no-session verdict
+	// (HB-636 addendum 44 supersedes the generic failure).
+	await assert.rejects(provider.encryptForPeer('peer', new Uint8Array([1])), hasCode('signal/no-session'))
 	injected = JSON.stringify({ _sessions: {} })
 	// T2: the empty record is named corrupt at load.
 	await assert.rejects(provider.encryptForPeer('peer', new Uint8Array([1])), hasCode('signal/corrupt-session'))

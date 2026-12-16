@@ -23,8 +23,9 @@ import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { classifyAddress } from '../identity/identity.js';
 import { KernelError, safeErrorMessage } from '../kernel/errors.js';
+import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
 import { adoptThenable } from '../kernel/thenable.js';
-import { MAX_EPOCH_SECONDS, normalizeCredentials, normalizeKeyMaterial, snapshotCredentials } from '../kernel/session/creds.js';
+import { MAX_APP_STATE_COLLECTIONS, MAX_APP_STATE_SYNC_KEYS, MAX_EPOCH_SECONDS, normalizeCredentials, normalizeKeyMaterial, snapshotCredentials } from '../kernel/session/creds.js';
 import { assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, isKeyPairConsistent, isLowOrderCurvePoint } from '../signal/signal-store.js';
 // Collection budgets mirror the v3 store caps (invariant A): a source
 // directory larger than the target store is rejected per component
@@ -304,6 +305,41 @@ const createReportSink = () => {
     };
     return sink;
 };
+/**
+ * Textual nesting probe for the refusal reason above: counts
+ * bracket depth outside strings (escapes honoured) and stops
+ * as soon as the cap is passed, so the probe itself stays
+ * bounded on exactly the input it exists to name.
+ */
+const jsonTextExceedsDepth = (text, cap) => {
+    let depth = 0;
+    let inString = false;
+    for (let index = 0; index < text.length; index += 1) {
+        const char = text[index];
+        if (inString) {
+            if (char === '\\') {
+                index += 1;
+            }
+            else if (char === '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (char === '"') {
+            inString = true;
+        }
+        else if (char === '{' || char === '[') {
+            depth += 1;
+            if (depth > cap) {
+                return true;
+            }
+        }
+        else if (char === '}' || char === ']') {
+            depth -= 1;
+        }
+    }
+    return false;
+};
 const readJsonFile = async (dir, name) => {
     let text;
     try {
@@ -345,6 +381,25 @@ const readJsonFile = async (dir, name) => {
     }
     catch (err) {
         return { ok: false, reason: `file could not be read: ${safeErrorMessage(err)}` };
+    }
+    // HB-1015 addendum 31: a duplicate JSON key resolves
+    // last-wins through the plain parse — a predecessor
+    // file carrying two signedIdentityKey members migrated
+    // whichever identity the second spelling named, in
+    // silence. The stores refuse duplicate keys in every
+    // record they read back (HB-1015 addendum 25); the
+    // migration source takes the same scan. The scan also
+    // refuses nesting past its own depth bound, so a file
+    // rejected on depth alone is named by the depth
+    // verdict (HB-982 addendum 52), not mislabelled as a
+    // duplicate key.
+    if (storedJsonHasDuplicateKeys(text)) {
+        return {
+            ok: false,
+            reason: jsonTextExceedsDepth(text, MAX_RECORD_DEPTH)
+                ? 'file nests deeper than the conversion depth cap'
+                : 'file carries a duplicate JSON key'
+        };
     }
     try {
         return { ok: true, value: JSON.parse(text) };
@@ -875,8 +930,16 @@ const unwrapSenderKeyEnvelope = (value) => {
     if (!bytes) {
         return undefined;
     }
+    // HB-1015 addendum 31: the envelope payload takes the
+    // same duplicate-key scan as the file parse — a
+    // duplicated member inside the serialized record
+    // substituted its last spelling in silence.
+    const payloadText = bytes.toString('utf8');
+    if (storedJsonHasDuplicateKeys(payloadText)) {
+        return undefined;
+    }
     try {
-        return JSON.parse(bytes.toString('utf8'));
+        return JSON.parse(payloadText);
     }
     catch {
         return undefined;
@@ -1153,7 +1216,7 @@ const convertAppStateKeyFile = async (dir, name, keyId, result, report, seen) =>
     }
     seen.appStateKeyIds.add(canonicalKeyId);
     result.appStateSyncKeys.push({ keyId: canonicalKeyId, keyIdBytes, keyData });
-    report.add(`app-state-sync-key/${keyId}`, 'moved', 'app-state sync key carried over as conversion data (the v3 store contract has no slot for it yet; the host keeps it or feeds an app-state keys provider)', name);
+    report.add(`app-state-sync-key/${keyId}`, 'moved', 'app-state sync key carried over; applyMigration writes it into the persisted creds app-state keys', name);
 };
 const convertAppStateVersionFile = async (dir, name, collection, result, report) => {
     if (result.appStateSyncVersions.length >= MAX_APP_STATE_VERSIONS) {
@@ -1188,7 +1251,7 @@ const convertAppStateVersionFile = async (dir, name, collection, result, report)
         return;
     }
     result.appStateSyncVersions.push({ collection, ...(version !== undefined ? { version } : {}), serialized: serializedVersion });
-    report.add(`app-state-sync-version/${collection}`, 'moved', 'app-state collection version carried over as conversion data (the v3 store contract has no slot for it yet)', name);
+    report.add(`app-state-sync-version/${collection}`, 'moved', 'app-state collection version carried over; applyMigration writes it into the persisted creds app-state collections', name);
 };
 /** True when a rendered PN/LID pair has the address shapes the identity map requires (numeric users, PN server first, LID server second). */
 const isValidLidMappingPair = (pnJid, lidJid) => {
@@ -1548,7 +1611,7 @@ export const applyMigration = async (result, targets) => {
         registrationIdRaw < 0) {
         badResult('applyMigration needs result.creds with identityKey and noiseKey key pairs and a non-negative integer registrationId');
     }
-    const creds = (() => {
+    let creds = (() => {
         try {
             return snapshotCredentials(credsRaw);
         }
@@ -1648,6 +1711,133 @@ export const applyMigration = async (result, targets) => {
         const privateKey = copyBytes(readResult(() => value['privateKey']));
         return publicKey && privateKey ? { publicKey, privateKey } : undefined;
     };
+    // HB-1035 addendum 39: the migrated app-state keys and
+    // collection versions land in the persisted creds — the
+    // slots the client reads its app-state keys from. A
+    // migrated session whose creds carry no app-state keys
+    // never finishes syncing and the server drops it after
+    // ~55 s (the diag. 11 field root). Entries are validated
+    // and snapshotted here, before any write, and the merged
+    // creds re-cross the one normalization boundary
+    // (snapshotCredentials), so canonical-base64, exact-length,
+    // zero-material and cap refusals all speak before the
+    // first save.
+    const appStateKeyEntries = appStateSyncKeysRaw === undefined ? [] : collectionOf(appStateSyncKeysRaw, 'appStateSyncKeys', MAX_APP_STATE_KEYS);
+    const migratedAppStateKeys = [];
+    const seenMigratedKeyIds = new Set();
+    for (const entry of appStateKeyEntries) {
+        const keyId = isRecord(entry) ? readResult(() => entry['keyId'], 'appStateSyncKeys') : undefined;
+        const keyIdBytes = isRecord(entry) ? copyBytes(readResult(() => entry['keyIdBytes'], 'appStateSyncKeys')) : undefined;
+        const keyData = isRecord(entry) ? copyBytes(readResult(() => entry['keyData'], 'appStateSyncKeys')) : undefined;
+        // The creds boundary holds keyData at exactly 32 bytes
+        // and the keyId as canonical base64 of the id bytes;
+        // anything else refuses here, not at the creds save.
+        if (typeof keyId !== 'string' ||
+            keyId.length === 0 ||
+            !keyIdBytes ||
+            Buffer.from(keyIdBytes).toString('base64') !== keyId ||
+            !keyData ||
+            keyData.length !== 32) {
+            badResult('applyMigration needs every result.appStateSyncKeys entry to carry a canonical base64 keyId matching its keyIdBytes and 32 bytes of keyData', 'appStateSyncKeys');
+        }
+        const canonicalKeyId = keyId;
+        if (seenMigratedKeyIds.has(canonicalKeyId)) {
+            badResult('applyMigration needs result.appStateSyncKeys to carry each keyId at most once', 'appStateSyncKeys');
+        }
+        seenMigratedKeyIds.add(canonicalKeyId);
+        migratedAppStateKeys.push({ keyId: canonicalKeyId, keyData: Buffer.from(keyData).toString('base64') });
+    }
+    const appStateVersionEntries = appStateSyncVersionsRaw === undefined ? [] : collectionOf(appStateSyncVersionsRaw, 'appStateSyncVersions', MAX_APP_STATE_VERSIONS);
+    const migratedAppStateCollections = {};
+    for (const entry of appStateVersionEntries) {
+        const collection = isRecord(entry) ? readResult(() => entry['collection'], 'appStateSyncVersions') : undefined;
+        const serialized = isRecord(entry) ? readResult(() => entry['serialized'], 'appStateSyncVersions') : undefined;
+        if (typeof collection !== 'string' || collection.length === 0 || typeof serialized !== 'string' || serialized.length === 0) {
+            badResult('applyMigration needs every result.appStateSyncVersions entry to carry a collection name and its serialized record', 'appStateSyncVersions');
+        }
+        const collectionName = collection;
+        if (Object.hasOwn(migratedAppStateCollections, collectionName)) {
+            badResult('applyMigration needs result.appStateSyncVersions to carry each collection at most once', 'appStateSyncVersions');
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(serialized);
+        }
+        catch {
+            badResult('applyMigration needs every result.appStateSyncVersions serialized record to be valid JSON', 'appStateSyncVersions');
+        }
+        if (!isRecord(parsed)) {
+            badResult('applyMigration needs every result.appStateSyncVersions serialized record to be a JSON object', 'appStateSyncVersions');
+        }
+        const record = parsed;
+        const version = record['version'];
+        // The predecessor serializes byte fields as base64
+        // strings or BufferJSON objects; both decode through
+        // the same bytesFromJsonValue the converter uses, and
+        // the creds record carries canonical base64.
+        const hashBytes = bytesFromJsonValue(record['hash']);
+        const indexValueMap = record['indexValueMap'];
+        if (typeof version !== 'number' ||
+            !Number.isSafeInteger(version) ||
+            version < 0 ||
+            version > MAX_APP_STATE_VERSION ||
+            !hashBytes ||
+            hashBytes.length !== 128 ||
+            !isRecord(indexValueMap)) {
+            badResult('applyMigration needs every result.appStateSyncVersions record to carry an in-domain version, a 128-byte hash and an indexValueMap record', 'appStateSyncVersions');
+        }
+        const mapEntries = [];
+        for (const mapKey of Object.keys(indexValueMap)) {
+            const mapValueBytes = bytesFromJsonValue(indexValueMap[mapKey]);
+            const keyBytes = bytesFromJsonValue(mapKey);
+            if (!mapValueBytes || mapValueBytes.length !== 32 || !keyBytes || keyBytes.length !== 32 || keyBytes.toString('base64') !== mapKey) {
+                badResult('applyMigration needs every result.appStateSyncVersions indexValueMap entry to pair canonical base64 32-byte MACs', 'appStateSyncVersions');
+            }
+            mapEntries.push([mapKey, mapValueBytes.toString('base64')]);
+        }
+        migratedAppStateCollections[collectionName] = {
+            version: version,
+            hash: hashBytes.toString('base64'),
+            indexValueMap: Object.fromEntries(mapEntries)
+        };
+    }
+    if (migratedAppStateKeys.length > 0 || Object.keys(migratedAppStateCollections).length > 0) {
+        const mergedKeys = [...(creds.appStateSyncKeys ?? [])];
+        for (const migrated of migratedAppStateKeys) {
+            const existing = mergedKeys.find((candidate) => candidate.keyId === migrated.keyId);
+            if (existing) {
+                if (existing.keyData !== migrated.keyData) {
+                    badResult('applyMigration result.appStateSyncKeys conflicts with a key already in result.creds under the same keyId', 'appStateSyncKeys');
+                }
+                continue;
+            }
+            mergedKeys.push(migrated);
+        }
+        const mergedCollections = { ...(creds.appStateCollections ?? {}) };
+        for (const [name, record] of Object.entries(migratedAppStateCollections)) {
+            const existing = mergedCollections[name];
+            if (existing && (existing.version !== record.version || existing.hash !== record.hash)) {
+                badResult('applyMigration result.appStateSyncVersions conflicts with a collection already in result.creds', 'appStateSyncVersions');
+            }
+            mergedCollections[name] = record;
+        }
+        if (mergedKeys.length > MAX_APP_STATE_SYNC_KEYS) {
+            badResult(`applyMigration needs result.appStateSyncKeys to hold at most ${MAX_APP_STATE_SYNC_KEYS} keys after merging into creds`, 'appStateSyncKeys');
+        }
+        if (Object.keys(mergedCollections).length > MAX_APP_STATE_COLLECTIONS) {
+            badResult(`applyMigration needs result.appStateSyncVersions to hold at most ${MAX_APP_STATE_COLLECTIONS} collections after merging into creds`, 'appStateSyncVersions');
+        }
+        try {
+            creds = snapshotCredentials({
+                ...creds,
+                ...(mergedKeys.length > 0 ? { appStateSyncKeys: mergedKeys } : {}),
+                ...(Object.keys(mergedCollections).length > 0 ? { appStateCollections: mergedCollections } : {})
+            });
+        }
+        catch {
+            badResult('applyMigration needs result.appStateSyncKeys and result.appStateSyncVersions to satisfy the creds app-state boundary (canonical base64, exact lengths, non-zero key material)', 'appStateSyncKeys');
+        }
+    }
     // HB-975 add. 1: validate and snapshot every collection entry,
     // not just the containers — a null or malformed entry used to
     // deref into a raw TypeError after creds/identity had landed.
@@ -1813,23 +2003,46 @@ export const applyMigration = async (result, targets) => {
         // most cap+1 entries during pre-validation.
         const skippedEntries = [];
         const skippedIterator = readResult(() => skippedRaw[Symbol.iterator](), 'senderKeys');
-        for (;;) {
-            const step = readResult(() => skippedIterator.next(), 'senderKeys');
-            // HB-676 addendum 112: IteratorResult.done is a
-            // boolean in the contract. A truthy non-boolean
-            // (done: 1) ended this walk as if the list were
-            // exhausted, silently dropping the skipped entry
-            // it carried from the migrated state.
-            const stepDone = readResult(() => step.done, 'senderKeys');
-            if (stepDone !== undefined && typeof stepDone !== 'boolean') {
-                badResult('applyMigration needs every sender-key state to carry a skippedMessageKeys array', 'senderKeys');
+        // HB-1004 addendum 298: IteratorClose — an early exit
+        // (cap refusal, malformed step) must call the
+        // iterator's return() so a host generator's finally
+        // cleanup runs; the close is guarded best-effort and
+        // never replaces this walk's structured verdict.
+        let walkFinished = false;
+        try {
+            for (;;) {
+                const step = readResult(() => skippedIterator.next(), 'senderKeys');
+                // HB-676 addendum 112: IteratorResult.done is a
+                // boolean in the contract. A truthy non-boolean
+                // (done: 1) ended this walk as if the list were
+                // exhausted, silently dropping the skipped entry
+                // it carried from the migrated state.
+                const stepDone = readResult(() => step.done, 'senderKeys');
+                if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+                    badResult('applyMigration needs every sender-key state to carry a skippedMessageKeys array', 'senderKeys');
+                }
+                if (stepDone === true) {
+                    walkFinished = true;
+                    break;
+                }
+                skippedEntries.push(readResult(() => step.value, 'senderKeys'));
+                if (skippedEntries.length > MAX_SKIPPED_MESSAGE_KEYS) {
+                    badResult('applyMigration needs every sender-key state to hold at most 200 skipped message keys', 'senderKeys');
+                }
             }
-            if (stepDone === true) {
-                break;
-            }
-            skippedEntries.push(readResult(() => step.value, 'senderKeys'));
-            if (skippedEntries.length > MAX_SKIPPED_MESSAGE_KEYS) {
-                badResult('applyMigration needs every sender-key state to hold at most 200 skipped message keys', 'senderKeys');
+        }
+        finally {
+            if (!walkFinished) {
+                try {
+                    const close = skippedIterator.return;
+                    if (typeof close === 'function') {
+                        ;
+                        close.call(skippedIterator);
+                    }
+                }
+                catch {
+                    // Cleanup is best-effort; the walk verdict stands.
+                }
             }
         }
         const skippedMessageKeys = [];
@@ -2165,8 +2378,22 @@ export const applyMigration = async (result, targets) => {
             await adoptThenable(invoke());
         }
         catch (error) {
+            // HB-676 addendum 133: a KernelError is the
+            // store's own structured verdict — but passing
+            // it through raw dropped the migration context
+            // exactly on the common failure mode (the
+            // bundled stores throw KernelErrors: disk full,
+            // backend down). The host retrying then met the
+            // emptiness proof's "target non-empty" with no
+            // signal that creds had already landed. Wrap
+            // it like every other failure, keeping the
+            // store's code as the cause.
             if (isKernelError(error)) {
-                throw error;
+                throw migrationError('apply-failed', `applyMigration ${slot} save failed: ${safeErrorMessage(error)}`, {
+                    slot,
+                    partial: writesLanded,
+                    causeCode: error.code
+                });
             }
             throw migrationError('apply-failed', `applyMigration ${slot} save failed: ${safeErrorMessage(error)}`, {
                 slot,

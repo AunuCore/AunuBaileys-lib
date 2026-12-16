@@ -7,7 +7,10 @@
 // a composing chatstate with media="audio".
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
-import { settleThenable } from '../kernel/thenable.js';
+import { TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js';
+import { intrinsicByteLength } from '../kernel/safe-render.js';
+import { adoptThenable, settleThenable } from '../kernel/thenable.js';
+import { MAX_TC_TOKEN_BYTES, isTcTokenRegularUser } from './chats.js';
 import { isCleanIdentifier } from './iq.js';
 /**
  * HB-1018 addendum 13: a whitespace-only identifier names nobody,
@@ -19,6 +22,50 @@ import { isCleanIdentifier } from './iq.js';
 // HB-1018 addendum 24 / HB-982 addendum 17: control bytes and
 // overlong ids name nobody either (shared predicate).
 const isNonBlankId = isCleanIdentifier;
+/** HB-1069: bound on one tc-token attach read on the presence path — a token read that never settles must not park a presence send; expiry attaches nothing. */
+const TC_TOKEN_ATTACH_TIMEOUT_MS = 5_000;
+/**
+ * HB-1069: validate one tc-token attach node at the
+ * presence boundary — the recorded <tctoken t="..."> shape
+ * carrying the token bytes, judged like wire data (the
+ * messages send-path twin). Anything else answers
+ * undefined: no attach, never a malformed node on the wire.
+ */
+const validatePresenceTcTokenNode = (node) => {
+    try {
+        if (node === null || typeof node !== 'object' || Array.isArray(node)) {
+            return undefined;
+        }
+        const candidate = node;
+        if (candidate.tag !== TC_TOKEN_WIRE_TAG) {
+            return undefined;
+        }
+        const attrs = candidate.attrs;
+        if (attrs === null || typeof attrs !== 'object' || Array.isArray(attrs)) {
+            return undefined;
+        }
+        const t = attrs['t'];
+        if (typeof t !== 'string' || !/^[0-9]{1,12}$/.test(t)) {
+            return undefined;
+        }
+        const timestamp = Number(t);
+        if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > 4_102_444_800) {
+            return undefined;
+        }
+        const content = candidate.content;
+        if (!(content instanceof Uint8Array)) {
+            return undefined;
+        }
+        const length = intrinsicByteLength(content);
+        if (length <= 0 || length > MAX_TC_TOKEN_BYTES) {
+            return undefined;
+        }
+        return { tag: TC_TOKEN_WIRE_TAG, attrs: { t }, content: new Uint8Array(content) };
+    }
+    catch {
+        return undefined;
+    }
+};
 /**
  * HB-795 addendum 29: one peer, several spellings (device
  * suffix, leading zeros) — the verbatim id was emitted as a
@@ -34,9 +81,51 @@ const canonicalSpelling = (value) => {
     return `${user}@${parsed.server}`;
 };
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
-const peerId = (node) => {
-    const from = node.attrs?.from;
-    return isNonBlankId(from) ? canonicalSpelling(from) : undefined;
+const peerIdOf = (from) => (isNonBlankId(from) ? canonicalSpelling(from) : undefined);
+const snapshotPresenceAttrs = (node) => {
+    let attrs;
+    try {
+        const raw = node.attrs;
+        attrs = typeof raw === 'object' && raw !== null ? raw : undefined;
+    }
+    catch {
+        return {};
+    }
+    if (attrs === undefined) {
+        return {};
+    }
+    try {
+        return { from: attrs.from, type: attrs.type, participant: attrs.participant, last: attrs.last };
+    }
+    catch {
+        return {};
+    }
+};
+/**
+ * HB-752 addendum 3: the `last` attribute of an
+ * unavailable presence is the peer's epoch-seconds
+ * last-seen stamp, and the recorded value 'deny'
+ * states the stamp is hidden. A strict in-range stamp
+ * surfaces as lastSeen; 'deny' or any other garbage
+ * omits the field (fabricating "seen now" for 'deny'
+ * inverted the peer's privacy statement); an absent
+ * attribute keeps the receipt-time reading.
+ */
+const MAX_LAST_SEEN_EPOCH_SECONDS = 4_102_444_800;
+const lastSeenMsOf = (last) => {
+    if (last === undefined) {
+        return undefined;
+    }
+    let seconds;
+    if (typeof last === 'string' && /^\d+$/.test(last)) {
+        seconds = Number(last);
+    }
+    else if (typeof last === 'number') {
+        seconds = last;
+    }
+    return seconds !== undefined && Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= MAX_LAST_SEEN_EPOCH_SECONDS
+        ? seconds * 1000
+        : null;
 };
 /**
  * HB-752 addendum 1: presence authority is a user address. A
@@ -64,7 +153,32 @@ const isUserAddress = (jid) => {
     }
     return /^\d+$/.test(parsed.user) && /^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user.replace(/^0+(?=\d)/, ''));
 };
-const isGroupAddress = (jid) => jid.indexOf('@') > 0 && jid.endsWith('@g.us');
+/**
+ * HB-849 addendum 26: the group-chatstate sender was
+ * bound by suffix alone — 'abc@g.us', a three-segment
+ * id or a 200-digit userpart fabricated a typing fact
+ * for its participant. The group sender binds like
+ * the outbound target (addendum 13): one or two
+ * hyphen-joined decimal segments, each within the
+ * 32-significant-digit cap, device-stripped and
+ * canonicalised like the user branch. Anything else
+ * names no group.
+ */
+const canonicalGroupAddressOf = (jid) => {
+    const parsed = parseJid(jid);
+    if (parsed === undefined || parsed.server !== 'g.us') {
+        return undefined;
+    }
+    const segments = parsed.user.split('-');
+    if (segments.length > 2 || segments.some((segment) => !/^\d+$/.test(segment))) {
+        return undefined;
+    }
+    const canonicalSegments = segments.map((segment) => segment.replace(/^0+(?=\d)/, ''));
+    if (canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment))) {
+        return undefined;
+    }
+    return `${canonicalSegments.join('-')}@g.us`;
+};
 /**
  * HB-795 addendum 32: an outbound presence target departs
  * in canonical spelling — a bare digit string keys as its
@@ -310,6 +424,43 @@ export class PresenceService {
     subscriptionGeneration = 0;
     started = false;
     /**
+     * HB-631 addendum 6: the disposed latch, separate
+     * from `started` — dispose() only silenced the
+     * inbound handlers, so sendPresenceUpdate,
+     * presenceSubscribe and the self-echo emit still
+     * departed from a disposed service. Sending before
+     * the first start() stays legal (the latch starts
+     * clear); a dispose refuses outbound work until the
+     * next start().
+     */
+    disposedFlag = false;
+    /**
+     * HB-631 addendum 15: the outbound lifecycle epoch.
+     * The latch refuses sends STARTED after a dispose,
+     * but a send already waiting on its tc-token attach
+     * departed from the disposed service, and across a
+     * dispose -> start cycle its self-echo regressed
+     * the host's presence store. Outbound calls pin the
+     * epoch at their head; dispose and a revive start
+     * move it. (The inbound side already rides
+     * subscriptionGeneration.)
+     */
+    lifecycleEpoch = 0;
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new KernelError('service/disposed', 'the presence service was disposed', {});
+        }
+    }
+    epochCurrent(epochAtSend) {
+        return this.lifecycleEpoch === epochAtSend;
+    }
+    /** Refuse a send that would depart from a dead lifecycle epoch. */
+    assertEpoch(epochAtSend) {
+        if (!this.epochCurrent(epochAtSend)) {
+            throw new KernelError('service/disposed', 'the presence service was disposed', {});
+        }
+    }
+    /**
      * HB-1004 addendum 187: the bus emit slot, snapshotted and
      * bound at construction. emitPresence read `this.bus?.emit`
      * live on every call — a bus whose emit getter turned
@@ -328,6 +479,13 @@ export class PresenceService {
     portOnNode;
     portSendNode;
     portCreds;
+    /**
+     * HB-1069: the optional tc-token attach-node port,
+     * snapshotted like the required slots. Absent on a port
+     * without a token store — targeted presence stanzas then
+     * depart without a token node, as before.
+     */
+    portBuildTcTokenNode;
     constructor(port, bus) {
         this.port = port;
         this.bus = bus;
@@ -365,6 +523,25 @@ export class PresenceService {
         this.portOnNode = boundSlots.get('onNode');
         this.portSendNode = boundSlots.get('sendNode');
         this.portCreds = boundSlots.get('creds');
+        // HB-1069: the optional tc-token port takes the same
+        // snapshot discipline — absent stays absent, a
+        // present-but-non-function slot is a host mistake
+        // refused at construction, and the live slot is the
+        // bound snapshot, never a later getter answer.
+        let tcTokenSlot;
+        try {
+            tcTokenSlot = port['buildTcTokenNode'];
+        }
+        catch {
+            throw new KernelError('service/invalid-request', 'PresenceService port.buildTcTokenNode could not be read', {});
+        }
+        if (tcTokenSlot !== undefined && !isLiveFunction(tcTokenSlot)) {
+            throw new KernelError('service/invalid-request', 'PresenceService port.buildTcTokenNode must be a function when supplied', {});
+        }
+        this.portBuildTcTokenNode =
+            tcTokenSlot === undefined
+                ? undefined
+                : (jid) => adoptThenable(tcTokenSlot.call(port, jid));
         if (bus !== undefined) {
             if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
                 throw new KernelError('service/invalid-request', 'PresenceService bus must be an event bus with an emit() method', {});
@@ -414,16 +591,87 @@ export class PresenceService {
      * wrapped — a host sendNode throwing synchronously
      * escaped raw; a structured failure passes through,
      * anything else is the send verdict.
+     * HB-676 addendum 132: sendNode is typed void, so an
+     * async host implementation is type-legal — its
+     * discarded result orphaned the rejection and the
+     * caller resolved before the stanza departed (the
+     * self-echo announced a presence that never left).
+     * The send is awaited and an async failure takes
+     * the same send verdict as a sync throw.
      */
-    sendPresenceNode(node) {
+    async sendPresenceNode(node, epochAtSend) {
+        await this.attachTcToken(node);
+        // HB-631 addendum 15: the attach await can span a
+        // dispose (or a whole dispose -> start cycle) —
+        // a stanza that has not departed yet must not
+        // depart from the dead epoch.
+        this.assertLive();
+        this.assertEpoch(epochAtSend);
         try {
-            this.portSendNode(node);
+            await adoptThenable(this.portSendNode(node));
         }
         catch (error) {
             if (isKernelError(error)) {
                 throw error;
             }
             throw new KernelError('service/send-failed', 'the session port threw when a presence stanza was sent', {});
+        }
+    }
+    /**
+     * HB-1069: attach the peer's stored trusted-contact
+     * token to one targeted presence stanza (a subscribe or
+     * a chatstate naming a regular user). The attach is
+     * best-effort beside the presence verdict: the read is
+     * bounded, every failure degrades to "no token node",
+     * and the node the port answers is validated at this
+     * boundary (the recorded <tctoken t="..."> shape, token
+     * bytes within the stored-token cap) and copied before
+     * it rides the stanza. An untargeted stanza (the global
+     * available/unavailable announce) and a non-regular
+     * target attach nothing.
+     */
+    async attachTcToken(node) {
+        if (this.portBuildTcTokenNode === undefined) {
+            return;
+        }
+        let target;
+        try {
+            target = node.attrs?.['to'];
+        }
+        catch {
+            return;
+        }
+        if (typeof target !== 'string' || !isTcTokenRegularUser(target)) {
+            return;
+        }
+        let tokenNode;
+        let timer;
+        try {
+            tokenNode = await Promise.race([
+                this.portBuildTcTokenNode(target),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(undefined), TC_TOKEN_ATTACH_TIMEOUT_MS);
+                })
+            ]);
+        }
+        catch {
+            return;
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+        }
+        const validated = validatePresenceTcTokenNode(tokenNode);
+        if (validated === undefined) {
+            return;
+        }
+        const content = node.content;
+        if (Array.isArray(content)) {
+            content.push(validated);
+        }
+        else if (content === undefined) {
+            node.content = [validated];
         }
     }
     start() {
@@ -501,6 +749,13 @@ export class PresenceService {
         this.presenceUnsubscribe = presenceUnsubscribe;
         this.chatstateUnsubscribe = chatstateUnsubscribe;
         this.started = true;
+        // HB-631 addendum 15: a revive moves the outbound
+        // epoch — sends pinned before the dispose stay
+        // dead in the new lifecycle.
+        if (this.disposedFlag) {
+            this.lifecycleEpoch += 1;
+        }
+        this.disposedFlag = false;
     }
     /**
      * HB-899 addendum 14: attempt both retained handles; a
@@ -539,16 +794,19 @@ export class PresenceService {
         // move silences both handlers before any release
         // runs, so a release that cannot land never leaves
         // a disposed service emitting.
+        this.disposedFlag = true;
         this.started = false;
+        this.lifecycleEpoch += 1;
         this.subscriptionGeneration += 1;
         this.releaseRetained();
     }
     handlePresence(node) {
-        const from = peerId(node);
+        const attrs = snapshotPresenceAttrs(node);
+        const from = peerIdOf(attrs.from);
         if (from === undefined || !isUserAddress(from)) {
             return;
         }
-        const rawType = node.attrs?.type;
+        const rawType = attrs.type;
         // A stanza without a type attribute is the wire's default shape
         // and means the peer is available; the type attribute is only
         // written for the other states and the handshakes.
@@ -570,10 +828,16 @@ export class PresenceService {
         if (rawType !== 'available' && rawType !== 'unavailable') {
             return;
         }
-        this.emitPresence(from, rawType);
+        // HB-752 addendum 3: an unavailable stanza's
+        // `last` stamp is the peer's last-seen fact —
+        // surface it, omit it for 'deny'/garbage, and
+        // keep the receipt time only when the stanza
+        // states no stamp at all.
+        this.emitPresence(from, rawType, rawType === 'unavailable' ? lastSeenMsOf(attrs.last) : undefined);
     }
     handleChatstate(node) {
-        const from = peerId(node);
+        const attrs = snapshotPresenceAttrs(node);
+        const from = peerIdOf(attrs.from);
         if (from === undefined) {
             return;
         }
@@ -582,9 +846,13 @@ export class PresenceService {
         // HB-752: without a participant there is no typer to name, so
         // the stanza is dropped instead of attributing the typing
         // state to the group itself. The 1:1 fallback to `from` stays.
-        const participant = node.attrs?.participant;
+        const participant = attrs.participant;
         const hasParticipant = isNonBlankId(participant);
-        if (isGroupAddress(from)) {
+        // HB-849 addendum 26: the group sender binds to
+        // the canonical group domain, not the '@g.us'
+        // suffix — a ghost group states no typing fact.
+        const groupFrom = canonicalGroupAddressOf(from);
+        if (groupFrom !== undefined) {
             // HB-752 addendum 1: on a group stanza only a user
             // participant names the typer — a newsletter/group/
             // bare-domain participant is no typer at all.
@@ -600,12 +868,19 @@ export class PresenceService {
         // name a third party.
         // HB-795 addendum 29: the emitted actor is the
         // canonical spelling, like the presence sender.
-        const actor = isGroupAddress(from) && hasParticipant ? canonicalSpelling(participant) : from;
+        const actor = groupFrom !== undefined && hasParticipant ? canonicalSpelling(participant) : from;
         // HB-1004 addendum 210: the guarded walk pins each
         // child's tag once and drops only the hostile child.
         const mapped = firstChatstatePresence(node);
         if (mapped !== undefined) {
-            this.emitPresence(actor, mapped);
+            // HB-752 addendum 4: the recorded shape keeps two
+            // slots — `id` names the chat, the `presences`
+            // key names the typer. A group chatstate used to
+            // put the participant in both, so the group the
+            // typing happened in never reached the host and
+            // the same typer in two groups produced two
+            // identical payloads.
+            this.emitPresence(groupFrom ?? from, mapped, undefined, actor);
         }
     }
     /**
@@ -638,19 +913,34 @@ export class PresenceService {
         }
         return { id: meId, name };
     }
-    emitPresence(id, lastKnownPresence) {
+    // HB-752 addendum 4: `id` is the chat slot and
+    // `actorId` the typer slot of the presences map;
+    // they coincide for presence stanzas, 1:1
+    // chatstates and the self-echo.
+    emitPresence(id, lastKnownPresence, lastSeenMs, actorId = id, epochAtSend) {
         // HB-1004 addendum 209: a host emit that throws
         // synchronously (or returns a rejecting
         // thenable) loses this event only — it used to
         // escape raw after the stanza had departed,
         // failing a send that already landed.
-        if (this.busEmit === undefined) {
+        // HB-631 addendum 6: no emit leaves a disposed
+        // service.
+        // HB-631 addendum 15: the outbound self-echo also
+        // publishes only while its send's epoch stands —
+        // an echo from before a dispose -> start cycle
+        // regressed the host store over the new
+        // lifecycle's own echo. Inbound emits pass no
+        // epoch: their handlers are generation-bound.
+        if (this.disposedFlag || (epochAtSend !== undefined && !this.epochCurrent(epochAtSend)) || this.busEmit === undefined) {
             return;
         }
         try {
             settleThenable(this.busEmit('presence.update', {
                 id,
-                presences: { [id]: { lastKnownPresence, lastSeen: Date.now() } }
+                // HB-752 addendum 3: a null stamp omits
+                // lastSeen entirely; an absent one is
+                // the receipt time.
+                presences: { [actorId]: { lastKnownPresence, ...(lastSeenMs === null ? {} : { lastSeen: lastSeenMs ?? Date.now() }) } }
             }));
         }
         catch {
@@ -658,6 +948,9 @@ export class PresenceService {
         }
     }
     async sendPresenceUpdate(type, jid) {
+        this.assertLive();
+        // HB-631 addendum 15: pin the outbound epoch.
+        const epochAtSend = this.lifecycleEpoch;
         if (type === 'available' || type === 'unavailable') {
             // HB-686: without a known session identity there is no id
             // to attribute the self-echo to; sending anyway produced a
@@ -673,10 +966,10 @@ export class PresenceService {
             // a name of '@' used to depart as name="" present
             // but empty.
             const announcedName = announcedPresenceName(name);
-            this.sendPresenceNode({
+            await this.sendPresenceNode({
                 tag: 'presence',
                 attrs: { type, ...(announcedName !== undefined ? { name: announcedName } : {}) }
-            });
+            }, epochAtSend);
             // HB-795 addendum 38: the self-echo rode the creds
             // id verbatim — a device-form own id keyed the
             // host's presence store under a ghost identity —
@@ -685,7 +978,7 @@ export class PresenceService {
             // the inbound shape uses. Echo through the same
             // emit the inbound path uses: canonical id, and
             // the sent type as the last known presence.
-            this.emitPresence(canonicalSpelling(meId), type);
+            this.emitPresence(canonicalSpelling(meId), type, undefined, canonicalSpelling(meId), epochAtSend);
             return;
         }
         // HB-761: only the recorded chatstate types may reach the
@@ -708,7 +1001,7 @@ export class PresenceService {
         // address departed as a chatstate target.
         const target = canonicalPresenceTarget(jid, true);
         const { id: meId } = this.snapshotIdentity('chatstate');
-        this.sendPresenceNode({
+        await this.sendPresenceNode({
             tag: 'chatstate',
             // HB-795 addendum 42: the target and the self-echo
             // depart canonical, but `from` rode verbatim — a
@@ -721,9 +1014,12 @@ export class PresenceService {
                     attrs: type === 'recording' ? { media: 'audio' } : {}
                 }
             ]
-        });
+        }, epochAtSend);
     }
     async presenceSubscribe(jid) {
+        this.assertLive();
+        // HB-631 addendum 15: pin the outbound epoch.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-867: this fire-and-forget send has no response that
         // could fail loudly, so an unguarded jid went out with its
         // `to` dropped by the encoder (non-string) or empty
@@ -737,10 +1033,10 @@ export class PresenceService {
         // canonical spelling instead of departing
         // verbatim to a group or ghost address.
         const target = canonicalPresenceTarget(jid, false);
-        this.sendPresenceNode({
+        await this.sendPresenceNode({
             tag: 'presence',
             attrs: { to: target, type: 'subscribe' }
-        });
+        }, epochAtSend);
     }
 }
 //# sourceMappingURL=presence.js.map

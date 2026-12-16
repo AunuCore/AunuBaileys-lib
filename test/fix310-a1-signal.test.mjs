@@ -718,7 +718,10 @@ test('HB-609 add. 5 facet 2 service: redeliveries of a timed-out message are rec
 	await settle(150)
 	assert.equal(events.escalation.length, 0, 'no escalation over a known timed-out id')
 	assert.deepEqual(signal.resetPeerIds, [], 'the healthy session is not reset')
-	assert.equal(retryReceipts(port).length, 0, 'no retry receipt is drawn')
+	// Batch 3.0.25 amendment (HB-609 add. 96): the timed-out
+	// record draws a recovery receipt per decrypt-failed
+	// redelivery; counting/escalation stay off.
+	assert.equal(retryReceipts(port).length, 3, 'each recoverable redelivery drew its recovery receipt')
 	service.dispose()
 })
 

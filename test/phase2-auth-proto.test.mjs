@@ -195,13 +195,24 @@ class FakeMongoCollection {
 	}
 
 	async updateOne({ _id }, { $set }) {
+		// Batch 3.0.25 amendment (HB-1015 add. 30): the store
+		// now validates the driver acknowledgement, so the
+		// fake answers the real UpdateResult shape — counts
+		// included — instead of a bare acknowledged flag.
+		const existed = this.docs.has(_id)
 		this.docs.set(_id, $set.value)
-		return { acknowledged: true }
+		return {
+			acknowledged: true,
+			matchedCount: existed ? 1 : 0,
+			modifiedCount: existed ? 1 : 0,
+			upsertedCount: existed ? 0 : 1,
+			upsertedId: existed ? null : _id
+		}
 	}
 
 	async deleteOne({ _id }) {
-		this.docs.delete(_id)
-		return { acknowledged: true }
+		const existed = this.docs.delete(_id)
+		return { acknowledged: true, deletedCount: existed ? 1 : 0 }
 	}
 
 	find() {

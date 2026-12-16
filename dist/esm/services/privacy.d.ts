@@ -7,6 +7,14 @@ export declare class PrivacyService implements DomainService {
     readonly name = "privacy";
     private readonly iq;
     /**
+     * HB-631 addendum 6: the disposed latch — dispose()
+     * was a no-op, so every privacy query and the
+     * settings emit still departed from a disposed
+     * service (the groups/chats shape).
+     */
+    private disposedFlag;
+    private assertLive;
+    /**
      * The bus emit snapshot bound once at construction
      * (HB-1004 addendum 268): setPrivacy used to read a
      * fresh `emit` off the host bus after its iq had

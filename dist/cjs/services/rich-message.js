@@ -23,7 +23,7 @@
 // message-proto.ts (share-phone 11, limit-sharing 27), and the rebuilt
 // rich message embedded whole as the edited message (field 14).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.parseRichEdit = exports.buildRichEdit = exports.buildRichMessage = exports.compileRichMessage = exports.RICH_EDIT_PROTOCOL_TYPE = exports.MAX_RICH_PRIMITIVES = void 0;
+exports.parseRichEdit = exports.buildRichEdit = exports.buildRichMessage = exports.compileRichMessage = exports.RICH_EDIT_PROTOCOL_TYPE = exports.MAX_SUGGESTIONS = exports.MAX_TABLE_CELLS = exports.MAX_TABLE_ROWS = exports.MAX_RICH_PRIMITIVES = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -59,11 +59,12 @@ const isBytes = (value) => {
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 exports.MAX_RICH_PRIMITIVES = 64;
 const MAX_RICH_TEXT_LENGTH = 65536;
-const MAX_TABLE_ROWS = 256;
-const MAX_TABLE_CELLS = 64;
+/** HB-982 addendum 138: exported so the builder enforces the same table bounds at add time the compiler enforces at build time. */
+exports.MAX_TABLE_ROWS = 256;
+exports.MAX_TABLE_CELLS = 64;
 const MAX_HSCROLL_ITEMS = 64;
 const MAX_SOURCES = 32;
-const MAX_SUGGESTIONS = 32;
+exports.MAX_SUGGESTIONS = 32;
 const MAX_CITATIONS = 64;
 const MAX_ENTITIES = 64;
 /** Protocol message type for a message edit, from the same protocol type enum whose other values are recorded in message-proto.ts. */
@@ -199,8 +200,8 @@ const validateDeferredPrimitive = (kind, record, what) => {
             return;
         }
         case 'table': {
-            for (const row of reqList(record['rows'], `${what}.rows`, MAX_TABLE_ROWS)) {
-                for (const cell of reqList(row, `${what}.rows entry`, MAX_TABLE_CELLS)) {
+            for (const row of reqList(record['rows'], `${what}.rows`, exports.MAX_TABLE_ROWS)) {
+                for (const cell of reqList(row, `${what}.rows entry`, exports.MAX_TABLE_CELLS)) {
                     if (typeof cell !== 'string') {
                         fail('rich-invalid-primitive', `${what}.rows cells must be strings`, { what });
                     }
@@ -240,7 +241,7 @@ const validateDeferredPrimitive = (kind, record, what) => {
             return;
         }
         case 'suggestions': {
-            for (const suggestion of reqList(record['suggestions'], `${what}.suggestions`, MAX_SUGGESTIONS)) {
+            for (const suggestion of reqList(record['suggestions'], `${what}.suggestions`, exports.MAX_SUGGESTIONS)) {
                 if (typeof suggestion !== 'string' || suggestion.length === 0) {
                     fail('rich-invalid-primitive', `${what}.suggestions entries must be non-empty strings`, { what });
                 }

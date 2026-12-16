@@ -128,6 +128,270 @@ const parseProductList = (nodes) => {
     }
     return products;
 };
+// ---- Mex catalog reads (HB-1072) --------------------------------------------------------------
+//
+// The recorded Mex catalog shapes: the product-catalog query
+// (query_id 29516483177936279, payload at
+// xwa_product_catalog_get_product_catalog) and the collections
+// query (query_id 29398139243143451, payload at
+// xwa_product_catalog_get_collections). Variables and response
+// fields are the recorded ones only — no query is invented here.
+// The Mex read is tried first and the recorded iq read remains
+// the fallback when the Mex surface does not answer.
+const CATALOG_MEX_QUERY_ID = '29516483177936279';
+const CATALOG_MEX_DATA_PATH = 'xwa_product_catalog_get_product_catalog';
+const CATALOG_COLLECTIONS_MEX_QUERY_ID = '29398139243143451';
+const CATALOG_COLLECTIONS_MEX_DATA_PATH = 'xwa_product_catalog_get_collections';
+/** HB-1072: Mex list entries one parse examines (the sibling examined-budget shape). */
+const MAX_MEX_CATALOG_EXAMINED = 4096;
+/** HB-1072: longest Mex text field surfaced — a stated label, never a body. */
+const MAX_MEX_CATALOG_TEXT_LENGTH = 8192;
+const isMexRecord = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const mexText = (record, key) => {
+    let value;
+    try {
+        value = record[key];
+    }
+    catch {
+        return undefined;
+    }
+    return typeof value === 'string' && value.length > 0 && value.length <= MAX_MEX_CATALOG_TEXT_LENGTH ? value : undefined;
+};
+const mexPrice = (value) => {
+    // HB-1072: an unusable Mex price is omitted, never
+    // fabricated as a free product (the HB-596 stance).
+    if (typeof value === 'number') {
+        return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+    }
+    if (typeof value === 'string' && /^[0-9]{1,15}$/.test(value)) {
+        return Number(value);
+    }
+    return undefined;
+};
+const parseMexProduct = (value) => {
+    if (!isMexRecord(value)) {
+        return undefined;
+    }
+    const id = mexText(value, 'id');
+    if (id === undefined) {
+        return undefined;
+    }
+    const imageUrls = [];
+    let media;
+    try {
+        media = value['media'];
+    }
+    catch {
+        media = undefined;
+    }
+    if (isMexRecord(media)) {
+        let images;
+        try {
+            images = media['images'];
+        }
+        catch {
+            images = undefined;
+        }
+        if (Array.isArray(images)) {
+            const seenImageUrls = new Set();
+            let examined = 0;
+            for (const image of images) {
+                examined += 1;
+                if (examined > MAX_PRODUCT_MEDIA_EXAMINED || imageUrls.length >= exports.MAX_PRODUCT_IMAGE_URLS) {
+                    break;
+                }
+                if (!isMexRecord(image)) {
+                    continue;
+                }
+                const url = mexText(image, 'request_image_url') ?? mexText(image, 'original_image_url');
+                if (!isUsableProductImageUrl(url) || seenImageUrls.has(url)) {
+                    continue;
+                }
+                seenImageUrls.add(url);
+                imageUrls.push(url);
+            }
+        }
+    }
+    let isHiddenRaw;
+    try {
+        isHiddenRaw = value['is_hidden'];
+    }
+    catch {
+        isHiddenRaw = undefined;
+    }
+    const product = {
+        id,
+        isHidden: isHiddenRaw === true || isHiddenRaw === 'true',
+        imageUrls
+    };
+    const name = mexText(value, 'name');
+    if (name !== undefined) {
+        product.name = name;
+    }
+    const description = mexText(value, 'description');
+    if (description !== undefined) {
+        product.description = description;
+    }
+    const retailerId = mexText(value, 'retailer_id');
+    if (retailerId !== undefined) {
+        product.retailerId = retailerId;
+    }
+    const url = mexText(value, 'url');
+    if (url !== undefined) {
+        product.url = url;
+    }
+    const currency = mexText(value, 'currency');
+    if (currency !== undefined) {
+        product.currency = currency;
+    }
+    let priceRaw;
+    try {
+        priceRaw = value['price'];
+    }
+    catch {
+        priceRaw = undefined;
+    }
+    const price = mexPrice(priceRaw);
+    if (price !== undefined) {
+        product.price = price;
+    }
+    let statusInfo;
+    try {
+        statusInfo = value['status_info'];
+    }
+    catch {
+        statusInfo = undefined;
+    }
+    if (isMexRecord(statusInfo)) {
+        const reviewStatus = mexText(statusInfo, 'status');
+        if (reviewStatus !== undefined) {
+            product.reviewStatus = reviewStatus;
+        }
+    }
+    return product;
+};
+const parseMexProductList = (value) => {
+    if (!Array.isArray(value)) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'mex catalog response carried no products list', {});
+    }
+    const products = [];
+    let examined = 0;
+    for (const entry of value) {
+        examined += 1;
+        if (examined > MAX_MEX_CATALOG_EXAMINED) {
+            break;
+        }
+        const product = parseMexProduct(entry);
+        if (product !== undefined) {
+            products.push(product);
+        }
+    }
+    return products;
+};
+const parseMexCatalog = (payload) => {
+    if (!isMexRecord(payload)) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'mex catalog response carried no product_catalog payload', {});
+    }
+    let catalog;
+    try {
+        catalog = payload['product_catalog'];
+    }
+    catch {
+        catalog = undefined;
+    }
+    if (!isMexRecord(catalog)) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'mex catalog response carried no product_catalog payload', {});
+    }
+    let productsRaw;
+    let paging;
+    try {
+        productsRaw = catalog['products'];
+        paging = catalog['paging'];
+    }
+    catch {
+        productsRaw = undefined;
+        paging = undefined;
+    }
+    const out = { products: parseMexProductList(productsRaw) };
+    if (isMexRecord(paging)) {
+        const after = mexText(paging, 'after');
+        if (after !== undefined) {
+            out.nextPageCursor = after;
+        }
+    }
+    return out;
+};
+const parseMexCollections = (payload) => {
+    if (!isMexRecord(payload)) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'mex collections response carried no collections payload', {});
+    }
+    let collectionsRaw;
+    try {
+        collectionsRaw = payload['collections'];
+    }
+    catch {
+        collectionsRaw = undefined;
+    }
+    if (!Array.isArray(collectionsRaw)) {
+        throw new errors_js_1.KernelError('service/invalid-response', 'mex collections response carried no collections list', {});
+    }
+    const collections = [];
+    let examined = 0;
+    for (const entry of collectionsRaw) {
+        examined += 1;
+        if (examined > MAX_MEX_CATALOG_EXAMINED) {
+            break;
+        }
+        if (!isMexRecord(entry)) {
+            continue;
+        }
+        const id = mexText(entry, 'id');
+        if (id === undefined) {
+            continue;
+        }
+        let productsRaw;
+        try {
+            productsRaw = entry['products'];
+        }
+        catch {
+            productsRaw = undefined;
+        }
+        const collection = {
+            id,
+            name: mexText(entry, 'name') ?? '',
+            products: Array.isArray(productsRaw) ? parseMexProductList(productsRaw) : []
+        };
+        let statusInfo;
+        try {
+            statusInfo = entry['status_info'];
+        }
+        catch {
+            statusInfo = undefined;
+        }
+        if (isMexRecord(statusInfo)) {
+            const status = mexText(statusInfo, 'status');
+            if (status !== undefined) {
+                let canAppealRaw;
+                try {
+                    canAppealRaw = statusInfo['can_appeal'];
+                }
+                catch {
+                    canAppealRaw = undefined;
+                }
+                collection.status = { status, canAppeal: canAppealRaw === true || canAppealRaw === 'true' };
+            }
+        }
+        collections.push(collection);
+    }
+    return { collections };
+};
 const toProductNode = (productId, input) => {
     // HB-1004 add. 37: snapshot every field (and the imageUrls
     // elements) exactly once, before any guard. The guards used
@@ -295,13 +559,28 @@ class BusinessService {
     bus;
     name = 'business';
     iq;
+    // HB-631 addendum 11: the send-only services carried no
+    // dispose latch — a disposed service kept querying and
+    // emitting. The latch refuses every public surface after
+    // dispose; start() clears it (the chats shape).
+    disposedFlag = false;
     constructor(port, bus) {
         this.bus = bus;
         this.iq = new iq_js_1.IqClient(port);
     }
-    start() { }
-    dispose() { }
+    start() {
+        this.disposedFlag = false;
+    }
+    dispose() {
+        this.disposedFlag = true;
+    }
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the business service has been disposed', {});
+        }
+    }
     async getCatalog(jid, limit, cursor) {
+        this.assertLive();
         // HB-952: a non-string or empty jid was dropped by the
         // encoder, so the catalog query departed with no target
         // and resolved as if that target had answered. Refuse it
@@ -309,7 +588,33 @@ class BusinessService {
         if (typeof jid !== 'string' || jid.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'getCatalog requires a non-empty string jid', {});
         }
-        const params = [textNode('limit', String((0, iq_js_1.sanitizeLimit)(limit, 10, 100))), textNode('width', '100'), textNode('height', '100')];
+        const size = (0, iq_js_1.sanitizeLimit)(limit, 10, 100);
+        // HB-1072: the recorded Mex catalog read answers
+        // first (the recorded variables: allow_shop_source,
+        // 100x100 media, the page cursor as `after`); when
+        // the Mex surface does not answer, the recorded iq
+        // read below remains the fallback.
+        try {
+            const payload = await this.iq.queryMex({
+                request: {
+                    product_catalog: {
+                        jid,
+                        allow_shop_source: 'ALLOWSHOPSOURCE_TRUE',
+                        width: '100',
+                        height: '100',
+                        limit: String(size),
+                        ...(cursor ? { after: cursor } : {})
+                    }
+                }
+            }, CATALOG_MEX_QUERY_ID, CATALOG_MEX_DATA_PATH);
+            return parseMexCatalog(payload);
+        }
+        catch {
+            // The Mex read did not answer — fall through to
+            // the iq read, whose own failure stays
+            // structured.
+        }
+        const params = [textNode('limit', String(size)), textNode('width', '100'), textNode('height', '100')];
         if (cursor) {
             params.push(textNode('after', cursor));
         }
@@ -343,6 +648,7 @@ class BusinessService {
      * the walk stopped.
      */
     async getAllCatalogProducts(jid, options) {
+        this.assertLive();
         const maxPages = (0, iq_js_1.sanitizeLimit)(options?.maxPages, DEFAULT_CATALOG_PAGES, MAX_CATALOG_PAGES);
         const products = [];
         let cursor;
@@ -364,11 +670,34 @@ class BusinessService {
         return { products, pagesFetched, truncated };
     }
     async getCollections(jid, limit) {
+        this.assertLive();
         // HB-952: same unguarded biz_jid as getCatalog above.
         if (typeof jid !== 'string' || jid.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-request', 'getCollections requires a non-empty string jid', {});
         }
         const size = (0, iq_js_1.sanitizeLimit)(limit, 51, 200);
+        // HB-1072: the recorded Mex collections read answers
+        // first (collection_limit and item_limit both carry
+        // the page size, 100x100 media); the iq read below
+        // remains the fallback.
+        try {
+            const payload = await this.iq.queryMex({
+                request: {
+                    collections: {
+                        biz_jid: jid,
+                        collection_limit: String(size),
+                        item_limit: String(size),
+                        width: '100',
+                        height: '100'
+                    }
+                }
+            }, CATALOG_COLLECTIONS_MEX_QUERY_ID, CATALOG_COLLECTIONS_MEX_DATA_PATH);
+            return parseMexCollections(payload);
+        }
+        catch {
+            // The Mex read did not answer — fall through to
+            // the iq read.
+        }
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:biz:catalog',
@@ -393,6 +722,7 @@ class BusinessService {
         };
     }
     async createProduct(product) {
+        this.assertLive();
         // HB-1004 add. 37: one read of isHidden for the defaulting
         // below; toProductNode snapshots the rest.
         const isHidden = product?.isHidden;
@@ -413,6 +743,7 @@ class BusinessService {
         return parseProductNode(productNode);
     }
     async updateProduct(productId, product) {
+        this.assertLive();
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:biz:catalog',
@@ -430,6 +761,7 @@ class BusinessService {
         return parseProductNode(productNode);
     }
     async deleteProduct(productIds) {
+        this.assertLive();
         // HB-894: a non-array argument (a lone id string) reached
         // the batch loop, whose .slice produced another string and
         // whose .map then threw a raw TypeError — refuse the wrong
@@ -484,6 +816,7 @@ class BusinessService {
         return { deleted };
     }
     async getOrderDetails(orderId, token) {
+        this.assertLive();
         // HB-952: a non-string or empty orderId was dropped by the
         // encoder, so the order query departed with no id and
         // resolved as if that order had answered.
@@ -557,6 +890,7 @@ class BusinessService {
      * upload pipeline; the stanza is the recorded 'w:biz' delta shape.
      */
     async updateCoverPhoto(jid, directPath) {
+        this.assertLive();
         void jid;
         // HB-941: a non-string directPath was dropped by the
         // encoder, so the cover-photo stanza departed without an
@@ -577,6 +911,7 @@ class BusinessService {
         });
     }
     async removeCoverPhoto(jid, photoId) {
+        this.assertLive();
         void jid;
         // HB-941: same hole as updateCoverPhoto — a non-string or
         // empty photoId departed as a cover-photo stanza with no
@@ -594,7 +929,11 @@ class BusinessService {
                 content: [{ tag: 'cover_photo', attrs: { op: 'delete', id: photoId } }]
             }
         });
-        this.bus?.emit('settings.update', { coverPhoto: 'removed' });
+        // HB-631 addendum 11: an emit after an await re-checks
+        // the latch — a dispose during the query silences it.
+        if (!this.disposedFlag) {
+            this.bus?.emit('settings.update', { coverPhoto: 'removed' });
+        }
     }
 }
 exports.BusinessService = BusinessService;

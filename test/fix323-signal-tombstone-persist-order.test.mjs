@@ -15,7 +15,10 @@ import test from 'node:test'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const ADDRESS = '628111.1'
-const CHAIN = 'BYj5W2pjQEORAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+// Batch 3.0.25 (HB-627 add. 17): tombstone chainIds are
+// canonical public keys; this fixture is the canonical
+// spelling of 0x05 || u for u = 9 (the base point).
+const CHAIN = Buffer.from(Uint8Array.from([0x05, 9, ...new Array(31).fill(0)])).toString('base64')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 

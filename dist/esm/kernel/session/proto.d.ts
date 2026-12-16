@@ -22,6 +22,17 @@ export interface ProtoField {
     wire: 0 | 1 | 2 | 5;
     varint?: bigint;
     bytes?: Uint8Array;
+    /**
+     * HB-609 addendum 102: the wire byte length of this
+     * field's tag varint, and of its value varint (wire
+     * 0) or length varint (wire 2). The signal mirror
+     * judges bodies against the engine decoder's
+     * uint32 varint domain (at most 5 bytes); without
+     * the lengths an overlong re-encoding is invisible
+     * to it.
+     */
+    tagBytes?: number;
+    valueBytes?: number;
 }
 export declare const readProtoFields: (data: Uint8Array) => ProtoField[];
 export interface ServerHello {

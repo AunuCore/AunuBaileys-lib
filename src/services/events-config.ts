@@ -39,6 +39,7 @@ export const SERVICE_EVENT_NAMES = Object.freeze([
 	'messages.media-update',
 	'messages.reaction',
 	'messages.decrypt-failure',
+	'messages.unrecoverable',
 	'messages.meta-ai',
 	'message-receipt.update',
 	'groups.upsert',
@@ -57,6 +58,8 @@ export const SERVICE_EVENT_NAMES = Object.freeze([
 	'newsletter-settings.update',
 	'newsletter.status',
 	'message-capping.update',
+	'broadcast-lists.upsert',
+	'broadcast-lists.delete',
 	'chats.lock',
 	'settings.update',
 	'interop',
@@ -149,6 +152,10 @@ export type ServiceEventMap = {
 	'messages.media-update': { updates: unknown[] }
 	'messages.reaction': { reactions: unknown[] }
 	'messages.decrypt-failure': { messageId?: string; reason?: string }
+	// HB-1063: a placeholder whose PDO resend answer arrived
+	// empty, undecodable, or uncorrelated — key is the
+	// correlated message key when one exists.
+	'messages.unrecoverable': { key?: unknown; reason: string; requestId?: string }
 	'messages.meta-ai': { payload?: unknown }
 	'message-receipt.update': { receipts: unknown[] }
 	'groups.upsert': { groups: unknown[] }
@@ -167,6 +174,9 @@ export type ServiceEventMap = {
 	'newsletter-settings.update': { jid: string; settings?: Record<string, unknown> }
 	'newsletter.status': { jid: string; status?: string }
 	'message-capping.update': { cap?: number }
+	// HB-1062: business broadcast-list app-state changes.
+	'broadcast-lists.upsert': { lists: unknown[] }
+	'broadcast-lists.delete': { ids: string[] }
 	'chats.lock': { id: string; locked?: boolean }
 	'settings.update': { category?: string; value?: string; coverPhoto?: string }
 	interop: { type: string; payload?: unknown }

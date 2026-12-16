@@ -9,6 +9,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { withGroupStatus, withMediaSpoiler } from '../dist/esm/services/content.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { GroupsService } from '../dist/esm/services/groups.js'
 import { buildSocialPreview } from '../dist/esm/services/link-preview.js'
 import { MediaService } from '../dist/esm/services/media.js'
@@ -332,10 +333,12 @@ const AUDIO = (() => {
 	return new Uint8Array(pages.flatMap((entry) => [...entry]))
 })()
 
-const descriptorUpload = (url) => async (bytes) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const descriptorUpload = (url) => async (bytes, mediaType) => ({
 	url,
 	fileSha256: sha(bytes),
-	fileEncSha256: new Uint8Array(ENC32),
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(KEY32), mediaType, bytes),
 	mediaKey: new Uint8Array(KEY32)
 })
 

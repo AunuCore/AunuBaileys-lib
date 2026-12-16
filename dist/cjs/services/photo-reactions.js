@@ -40,6 +40,40 @@ const sticker_exif_js_1 = require("./sticker-exif.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
 };
+/**
+ * HB-729 addendum 24: a typo'd option key (`counts`,
+ * `delayMS`) was silently dropped on the photo-reaction
+ * surfaces — keys outside the recorded set refuse at
+ * the boundary, the rejectUnknownThemeKeys discipline.
+ */
+const rejectUnknownPhotoKeys = (record, known, what) => {
+    let keys = [];
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        fail('photo-reaction-invalid-options', `${what} could not be read (an accessor threw)`);
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            fail('photo-reaction-invalid-options', `${what} received an unrecognised key: ${key}`, { key });
+        }
+    }
+};
+const PHOTO_REACTIONS_OPTION_KEYS = new Set(['upload', 'send', 'convertToSticker', 'sleep', 'now', 'portTimeoutMs']);
+const STICKER_REACTION_OPTION_KEYS = new Set(['count', 'delayMs']);
+/** HB-1043 addendum 11: default bound on one host-port await on the photo-reaction surface, the MediaService timeout class. */
+const DEFAULT_PORT_TIMEOUT_MS = 120_000;
+const MAX_PORT_TIMEOUT_MS = 2_147_483_647;
+const sanitizePortTimeoutMs = (value) => {
+    if (value === undefined) {
+        return DEFAULT_PORT_TIMEOUT_MS;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        fail('photo-reaction-invalid-options', 'portTimeoutMs must be a finite positive number of milliseconds');
+    }
+    return Math.max(1, Math.min(MAX_PORT_TIMEOUT_MS, Math.round(value)));
+};
 /** Recorded cap: at most 30 distinct reactions on one message. */
 exports.MAX_PHOTO_REACTIONS = 30;
 /** HB-982 addendum 25: ceiling on sticker list entries examined per call, duplicates included. */
@@ -418,9 +452,15 @@ const cloneDescriptorValue = (value, depth, budget) => {
         if (!Number.isSafeInteger(length) || length < 0) {
             fail('photo-reaction-invalid-input', 'the sticker descriptor carried an unreadable array length');
         }
+        // HB-982 addendum 134: an array past the clone cap
+        // refuses like a record past it — Math.min used
+        // to truncate it silently, so the encoder judged
+        // a shape the port never described.
+        if (length > MAX_DESCRIPTOR_CLONE_KEYS) {
+            fail('photo-reaction-invalid-input', 'the sticker descriptor carried an array past the snapshot cap');
+        }
         const out = [];
-        const take = Math.min(length, MAX_DESCRIPTOR_CLONE_KEYS);
-        for (let i = 0; i < take; i++) {
+        for (let i = 0; i < length; i++) {
             out.push(cloneDescriptorValue(value[i], depth + 1, budget));
         }
         return out;
@@ -527,24 +567,27 @@ class PhotoReactions {
     /** In-flight prepares by sticker hash (HB-998), cleaned up as each settles. */
     prepareInFlight = new Map();
     options;
+    portTimeoutMs;
     disposed = false;
     /** HB-996 addendum 1: pacing sleeps in flight, owned by this instance — dispose() clears their timers and settles them at once. The dispose signal races an injected sleep the instance cannot cancel. */
     pendingSleeps = new Set();
-    resolveDisposedSignal = () => { };
-    disposedSignal = new Promise((resolve) => {
-        this.resolveDisposedSignal = resolve;
-    });
+    /** HB-1043 addendum 26: dispose waiters are registrations each await removes as it settles — the previous shared disposedSignal promise kept every await's .then reaction (and its reject closure) for the instance's whole life. */
+    disposedWaiters = new Set();
     constructor(options) {
         // HB-1004 addendum 1: snapshot the ports exactly once;
         // retaining the caller's options object let a later
         // mutation swap the upload/send ports mid-flight.
         // HB-975 addendum 26: an array is not an options record.
         const optionsRecord = options && typeof options === 'object' && !isArrayValue(options) ? options : undefined;
+        if (optionsRecord !== undefined) {
+            rejectUnknownPhotoKeys(optionsRecord, PHOTO_REACTIONS_OPTION_KEYS, 'PhotoReactions options');
+        }
         const upload = hostRead(() => (optionsRecord ? optionsRecord.upload : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         const send = hostRead(() => (optionsRecord ? optionsRecord.send : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         const convertToSticker = hostRead(() => (optionsRecord ? optionsRecord.convertToSticker : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         const sleepOption = hostRead(() => (optionsRecord ? optionsRecord.sleep : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         const nowOption = hostRead(() => (optionsRecord ? optionsRecord.now : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
+        const portTimeoutOption = hostRead(() => (optionsRecord ? optionsRecord.portTimeoutMs : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         if (typeof upload !== 'function' || !isLiveCallable(upload) || typeof send !== 'function' || !isLiveCallable(send)) {
             fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports');
         }
@@ -561,12 +604,14 @@ class PhotoReactions {
         if (nowOption !== undefined && typeof nowOption !== 'function') {
             fail('photo-reaction-invalid-options', 'PhotoReactions now must be a function when supplied');
         }
+        this.portTimeoutMs = sanitizePortTimeoutMs(portTimeoutOption);
         this.options = {
             upload: upload,
             send: send,
             ...(convertToSticker !== undefined ? { convertToSticker } : {}),
             ...(sleepOption !== undefined ? { sleep: sleepOption } : {}),
-            ...(nowOption !== undefined ? { now: nowOption } : {})
+            ...(nowOption !== undefined ? { now: nowOption } : {}),
+            portTimeoutMs: this.portTimeoutMs
         };
         this.uploadCache = new bounded_map_js_1.BoundedMap({
             maxEntries: MAX_UPLOAD_CACHE_ENTRIES,
@@ -602,6 +647,7 @@ class PhotoReactions {
             fail('photo-reaction-invalid-options', 'sticker reaction options must be an object when present');
         }
         const rawOptions = opts ?? {};
+        rejectUnknownPhotoKeys(rawOptions, STICKER_REACTION_OPTION_KEYS, 'sendStickerReaction options');
         const countOption = hostRead(() => rawOptions.count, 'photo-reaction-invalid-options', 'sendStickerReaction options could not be read (an accessor threw)');
         const delayOption = hostRead(() => rawOptions.delayMs, 'photo-reaction-invalid-options', 'sendStickerReaction options could not be read (an accessor threw)');
         const options = {
@@ -743,8 +789,15 @@ class PhotoReactions {
                     if (this.disposed) {
                         this.assertNotDisposed();
                     }
+                    // HB-676 addendum 141: the partial
+                    // progress rides the failure — a
+                    // caller retrying blind would
+                    // duplicate the reactions already
+                    // sent.
                     throw new errors_js_1.KernelError('service/photo-reaction-sleep-failed', 'the photo-reaction sleep port failed', {
-                        reason: (0, errors_js_1.safeErrorMessage)(error)
+                        reason: (0, errors_js_1.safeErrorMessage)(error),
+                        sent,
+                        attempted: sent
                     });
                 }
             }
@@ -766,15 +819,25 @@ class PhotoReactions {
             // raw throw, synchronous or rejected, used to escape
             // with no code. A structured port failure keeps its
             // own code.
+            // HB-676 addendum 141: a mid-loop failure carries
+            // the partial progress (sent so far, attempts
+            // made including this one) in its context — the
+            // bare failure used to discard the count, so a
+            // caller retrying the whole call duplicated the
+            // reactions already sent. A structured failure
+            // keeps its code and message; only its context
+            // gains the counts.
             try {
-                await (0, thenable_js_1.adoptThenable)(this.options.send(target.chat, { sticker }));
+                await this.awaitPortBounded(() => this.options.send(target.chat, { sticker }), 'the photo-reaction send port');
             }
             catch (error) {
                 if (isKernelError(error)) {
-                    throw error;
+                    throw new errors_js_1.KernelError(error.code, error.message, { ...error.context, sent, attempted: sent + 1 });
                 }
                 throw new errors_js_1.KernelError('service/photo-reaction-send-failed', 'the photo-reaction send port failed', {
-                    reason: (0, errors_js_1.safeErrorMessage)(error)
+                    reason: (0, errors_js_1.safeErrorMessage)(error),
+                    sent,
+                    attempted: sent + 1
                 });
             }
             sent += 1;
@@ -795,7 +858,11 @@ class PhotoReactions {
             pending.resolve();
         }
         this.pendingSleeps.clear();
-        this.resolveDisposedSignal();
+        const waiters = [...this.disposedWaiters];
+        this.disposedWaiters.clear();
+        for (const waiter of waiters) {
+            waiter();
+        }
     }
     /**
      * HB-996 addendum 1: one pacing wait owned by this
@@ -805,9 +872,80 @@ class PhotoReactions {
      * (its own timer stays the injector's to own) and the
      * caller settles immediately either way.
      */
-    sleepInterruptible(ms) {
+    /**
+     * HB-1043 addendum 11: one host-port await under a
+     * time bound, racing the dispose signal — a port
+     * that never settles used to hang the caller
+     * forever, and a dispose landing mid-await settled
+     * nothing. The timer is owned here and cleared as
+     * the port settles; a late settlement is consumed
+     * by the race handlers, never orphaned.
+     */
+    async awaitPortBounded(start, what) {
+        let timer;
+        let onDisposed;
+        try {
+            return await new Promise((resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new errors_js_1.KernelError('service/photo-reaction-port-timeout', `${what} did not settle within ${this.portTimeoutMs} ms`, {
+                        timeoutMs: this.portTimeoutMs
+                    }));
+                }, this.portTimeoutMs);
+                // HB-1043 addendum 26: a removable waiter
+                // registration, deleted in the finally
+                // below as this await settles — never a
+                // reaction parked on a shared signal.
+                onDisposed = () => {
+                    reject(new errors_js_1.KernelError('runtime/photo-reaction-disposed', 'this PhotoReactions instance has been disposed', {}));
+                };
+                if (this.disposed) {
+                    onDisposed();
+                    return;
+                }
+                this.disposedWaiters.add(onDisposed);
+                let started;
+                try {
+                    started = (0, thenable_js_1.adoptThenable)(start());
+                }
+                catch (error) {
+                    reject(error);
+                    return;
+                }
+                started.then(resolve, reject);
+            });
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+            if (onDisposed !== undefined) {
+                this.disposedWaiters.delete(onDisposed);
+            }
+        }
+    }
+    async sleepInterruptible(ms) {
         if (this.options.sleep !== undefined) {
-            return Promise.race([(0, thenable_js_1.adoptThenable)(this.options.sleep(ms)), this.disposedSignal]);
+            // HB-1043 addendum 26: the dispose side of the
+            // race is a per-wait promise whose waiter
+            // registration is removed as the race settles.
+            let onDisposed;
+            const disposedPromise = new Promise((resolve) => {
+                onDisposed = resolve;
+                if (this.disposed) {
+                    resolve();
+                    return;
+                }
+                this.disposedWaiters.add(onDisposed);
+            });
+            try {
+                await Promise.race([(0, thenable_js_1.adoptThenable)(this.options.sleep(ms)), disposedPromise]);
+            }
+            finally {
+                if (onDisposed !== undefined) {
+                    this.disposedWaiters.delete(onDisposed);
+                }
+            }
+            return;
         }
         return new Promise((resolve) => {
             const pending = {
@@ -876,9 +1014,12 @@ class PhotoReactions {
                 // HB-1004 addendum 173: ports receive copies —
                 // the converter must not rewrite the snapshot
                 // the cache hash was computed from.
-                webp = await (0, thenable_js_1.adoptThenable)(this.options.convertToSticker(new Uint8Array(bytes)));
+                webp = await this.awaitPortBounded(() => this.options.convertToSticker(new Uint8Array(bytes)), 'the sticker converter port');
             }
             catch (error) {
+                if (isKernelError(error) && (error.code === 'service/photo-reaction-port-timeout' || error.code === 'runtime/photo-reaction-disposed')) {
+                    throw error;
+                }
                 throw new errors_js_1.KernelError('service/sticker-conversion-failed', 'the sticker converter port failed', {
                     reason: (0, errors_js_1.safeErrorMessage)(error)
                 });
@@ -914,9 +1055,12 @@ class PhotoReactions {
             // descriptor fail verification and orphaned the
             // uploaded blob. Verification hashes the pristine
             // bytes, byte-equal to the copy at handoff.
-            uploaded = await (0, thenable_js_1.adoptThenable)(this.options.upload(new Uint8Array(webp)));
+            uploaded = await this.awaitPortBounded(() => this.options.upload(new Uint8Array(webp)), 'the sticker upload port');
         }
         catch (error) {
+            if (isKernelError(error) && (error.code === 'service/photo-reaction-port-timeout' || error.code === 'runtime/photo-reaction-disposed')) {
+                throw error;
+            }
             throw new errors_js_1.KernelError('service/sticker-upload-failed', 'the sticker upload port failed', {
                 reason: (0, errors_js_1.safeErrorMessage)(error)
             });
@@ -988,6 +1132,25 @@ class PhotoReactions {
         if (descriptor.mediaKey !== undefined && (!isBytes(descriptor.mediaKey) || descriptor.mediaKey.length !== 32)) {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a mediaKey that is not 32 bytes');
         }
+        // HB-957 addendum 4: with a media key present the
+        // encrypted hash is exactly derivable — a wrong
+        // fileEncSha256 used to be cached for the full
+        // 6-hour reuse window, failing every recipient.
+        if (descriptor.mediaKey !== undefined && descriptor.fileEncSha256 !== undefined) {
+            const expectedEncSha256 = (0, media_js_1.computeMediaEncSha256)(descriptor.mediaKey, 'sticker', webp);
+            let encMatches = expectedEncSha256.length === descriptor.fileEncSha256.length;
+            if (encMatches) {
+                for (let i = 0; i < expectedEncSha256.length; i++) {
+                    if (expectedEncSha256[i] !== descriptor.fileEncSha256[i]) {
+                        encMatches = false;
+                        break;
+                    }
+                }
+            }
+            if (!encMatches) {
+                fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose fileEncSha256 does not match the uploaded bytes under its mediaKey');
+            }
+        }
         // HB-974 addendum 2: the locator is held to the same
         // rule the sibling descriptor guards and the downloader
         // enforce, not a bare typeof check.
@@ -1058,6 +1221,24 @@ class PhotoReactions {
         }
         if (descriptor.mimetype.split(';')[0].toLowerCase() !== 'image/webp') {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input whose mimetype does not name the uploaded webp');
+        }
+        // HB-1073: metadata the descriptor omits is
+        // computed from the bytes in-library and stamped
+        // before caching — a descriptor without canvas,
+        // animation, or length facts used to send (and
+        // cache for 6 hours) a sticker missing the
+        // metadata its own bytes prove.
+        if (descriptor.width === undefined) {
+            descriptor.width = canvasSize.width;
+        }
+        if (descriptor.height === undefined) {
+            descriptor.height = canvasSize.height;
+        }
+        if (descriptor.isAnimated === undefined && (0, exports.isAnimatedWebp)(webp)) {
+            descriptor.isAnimated = true;
+        }
+        if (descriptor.fileLength === undefined) {
+            descriptor.fileLength = webp.length;
         }
         // HB-974 addendum 4: the context fields the snapshot
         // copies (spoiler, mentions, quoted,
@@ -1179,10 +1360,25 @@ class ReactionTapWatcher {
             fail('reaction-tap-invalid-options', 'ReactionTapWatcher source onReaction must return an unsubscribe function');
         }
         if (typeof subscribed === 'function') {
+            // HB-899 addendum 19: the synchronous branch
+            // takes the async branch's liveness verdict —
+            // a callable proxy whose getPrototypeOf/apply
+            // throws passed tryReadThen, was stored
+            // verbatim, and stop() could never release
+            // the handler from the source.
+            if (!isLiveCallable(subscribed)) {
+                this.stopped = true;
+                fail('reaction-tap-invalid-options', 'ReactionTapWatcher source onReaction must return an unsubscribe function');
+            }
             this.unsubscribe = subscribed;
         }
         else if (typeof thenRead.then === 'function') {
-            void Promise.resolve(subscribed).then((resolved) => {
+            // HB-676 addendum 130: adopt through
+            // adoptThenable — native Promise.resolve
+            // assimilation discards whatever the foreign
+            // then() returns, orphaning a returned
+            // rejection from the subscribe thenable.
+            void (0, thenable_js_1.adoptThenable)(subscribed).then((resolved) => {
                 if (typeof resolved !== 'function' || !isLiveCallable(resolved)) {
                     // HB-899 addendum 9: an async answer that is
                     // not an unsubscribe leaves the handler
@@ -1208,7 +1404,17 @@ class ReactionTapWatcher {
                     this.unsubscribe = resolved;
                 }
             }, () => {
+                // HB-676 addendum 130: adoption can also
+                // reject on a fulfilment it cannot
+                // assimilate (a revoked callable
+                // throws on the then read) — that is
+                // the same handle-less subscription
+                // as a non-function answer, so the
+                // watcher stops inert (HB-899
+                // addendum 9) instead of leaking the
+                // handler live.
                 this.handlerErrorCount += 1;
+                this.stopped = true;
             });
         }
         else {
@@ -1326,18 +1532,55 @@ class ReactionTapWatcher {
         // every other keyless tap, a numeric reactor
         // collided with its string spelling, and a
         // non-string emoji reached the handler verbatim.
+        // HB-982 addendum 123 + HB-858 addendum 16: the
+        // identity is bound and capped like the send
+        // path binds its target (requireKey) — a 1 MiB
+        // reactor was retained whole as a cooldown key,
+        // ghost chats/reactors reached the handler, and
+        // a 100.000-char emoji carrying ESC + bidi
+        // overrides rode verbatim. Caps are judged
+        // before the control scans.
         if (typeof reactor !== 'string' ||
             reactor.length === 0 ||
+            reactor.length > 256 ||
+            !(0, message_proto_js_1.isDigitUserAddress)(reactor) ||
             typeof emoji !== 'string' ||
             emoji.length === 0 ||
+            emoji.length > 256 ||
+            CONTROL.test(emoji) ||
             typeof keyChat !== 'string' ||
             keyChat.length === 0 ||
+            keyChat.length > 256 ||
+            !isDigitChatAddress(keyChat) ||
             typeof keyId !== 'string' ||
             keyId.length === 0 ||
-            (keyParticipant !== undefined && typeof keyParticipant !== 'string') ||
+            keyId.length > 1024 ||
+            CONTROL_OR_SPACE.test(keyId) ||
+            (keyParticipant !== undefined &&
+                (typeof keyParticipant !== 'string' ||
+                    keyParticipant.length === 0 ||
+                    keyParticipant.length > 256 ||
+                    !(0, message_proto_js_1.isDigitUserAddress)(keyParticipant))) ||
             (keyFromMe !== undefined && typeof keyFromMe !== 'boolean')) {
             return;
         }
+        // HB-1004 addendum 277 + HB-858 addendum 16: the
+        // allow predicate and the handler receive the
+        // pinned snapshot, never the live event — a
+        // flipping getter answered one identity at the
+        // gate and another at the handler.
+        const pinnedEvent = {
+            key: {
+                chat: keyChat,
+                id: keyId,
+                ...(typeof keyFromMe === 'boolean' ? { fromMe: keyFromMe } : {}),
+                ...(typeof keyParticipant === 'string' ? { participant: keyParticipant } : {})
+            },
+            emoji: emoji,
+            reactor: reactor,
+            ...(removed !== undefined ? { removed: removed } : {}),
+            timestampMs: timestampMs
+        };
         // HB-831 addendum 2: freshness is judged both ways
         // from one clock reading — a tap stamped beyond the
         // future-skew bound is dropped like a stale one
@@ -1346,7 +1589,7 @@ class ReactionTapWatcher {
         if (timestampMs - now > REACTION_TAP_MAX_FUTURE_SKEW_MS || now - timestampMs > exports.REACTION_TAP_MAX_AGE_MS) {
             return;
         }
-        if (this.allow === undefined || !this.safeAllow(event)) {
+        if (this.allow === undefined || !this.safeAllow(pinnedEvent)) {
             return;
         }
         const cooldownMs = this.cooldownMs;
@@ -1366,7 +1609,7 @@ class ReactionTapWatcher {
             // Adopt any thenable through Promise.resolve: a
             // thenable without catch, or a catch returning a
             // rejected promise, must not orphan a rejection.
-            void (0, thenable_js_1.adoptThenable)(handler(event)).then(undefined, () => {
+            void (0, thenable_js_1.adoptThenable)(handler(pinnedEvent)).then(undefined, () => {
                 this.handlerErrorCount += 1;
             });
         }

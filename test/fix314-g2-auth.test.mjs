@@ -236,7 +236,11 @@ test('HB-1015: malformed backend returns are structured corrupt-record refusals,
 		},
 		'sqlite'
 	)
-	await assert.rejects(sql.list('default:'), corrupt)
+	// HB-982 add. 126 (batch 3.0.25): a list row without a
+	// string k is a foreign row on a shared table — list
+	// steps over it (the Mongo add. 120 tolerance below);
+	// get on the same malformed row stays corrupt-record.
+	assert.deepEqual(await sql.list('default:'), [])
 	await assert.rejects(sql.get('default:creds'), corrupt)
 
 	const sqlBadValue = new SqlKeyValueStore(

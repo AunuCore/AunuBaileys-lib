@@ -247,13 +247,17 @@ test('HB-631: a resync landing mid-flight survives the patch commit (stale commi
 	const run = patcher.applyPatch(patchSpec)
 	await flush()
 	assert.equal(port.queries.length, 1, 'the patch must be in flight before the resync lands')
-	patcher.resyncCollection('regular_low', snapshot(7))
-	assert.equal(patcher.collectionState('regular_low').version, 7)
+	// Batch 3.0.25 amendment (HB-631 add. 10, item 68): a
+	// live version past the accepted one counts as landed
+	// by fetch, so the stale-commit shape is a resync AT
+	// the accepted version (1) without this patch's fold.
+	patcher.resyncCollection('regular_low', snapshot(1))
+	assert.equal(patcher.collectionState('regular_low').version, 1)
 	port.resolve(iqResult([]))
 	// The stale commit is refused with the divergence
 	// verdict instead of landing over the resynced state.
 	await assert.rejects(run, isCode('service/app-state-diverged'))
-	assert.equal(patcher.collectionState('regular_low').version, 7, 'the stale commit must not overwrite the resynced state')
+	assert.equal(patcher.collectionState('regular_low').version, 1, 'the stale commit must not overwrite the resynced state')
 })
 
 test('HB-631: dispose mid-flight is not undone by the patch commit (no state resurrects)', async () => {

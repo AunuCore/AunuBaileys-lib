@@ -152,17 +152,42 @@ const riffEndOf = (webp) => {
 /** True when a chunk walk landed exactly on the RIFF end (a final odd chunk may omit its pad byte). */
 const walkLandedOnRiffEnd = (offset, riffEnd) => offset === riffEnd || offset === riffEnd + 1;
 /**
+ * HB-1004 addendum 276: every WebP walk judges ONE intrinsic
+ * copy of the caller's bytes. The walks used to read through
+ * the caller's view (index reads, subarray, slice), so a
+ * lying subclass/Proxy view fabricated the canvas and EXIF
+ * the analysis certified while the intrinsic bytes said
+ * otherwise — and the writer rebuilt a container from the
+ * fabricated slices. An unmeasurable view, or a copy whose
+ * length disagrees with the intrinsic length, is malformed.
+ */
+const intrinsicWebpCopy = (webp) => {
+    if (!isBytes(webp)) {
+        return undefined;
+    }
+    const length = (0, safe_render_js_1.intrinsicByteLength)(webp);
+    if (length < 0) {
+        return undefined;
+    }
+    const copy = (0, safe_render_js_1.copyIntrinsicBytes)(webp);
+    return copy.length === length ? copy : undefined;
+};
+/**
  * Splits a WebP into its chunks (data slices are copies). Throws a
  * structured error when a chunk's declared size overruns the file —
  * the writer-side behaviour; readers use their own guarded walk.
  */
-const readWebpChunks = (webp) => {
+const readWebpChunks = (webpInput) => {
     // HB-839: a non-bytes input is refused structurally at the
     // boundary — null/undefined used to throw a raw TypeError
     // reading .length (the guarded reader tryReadWebpChunks was
     // already protected through isWebPBuffer).
-    if (!isBytes(webp)) {
+    if (!isBytes(webpInput)) {
         return invalid('readWebpChunks requires the WebP bytes');
+    }
+    const webp = intrinsicWebpCopy(webpInput);
+    if (webp === undefined) {
+        return invalid('malformed WebP: bytes could not be read');
     }
     const riffEnd = riffEndOf(webp);
     if (riffEnd === undefined) {
@@ -208,7 +233,17 @@ exports.readWebpChunks = readWebpChunks;
 /** HB-982 addendum 30: chunk-count cap for every WebP walk in this module. */
 const MAX_WEBP_CHUNKS = 1024;
 /** Guarded chunk walk for readers: any malformation reads as "no chunks". */
-const tryReadWebpChunks = (webp) => {
+const tryReadWebpChunks = (webpInput) => {
+    // HB-1004 addendum 276: judge the intrinsic copy, like
+    // every walk in this module.
+    const webp = intrinsicWebpCopy(webpInput);
+    if (webp === undefined) {
+        return undefined;
+    }
+    return tryReadWebpChunksOnCopy(webp);
+};
+/** The chunk walk over an already-intrinsic copy (one copy may serve several walks). */
+const tryReadWebpChunksOnCopy = (webp) => {
     if (!(0, exports.isWebPBuffer)(webp)) {
         return undefined;
     }
@@ -247,7 +282,13 @@ const tryReadWebpChunks = (webp) => {
  * followed by 200.000 empty chunks (or a trailing overrun) used
  * to cost two full walks and still answer "unknown".
  */
-const walkWebpHeaders = (webp, visit) => {
+const walkWebpHeaders = (webpInput, visit) => {
+    // HB-1004 addendum 276: judge the intrinsic copy, like
+    // every walk in this module.
+    const webp = intrinsicWebpCopy(webpInput);
+    if (webp === undefined) {
+        return undefined;
+    }
     const riffEnd = riffEndOf(webp);
     if (riffEnd === undefined) {
         return undefined;
@@ -279,7 +320,11 @@ const walkWebpHeaders = (webp, visit) => {
 const MAX_WEBP_DIMENSION = 16384;
 const readWebpImageSize = (fourCC, data) => {
     if (fourCC === 'VP8L') {
-        if (data.length < 5 || data[0] !== 0x2f) {
+        // HB-1037 addendum 11: exactly the 5-byte header is
+        // no image — a VP8L chunk carrying zero bits of
+        // image data certified a canvas no decoder can
+        // render.
+        if (data.length <= 5 || data[0] !== 0x2f) {
             return undefined;
         }
         const bits = (0, exports.readU32LE)(data, 1);
@@ -295,6 +340,33 @@ const readWebpImageSize = (fourCC, data) => {
         if (data.length < 10 || data[3] !== 0x9d || data[4] !== 0x01 || data[5] !== 0x2a || ((data[0] ?? 0) & 0x01) !== 0) {
             return undefined;
         }
+        // HB-1037 addendum 9: a keyframe with show_frame=0
+        // is never displayed — it certifies no canvas.
+        // HB-1037 addendum 10: version bits 1-3 name the
+        // bitstream version; 4-7 are reserved and a
+        // conformant decoder refuses them.
+        // HB-1037 addendum 11: the frame-size field (bits
+        // 4-23) claims the compressed frame's byte count —
+        // a claim past the chunk's own bytes is a payload
+        // that is not there.
+        const frameTag = data[0] ?? 0;
+        if ((frameTag & 0x10) === 0 || ((frameTag >> 1) & 0x07) > 3) {
+            return undefined;
+        }
+        // The frame tag packs frame_type (bit 0), version
+        // (bits 1-3), show_frame (bit 4) and the frame
+        // size (bits 5-23, 19 bits).
+        const frameSize = ((frameTag >> 5) & 0x07) | ((data[1] ?? 0) << 3) | ((data[2] ?? 0) << 11);
+        // HB-1037 addendum 12: the undershoot twin of
+        // addendum 11 — the dimensions read below sit at
+        // bytes 6-9, past the 3-byte tag and the 3-byte
+        // start code, so a frameSize under 7 claims a
+        // frame that ends before its own dimensions and
+        // the canvas would be read from bytes outside
+        // the claimed frame.
+        if (frameSize < 7 || 3 + frameSize > data.length) {
+            return undefined;
+        }
         const width = ((data[6] ?? 0) | ((data[7] ?? 0) << 8)) & 0x3fff;
         const height = ((data[8] ?? 0) | ((data[9] ?? 0) << 8)) & 0x3fff;
         if (width < 1 || height < 1) {
@@ -305,8 +377,40 @@ const readWebpImageSize = (fourCC, data) => {
     return undefined;
 };
 const readUint24LE = (data, offset) => (data[offset] ?? 0) | ((data[offset + 1] ?? 0) << 8) | ((data[offset + 2] ?? 0) << 16);
+/**
+ * HB-1037 addendum 13: the ALPH header byte is judged, not
+ * just the chunk's non-emptiness (addendum 11). Bits 6-7
+ * are reserved and must be 0; the compression field (bits
+ * 0-1) names raw (0) or VP8L (1) data — 2 and 3 are
+ * reserved. A raw alpha plane carries exactly one byte
+ * per canvas pixel, so its length must equal
+ * width * height for the canvas it describes; a shorter
+ * or longer raw plane certifies alpha that is not there.
+ * A VP8L-compressed plane carries no fixed length and is
+ * judged by its header alone.
+ */
+const alphHeaderValid = (data, width, height) => {
+    if (data.length < 1) {
+        return false;
+    }
+    const header = data[0] ?? 0;
+    if ((header & 0xc0) !== 0) {
+        return false;
+    }
+    const compression = header & 0x03;
+    if (compression >= 2) {
+        return false;
+    }
+    return compression !== 0 || data.length - 1 === width * height;
+};
 const readWebpFrame = (data) => {
     if (data.length < 16) {
+        return undefined;
+    }
+    // HB-1037 addendum 9: ANMF flag bits 2-7 are reserved
+    // (MUST be 0) — a frame carrying them is not the frame
+    // its header claims, whatever its geometry says.
+    if (((data[15] ?? 0) & 0xfc) !== 0) {
         return undefined;
     }
     const width = readUint24LE(data, 6) + 1;
@@ -315,6 +419,7 @@ const readWebpFrame = (data) => {
         return undefined;
     }
     let imageSize;
+    let imageFourCC = '';
     let imageCount = 0;
     let alphCount = 0;
     let offset = 16;
@@ -332,7 +437,12 @@ const readWebpFrame = (data) => {
         const subData = data.subarray(offset + 8, offset + 8 + size);
         if (fourCC === 'ALPH') {
             alphCount += 1;
-            if (alphCount > 1 || imageCount > 0) {
+            // HB-1037 addendum 11: an empty ALPH carries no
+            // alpha data — it certifies alpha the frame
+            // does not have. Addendum 13: its header byte
+            // and (for raw data) its plane length are
+            // judged against this frame's canvas too.
+            if (alphCount > 1 || imageCount > 0 || size === 0 || !alphHeaderValid(subData, width, height)) {
                 return undefined;
             }
         }
@@ -341,6 +451,7 @@ const readWebpFrame = (data) => {
             if (imageCount > 1) {
                 return undefined;
             }
+            imageFourCC = fourCC;
             imageSize = readWebpImageSize(fourCC, subData);
             if (imageSize === undefined) {
                 return undefined;
@@ -351,12 +462,30 @@ const readWebpFrame = (data) => {
         }
         offset += 8 + size + (size % 2);
     }
+    // HB-1037 addendum 11: frame alpha is judged like the
+    // top level (addendum 6) — ALPH describes a lossy
+    // frame's alpha only; beside a lossless frame (whose
+    // alpha rides its own bitstream) it is incoherent.
+    if (alphCount > 0 && imageFourCC !== 'VP8 ') {
+        return undefined;
+    }
     if (!walkLandedOnRiffEnd(offset, data.length) || imageSize === undefined || imageSize.width !== width || imageSize.height !== height) {
         return undefined;
     }
     return { x: readUint24LE(data, 0) * 2, y: readUint24LE(data, 3) * 2, width, height };
 };
-const analyzeWebp = (webp) => {
+const analyzeWebp = (webpInput) => {
+    // HB-1004 addendum 276: the analysis judges the
+    // intrinsic copy — a lying view fabricated the canvas
+    // this verdict certifies.
+    const webp = intrinsicWebpCopy(webpInput);
+    if (webp === undefined) {
+        return undefined;
+    }
+    return analyzeWebpOnCopy(webp);
+};
+/** The container analysis over an already-intrinsic copy (one copy may serve several walks). */
+const analyzeWebpOnCopy = (webp) => {
     if (!(0, exports.isWebPBuffer)(webp)) {
         return undefined;
     }
@@ -445,8 +574,19 @@ const analyzeWebp = (webp) => {
                 // one, and only ahead of the image it describes
                 // (the frame walk already refuses ALPH after
                 // its image).
+                // HB-1037 addendum 11: an empty ALPH carries
+                // no alpha data, here as in a frame.
+                // Addendum 13: the header byte and a raw
+                // plane's length are judged against the
+                // VP8X canvas; without a canvas (no VP8X
+                // seen) no raw plane can be proven, and the
+                // simple-format verdict below refuses the
+                // chunk either way.
                 alphCount += 1;
-                if (alphCount > 1 || imageCount > 0) {
+                if (alphCount > 1 ||
+                    imageCount > 0 ||
+                    size === 0 ||
+                    !alphHeaderValid(data, vp8x?.width ?? 0, vp8x?.height ?? 0)) {
                     return undefined;
                 }
             }
@@ -602,7 +742,18 @@ const buildExifChunkData = (document) => {
     if (typeof json !== 'string') {
         return invalid('sticker EXIF document could not be serialised');
     }
+    // HB-982 addendum 132: the writer takes the reader's
+    // document cap (addendum 74) — it used to print
+    // documents its own reader then refused, so a host
+    // building through this surface shipped stickers
+    // whose pack id silently vanished at the receiver.
+    if (json.length > MAX_STICKER_EXIF_DOCUMENT_BYTES) {
+        return invalid('sticker EXIF document exceeds the document byte cap');
+    }
     const payload = new TextEncoder().encode(json);
+    if (payload.length > MAX_STICKER_EXIF_DOCUMENT_BYTES) {
+        return invalid('sticker EXIF document exceeds the document byte cap');
+    }
     const exif = new Uint8Array(26 + payload.length);
     exif[0] = 0x49; // 'I'
     exif[1] = 0x49; // 'I'
@@ -718,6 +869,14 @@ const buildStickerExifPayload = (input) => {
         catch {
             return invalid('sticker EXIF emojis could not be read');
         }
+        // HB-676 addendum 124: the pinned length is judged
+        // before the walk — a non-number length ('bogus')
+        // slipped past the cap comparison and the walk
+        // then wrote a document from a list whose tail
+        // was never judged.
+        if (!Number.isSafeInteger(emojisLength) || emojisLength < 0) {
+            return invalid('sticker EXIF emojis could not be read');
+        }
         if (emojisLength > MAX_STICKER_EXIF_EMOJIS * 64) {
             return invalid('sticker EXIF emojis must be an array of strings');
         }
@@ -760,6 +919,15 @@ const buildStickerExifPayload = (input) => {
             if (isKernelError(error)) {
                 throw error;
             }
+            return invalid('sticker EXIF emojis could not be read');
+        }
+        // HB-676 addendum 124: the walk must account for
+        // the pinned length — an iterator yielding fewer
+        // entries than the length promised left the rest
+        // unjudged (they could be non-strings or
+        // control-bearing) while the document was still
+        // written.
+        if (examinedEmojis !== emojisLength) {
             return invalid('sticker EXIF emojis could not be read');
         }
         // HB-795 addendum 40: an explicitly supplied list
@@ -809,6 +977,14 @@ const writeWebpExif = (webp, exif) => {
     const exifBytes = (0, safe_render_js_1.copyIntrinsicBytes)(exif);
     if (exifBytes.length === 0) {
         return invalid('the EXIF chunk data must be a non-empty Uint8Array');
+    }
+    // HB-982 addendum 132: the chunk takes the document
+    // cap plus its 26-byte TIFF wrapper — an EXIF past
+    // it is one this tree's reader refuses unread, so
+    // writing it would mint a sticker whose metadata
+    // vanishes at the receiver.
+    if (exifBytes.length > MAX_STICKER_EXIF_DOCUMENT_BYTES + 26) {
+        return invalid('the EXIF chunk data exceeds the document byte cap');
     }
     const chunks = (0, exports.readWebpChunks)(webp);
     // HB-1037: a container carrying two VP8X headers or two
@@ -897,10 +1073,42 @@ const readWebpExifView = (webp) => {
     // EXIF, VP8X flags disagreeing with the chunks,
     // duplicated metadata), so a sticker the inspector
     // refused still yielded trusted metadata here.
-    if (analyzeWebp(webp) === undefined) {
+    // HB-982 addendum 74: both walks judge ONE intrinsic
+    // copy — copying a ~100 MB peer file once per walk
+    // spent the refusal budget materialising the very
+    // document the cap exists to refuse unread. The
+    // refusal itself needs no copy at all: a header-only
+    // pre-scan over an intrinsic view (no data copied)
+    // refuses an EXIF chunk past the document cap before
+    // the copy and the coherence walk run — the same
+    // verdict parseExifDocument would reach, reached
+    // without materialising the peer document.
+    const view = (0, safe_render_js_1.intrinsicBytesView)(webp);
+    if (view === undefined) {
         return undefined;
     }
-    const chunks = tryReadWebpChunks(webp);
+    try {
+        let offset = 12;
+        while (offset + 8 <= view.length) {
+            const fourCC = String.fromCharCode(view[offset], view[offset + 1], view[offset + 2], view[offset + 3]);
+            const size = view[offset + 4] | (view[offset + 5] << 8) | (view[offset + 6] << 16) | (view[offset + 7] << 24);
+            if (fourCC === 'EXIF' && (size < 0 || size > MAX_STICKER_EXIF_DOCUMENT_BYTES + 26)) {
+                return undefined;
+            }
+            if (size < 0) {
+                break;
+            }
+            offset += 8 + size + (size % 2);
+        }
+    }
+    catch {
+        return undefined;
+    }
+    const copy = intrinsicWebpCopy(webp);
+    if (copy === undefined || analyzeWebpOnCopy(copy) === undefined) {
+        return undefined;
+    }
+    const chunks = tryReadWebpChunksOnCopy(copy);
     if (chunks === undefined) {
         return undefined;
     }

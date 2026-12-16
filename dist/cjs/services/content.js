@@ -331,7 +331,21 @@ const buildOutgoing = (content, options = {}) => {
     // a constructed or relayed shape is never rewritten behind the caller.
     let effective = content;
     if (legacyInteractive === false) {
-        effective = (0, native_flow_js_1.convertLegacyInteractive)(content);
+        try {
+            effective = (0, native_flow_js_1.convertLegacyInteractive)(content);
+        }
+        catch (error) {
+            // HB-1004 addendum 300: the conversion reads the
+            // caller's content before the encoder's pinned
+            // boundary — a throwing accessor there escaped
+            // buildOutgoing raw. Structured verdicts pass
+            // through; anything else is the unreadable-
+            // content refusal.
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            throw new errors_js_1.KernelError('content/invalid-content', 'content could not be read (an accessor threw)', {});
+        }
     }
     if (mentionReconciler !== undefined) {
         try {
@@ -396,15 +410,36 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
     let aiLabelOpt;
     let ephemeralOpt;
     let secureMetaOpt;
+    let mentionReconcilerOpt;
+    let chatJidOpt;
+    let mentionFormatOpt;
     try {
         secret = options.messageSecret ?? parsed.messageSecret;
         viewOnceOpt = options.viewOnce ?? parsed.viewOnce;
         aiLabelOpt = options.aiLabel ?? parsed.aiLabel;
         ephemeralOpt = options.ephemeral ?? parsed.ephemeral;
         secureMetaOpt = options.secureMetaServiceLabel;
+        // HB-745 addendum 1: the mention facet of
+        // BuildOutgoingOptions rides the relay like every
+        // other option — it used to be accepted by the type
+        // and silently dropped, so a relayed message never
+        // reconciled mentions the generate path would have
+        // rewritten (invariant D parity break).
+        mentionReconcilerOpt = options.mentionReconciler;
+        chatJidOpt = options.chatJid;
+        mentionFormatOpt = options.mentionFormat;
     }
     catch {
         throw new errors_js_1.KernelError('content/invalid-options', 'relayOutgoing options could not be read (an accessor threw)', {});
+    }
+    if (mentionReconcilerOpt !== undefined) {
+        merged.mentionReconciler = mentionReconcilerOpt;
+    }
+    if (chatJidOpt !== undefined) {
+        merged.chatJid = chatJidOpt;
+    }
+    if (mentionFormatOpt !== undefined) {
+        merged.mentionFormat = mentionFormatOpt;
     }
     if (secret !== undefined) {
         merged.messageSecret = secret;

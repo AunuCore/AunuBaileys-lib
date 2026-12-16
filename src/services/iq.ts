@@ -56,26 +56,24 @@ const isKernelErrorValue = (value: unknown): value is KernelError => {
 
 /**
  * The server address most iq namespaces are addressed to.
- * HB-1035 addendum 14: the canonical spelling is the bare
- * domain 's.whatsapp.net', which the encoder writes as the
- * single dictionary token (0x03) — the byte form the recorded
- * healthy flow emits for server-bound iq `to` (byte-compared
- * against the healthy flight ping in the addendum-14 dive).
- * Addenda 4/5 had aligned the other way (the JID-pair form
- * '@s.whatsapp.net') on a misread of the encoder's output;
- * the dive's byte comparison refuted it: the healthy encoder
- * emits the token, this tree emitted the JID pair. Inbound
- * stanzas still decode `from` as the JID-pair spelling, and
- * response binding strips '@' on both sides, so the two
+ * HB-1035 addendum 32, correcting addendum 14: the canonical
+ * spelling is the bare domain 's.whatsapp.net', which the
+ * encoder writes as a JID pair with an empty user
+ * (fa 00 03) — the byte form the recorded donor encoder emits
+ * for server-bound iq `to`. Addendum 14 read the same address
+ * as the single dictionary token (0x03); the addendum-32
+ * donor dive refuted the token reading. Inbound stanzas
+ * decode `from` as the JID-pair spelling ('@s.whatsapp.net'),
+ * and response binding strips '@' on both sides, so the two
  * spellings bind to each other.
  */
 export const SERVER_JID = 's.whatsapp.net'
 
-/** True for the server address in either spelling ('s.whatsapp.net' canonical, '@s.whatsapp.net' as inbound JID pairs decode) — HB-1029, HB-1035 addendum 14. */
+/** True for the server address in either spelling ('s.whatsapp.net' canonical, '@s.whatsapp.net' as inbound JID pairs decode) — HB-1029, HB-1035 addenda 14/32. */
 export const isServerJid = (value: unknown): boolean =>
 	value === SERVER_JID || value === '@s.whatsapp.net'
 
-/** The group server address used by group-level iq addressing — the bare domain, encoded as its dictionary token like SERVER_JID (HB-1035 addendum 14). */
+/** The group server address used by group-level iq addressing — the bare domain, encoded as a JID pair with empty user like SERVER_JID (HB-1035 addendum 32). */
 export const GROUP_SERVER_JID = 'g.us'
 
 // ---- identifier shape --------------------------------------------------------

@@ -19,13 +19,29 @@ import { IqClient } from './iq.js'
 export class MexTransportService implements DomainService {
 	readonly name = 'mex-transport'
 	private readonly iq: IqClient
+	// HB-631 addendum 11: the send-only services carried no
+	// dispose latch — a disposed service kept querying. The
+	// latch refuses the public surface after dispose;
+	// start() clears it (the chats shape).
+	private disposedFlag = false
 
 	constructor(port: SessionPort) {
 		this.iq = new IqClient(port)
 	}
 
-	start(): void {}
-	dispose(): void {}
+	start(): void {
+		this.disposedFlag = false
+	}
+
+	dispose(): void {
+		this.disposedFlag = true
+	}
+
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the mex transport service has been disposed', {})
+		}
+	}
 
 	/**
 	 * Run one Mex query through the recorded transport shape and return
@@ -38,6 +54,7 @@ export class MexTransportService implements DomainService {
 		queryId: string,
 		dataPath: string
 	): Promise<T> {
+		this.assertLive()
 		if (!variables || typeof variables !== 'object' || Array.isArray(variables)) {
 			throw new KernelError('service/invalid-request', 'executeMexQuery requires a variables object', {})
 		}

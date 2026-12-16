@@ -31,7 +31,11 @@ export declare class SessionWatchdogService implements DomainService {
     private readonly isHealthy;
     private readonly nowFn;
     private readonly shared;
+    /** The bus this watchdog's episode rides, kept so the last dispose can retire it (HB-795 addendum 55). */
+    private readonly episodeBus;
     private timer;
+    /** HB-676 addendum 140: sequence of recovered reports this instance emitted; an async rejection re-arms only while its own report is still the latest. */
+    private recoveredEmitSeq;
     private disposed;
     constructor(options: SessionWatchdogOptions);
     start(): void;

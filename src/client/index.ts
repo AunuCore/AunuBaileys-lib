@@ -7,6 +7,7 @@ export {
 	type ClientReconnectOptions,
 	type ConnectionState,
 	type PairingChallenge,
+	type ParticipatingSync,
 	type PublicCredentialsView,
 	type SessionPort
 } from './client.js'

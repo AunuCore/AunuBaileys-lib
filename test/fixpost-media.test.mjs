@@ -318,10 +318,14 @@ test('HB-596: control — a present price node is parsed', async () => {
 
 const makeCallsRig = (reply) => {
 	const emitted = []
+	// Batch 3.0.25 amendment (HB-899 add. 18, item 164):
+	// CallsService snapshots its port slots at construction
+	// and requires a live sendNode beside query/onNode.
 	const port = {
 		async query() {
 			return reply
 		},
+		sendNode: () => {},
 		onNode: () => () => {},
 		creds: () => ({ me: { id: '111@s.whatsapp.net' } })
 	}

@@ -85,6 +85,12 @@ export class BoundedMap<K, V> {
 	// different value and is a new event the hook must hear.
 	private evictionNoticeSuppressed = false
 	private lastNotifiedEvicted = new Map<K, V>()
+	// HB-982 addendum 127: the earliest expiry among live
+	// entries (a lower bound — deletions never raise it, so
+	// it can only be stale-low). pruneExpired consults it
+	// with one clock read and skips the full scan while
+	// nothing can have expired; the scan recomputes it.
+	private earliestExpiry: number | undefined
 
 	constructor(options: BoundedMapOptions<K, V>) {
 		// HB-1004 addendum 212: Array.isArray itself throws on
@@ -101,6 +107,27 @@ export class BoundedMap<K, V> {
 			throw new ConfigError('invalid-options', 'BoundedMap requires an options object', {
 				received: options === null ? 'null' : typeof options
 			})
+		}
+
+		// HB-729 addendum 19: an unknown option key is a typo
+		// that silently dropped the bound it named — a
+		// `maxEntrie: 2` cap or a `ttlMS` TTL fell back to the
+		// defaults while the host believed the collection was
+		// bounded as configured. Refuse keys outside the
+		// written set, like every other options surface.
+		let optionKeys: string[]
+		try {
+			optionKeys = Object.keys(options)
+		} catch {
+			throw new ConfigError('invalid-options', 'BoundedMap options could not be read')
+		}
+
+		for (const optionKey of optionKeys) {
+			if (optionKey !== 'maxEntries' && optionKey !== 'ttlMs' && optionKey !== 'now' && optionKey !== 'onEvict') {
+				throw new ConfigError('invalid-options', `BoundedMap options carry an unknown key "${echoRejectedValue(optionKey)}"`, {
+					key: echoRejectedValue(optionKey)
+				})
+			}
 		}
 
 		// HB-1004 add. 12: read each option exactly once into a local,
@@ -233,11 +260,32 @@ export class BoundedMap<K, V> {
 			// is the same immortal entry — a non-finite expiry
 			// is already expired too.
 			const expiresAt = now === undefined ? 0 : now + this.ttlMs
-			entry.expiresAt = Number.isFinite(expiresAt) ? expiresAt : 0
+			// HB-974 addendum 50: an expiry past the epoch
+			// ceiling is the immortal entry addendum 40
+			// refuses through arithmetic — stamped at the
+			// ceiling with a TTL, the entry outlived its
+			// TTL once the clock recovered below the
+			// ceiling (now < expiry again). An expiry
+			// above the ceiling, and any stamp taken AT
+			// the ceiling, is already expired.
+			entry.expiresAt =
+				Number.isFinite(expiresAt) && expiresAt <= MAX_EPOCH_MS && now !== undefined && now < MAX_EPOCH_MS ? expiresAt : 0
+			if (this.earliestExpiry === undefined || entry.expiresAt < this.earliestExpiry) {
+				this.earliestExpiry = entry.expiresAt
+			}
 		}
 
 		this.entries.delete(key)
 		this.entries.set(key, entry)
+		// HB-974 addendum 56: an entry stamped already
+		// expired (the ceiling stamp of addendum 50, a
+		// broken clock, a zero TTL) is dead on arrival —
+		// prune again so it consumes no capacity slot.
+		// Without this the insert pushed the map over its
+		// cap and the eviction loop below chose a live
+		// LRU victim (and notified it as a capacity
+		// eviction) for a slot the dead entry never held.
+		this.pruneExpired()
 		// Collect the victims first and notify only after the loop
 		// (HB-759): calling the hook from inside the loop let a hook
 		// that writes back into this map re-enter the loop recursively,
@@ -363,6 +411,7 @@ export class BoundedMap<K, V> {
 
 	clear(): void {
 		this.entries.clear()
+		this.earliestExpiry = undefined
 	}
 
 	/**
@@ -409,10 +458,35 @@ export class BoundedMap<K, V> {
 			return
 		}
 
+		// HB-982 addendum 127: the prune is amortized — one
+		// clock read against the earliest live expiry
+		// settles the common case (nothing expired) in O(1).
+		// The full scan ran per set/size with a clock read
+		// per entry, so filling n TTL entries cost O(n²)
+		// work and n² clock reads. earliestExpiry is a
+		// lower bound (set only lowers it; deletions leave
+		// it stale-low), so `now < earliestExpiry` proves
+		// no entry has expired, backward clock included.
+		// The scan itself reads the clock once and
+		// recomputes the bound from the survivors.
+		const now = this.readNow()
+		if (now !== undefined && this.earliestExpiry !== undefined && now < this.earliestExpiry) {
+			return
+		}
+
+		let earliest: number | undefined
 		for (const [key, entry] of this.entries) {
-			if (this.isExpired(entry)) {
+			if (entry.expiresAt === undefined) {
+				continue
+			}
+
+			if (now === undefined || now >= entry.expiresAt) {
 				this.entries.delete(key)
+			} else if (earliest === undefined || entry.expiresAt < earliest) {
+				earliest = entry.expiresAt
 			}
 		}
+
+		this.earliestExpiry = earliest
 	}
 }

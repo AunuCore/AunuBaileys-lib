@@ -44,11 +44,22 @@ export interface OwnPreKeyBundle {
  * provider keeps that detection alive across restarts, where
  * a service-memory-only record silently reset the baseline
  * and a member who left while offline kept decrypting.
+ *
+ * `holderAccounts` (HB-1044 addendum 14) is the departure
+ * baseline at account granularity: the bare account names of
+ * every holder of the chain. The per-device `holders` list is
+ * pruned to its cap under companion churn, and an account
+ * whose every device form was pruned used to vanish from the
+ * baseline — its later departure went undetected and it kept
+ * decrypting under the unrotated chain. The account baseline
+ * is never pruned by the device-form cap; a departed account
+ * rotates the chain and the baseline is rebuilt.
  */
 export interface GroupSenderKeyHolders {
     keyId: number;
     holders: string[];
     previousHolders?: string[];
+    holderAccounts?: string[];
 }
 /**
  * The complete provider contract: identity, sessions, pre-keys, 1:1

@@ -327,7 +327,9 @@ test('HB-982 add. 42: oversize media locators, auth, mimetype and preview fields
 		imageMessage: { mediaKey: new Uint8Array(32).fill(7), directPath: '/mms/image/xyz', fileSha256: new Uint8Array(32).fill(5), mimetype: 'x'.repeat(1_000_000) }
 	})
 	assert.equal(inspected.status, 'ready')
-	assert.equal(inspected.media?.mimetype, undefined, 'oversize mimetype is dropped, media still ready')
+	// HB-974 add. 54: an oversize mimetype substitutes the
+	// plain default, media still ready.
+	assert.equal(inspected.media?.mimetype, 'image/jpeg', 'oversize mimetype substitutes the default, media still ready')
 
 	assert.throws(() => buildSocialPreview({ text: 'x'.repeat(1_000_000), url: 'https://example.test/page' }), hasCode('content/social-preview-invalid-input'))
 	assert.throws(

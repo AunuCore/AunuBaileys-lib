@@ -74,6 +74,74 @@ export const isLowOrderCurvePoint = (uCoordinate) => {
     }
 };
 /**
+ * HB-609 addendum 91: a Curve25519 u-coordinate is canonical
+ * only below the field prime p = 2^255 - 19. The engine's
+ * field arithmetic reduces modulo p (and masks bit 255), so
+ * a non-canonical spelling (bit 255 set, or u in [p, 2^255))
+ * is the SAME point to DH/verify but a different byte string
+ * to every bytewise consumer — the TOFU pin, the distribution
+ * signing-key compare, the chain map keys. A genuine key
+ * pair's u is always canonical, so the shared predicate
+ * refuses the alias spellings at every boundary at once.
+ * The comparison runs on the little-endian bytes against
+ * p's own little-endian spelling (0xed, then 0xff..0xff,
+ * top byte 0x7f), most significant byte first.
+ */
+export const isCanonicalCurvePoint = (uCoordinate) => {
+    try {
+        if (intrinsicByteLength(uCoordinate) !== 32)
+            return false;
+        const u = new Uint8Array(uCoordinate);
+        const top = u[31];
+        if (top > 0x7f)
+            return false;
+        if (top < 0x7f)
+            return true;
+        for (let index = 30; index >= 1; index -= 1) {
+            const byte = u[index];
+            if (byte < 0xff)
+                return true;
+        }
+        return u[0] < 0xed;
+    }
+    catch {
+        return false;
+    }
+};
+export const MAX_EVICTED_RANGES = 256;
+export const mergeEvictedRanges = (ranges) => {
+    const sorted = [...ranges].sort((a, b) => a.from - b.from || a.through - b.through);
+    const merged = [];
+    for (const range of sorted) {
+        const last = merged[merged.length - 1];
+        if (last !== undefined && range.from <= last.through + 1) {
+            last.through = Math.max(last.through, range.through);
+        }
+        else {
+            merged.push({ from: range.from, through: range.through });
+        }
+    }
+    while (merged.length > MAX_EVICTED_RANGES) {
+        let best = 0;
+        let bestGap = Number.POSITIVE_INFINITY;
+        for (let index = 0; index < merged.length - 1; index += 1) {
+            const gap = merged[index + 1].from - merged[index].through;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = index;
+            }
+        }
+        ;
+        merged[best].through = merged[best + 1].through;
+        merged.splice(best + 1, 1);
+    }
+    return merged;
+};
+export const evictedRangesContain = (ranges, iteration) => ranges.some((range) => iteration >= range.from && iteration <= range.through);
+export const noteEvictedRange = (ranges, from, through) => (from > through ? [...(ranges ?? [])] : mergeEvictedRanges([...(ranges ?? []), { from, through }]));
+/** The ranges a legacy scalar-only record stands for. */
+export const legacyEvictedRanges = (evictedThrough) => evictedThrough === undefined ? [] : [{ from: 0, through: evictedThrough }];
+/**
  * Save-boundary consistency guard for sender-key states (HB-625
  * addendum 12), shared by both bundled SignalStore implementations.
  * Shape guards alone let a host save a state the provider then
@@ -112,6 +180,44 @@ export const assertSenderKeyStateConsistent = (state, fail) => {
     // messages as evicted.
     if (state.skippedEvictedThrough !== undefined && state.skippedEvictedThrough >= state.iteration) {
         fail('the skipped-key eviction watermark is not behind the chain iteration');
+    }
+    // HB-627 addendum 18: the watermark only ever advances over
+    // iterations evicted UNUSED, so it always sits behind the
+    // oldest retained skipped entry (the addendum 8 contract).
+    // A watermark at or past a retained entry claims that
+    // entry's key was evicted while the state still holds it —
+    // the decrypt classification then answers no-sender-key for
+    // a redelivery whose key is right here, drawing a
+    // redistribution instead of the replay ack. The entries
+    // were just proven ascending above, so the first one is
+    // the oldest retained.
+    const oldestSkipped = state.skippedMessageKeys[0];
+    if (state.skippedEvictedThrough !== undefined &&
+        oldestSkipped !== undefined &&
+        state.skippedEvictedThrough >= oldestSkipped.iteration) {
+        fail('the skipped-key eviction watermark is not behind the oldest retained skipped entry');
+    }
+    // HB-627 addendum 19: the evicted ranges cohere like
+    // the watermark — behind the chain, sorted and
+    // disjoint, and never covering a retained slot (a
+    // range over a held key would answer no-sender-key
+    // for a redelivery whose key is right here).
+    if (state.skippedEvictedRanges !== undefined) {
+        if (state.skippedEvictedRanges.length > MAX_EVICTED_RANGES) {
+            fail('the skipped-key eviction ranges exceed the written cap');
+        }
+        let previousThrough = -1;
+        for (const range of state.skippedEvictedRanges) {
+            if (range.from > range.through || range.through >= state.iteration || range.from <= previousThrough) {
+                fail('the skipped-key eviction ranges are not sorted behind the chain iteration');
+            }
+            previousThrough = range.through;
+        }
+        for (const entry of state.skippedMessageKeys) {
+            if (evictedRangesContain(state.skippedEvictedRanges, entry.iteration)) {
+                fail('a skipped-key eviction range covers a retained skipped entry');
+            }
+        }
     }
     const distribution = state.distributionMessage;
     if (distribution !== undefined) {
@@ -158,7 +264,12 @@ export const assertSenderKeyStateConsistent = (state, fail) => {
             if (bytes.byteLength !== exactLength ||
                 (publicKey && bytes[0] !== 0x05) ||
                 (publicKey && bytes.subarray(1).every((byte) => byte === 0)) ||
-                (publicKey && isLowOrderCurvePoint(bytes.subarray(1)))) {
+                (publicKey && isLowOrderCurvePoint(bytes.subarray(1))) ||
+                // HB-609 addendum 91: a non-canonical spelling
+                // (u >= p) is the same point to the engine but a
+                // different byte string to every compare —
+                // refuse it like the small-order points above.
+                (publicKey && !isCanonicalCurvePoint(bytes.subarray(1)))) {
                 fail('distributionMessage is not a valid distribution envelope');
             }
             return bytes;
@@ -357,7 +468,11 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
         }
         if (!nonZero)
             return false;
-        return !isLowOrderCurvePoint(bytes.subarray(1, 33));
+        // HB-609 addendum 91: mirror the load guard's canonical
+        // domain too — a u >= p spelling saved cleanly here and
+        // then pinned a byte string no canonical peer key can
+        // ever match.
+        return isCanonicalCurvePoint(bytes.subarray(1, 33)) && !isLowOrderCurvePoint(bytes.subarray(1, 33));
     };
     const isIntegerInRange = (value, min, max) => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
     const isWireCounter = (value) => typeof value === 'number' && Number.isInteger(value) && value >= -1 && value <= 0xffffffff;
@@ -387,13 +502,32 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
         // [1, 0x3fff] — 0 is the no-pre-key sentinel, never a
         // registration id an entry can carry, and accepting it
         // here stored a record every load then refused.
-        if (entry['registrationId'] !== undefined && !isIntegerInRange(entry['registrationId'], 1, 0x3fff)) {
+        // HB-636 addendum 40: an ABSENT registrationId reads
+        // downstream exactly like the 0 addendum 33 refuses —
+        // peerSessionInfo answers unknown forever and the
+        // registration-based recovery can never fire. Presence
+        // in [1, 0x3fff] is required, not merely checked when
+        // present.
+        if (!isIntegerInRange(entry['registrationId'], 1, 0x3fff)) {
             fail('a session entry registrationId is out of range');
         }
         const indexInfo = rec(entry['indexInfo'], 'a session entry indexInfo is missing');
         if (!isPublicKey(indexInfo['baseKey']))
             fail('a session entry baseKey is not a 33-byte prefixed public key');
         const baseKey = indexInfo['baseKey'];
+        // HB-636 addendum 41: baseKeyType is binary — 1 (OURS,
+        // we initiated) or 2 (THEIRS). The engine and the
+        // decrypt pre-check both branch on `=== 1`, so an
+        // out-of-domain value silently reclassifies echoes and
+        // redeliveries; a pending pre-key block only ever rides
+        // an entry we initiated, so it pins the type to 1.
+        const baseKeyType = indexInfo['baseKeyType'];
+        if (baseKeyType !== 1 && baseKeyType !== 2) {
+            fail('a session entry baseKeyType is not 1 (ours) or 2 (theirs)');
+        }
+        if (entry['pendingPreKey'] !== undefined && baseKeyType !== 1) {
+            fail('a session entry with a pending pre-key is not marked as ours');
+        }
         if (Buffer.from(baseKey).toString('base64') !== mapKey) {
             fail('a session entry baseKey does not match its session map key');
         }
@@ -407,6 +541,12 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
         const ratchet = rec(entry['currentRatchet'], 'a session entry currentRatchet is missing');
         if (measure(ratchet['rootKey']) !== 32) {
             fail('a session entry rootKey is not 32 bytes');
+        }
+        // HB-974 addendum 57: mirror the load guard — an
+        // all-zero root key accepted here would be a
+        // record every load then refuses.
+        if (ratchet['rootKey'].every((byte) => byte === 0)) {
+            fail('a session entry rootKey is all zero');
         }
         const ephemeral = rec(ratchet['ephemeralKeyPair'], 'a session entry ephemeralKeyPair is missing');
         if (!isPublicKey(ephemeral['pubKey']))
@@ -497,6 +637,12 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
             if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
                 if (measure(keyMaterial) !== 32) {
                     fail('a chain key is not 32 bytes');
+                }
+                // HB-974 addendum 57: zeroed chain key
+                // material is refused at save, mirroring
+                // the load guard's corrupt-session.
+                if (keyMaterial.every((byte) => byte === 0)) {
+                    fail('a chain key is all zero');
                 }
             }
             if (chainType === 1) {

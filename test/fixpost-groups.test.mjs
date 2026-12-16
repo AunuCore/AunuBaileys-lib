@@ -290,7 +290,9 @@ test('HB-587: a group chatstate is attributed to its participant, not the group'
 		node('chatstate', { from: GROUP, participant: '628999@s.whatsapp.net', to: '111@s.whatsapp.net' }, [node('composing', {})])
 	)
 	assert.equal(events.length, 1)
-	assert.equal(events[0].id, '628999@s.whatsapp.net')
+	// HB-752 addendum 4: the chat slot names the group;
+	// the presences key names the typer.
+	assert.equal(events[0].id, GROUP)
 	assert.equal(events[0].presences['628999@s.whatsapp.net'].lastKnownPresence, 'composing')
 })
 

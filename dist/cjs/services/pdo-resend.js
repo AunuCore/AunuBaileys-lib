@@ -26,8 +26,19 @@
 // state. Duplicate candidates collapse, order is stable: base,
 // alternate-participant, alternate-chat, both-alternates, then the
 // opposite-direction pair when the direction is uncertain.
+//
+// HB-1063 (response-side hardening, recorded donor delta): the
+// answer to a placeholder-resend request is trusted only from the
+// account's own primary device, a request never names a message
+// older than fourteen days, a response is correlated to its
+// message key through the request id the request carried, and a
+// response that arrives empty or undecodable surfaces as a
+// 'messages.unrecoverable' event carrying its reason instead of
+// leaving the placeholder pending forever. The verdicts below
+// allocate that surface as pure functions beside the key
+// enumeration; the receive pipeline owns the stanza plumbing.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.buildPdoResendKeys = void 0;
+exports.buildPdoUnrecoverableEvent = exports.classifyPdoResponse = exports.correlatePdoResponse = exports.isPdoResponseFromPrimary = exports.isPdoMessageWithinAge = exports.PDO_MAX_AGE_SECONDS = exports.buildPdoResendKeys = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -67,7 +78,15 @@ const isArrayValue = (value) => {
 // participant matching a ghost own identity computed a
 // fabricated fromMe.
 const DIGIT_USER_PART = /^\d+$/;
-const GROUP_USER_PART = /^\d+(-\d+)?$/;
+// HB-953 addendum 6: the digit bindings carried no
+// segment cap — a 200-digit userpart passed both, and a
+// ghost participant matching a ghost own identity
+// computed a fabricated fromMe (the addendum-2 hazard
+// reopened by length). The cap counts significant
+// digits (leading zeros strip first), mirroring the
+// receive pipeline's capped segment discipline, so a
+// leading-zero spelling still binds.
+const isCappedDigitSegment = (segment) => DIGIT_USER_PART.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 const isDigitChatAddress = (jid) => {
     const parsed = (0, jid_js_1.parseJid)(jid);
     if (parsed === undefined) {
@@ -78,9 +97,11 @@ const isDigitChatAddress = (jid) => {
         case 'user-lid':
         case 'newsletter':
         case 'broadcast':
-            return DIGIT_USER_PART.test(parsed.user);
-        case 'group':
-            return GROUP_USER_PART.test(parsed.user);
+            return isCappedDigitSegment(parsed.user);
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+        }
         default:
             return false;
     }
@@ -91,7 +112,7 @@ const isDigitUserAddress = (jid) => {
         return false;
     }
     const parsed = (0, jid_js_1.parseJid)(jid);
-    return parsed !== undefined && DIGIT_USER_PART.test(parsed.user);
+    return parsed !== undefined && isCappedDigitSegment(parsed.user);
 };
 /** Same user = same user part on the same server, device suffix ignored. */
 const isSameUser = (a, b) => {
@@ -152,7 +173,10 @@ const buildPdoResendKeys = (input) => {
     // id — the length-only check enumerated keys under a ghost.
     // HB-1018 addendum 31: C0/DEL control bytes join the refusal
     // at every identifier site in this enumeration.
-    if (typeof targetId !== 'string' || targetId.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(targetId)) {
+    // HB-953 addendum 6: the id takes the receive identifier
+    // cap — a 5.000-char targetId enumerated verbatim into
+    // keys no stored record can sit under.
+    if (typeof targetId !== 'string' || targetId.length > 1024 || targetId.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(targetId)) {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {});
     }
     // HB-806 addendum 1: the JID fields join the boundary checks —
@@ -358,4 +382,288 @@ const buildPdoResendKeys = (input) => {
     return keys;
 };
 exports.buildPdoResendKeys = buildPdoResendKeys;
+// ---- HB-1063: PDO response hardening ---------------------------------------
+/**
+ * Oldest message a placeholder-resend request may name, in
+ * seconds (HB-1063 recorded constant: fourteen days). A
+ * request naming an older message is skipped — the primary
+ * no longer holds a resendable copy at that age, and asking
+ * only burns the peer-data budget.
+ */
+exports.PDO_MAX_AGE_SECONDS = 14 * 24 * 60 * 60;
+const PDO_REQUEST_ID_MALFORMED = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/**
+ * Whether a message of the given age may still be named by
+ * a PDO resend request (HB-1063). Both readings are epoch
+ * seconds; a non-finite or negative timestamp proves no
+ * age and answers false, so an undatable message is never
+ * requested. A future-dated message (clock skew) is not
+ * older than the bound and stays requestable.
+ */
+const isPdoMessageWithinAge = (messageTimestampSeconds, nowSeconds) => {
+    if (typeof messageTimestampSeconds !== 'number' ||
+        typeof nowSeconds !== 'number' ||
+        !Number.isFinite(messageTimestampSeconds) ||
+        !Number.isFinite(nowSeconds) ||
+        messageTimestampSeconds < 0 ||
+        nowSeconds < 0) {
+        return false;
+    }
+    return nowSeconds - messageTimestampSeconds <= exports.PDO_MAX_AGE_SECONDS;
+};
+exports.isPdoMessageWithinAge = isPdoMessageWithinAge;
+/** Snapshot the digit-user own identities, exactly as the key enumeration does. */
+const snapshotOwnIdentities = (ownJids) => {
+    if (ownJids === undefined || ownJids === null) {
+        return [];
+    }
+    if (!isArrayValue(ownJids)) {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids must be an array of JID strings when present', {});
+    }
+    let count = 0;
+    try {
+        count = ownJids.length;
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});
+    }
+    if (count > MAX_OWN_JIDS) {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', `ownJids must hold at most ${MAX_OWN_JIDS} identities`, {});
+    }
+    const identities = [];
+    for (let index = 0; index < count; index += 1) {
+        let entry;
+        try {
+            entry = ownJids[index];
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'ownJids could not be read (an accessor threw)', {});
+        }
+        if (typeof entry === 'string' && isDigitUserAddress(entry)) {
+            identities.push(entry);
+        }
+    }
+    return identities;
+};
+/**
+ * Whether a PDO response arrived from the account's own
+ * primary device (HB-1063 trust rule): the sender must be
+ * one of the own identities (same user, same server) with
+ * no companion device suffix — device absent or 0. A
+ * response from any other sender, including an own
+ * companion device, is not trusted with placeholder
+ * content. A malformed sender is simply not primary.
+ */
+const isPdoResponseFromPrimary = (responseFrom, ownJids) => {
+    if (typeof responseFrom !== 'string' || !isDigitUserAddress(responseFrom)) {
+        return false;
+    }
+    const parsed = (0, jid_js_1.parseJid)(responseFrom);
+    if (parsed === undefined || (parsed.device !== undefined && parsed.device !== 0)) {
+        return false;
+    }
+    return snapshotOwnIdentities(ownJids).some((own) => isSameUser(responseFrom, own));
+};
+exports.isPdoResponseFromPrimary = isPdoResponseFromPrimary;
+/**
+ * Correlate a PDO response's request id to the message key
+ * its request named (HB-1063). The pending map is the
+ * caller's outstanding-request table; a malformed request
+ * id correlates to nothing.
+ */
+const correlatePdoResponse = (requestId, pending) => {
+    if (typeof requestId !== 'string' || requestId.length === 0 || requestId.length > 1024 || PDO_REQUEST_ID_MALFORMED.test(requestId)) {
+        return undefined;
+    }
+    let key;
+    try {
+        key = pending.get(requestId);
+    }
+    catch {
+        return undefined;
+    }
+    return key === undefined ? undefined : snapshotPdoResendKey(key);
+};
+exports.correlatePdoResponse = correlatePdoResponse;
+/**
+ * HB-1063 addendum 1: a pending key is validated at the
+ * correlation boundary — a null or garbage entry in the
+ * caller's table used to correlate verbatim (an empty key
+ * object accepted as a message identity), and a throwing
+ * field getter escaped as that raw throw. A malformed key
+ * correlates to nothing; an unreadable one takes the
+ * structured invalid-input verdict.
+ */
+const snapshotPdoResendKey = (value) => {
+    if (value === null || typeof value !== 'object' || isArrayValue(value)) {
+        return undefined;
+    }
+    let remoteJid;
+    let id;
+    let fromMe;
+    let participant;
+    try {
+        const record = value;
+        remoteJid = record['remoteJid'];
+        id = record['id'];
+        fromMe = record['fromMe'];
+        participant = record['participant'];
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO pending key could not be read (an accessor threw)', {});
+    }
+    // HB-1063 addendum 2: length/type alone let whitespace-
+    // and control-bearing identifiers and ghost domains
+    // snapshot verbatim — a fabricated message identity then
+    // surfaced on messages.unrecoverable. The snapshot takes
+    // the same identifier discipline as the enumeration
+    // boundary above: a whitespace id is no id (HB-1018
+    // addendum 10), a remote names a known digit chat (the
+    // status broadcast included — it is a real remote a
+    // stored status message sits under), and a participant
+    // names a digit user.
+    const identifierMalformed = (value) => value.trim().length === 0 ||
+        /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value);
+    if (typeof id !== 'string' || id.length === 0 || id.length > 1024 || identifierMalformed(id) || typeof fromMe !== 'boolean') {
+        return undefined;
+    }
+    if (remoteJid !== undefined &&
+        (typeof remoteJid !== 'string' ||
+            remoteJid.length === 0 ||
+            remoteJid.length > 1024 ||
+            identifierMalformed(remoteJid) ||
+            (!isDigitChatAddress(remoteJid) && remoteJid !== 'status@broadcast'))) {
+        return undefined;
+    }
+    if (participant !== undefined &&
+        (typeof participant !== 'string' ||
+            participant.length === 0 ||
+            participant.length > 1024 ||
+            identifierMalformed(participant) ||
+            !isDigitUserAddress(participant))) {
+        return undefined;
+    }
+    return {
+        ...(remoteJid !== undefined ? { remoteJid } : {}),
+        id,
+        fromMe,
+        ...(participant !== undefined ? { participant } : {})
+    };
+};
+/**
+ * Classify one PDO placeholder-resend response (HB-1063):
+ * a non-primary sender is ignored outright; a primary
+ * response that correlates to no pending request, arrives
+ * empty, or failed to decode is unrecoverable with its
+ * reason (the caller surfaces it as 'messages.unrecoverable'
+ * and settles the placeholder); anything else is accepted
+ * with a copy of its payload bytes.
+ */
+const classifyPdoResponse = (input) => {
+    if (!input || typeof input !== 'object') {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO response classification needs an input object', {});
+    }
+    let responseFrom;
+    let ownJids;
+    let requestId;
+    let pending;
+    let payloadBytes;
+    let decodeFailed;
+    try {
+        responseFrom = input.responseFrom;
+        ownJids = input.ownJids;
+        requestId = input.requestId;
+        pending = input.pending;
+        payloadBytes = input.payloadBytes;
+        decodeFailed = input.decodeFailed;
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO response input could not be read (an accessor threw)', {});
+    }
+    if (pending === null || (typeof pending !== 'object' && typeof pending !== 'function')) {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO response classification needs a pending-request map', {});
+    }
+    if (!(0, exports.isPdoResponseFromPrimary)(responseFrom, ownJids)) {
+        return { kind: 'ignored', reason: 'non-primary' };
+    }
+    const key = (0, exports.correlatePdoResponse)(requestId, pending);
+    if (key === undefined) {
+        return { kind: 'unrecoverable', reason: 'unknown-request' };
+    }
+    if (decodeFailed === true) {
+        return { kind: 'unrecoverable', reason: 'decode-failed', key };
+    }
+    if (payloadBytes === undefined || payloadBytes === null) {
+        return { kind: 'unrecoverable', reason: 'empty-response', key };
+    }
+    let payloadLength = -1;
+    try {
+        payloadLength = payloadBytes instanceof Uint8Array ? payloadBytes.length : -1;
+    }
+    catch {
+        payloadLength = -1;
+    }
+    if (payloadLength < 0) {
+        return { kind: 'unrecoverable', reason: 'decode-failed', key };
+    }
+    if (payloadLength === 0) {
+        return { kind: 'unrecoverable', reason: 'empty-response', key };
+    }
+    return { kind: 'accepted', key, payloadBytes: new Uint8Array(payloadBytes) };
+};
+exports.classifyPdoResponse = classifyPdoResponse;
+/**
+ * Build the 'messages.unrecoverable' payload an
+ * unrecoverable verdict surfaces as, so the placeholder's
+ * host-visible fate carries the reason it died with.
+ */
+const buildPdoUnrecoverableEvent = (verdict, requestId) => {
+    if (!verdict || typeof verdict !== 'object' || verdict.kind !== 'unrecoverable') {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'only an unrecoverable PDO verdict builds an unrecoverable event', {});
+    }
+    // HB-1063 addendum 1: the reason and key ride the same
+    // boundary validation as the correlation — a garbage
+    // reason passed through verbatim and an empty key
+    // object surfaced as a message identity.
+    let reason;
+    let verdictKey;
+    try {
+        reason = verdict.reason;
+        verdictKey = verdict.key;
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO verdict could not be read (an accessor threw)', {});
+    }
+    if (reason !== 'empty-response' && reason !== 'decode-failed' && reason !== 'unknown-request') {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO unrecoverable verdict needs a recorded reason', {});
+    }
+    const event = { reason };
+    if (verdictKey !== undefined) {
+        const key = snapshotPdoResendKey(verdictKey);
+        if (key === undefined) {
+            throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO unrecoverable verdict carries a malformed key', {});
+        }
+        event.key = key;
+    }
+    if (typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 1024 && !PDO_REQUEST_ID_MALFORMED.test(requestId)) {
+        event.requestId = requestId;
+    }
+    return event;
+};
+exports.buildPdoUnrecoverableEvent = buildPdoUnrecoverableEvent;
 //# sourceMappingURL=pdo-resend.js.map

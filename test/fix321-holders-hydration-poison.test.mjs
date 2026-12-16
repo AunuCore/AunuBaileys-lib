@@ -19,15 +19,24 @@ const GROUP = '120363001@g.us'
 const tick = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms))
 const hasCode = (code) => (err) => err && err.code === code
 
-test('HB-1044 add. 2: provider load of a corrupt holder record keeps refusing, never resolves undefined', async () => {
+test('HB-1044 add. 2: provider load of a corrupt holder record never resolves undefined', async () => {
+	// Batch 3.0.25 (HB-1044 add. 12) supersedes the refusal
+	// this test originally pinned: a corrupt holders slot
+	// wedged every group send forever, so the load now
+	// heals — it rotates the own chain and answers a fresh
+	// baseline. The addendum 2 point stands: the memo is
+	// never poisoned into answering undefined, and the
+	// second load answers the same healed baseline.
 	const store = new InMemorySignalStore()
 	store.loadGroupSenderKeyHolders = async () => ({ keyId: 1, holders: [42] })
 	const provider = new EngineSignalProvider(store)
-	await assert.rejects(provider.loadGroupSenderKeyHolders(GROUP), hasCode('signal/corrupt-sender-key-state'))
-	await assert.rejects(
-		provider.loadGroupSenderKeyHolders(GROUP),
-		hasCode('signal/corrupt-sender-key-state'),
-		'the second load must refuse again instead of answering from a poisoned memo'
+	const healed = await provider.loadGroupSenderKeyHolders(GROUP)
+	assert.ok(healed !== undefined && Number.isInteger(healed.keyId), 'the heal answers a baseline, never undefined')
+	assert.deepEqual(healed.holders, [])
+	assert.deepEqual(
+		await provider.loadGroupSenderKeyHolders(GROUP),
+		healed,
+		'the second load answers the healed baseline instead of a poisoned memo'
 	)
 })
 

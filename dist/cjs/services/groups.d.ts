@@ -72,12 +72,85 @@ export interface GroupMetadata {
     linkedParent?: string;
     /** Recorded group encryption keys (D-1722-A), when the group node carries them. */
     encryptionKeys?: GroupEncryptionKeys;
+    /**
+     * HB-1078: who last set the subject (the `s_o` /
+     * `s_o_pn` / `s_o_username` attributes) and when
+     * (`s_t`, epoch seconds), when the group node states
+     * them in their recorded domains.
+     */
+    subjectAuthor?: string;
+    subjectAuthorPn?: string;
+    subjectAuthorUsername?: string;
+    subjectSetAt?: number;
+    /**
+     * HB-1078: who set the winning description (its
+     * `participant` / `participant_pn` /
+     * `participant_username` attributes) and when (its
+     * `t`, epoch seconds). The attribution pairs with
+     * the description body it rode on, like the id.
+     */
+    descriptionAuthor?: string;
+    descriptionAuthorPn?: string;
+    descriptionAuthorUsername?: string;
+    descriptionSetAt?: number;
+    /** HB-1078: the owner's PN / username forms (`creator_pn` / `creator_username`), when stated. */
+    ownerPn?: string;
+    ownerUsername?: string;
 }
 export interface ParticipantOutcome {
     jid: string;
     status: string;
 }
 export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
+/** HB-1081: the two recorded membership-request verdicts. */
+export type GroupRequestAction = 'approve' | 'reject';
+/** Message-key-like handle of the invite message being accepted (only `chat` rides the stanza). */
+export interface GroupInviteKeyInput {
+    chat: string;
+    id?: string;
+    fromMe?: boolean;
+    participant?: string;
+}
+export interface GroupInviteMessageInput {
+    groupJid: string;
+    inviteCode: string;
+    inviteExpiration?: number;
+}
+/**
+ * HB-1081: the per-participant outcome and approval-request
+ * parsers shared by the group and community surfaces — the
+ * membership_requests_action / membership_approval_requests
+ * wire is one shape for both, so one parser serves both
+ * (moved here from the community service when the group
+ * join-request surface was allocated).
+ */
+/** Cap on membership-approval requests read from one response. */
+export declare const MAX_APPROVAL_REQUESTS = 1024;
+/** Read the per-participant outcomes under one named response node. */
+export declare const parseParticipantOutcomes: (node: BinaryNode | undefined, operation: string, participantList: string[], errorCode?: string, examinedBudget?: {
+    remaining: number;
+}) => ParticipantOutcome[];
+/**
+ * HB-852 addendum 3: a requested participant the response never
+ * named — or named only with a malformed status, which earns no
+ * outcome in the parser above — used to vanish from the result
+ * while the call resolved as a partial success (mirrors groups).
+ * Every requested participant earns an explicit outcome; an
+ * unanswered one is 'missing', never a fabricated '200'. The fill
+ * runs after candidate selection, so an empty first container
+ * still yields to a fuller one behind it.
+ */
+export declare const fillMissingOutcomes: (outcomes: ParticipantOutcome[], participantList: string[]) => ParticipantOutcome[];
+/**
+ * Read the approval-request records under one named
+ * response node. The request entries are plain attribute
+ * records on the wire; copy only string attributes into a
+ * fresh record so the caller never receives the response
+ * node's own map.
+ */
+export declare const parseApprovalRequestRecords: (node: BinaryNode, examinedBudget?: {
+    remaining: number;
+}, errorCode?: string) => Record<string, string>[];
 /**
  * HB-794: callers never receive the cached object itself — a host that
  * mutates a returned metadata would otherwise poison the cache for
@@ -161,6 +234,10 @@ export declare class GroupsService implements DomainService {
     private cacheSubscriptionGeneration;
     private groupsUpdateHandler;
     private groupParticipantsHandler;
+    /** HB-1035 addendum 35: unsubscribe handle for the core participating-sync subscription. */
+    private unsubscribeParticipatingSync;
+    /** HB-1035 addendum 35: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
+    private participatingSyncGeneration;
     /**
      * HB-631 addendum 4: the disposed latch reaches the method
      * surface — dispose() used to set the flag that only the
@@ -170,6 +247,18 @@ export declare class GroupsService implements DomainService {
      * already speaks; start() clears the latch.
      */
     private assertLive;
+    /**
+     * HB-631 addendum 9: a mutator pins the cache epoch at
+     * its head; its post-await emit and invalidation land
+     * only while that epoch still stands. dispose() moves
+     * the epoch, so a mutator whose query was in flight
+     * across a dispose -> start cycle keeps its result for
+     * its caller but publishes nothing into the new
+     * lifecycle and drops no fresh entry there (the
+     * cache-write pin of addendum 4, extended to the emit
+     * and invalidation side).
+     */
+    private epochCurrent;
     private readonly metadataCacheSize;
     /**
      * HB-1004 addendum 204: the bus emit slot, snapshotted
@@ -182,6 +271,19 @@ export declare class GroupsService implements DomainService {
      */
     private readonly busEmit;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: GroupsServiceOptions);
+    /**
+     * HB-1035 addendum 35: ingest participating results
+     * the core fetched while answering dirty marks, so
+     * the groups clean vouches for a sync this cache
+     * actually received (cache write + absent eviction +
+     * groups.update, the fetchAllParticipating tail).
+     * Installed by this idempotent helper from the
+     * constructor AND start(), released by dispose() —
+     * the HB-918 cache-listener discipline. A port
+     * without the optional subscription simply never
+     * delivers a core result, as before.
+     */
+    private subscribeParticipatingSync;
     /**
      * HB-1004 addendum 204: forward one event through the
      * bound snapshot, isolated — a host emit that throws
@@ -285,6 +387,21 @@ export declare class GroupsService implements DomainService {
     updateSubject(jid: string, subject: string): Promise<void>;
     updateDescription(jid: string, description?: string): Promise<void>;
     participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]>;
+    /**
+     * HB-1081: the join-request surface. Notifications
+     * already emit `group.join-request`, and this
+     * service can switch joinApprovalMode on — but the
+     * host had no way to list or answer the requests
+     * that mode collects. The wire is the shared
+     * membership_approval_requests /
+     * membership_requests_action shape the community
+     * surface already speaks; the parsers are the
+     * shared ones above.
+     */
+    requestParticipantsList(jid: string): Promise<Record<string, string>[]>;
+    requestParticipantsUpdate(jid: string, participants: string[], action: GroupRequestAction): Promise<ParticipantOutcome[]>;
+    revokeInviteV4(groupJid: string, invitedJid: string): Promise<true>;
+    acceptInviteV4(key: GroupInviteKeyInput, inviteMessage: GroupInviteMessageInput): Promise<string>;
     inviteCode(jid: string): Promise<string>;
     revokeInviteCode(jid: string): Promise<string>;
     /**
@@ -312,5 +429,17 @@ export declare class GroupsService implements DomainService {
     joinApprovalMode(jid: string, on: boolean): Promise<void>;
     memberAddMode(jid: string, mode: 'admin' | 'all_member'): Promise<void>;
     fetchAllParticipating(): Promise<Record<string, GroupMetadata>>;
+    /**
+     * HB-1035 addendum 35: apply one participating result
+     * to the cache and the bus — the shared tail of the
+     * explicit fetch above and of a core participating
+     * result the dirty-mark answer fetched (subscribed
+     * through SessionPort.onParticipatingSync). The
+     * snapshots pin the freshness guards to the moment
+     * the producing query was sent; a core result
+     * snapshots at ingest, which the core dispatches
+     * synchronously on the fetch's resolution.
+     */
+    private applyParticipatingResult;
 }
 //# sourceMappingURL=groups.d.ts.map

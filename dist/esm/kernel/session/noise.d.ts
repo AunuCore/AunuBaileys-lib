@@ -76,6 +76,8 @@ export declare class FrameReassembler {
     private partialTimer;
     private expiredError;
     private disposed;
+    /** HB-1023 addendum 1: consecutive zero-length headers dropped since the last complete frame. */
+    private zeroHeaders;
     constructor(options?: FrameReassemblerOptions);
     push(chunk: Uint8Array): Uint8Array[];
     get bufferedBytes(): number;

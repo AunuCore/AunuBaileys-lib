@@ -16,6 +16,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { MediaService } from '../dist/esm/services/media.js'
 import { buildMessageProto, parseMessageProto } from '../dist/esm/services/message-proto.js'
 import { buildSoundSticker, computeSoundSha256, sendSoundSticker, stampSoundSha256IntoWebP } from '../dist/esm/services/sound-sticker.js'
@@ -70,7 +71,9 @@ const webpOf = (chunks) => {
 
 const vp8lData = (w, h) => {
 	const bits = ((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14)
-	return new Uint8Array([0x2f, bits & 0xff, (bits >>> 8) & 0xff, (bits >>> 16) & 0xff, (bits >>> 24) & 0xff])
+	// Batch 3.0.25 amendment (item 210): VP8L data carries a
+	// byte past the 5-byte header.
+	return new Uint8Array([0x2f, bits & 0xff, (bits >>> 8) & 0xff, (bits >>> 16) & 0xff, (bits >>> 24) & 0xff, 0])
 }
 
 // Minimal VP8L WebP (canvas w x h, static).
@@ -159,11 +162,13 @@ const oggStream = () => {
 
 // HB-957 addendum 2 fixture amendment: the descriptor hash
 // is the SHA-256 of the bytes handed to the port.
-const descriptor = (bytes, over = {}) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const descriptor = (bytes, over = {}, mediaType = 'sticker') => ({
 	url: 'https://mmg.whatsapp.net/v/sticker1',
 	directPath: '/v/sticker1',
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: HASH32,
+	fileEncSha256: computeMediaEncSha256(KEY32, mediaType, bytes),
 	mediaKey: KEY32,
 	...over
 })
@@ -311,7 +316,7 @@ test('HB-1004 addendum 166: view-once identity/content reads and `in` probes are
 })
 
 test('HB-1004 addendum 166: uploadOptions, EXIF pack fields and the custom-host walk are guarded (fix320-media-single-read-getter-guards)', async () => {
-	const upload = async (bytes) => descriptor(bytes)
+	const upload = async (bytes, mediaType) => descriptor(bytes, {}, mediaType)
 
 	await assert.rejects(
 		() =>
@@ -402,7 +407,7 @@ test('HB-823 addendum 2: a synchronous view-once download port throw is wrapped 
 // ---- HB-676 addendum 86: sticker sender failures are wrapped -------------------
 
 test('HB-676 addendum 86: sendSticker/sendSoundSticker wrap sender failures (fix320-sticker-sender-failure-wrap)', async () => {
-	const upload = async (bytes) => descriptor(bytes)
+	const upload = async (bytes, mediaType) => descriptor(bytes, {}, mediaType)
 	const syncSender = {
 		send: () => {
 			throw new Error('sync send boom')
@@ -590,7 +595,7 @@ test('HB-878 addendum 18: the caller-allowed url branch refuses port and userinf
 // ---- HB-1041: the sound sticker animation probe --------------------------------
 
 test('HB-1041: buildSoundSticker stamps the probed canvas and animation facts (fix320-sound-sticker-animation-probe)', async () => {
-	const upload = async (bytes) => descriptor(bytes)
+	const upload = async (bytes, mediaType) => descriptor(bytes, {}, mediaType)
 
 	// A static sticker used to encode isAnimated:true with no
 	// dimensions; the bytes say static, 10x12.
@@ -647,7 +652,8 @@ test('HB-1004 addendum 167: the sound sticker upload port receives copies (fix32
 	let capturedAudio
 	let capturedStickerSnapshot
 	const mutatingUpload = async (bytes, type) => {
-		const answer = descriptor(bytes)
+		// Batch 3.0.25 amendment (item 76): per-type enc hash.
+		const answer = descriptor(bytes, {}, type)
 		if (type === 'audio') {
 			bytes[0] = 99
 			capturedAudio = new Uint8Array(bytes)
@@ -690,7 +696,8 @@ test('HB-1004 addendum 167: the sound sticker upload port receives copies (fix32
 			seenAudio = new Uint8Array(bytes)
 		}
 
-		return descriptor(bytes)
+		// Batch 3.0.25 amendment (item 76): per-type enc hash.
+		return descriptor(bytes, {}, type)
 	}
 	const honest = await buildSoundSticker(honestUpload, vp8lWebp(), oggStream())
 	assert.equal(computeSoundSha256(seenAudio), honest.soundSha256)

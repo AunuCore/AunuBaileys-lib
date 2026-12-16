@@ -30,8 +30,32 @@ const intrinsicLength = (bytes) => {
 // own-property `subarray` shadow on a genuine ciphertext
 // view threw a raw TypeError before the try that turns
 // every other decrypt failure into gcm-auth-failed.
-const typedArraySubarray = Uint8Array.prototype.subarray;
-const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
+// HB-1004 addendum 303: the intrinsic subarray still builds
+// its result through Symbol.species — a subclass whose
+// species fabricates another buffer silently substituted
+// foreign bytes for the measured view (deriveX25519PublicKey
+// derived the public key of fabricated private bytes).
+// Copy per index into an owned allocation instead (the
+// addendum 274/302 shape): no species, no subarray member,
+// no shadowed length is ever consulted — only the
+// intrinsic byte length and the view's own elements. Every
+// caller gates the intrinsic length first, so an
+// unmeasurable view copies as empty here and is refused by
+// its own gate.
+const intrinsicSubarray = (bytes, begin, end) => {
+    const length = intrinsicLength(bytes);
+    if (length < 0) {
+        return new Uint8Array(0);
+    }
+    const start = begin < 0 ? Math.max(length + begin, 0) : Math.min(begin, length);
+    const stop = end === undefined ? length : end < 0 ? Math.max(length + end, 0) : Math.min(end, length);
+    const count = Math.max(stop - start, 0);
+    const out = new Uint8Array(count);
+    for (let index = 0; index < count; index += 1) {
+        out[index] = bytes[start + index];
+    }
+    return out;
+};
 const jwkFromRaw = (crv, pub, priv) => {
     const jwk = {
         kty: 'OKP',
@@ -101,16 +125,60 @@ const privateKeyObject = (crv, pair) => {
 const publicKeyObject = (crv, pub) => {
     return (0, node_crypto_1.createPublicKey)({ key: jwkFromRaw(crv, pub), format: 'jwk' });
 };
+// HB-1004 addendum 301: copy key bytes per index into an
+// owned allocation — the own-side gate below judges the
+// copies, and the DH runs over the same bytes it judged.
+const copyKeyBytes = (bytes) => {
+    const length = intrinsicLength(bytes);
+    const out = Buffer.alloc(length);
+    for (let index = 0; index < length; index += 1) {
+        out[index] = bytes[index];
+    }
+    return out;
+};
 /** X25519 Diffie-Hellman: 32-byte shared secret. */
 const x25519SharedSecret = (own, peerPublic) => {
     const peerLength = intrinsicLength(peerPublic);
     if (peerLength !== 32) {
         throw new errors_js_1.SessionError('bad-peer-key', `X25519 peer key must be 32 bytes, got ${peerLength}`);
     }
+    // HB-1004 addendum 301: the own pair takes its own gate
+    // before any DH runs — a short or mismatched own pair
+    // used to surface as dh-failed blaming the peer's curve
+    // point for the caller's own broken material. Both
+    // halves must measure exactly 32 intrinsic bytes and
+    // the public half must be the one the private half
+    // derives.
+    let ownPublic;
+    let ownPrivate;
+    try {
+        ownPublic = own?.publicKey;
+        ownPrivate = own?.privateKey;
+    }
+    catch {
+        throw new errors_js_1.SessionError('bad-key-material', 'the own X25519 key pair could not be read (an accessor threw)');
+    }
+    if (ownPublic === undefined ||
+        ownPrivate === undefined ||
+        intrinsicLength(ownPublic) !== 32 ||
+        intrinsicLength(ownPrivate) !== 32) {
+        throw new errors_js_1.SessionError('bad-key-material', 'the own X25519 key pair must be two 32-byte arrays');
+    }
+    const ownCopy = { publicKey: copyKeyBytes(ownPublic), privateKey: copyKeyBytes(ownPrivate) };
+    const derived = (0, exports.deriveX25519PublicKey)(ownCopy.privateKey);
+    let consistent = derived.length === ownCopy.publicKey.length;
+    for (let index = 0; consistent && index < derived.length; index += 1) {
+        if (derived[index] !== ownCopy.publicKey[index]) {
+            consistent = false;
+        }
+    }
+    if (!consistent) {
+        throw new errors_js_1.SessionError('bad-key-material', 'the own X25519 private key is not the pair of its public key');
+    }
     try {
         return (0, node_crypto_1.diffieHellman)({
-            privateKey: privateKeyObject('X25519', own),
-            publicKey: publicKeyObject('X25519', Buffer.from(peerPublic))
+            privateKey: privateKeyObject('X25519', ownCopy),
+            publicKey: publicKeyObject('X25519', copyKeyBytes(peerPublic))
         });
     }
     catch {

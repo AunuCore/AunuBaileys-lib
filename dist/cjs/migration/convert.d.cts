@@ -55,10 +55,13 @@ export interface MigrationResult {
     peerIdentities: MigratedPeerIdentity[];
     senderKeys: MigratedSenderKey[];
     /**
-     * App-state sync keys move as conversion data: the v3 SignalStore
-     * contract has no slot for them yet, so `applyMigration` cannot
-     * persist them. They are returned here for the host to keep or to
-     * feed an app-state keys provider. See spec/panduan-migrasi.md.
+     * App-state sync keys and collection versions move as
+     * conversion data; `applyMigration` writes them into the
+     * persisted creds (`appStateSyncKeys` /
+     * `appStateCollections`), the slots the client reads its
+     * app-state keys from (HB-1035 addendum 39 — a migrated
+     * session without them never finishes syncing and the
+     * server drops it). See spec/panduan-migrasi.md.
      */
     appStateSyncKeys: MigratedAppStateSyncKey[];
     appStateSyncVersions: MigratedAppStateSyncVersion[];

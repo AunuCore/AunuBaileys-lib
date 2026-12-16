@@ -341,13 +341,24 @@ test('HB-798 add. 2: an invalid sleepTimeoutMs is refused at construction', () =
 
 test('HB-1000 add. 3: a stuck storage write times out and the next resolve commits normally', async () => {
 	let writes = 0
+	let storedText
 	const storage = {
-		read: async () => undefined,
-		write: async () => {
+		read: async () => storedText,
+		// Batch 3.0.25 amendment (HB-1000 add. 9): the
+		// returned version now joins the in-process floor as
+		// pending, and the next resolve persists it through
+		// the chained floor repair, which re-reads storage
+		// to confirm the landing — so the fake persists like
+		// real storage instead of answering "nothing stored"
+		// forever (which kept the floor pending and retried
+		// a repair on every remembered()).
+		write: async (text) => {
 			writes += 1
 			if (writes === 1) {
 				return new Promise(() => {})
 			}
+
+			storedText = text
 		}
 	}
 	const store = createVersionStore({ storage, fetchLatest: async () => [2, 3000, 1050000001], portTimeoutMs: 60 })

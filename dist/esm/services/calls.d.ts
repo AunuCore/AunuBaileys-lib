@@ -41,16 +41,17 @@ export interface CallEvent {
     latencyMs?: number;
 }
 /**
- * The recorded status normalisation for one transition child:
- * 'offer' and 'offer_notice' are offers; a 'terminate' carrying
- * reason="timeout" is a timeout; the named signalling children pass
- * through; every other tag is a ringing update.
+ * The recorded status normalisation for one transition child.
+ * Peer data never throws here: a child whose tag cannot be read
+ * is a ringing update, the same verdict an unrecorded tag takes.
  */
 export declare const callStatusFromNode: (child: BinaryNode) => CallStatus;
 /**
  * Parse one inbound <call> stanza into its recorded call events:
  * one event per child carrying a 'call-id'. Peer data never throws
- * here — a malformed stanza simply yields no events.
+ * here — a malformed stanza simply yields no events. Identities
+ * bind to their canonical domains, the timestamp and latency parse
+ * strictly, and the event count is capped (HB-897 addendum 9).
  */
 export declare const parseCallEvents: (node: unknown) => CallEvent[];
 /**
@@ -80,21 +81,59 @@ export declare const parseCallLink: (url: unknown) => {
  * fills the stanza id, as with every query in this layer.
  */
 export declare const buildCallLinkNode: (kind: CallLinkKind, eventStartTime?: number) => BinaryNode;
+/** The connection status a host plugin reads (HB-1070): open only once login completed. */
+export type CallConnectionStatus = 'closed' | 'open' | 'connecting';
+/**
+ * HB-1070: the synchronous pre-parse hook a host (a VoIP plugin)
+ * installs over inbound <call> stanzas. The handler sees each
+ * stanza synchronously on arrival, before parsing; resolving
+ * `{ ack: 'handled' }` takes over the stanza (no parse, no
+ * generic ack — the handler owns both). Any other resolution, a
+ * throw, or a rejection falls back to the recorded parse + ack
+ * path.
+ */
+export type CallStanzaHandler = (node: BinaryNode) => {
+    ack: 'handled';
+} | void | Promise<{
+    ack: 'handled';
+} | void>;
 export declare class CallsService implements DomainService {
-    private readonly port;
-    private readonly bus?;
     readonly name = "calls";
+    private readonly slots;
+    private readonly busEmit;
     private unsubscribe;
-    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    private subscribed;
+    private subscriptionGeneration;
+    private stanzaHandler;
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap>);
     start(): void;
     dispose(): void;
+    /**
+     * HB-1070: install (or clear, with undefined) the synchronous
+     * pre-parse <call> stanza hook. A non-function handler is a
+     * structured refusal at this boundary, never a dead slot the
+     * receive path discovers per stanza.
+     */
+    setCallStanzaHandler(handler: CallStanzaHandler | undefined): void;
+    /**
+     * HB-1070: the connection status a host plugin gates on —
+     * 'open' only once the session is registered (login
+     * completed), 'connecting' through the handshake and
+     * recovery states, 'closed' otherwise. A port without a
+     * state slot answers from its identity snapshot.
+     */
+    getStatus(): CallConnectionStatus;
+    /** The session's own canonical user address from one guarded creds snapshot, or undefined. */
+    private ownIdentity;
     /**
      * Surface one inbound <call> stanza as the generic 'call' event:
      * each child element (offer, accept, reject, terminate, ...) is one
      * call-state transition carrying its recorded call-id and its
      * normalised status. Children without a call-id, and stanzas
      * without a caller, are not events. The stanza is acked either
-     * way (finally): an unacknowledged stanza is redelivered.
+     * way (finally): an unacknowledged stanza is redelivered. A
+     * stanza handler (HB-1070) runs synchronously first and may
+     * take the stanza over entirely.
      */
     private handleCallNode;
     /** Answer one processed <call> stanza with its ACK; a failed ack is a missed redelivery guard, never a crash. */
@@ -127,9 +166,9 @@ export interface AntiTeleGuardOptions {
     sendText?: (jid: string, text: string) => Promise<void>;
 }
 export declare class AntiTeleGuard implements DomainService {
-    private readonly port;
-    private readonly bus?;
     readonly name = "anti-tele-guard";
+    private readonly slots;
+    private readonly busEmit;
     private readonly calls;
     private readonly enabled;
     private readonly rejectVideo;
@@ -139,11 +178,15 @@ export declare class AntiTeleGuard implements DomainService {
     private readonly sendText;
     private readonly lastReply;
     private unsubscribe;
-    constructor(port: SessionPort, bus?: TypedBus<CallEventMap> | undefined, options?: AntiTeleGuardOptions);
+    private subscribed;
+    private subscriptionGeneration;
+    constructor(port: SessionPort, bus?: TypedBus<CallEventMap>, options?: AntiTeleGuardOptions);
     start(): void;
     dispose(): void;
     /** Test-visible: how many callers are currently inside a cooldown window. */
     get trackedCallers(): number;
+    /** Answer one processed <call> stanza with its ACK (HB-1035 addendum 28). */
+    private sendAck;
     private handleCallNode;
 }
 //# sourceMappingURL=calls.d.ts.map

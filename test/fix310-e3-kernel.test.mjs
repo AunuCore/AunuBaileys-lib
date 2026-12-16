@@ -113,6 +113,7 @@ import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/in
 import { BoundedMap } from '../dist/esm/store/bounded-map.js'
 import { convertLegacyAuthState } from '../dist/esm/migration/convert.js'
 import { AppStatePatcher } from '../dist/esm/services/appstate.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { MentionReconciler, buildOutgoing } from '../dist/esm/services/content.js'
 import { GroupsService } from '../dist/esm/services/groups.js'
 import { MediaService } from '../dist/esm/services/media.js'
@@ -317,7 +318,10 @@ const plainFetchResponse = () => {
 		json: async () => JSON.parse(new TextDecoder().decode(body)),
 		arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
 		body: null,
-		headers: { get: () => null }
+		// HB-877 add. 19: the length header proves the body's
+		// completeness, so the downstream MAC verdict (not a
+		// failover download-failed) is what this rig exercises.
+		headers: { get: (name) => (name === 'content-length' ? String(body.length) : null) }
 	}
 }
 
@@ -1564,7 +1568,10 @@ const makeWebp = (total) => {
 	setU32(4, total - 8)
 	setStr(8, 'WEBP')
 	setStr(12, 'VP8L')
-	setU32(16, 5)
+	// Batch 3.0.25 amendment (item 210): VP8L data carries a
+	// byte past the 5-byte header; the XTRA chunk still starts
+	// at 26 (no pad byte with an even payload).
+	setU32(16, 6)
 	out[20] = 0x2f
 	const xtraLen = total - 26 - 8
 	setStr(26, 'XTRA')
@@ -1643,10 +1650,12 @@ const makeOggOpus = () => {
 	return out
 }
 
-const soundDescriptor = (bytes) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const soundDescriptor = (bytes, mediaType) => ({
 	url: 'https://mmg.whatsapp.net/direct-path',
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: new Uint8Array(32),
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(32), mediaType, bytes),
 	mediaKey: new Uint8Array(32),
 	directPath: '/direct-path'
 })
@@ -1655,7 +1664,7 @@ test('HB-807 add. 1: an at-cap sound sticker input is refused after the stamp pu
 	const uploaded = []
 	const upload = async (bytes, mediaType) => {
 		uploaded.push({ mediaType, len: bytes.length })
-		return soundDescriptor(bytes)
+		return soundDescriptor(bytes, mediaType)
 	}
 	await assert.rejects(() => buildSoundSticker(upload, makeWebp(SOUND_STICKER_MAX_STICKER_BYTES), makeOggOpus()), hasCode('service/invalid-request'))
 	assert.equal(uploaded.filter((u) => u.mediaType === 'sticker').length, 0, 'nothing was uploaded')
@@ -1667,7 +1676,7 @@ test('HB-807 add. 1: control — an input at cap-minus-stamp-delta builds and up
 	const uploaded = []
 	const upload = async (bytes, mediaType) => {
 		uploaded.push({ mediaType, len: bytes.length })
-		return soundDescriptor(bytes)
+		return soundDescriptor(bytes, mediaType)
 	}
 	const built = await buildSoundSticker(upload, makeWebp(SOUND_STICKER_MAX_STICKER_BYTES - delta), makeOggOpus())
 	const stickerUpload = uploaded.find((u) => u.mediaType === 'sticker')

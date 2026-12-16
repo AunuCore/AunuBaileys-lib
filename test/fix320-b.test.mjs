@@ -59,7 +59,7 @@ const trackUnhandled = () => {
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))
@@ -357,8 +357,20 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 		list: async () => countedList('default:session:6281@s.whatsapp.net.0', counter)
 	}
 	const auth = makeAuthStateFromStore(backend)
-	await assert.rejects(() => auth.signalStore.sessionAddresses(), hasCode('auth-state/corrupt-record'))
-	assert.ok(counter.reads <= 50_001, `element reads ${counter.reads}`)
+	// Since HB-1015 addendum 36 the adapter enumeration
+	// deduplicates before counting and is bounded by the
+	// trim walk, so 60.000 copies of one key enumerate
+	// fine; the refusal lands one read past the walk.
+	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['6281@s.whatsapp.net.0'])
+	counter.reads = 0
+	const flooded = {
+		get: async () => undefined,
+		set: async () => {},
+		delete: async () => {},
+		list: async () => countedList('default:session:6281@s.whatsapp.net.0', counter, 1_000_005)
+	}
+	await assert.rejects(() => makeAuthStateFromStore(flooded).signalStore.sessionAddresses(), hasCode('auth-state/corrupt-record'))
+	assert.ok(counter.reads <= 1_000_001, `element reads ${counter.reads}`)
 
 	const sqlCounter = { reads: 0 }
 	const sql = new SqlKeyValueStore(

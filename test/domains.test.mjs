@@ -529,6 +529,12 @@ test('media: upload then download round-trips through a fake fetch; a corrupted 
 		return {
 			ok: true,
 			status: 200,
+			// HB-877 addendum 19: the body proves its
+			// completeness (content-length), so a corrupted
+			// MAC is the terminal verdict this test pins;
+			// without a proven total the same corruption
+			// fails over to the next host instead.
+			headers: { get: (name) => (name === 'content-length' ? String(stored.length) : null) },
 			json: async () => ({}),
 			arrayBuffer: async () => stored.buffer.slice(stored.byteOffset, stored.byteOffset + stored.byteLength)
 		}
@@ -604,6 +610,12 @@ test('fix: downloadMedia refuses non-https urls and foreign hosts before fetchin
 		return {
 			ok: true,
 			status: 200,
+			// HB-877 addendum 19: the body proves its
+			// completeness (content-length), so a corrupted
+			// MAC is the terminal verdict this test pins;
+			// without a proven total the same corruption
+			// fails over to the next host instead.
+			headers: { get: (name) => (name === 'content-length' ? String(stored.length) : null) },
 			json: async () => ({}),
 			arrayBuffer: async () => stored.buffer.slice(stored.byteOffset, stored.byteOffset + stored.byteLength)
 		}
@@ -899,9 +911,13 @@ test('unsupported: one method per family throws service/unsupported', async () =
 
 // ---- events-config -----------------------------------------------------------------------------
 
-test('events-config: SERVICE_EVENT_NAMES has exactly 39 unique entries and exclusions are recorded', () => {
-	assert.equal(SERVICE_EVENT_NAMES.length, 39)
-	assert.equal(new Set(SERVICE_EVENT_NAMES).size, 39)
+// Batch 3.0.25 amendment: three additive service events
+// landed this batch — broadcast-lists.upsert/delete
+// (HB-1062) and group.member-tag.update (item 148) — so
+// the recorded count moves 39 → 42.
+test('events-config: SERVICE_EVENT_NAMES has exactly 42 unique entries and exclusions are recorded', () => {
+	assert.equal(SERVICE_EVENT_NAMES.length, 42)
+	assert.equal(new Set(SERVICE_EVENT_NAMES).size, 42)
 	assert.ok(SERVICE_EVENT_NAMES.includes('interop'))
 	assert.ok(SERVICE_EVENT_NAMES.includes('session.watchdog'))
 	assert.ok(EXCLUDED_CONFIG_OPTIONS.some((entry) => entry.name === 'mobile'))

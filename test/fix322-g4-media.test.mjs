@@ -159,12 +159,14 @@ const toc0 = (config) => (config << 3) & 0xff
 test('item 21 (HB-801 add. 7): a TOC-only code-0 packet keeps the stream untouched', () => {
 	const tocOnly = new Uint8Array([toc0(1)])
 	const stream = oggStreamOf([tocOnly])
-	assert.equal(repacketizeOggOpusToCode3(stream), stream, 'the zero-byte frame is never regrouped into code 3')
+	// HB-801 addendum 12: untouched paths return a copy.
+	assert.deepEqual(repacketizeOggOpusToCode3(stream), stream, 'the zero-byte frame is never regrouped into code 3')
+	assert.notEqual(repacketizeOggOpusToCode3(stream), stream)
 
 	// One empty frame among healthy frames also keeps the whole input.
 	const healthy = new Uint8Array([toc0(1), 1, 2, 3])
 	const mixed = oggStreamOf([healthy, tocOnly, healthy])
-	assert.equal(repacketizeOggOpusToCode3(mixed), mixed)
+	assert.deepEqual(repacketizeOggOpusToCode3(mixed), mixed)
 })
 
 test('item 21 control: healthy code-0 packets still regroup to code 3', () => {
@@ -205,7 +207,7 @@ const riffWrap = (chunks) => {
 }
 const vp8lData = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	return data

@@ -31,6 +31,7 @@ const transport_js_1 = require("../kernel/transport/transport.js");
 const ws_transport_js_1 = require("../kernel/transport/ws-transport.js");
 const index_js_2 = require("../signal/index.js");
 const appstate_js_1 = require("../services/appstate.js");
+const chats_js_1 = require("../services/chats.js");
 const interop_js_1 = require("../services/interop.js");
 const iq_js_1 = require("../services/iq.js");
 const notifications_js_1 = require("../services/notifications.js");
@@ -179,6 +180,41 @@ const normalizeLoadedCreds = (stored) => {
         typeof noiseKey !== 'object') {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials loaded from the store are missing the identityKey or noiseKey pair');
     }
+    // HB-729 addendum 28: the rebuild below forwards known
+    // fields only, so a stored foreign key never reached
+    // normalizeCredentials' closed key set — a typo'd `mee`
+    // loaded as an unregistered identity. The rebuild takes
+    // the same verdict: foreign top-level and pair keys
+    // refuse here.
+    const LOADED_CREDENTIAL_KEYS = new Set([
+        'identityKey',
+        'noiseKey',
+        'registrationId',
+        'me',
+        'advSecretKey',
+        'accountDetails',
+        'pairingCode',
+        'pairingEphemeralKeyPair',
+        'pairingCodeRef',
+        'pairingCodeGeneratedAt',
+        'lastAccountSyncTimestamp',
+        'lastPropHash',
+        'appStateSyncKeys',
+        'appStateCollections',
+        'companionEncStatic'
+    ]);
+    for (const storedKey of credsRead(() => Object.keys(stored))) {
+        if (!LOADED_CREDENTIAL_KEYS.has(storedKey)) {
+            throw new errors_js_1.SessionError('bad-credentials', 'credentials loaded from the store carry an unknown key');
+        }
+    }
+    for (const pair of [identityKey, noiseKey]) {
+        for (const pairKey of credsRead(() => Object.keys(pair))) {
+            if (pairKey !== 'publicKey' && pairKey !== 'privateKey') {
+                throw new errors_js_1.SessionError('bad-credentials', 'credentials loaded from the store carry an unknown key-pair key');
+            }
+        }
+    }
     const identityPublic = credsRead(() => identityKey.publicKey);
     const identityPrivate = credsRead(() => identityKey.privateKey);
     const noisePublic = credsRead(() => noiseKey.publicKey);
@@ -200,11 +236,18 @@ const normalizeLoadedCreds = (stored) => {
     const appStateCollections = credsRead(() => stored.appStateCollections);
     const companionEncStatic = credsRead(() => stored.companionEncStatic);
     const provisionalPairing = credsRead(() => (0, pairing_code_js_1.hasProvisionalPairingMarkers)(stored));
+    // HB-975 addendum 70: only an absent me is absent — a
+    // present null/falsy me used to load as unregistered
+    // and silently re-pair over a registered identity. The
+    // provisional placeholder drop applies to a well-formed
+    // placeholder record; anything else present forwards
+    // to the creds verdict.
+    const dropProvisionalMe = provisionalPairing && typeof me === 'object' && me !== null;
     return (0, creds_js_1.normalizeCredentials)({
         identityKey: { public: identityPublic, private: identityPrivate },
         noiseKey: { public: noisePublic, private: noisePrivate },
         registrationId,
-        ...(me && !provisionalPairing ? { me } : {}),
+        ...(me !== undefined && !dropProvisionalMe ? { me } : {}),
         ...(advSecretKey !== undefined ? { advSecretKey } : {}),
         ...(accountDetails !== undefined ? { accountDetails } : {}),
         ...(lastAccountSyncTimestamp !== undefined ? { lastAccountSyncTimestamp } : {}),
@@ -255,6 +298,8 @@ const QR_REF_LIMIT = 32;
 const QR_REF_MAX_CHARS = 1024;
 /** Total queued-ref character cap, so the queue bound is a byte bound too, not only a count bound (HB-1032, invariant A). */
 const QR_REF_QUEUE_MAX_CHARS = QR_REF_LIMIT * QR_REF_MAX_CHARS;
+/** HB-1026 addendum 5: cap on pair-device iq results owed from the early-frame window — the ref queue's own bound, since each owed result rides one pair-device stanza (invariant A). */
+const PENDING_PAIR_DEVICE_IQ_LIMIT = QR_REF_LIMIT;
 /**
  * Pairing QR payload prefix (wire fact, recorded in
  * spec/protocol-strings-audit.md): the phone scanner only accepts the
@@ -283,11 +328,71 @@ const MAX_CHALLENGE_EXPIRES_AT_MS = 4_102_444_800_000;
  * on reconnect cycles the server will refuse identically.
  */
 const TERMINAL_SERVER_CLOSE_CODES = new Set([401, 403, 411, 440]);
+/** HB-1053 addendum 2: 515 restarts exempt from the attempt budget in a row; past this the restart charges. */
+const MAX_RESTART_515_BURST = 3;
+const CLIENT_OPTION_KEYS = new Set([
+    'url',
+    'credsStore',
+    'tcTokenStore',
+    'initialCreds',
+    'signalProvider',
+    'transportFactory',
+    'headers',
+    'routingInfo',
+    'payloadOptions',
+    'fetchLatestVersion',
+    'pairingMode',
+    'pairingCodeTimeoutMs',
+    'qrTimeoutMs',
+    'connectTimeoutMs',
+    'credsLoadTimeoutMs',
+    'sendTimeoutMs',
+    'keepAliveIntervalMs',
+    'fireInitQueries',
+    'partialFrameTimeoutMs',
+    'signedPreKeyRotationMs',
+    'prewarmDelayMs',
+    'flushTimeoutMs',
+    'reconnect',
+    'certRootPublicKey',
+    'certRootSerial',
+    'certNowSeconds'
+]);
+const CLIENT_RECONNECT_KEYS = new Set(['enabled', 'backoff']);
+const CLIENT_BACKOFF_KEYS = new Set(['baseMs', 'factor', 'maxMs']);
+const rejectUnknownClientKeys = (record, known, what) => {
+    let keys;
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        throw new errors_js_1.ConfigError('bad-client-options', `${what} could not be read (an accessor threw)`);
+    }
+    if (keys.length > 64) {
+        throw new errors_js_1.ConfigError('bad-client-options', `${what} carry too many keys`);
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            throw new errors_js_1.ConfigError('bad-client-options', `${what} received an unrecognised key: ${key}`, { key });
+        }
+    }
+};
+/** HB-1053 addendum 2: an open session at least this old counts as stable — its 515 starts a fresh burst. */
+const RESTART_515_STABLE_MS = 30_000;
 /**
  * HB-1035 addendum 2: bound on waiting for async stanza handlers to
  * settle before the core ack goes out anyway — the ack means the
  * stanza was processed, but a handler that never settles must not
  * strand the ack (and the server's redelivery state) forever.
+ * Addendum 37: this is only the floor for handlers that declare no
+ * bound of their own — a handler whose legitimate bounded pipeline
+ * outlasts 5 s (the messages receive pipeline's 30 s lock bound)
+ * was acked before its settlement, so a transient decline landing
+ * after the bound could no longer withhold the ack and the stanza
+ * was lost for good. A registration may declare its pipeline's
+ * settle bound (onNode options); the ack bound for a stanza is
+ * the largest bound its settling handlers declared, never below
+ * this floor.
  */
 const ACK_SETTLE_BOUND_MS = 5_000;
 /**
@@ -467,6 +572,26 @@ const sanitizeKeepAliveMs = (value) => {
     // up to the query timeout) — floor it like the transport does.
     return sanitized === undefined ? DEFAULT_KEEP_ALIVE_MS : Math.max(50, Math.min(sanitized, MAX_KEEP_ALIVE_MS));
 };
+/**
+ * HB-542 addendum 4: the QR challenge lifetime takes a floor —
+ * a 1 ms lifetime emitted the whole reissue budget (7
+ * challenges) inside 8 ms and closed the attempt before a human
+ * could scan the first code. A positive value under the floor
+ * rises to it, the keep-alive pattern.
+ * HB-542 addendum 5: it takes a ceiling too — the server's ref
+ * expires in tens of seconds (60 s first, 20 s after), so an
+ * absurd lifetime advertised a dead QR as live for its whole
+ * span and the rotation never turned: pairing wedged in
+ * awaiting-scan until the server dropped the session. The cap
+ * is the first-ref lifetime itself, the longest a server ref
+ * is ever good for.
+ */
+const MIN_QR_TIMEOUT_MS = 1000;
+const MAX_QR_TIMEOUT_MS = DEFAULT_QR_FIRST_TIMEOUT_MS;
+const sanitizeQrTimeoutMs = (value) => {
+    const sanitized = sanitizePositiveMs(value);
+    return sanitized === undefined ? undefined : Math.min(Math.max(MIN_QR_TIMEOUT_MS, sanitized), MAX_QR_TIMEOUT_MS);
+};
 const sanitizePrewarmDelayMs = (value) => {
     if (value === undefined || !Number.isFinite(value) || value < 0) {
         return 0;
@@ -520,6 +645,21 @@ const sanitizePositiveMs = (value) => {
     return value !== undefined && Number.isFinite(value) && value > 0
         ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS)
         : undefined;
+};
+/**
+ * HB-542 addendum 6: the anti-wedge bounds (connect, creds
+ * load, tracked send) take a ceiling. Their whole purpose is
+ * to fail an attempt whose counterpart never settles; an
+ * absurd configured value (a day, up to the 24-day timer
+ * range) silently removed the bound it was meant to set.
+ * Five minutes sits far past every default (10–30 s) and the
+ * 120 s query cap, so no legitimate slow counterpart is cut
+ * off — the bound only refuses to stop being one.
+ */
+const MAX_BOUND_TIMEOUT_MS = 300_000;
+const sanitizeBoundTimeoutMs = (value) => {
+    const sanitized = sanitizePositiveMs(value);
+    return sanitized === undefined ? undefined : Math.min(sanitized, MAX_BOUND_TIMEOUT_MS);
 };
 const STORE_SAVE_STATE_KEY = Symbol.for('aunucore.creds-save-state.v1');
 const STORE_WINDOW_STATE_KEY = Symbol.for('aunucore.pairing-window-state.v1');
@@ -633,8 +773,33 @@ const bundleByteLength = (bytes) => {
         return -1;
     }
 };
-const bundleTypedArraySubarray = Uint8Array.prototype.subarray;
-const bundleIntrinsicSubarray = (bytes, begin, end) => bundleTypedArraySubarray.call(bytes, begin, end);
+/** HB-982 addendum 143: the routed stream intro's 24-bit routing-length ceiling (the noise layer's MAX_WIRE_LENGTH), enforced at construction. */
+const MAX_ROUTING_INFO_LENGTH = 0xffffff;
+// HB-1004 addendum 303: the intrinsic subarray builds its
+// result through Symbol.species — a subclass whose species
+// fabricates another buffer silently substituted foreign
+// bytes for the measured view at every bundle/key copy site
+// below. Copy per index into an owned allocation instead
+// (the addendum 274/302 shape): no species, no subarray
+// member, no shadowed length is ever consulted — only the
+// intrinsic byte length and the view's own elements. Every
+// caller gates the intrinsic length first, so an
+// unmeasurable view copies as empty here and is refused by
+// its own gate.
+const bundleIntrinsicSubarray = (bytes, begin, end) => {
+    const length = bundleByteLength(bytes);
+    if (length < 0) {
+        return new Uint8Array(0);
+    }
+    const start = begin < 0 ? Math.max(length + begin, 0) : Math.min(begin, length);
+    const stop = end === undefined ? length : end < 0 ? Math.max(length + end, 0) : Math.min(end, length);
+    const count = Math.max(stop - start, 0);
+    const out = new Uint8Array(count);
+    for (let index = 0; index < count; index += 1) {
+        out[index] = bytes[start + index];
+    }
+    return out;
+};
 /**
  * HB-945 addendum 1: a bundle public key is exactly 32 raw
  * bytes or 33 bytes carrying the 0x05 type prefix — a 33-byte
@@ -899,6 +1064,8 @@ class ClientFacade {
     identity = new identity_js_1.IdentityMap();
     url;
     credsStore;
+    /** HB-1069: the trusted-contact token manager over the host's auth key/value store, composed only when one was supplied. */
+    tcTokenManager;
     /**
      * HB-948 addendum 4: the host's own store object, before
      * the bound-method snapshot above wrapped it — the
@@ -964,6 +1131,8 @@ class ClientFacade {
     reassembler = this.createReassembler();
     earlyFrames = [];
     earlyFramesBytes = 0;
+    /** HB-535 addendum 1: pre-cipher frames the early queue refused this attempt — each one desyncs the transport cipher. */
+    earlyFramesDropped = 0;
     frameWaiter;
     currentCreds;
     credsLoaded = false;
@@ -976,14 +1145,25 @@ class ClientFacade {
      * can never fire its ack into the successor session.
      */
     sessionGeneration = 0;
-    /** HB-1026 addendum 3: a pair-device iq result owed to the server once the session opens (the stanza arrived in the early-frame window). */
-    pendingPairDeviceIqId;
+    /** HB-1026 addenda 3 + 5: pair-device iq results owed to the server once the session opens (the stanzas arrived in the early-frame window), oldest first, bounded by PENDING_PAIR_DEVICE_IQ_LIMIT. */
+    pendingPairDeviceIqIds = [];
     /** HB-609 addendum 81: a pair-device stanza was seen on this attempt — switch-back to the scan channel with an empty ref queue is exhaustion, not a wedge. */
     pairDeviceSeen = false;
     /** HB-1053 addendum 1: the server asked for a restart (stream:error 515) — that close spends no attempt budget. */
     serverRestartRequired = false;
-    /** HB-891 addendum 6: the query whose sendNode call is on the stack — its send failure settles it before the poison close can answer transport-closed. */
-    sendingQueryId;
+    /**
+     * HB-1053 addendum 2: consecutive 515 restarts with no
+     * stable session between them. The addendum 1 exemption
+     * was unbounded — a server answering 515 to every fresh
+     * connection looped reconnects forever, budget unspent
+     * and backoff reset at every open. Past the burst cap
+     * the restart charges like any failed attempt.
+     */
+    restart515Burst = 0;
+    /** When the current session opened (epoch ms); a 515 after a stable open starts a fresh burst. */
+    sessionOpenedAt = 0;
+    /** HB-891 addendum 6: the query whose sendNode call is on the stack — its send failure settles it before the poison close can answer transport-closed. HB-891 addendum 7: a STACK, not a single slot — a re-entrant query sent from inside an outer send (a synchronously delivered stanza whose handler queries) cleared the single slot on its own finally, and the outer query's send failure then settled transport-closed from the poison close instead of send-failed. */
+    sendingQueryIds = [];
     /** Reject callbacks of tracked sends still awaiting their socket write (HB-526); settled entries remove themselves, close/end reject the rest. */
     pendingSends = new Set();
     /** In-flight pre-key replenishment pass; concurrent triggers share it (HB-528). */
@@ -1013,6 +1193,8 @@ class ClientFacade {
      * the session opens, stopped on close/end.
      */
     keepAliveTimer;
+    /** HB-1023 addendum 3: the one keepalive ping currently outstanding — ticks skip while it is unsettled, so a delayed answer cannot pile up pending pings. The token identity keeps a superseded ping's settle from clearing its successor's mark. */
+    keepAlivePingInFlight;
     /** HB-1026: queued pair-device refs awaiting their QR turn; bounded by QR_REF_LIMIT. */
     qrRefs = [];
     /**
@@ -1083,6 +1265,13 @@ class ClientFacade {
      */
     dirtyGroupsFetchedAt = 0;
     /**
+     * HB-1035 addendum 36: wall-clock of the last
+     * dirty-communities participating fetch; marks
+     * repeating inside the groups coalesce window
+     * fold into it, like the groups window.
+     */
+    dirtyCommunitiesFetchedAt = 0;
+    /**
      * HB-1035 addendum 14 (3.0.22): dirty-mark types with a
      * chain link already queued but not yet started. A mark
      * arriving while its type sits here coalesces into that
@@ -1129,6 +1318,8 @@ class ClientFacade {
     appStateResyncQueued = false;
     /** HB-1035 addendum 26: subscribers for app-state key requests (SessionPort.onAppStateKeyRequest). */
     appStateKeyRequestHandlers = new Set();
+    /** HB-1035 addenda 35/36: subscribers for core participating results (SessionPort.onParticipatingSync). */
+    participatingSyncHandlers = new Set();
     /** HB-1035 addendum 26: keyIds (base64) already requested this session — one request per id until its share lands. */
     appStateKeyRequested = new Set();
     /** HB-1035 addendum 14: bumped on close/end so a resync settling after its connection died persists and emits nothing. */
@@ -1199,6 +1390,12 @@ class ClientFacade {
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.ConfigError('bad-client-options', 'createClient requires a non-empty url');
         }
+        // HB-729 addendum 23: a typo'd option key used to drop
+        // silently — `reconnect:{enable:false}` left reconnect
+        // armed, a `qrTimeoutMS` pin vanished. Unknown keys
+        // refuse up front, nested reconnect/backoff included;
+        // the enumerations are guarded against throwing traps.
+        rejectUnknownClientKeys(options, CLIENT_OPTION_KEYS, 'createClient options');
         // HB-1004 add. 5/14: read every option once into a local,
         // validate that local, and store a snapshot of it. Getters
         // answering validly for validation and differently for the
@@ -1208,6 +1405,7 @@ class ClientFacade {
         // rewrote a client already in service.
         const url = hostRead(() => options.url);
         const credsStoreOption = hostRead(() => options.credsStore);
+        const tcTokenStoreOption = hostRead(() => options.tcTokenStore);
         const initialCredsOption = hostRead(() => options.initialCreds);
         const signalProviderOption = hostRead(() => options.signalProvider);
         const transportFactoryOption = hostRead(() => options.transportFactory);
@@ -1243,6 +1441,24 @@ class ClientFacade {
         // mangled or refused it opaquely.
         if (typeof url !== 'string' || url.length > MAX_CLIENT_URL_LENGTH || url.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(url) || (0, safe_render_js_1.hasLoneSurrogate)(url)) {
             throw new errors_js_1.ConfigError('bad-client-options', 'createClient requires a non-empty url within the length cap');
+        }
+        // HB-982 addendum 146: the scheme is part of the
+        // construction contract — an http: (or unparseable)
+        // url constructed cleanly and the default factory
+        // rebuilt the transport per attempt, so the
+        // WsTransport bad-options refusal landed inside the
+        // budgeted connect path and burned the pairing
+        // budget to failed+cooldown on a configuration that
+        // can never connect. Only ws:/wss: can ever open.
+        let parsedClientUrl;
+        try {
+            parsedClientUrl = new URL(url);
+        }
+        catch {
+            throw new errors_js_1.ConfigError('bad-client-options', 'createClient requires a parseable ws: or wss: url');
+        }
+        if (parsedClientUrl.protocol !== 'ws:' && parsedClientUrl.protocol !== 'wss:') {
+            throw new errors_js_1.ConfigError('bad-client-options', 'createClient requires a ws: or wss: url');
         }
         this.url = url;
         if (credsStoreOption !== undefined) {
@@ -1306,6 +1522,35 @@ class ClientFacade {
             this.signal = provider;
             this.ownedSignalProvider = provider;
         }
+        // HB-1069: compose the trusted-contact token manager
+        // over the host's auth key/value store when one was
+        // supplied — issuance rides this client's session
+        // query, and the storage/issuance JID resolution
+        // follows the identity map (storage keyed by the LID
+        // form when a pair is known; issuance addressed to
+        // the PN form unless the manager is told otherwise).
+        // The manager's own construction verdicts are config
+        // verdicts here: a store without live get/set slots
+        // refuses at construction instead of failing the
+        // first send's attach read. Without a store the
+        // manager stays absent and the port surface answers
+        // undefined/false — the pre-tc-token behaviour.
+        if (tcTokenStoreOption !== undefined) {
+            try {
+                this.tcTokenManager = new chats_js_1.TcTokenManager({
+                    store: tcTokenStoreOption,
+                    query: (node) => this.query(node),
+                    resolveStorageJid: (jid) => this.identity.lidFor(jid) ?? jid,
+                    resolveIssuanceJid: (jid, issueToLid) => (issueToLid ? this.identity.lidFor(jid) : this.identity.pnFor(jid)) ?? jid
+                });
+            }
+            catch (error) {
+                if (error instanceof errors_js_1.ConfigError) {
+                    throw error;
+                }
+                throw new errors_js_1.ConfigError('bad-client-options', 'createClient tcTokenStore must be an auth key/value store with get and set functions');
+            }
+        }
         // HB-982 addendum 48: headers are validated and capped at
         // construction (the WsTransport budgets) — an unbounded
         // header record constructed cleanly and rode into every
@@ -1344,6 +1589,18 @@ class ClientFacade {
         if (routingInfoOption !== undefined && (!isByteArray(routingInfoOption) || bundleByteLength(routingInfoOption) < 0)) {
             throw new errors_js_1.ConfigError('bad-client-options', 'createClient routingInfo must be a Uint8Array when supplied');
         }
+        // HB-982 addendum 143: the routed stream intro declares
+        // the routing length in 3 bytes (the noise layer's
+        // MAX_WIRE_LENGTH), so a longer blob can never frame —
+        // it used to construct cleanly and fail as
+        // session/bad-routing-info inside the handshake,
+        // after the transport connected, burning pairing
+        // attempts on permanent config. Refuse it here.
+        if (routingInfoOption !== undefined && bundleByteLength(routingInfoOption) > MAX_ROUTING_INFO_LENGTH) {
+            throw new errors_js_1.ConfigError('bad-client-options', `createClient routingInfo of ${bundleByteLength(routingInfoOption)} bytes exceeds the 24-bit stream intro length`, {
+                length: bundleByteLength(routingInfoOption)
+            });
+        }
         this.routingInfo =
             routingInfoOption !== undefined ? Buffer.from(bundleIntrinsicSubarray(routingInfoOption, 0, bundleByteLength(routingInfoOption))) : routingInfoOption;
         this.payloadOptions = (0, payload_js_1.snapshotClientPayloadOptions)(payloadOptionsOption === undefined ? {} : payloadOptionsOption);
@@ -1352,10 +1609,10 @@ class ClientFacade {
             throw new errors_js_1.ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${(0, errors_js_1.safeStringify)(pairingModeOption)}`);
         }
         this.pairingMode = pairingModeOption ?? 'scan';
-        this.connectTimeoutMs = sanitizePositiveMs(connectTimeoutMsOption);
+        this.connectTimeoutMs = sanitizeBoundTimeoutMs(connectTimeoutMsOption);
         this.partialFrameTimeoutMs = sanitizePartialFrameTimeoutMs(partialFrameTimeoutMsOption);
-        this.credsLoadTimeoutMs = sanitizePositiveMs(credsLoadTimeoutMsOption) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS;
-        this.sendTimeoutMs = sanitizePositiveMs(sendTimeoutMsOption) ?? DEFAULT_SEND_TIMEOUT_MS;
+        this.credsLoadTimeoutMs = sanitizeBoundTimeoutMs(credsLoadTimeoutMsOption) ?? DEFAULT_CREDS_LOAD_TIMEOUT_MS;
+        this.sendTimeoutMs = sanitizeBoundTimeoutMs(sendTimeoutMsOption) ?? DEFAULT_SEND_TIMEOUT_MS;
         this.keepAliveIntervalMs = sanitizeKeepAliveMs(keepAliveIntervalMsOption);
         this.fireInitQueries = fireInitQueriesOption !== false;
         this.signedPreKeyRotationMs = sanitizeRotationMs(signedPreKeyRotationMsOption);
@@ -1369,11 +1626,17 @@ class ClientFacade {
         if (reconnectOption !== undefined && (typeof reconnectOption !== 'object' || reconnectOption === null || isArrayValue(reconnectOption))) {
             throw new errors_js_1.ConfigError('bad-client-options', `reconnect must be an options object, got ${typeof reconnectOption}`);
         }
+        if (reconnectOption !== undefined) {
+            rejectUnknownClientKeys(reconnectOption, CLIENT_RECONNECT_KEYS, 'createClient reconnect options');
+        }
         const reconnectEnabledOption = hostRead(() => (reconnectOption && typeof reconnectOption === 'object' ? reconnectOption.enabled : undefined));
         const reconnectBackoffOption = hostRead(() => (reconnectOption && typeof reconnectOption === 'object' ? reconnectOption.backoff : undefined));
         if (reconnectBackoffOption !== undefined &&
             (typeof reconnectBackoffOption !== 'object' || reconnectBackoffOption === null || isArrayValue(reconnectBackoffOption))) {
             throw new errors_js_1.ConfigError('bad-client-options', 'reconnect.backoff must be a backoff options object when supplied');
+        }
+        if (reconnectBackoffOption !== undefined) {
+            rejectUnknownClientKeys(reconnectBackoffOption, CLIENT_BACKOFF_KEYS, 'createClient reconnect.backoff options');
         }
         const reconnectBaseMs = hostRead(() => (reconnectBackoffOption && typeof reconnectBackoffOption === 'object' ? reconnectBackoffOption.baseMs : undefined));
         const reconnectFactor = hostRead(() => (reconnectBackoffOption && typeof reconnectBackoffOption === 'object' ? reconnectBackoffOption.factor : undefined));
@@ -1387,14 +1650,23 @@ class ClientFacade {
             throw new errors_js_1.ConfigError('bad-client-options', `reconnect.enabled must be a boolean, got ${typeof reconnectEnabledOption}`);
         }
         this.reconnectEnabled = reconnectEnabledOption ?? true;
-        if (certRootPublicKeyOption !== undefined && (!isByteArray(certRootPublicKeyOption) || bundleByteLength(certRootPublicKeyOption) < 0)) {
-            throw new errors_js_1.ConfigError('bad-client-options', 'createClient certRootPublicKey must be a Uint8Array when supplied');
+        // HB-982 addendum 145: the root key length is part
+        // of the construction contract, like the serial and
+        // clock beside it — a key that is not 32 bytes can
+        // never handshake, and refusing it only inside the
+        // Noise initiator burned the pairing budget on a
+        // permanently invalid configuration.
+        if (certRootPublicKeyOption !== undefined && (!isByteArray(certRootPublicKeyOption) || bundleByteLength(certRootPublicKeyOption) !== 32)) {
+            throw new errors_js_1.ConfigError('bad-client-options', 'createClient certRootPublicKey must be a 32-byte Uint8Array when supplied');
         }
         if (certRootSerialOption !== undefined && (!Number.isSafeInteger(certRootSerialOption) || certRootSerialOption < 0)) {
             throw new errors_js_1.ConfigError('bad-client-options', 'createClient certRootSerial must be a non-negative safe integer when supplied');
         }
-        if (certNowSecondsOption !== undefined && (typeof certNowSecondsOption !== 'number' || !Number.isFinite(certNowSecondsOption) || certNowSecondsOption < 0)) {
-            throw new errors_js_1.ConfigError('bad-client-options', 'createClient certNowSeconds must be a finite non-negative number when supplied');
+        // HB-974 addendum 53: the cert clock takes the
+        // epoch-seconds domain — 0 used to pass this guard and
+        // disable certificate expiry at verify time.
+        if (certNowSecondsOption !== undefined && (!Number.isSafeInteger(certNowSecondsOption) || certNowSecondsOption < 1 || certNowSecondsOption > 4_102_444_800)) {
+            throw new errors_js_1.ConfigError('bad-client-options', 'createClient certNowSeconds must be epoch seconds in [1, 4102444800] when supplied');
         }
         this.certRootPublicKey =
             certRootPublicKeyOption !== undefined
@@ -1403,7 +1675,7 @@ class ClientFacade {
         this.certRootSerial = certRootSerialOption;
         this.certNowSeconds = certNowSecondsOption;
         this.pairingCodeTimeoutMs = (0, pairing_code_js_1.sanitizePairingCodeTimeoutMs)(pairingCodeTimeoutMsOption);
-        this.qrTimeoutMs = sanitizePositiveMs(qrTimeoutMsOption);
+        this.qrTimeoutMs = sanitizeQrTimeoutMs(qrTimeoutMsOption);
         this.pairingCodeManager = new pairing_code_js_1.PairingCodeManager({
             port: {
                 query: (node, timeoutMs) => this.query(node, timeoutMs),
@@ -1870,8 +2142,16 @@ class ClientFacade {
             return;
         }
         if (timedOut) {
+            // HB-676 addendum 144: the frame was already
+            // handed to sendTracked, so the timeout verdict
+            // carries mayStillDeliver like every other
+            // timeout verdict in the tree (addendum 117) —
+            // without the mark a host retrying after
+            // reconnect could deliver the same message
+            // twice with no warning.
             controls.reject(new errors_js_1.SessionError('send-timeout', `the tracked send did not settle within ${this.sendTimeoutMs}ms`, {
-                timeoutMs: this.sendTimeoutMs
+                timeoutMs: this.sendTimeoutMs,
+                mayStillDeliver: true
             }));
             this.poisonAfterFailedSend(transport);
             return;
@@ -1970,10 +2250,15 @@ class ClientFacade {
         // pending query transport-closed and mask the
         // send-failed verdict this query is owed (the tracked
         // path settles before poisoning the same way).
-        if (failure !== undefined && this.sendingQueryId !== undefined) {
-            const entry = this.pending.get(this.sendingQueryId);
+        // HB-891 addendum 7: the failure belongs to the
+        // TOP of the sending stack — the send that just
+        // threw — while an outer send still on the stack
+        // keeps its marker for its own verdict.
+        const sendingId = this.sendingQueryIds[this.sendingQueryIds.length - 1];
+        if (failure !== undefined && sendingId !== undefined) {
+            const entry = this.pending.get(sendingId);
             if (entry) {
-                this.dropPending(this.sendingQueryId);
+                this.dropPending(sendingId);
                 entry.reject(failure);
             }
         }
@@ -2124,7 +2409,7 @@ class ClientFacade {
                 ...(typeof queryType === 'string' && queryType.trim().length > 0 && !(0, safe_render_js_1.hasLoneSurrogate)(queryType) ? { queryType } : {})
             });
             this.pendingIds.add(id);
-            this.sendingQueryId = id;
+            this.sendingQueryIds.push(id);
             try {
                 this.sendNode(outgoing);
             }
@@ -2134,13 +2419,18 @@ class ClientFacade {
                 reject(isKernelError(err) ? err : new errors_js_1.SessionError('send-failed', safeErrorMessage(err)));
             }
             finally {
-                if (this.sendingQueryId === id) {
-                    this.sendingQueryId = undefined;
+                // HB-891 addendum 7: remove THIS send's
+                // marker only — an outer send's marker
+                // underneath survives a re-entrant
+                // inner send.
+                const markerIndex = this.sendingQueryIds.lastIndexOf(id);
+                if (markerIndex >= 0) {
+                    this.sendingQueryIds.splice(markerIndex, 1);
                 }
             }
         });
     }
-    onNode(tag, handler) {
+    onNode(tag, handler, options) {
         // HB-989 add. 1: registration after end/dispose, or with a
         // non-string tag / non-function handler, is a dead
         // registration accepted silently — refuse it structured,
@@ -2155,6 +2445,29 @@ class ClientFacade {
         // on every matching stanza forever.
         if (typeof tag !== 'string' || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || !isLiveFunction(handler)) {
             throw new errors_js_1.SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function');
+        }
+        // HB-1035 addendum 37: a declared settle bound is read
+        // once, defensively — a throwing accessor or a bound
+        // outside the timer domain is the same structured
+        // refusal as a bad handler, never a raw throw or a
+        // silently shortened ack wait.
+        let settleBoundMs;
+        if (options !== undefined) {
+            let declared;
+            try {
+                declared = options.settleBoundMs;
+            }
+            catch {
+                throw new errors_js_1.SessionError('bad-node-handler', 'onNode options could not be read (an accessor threw)');
+            }
+            if (declared !== undefined) {
+                if (typeof declared !== 'number' || !Number.isFinite(declared) || declared <= 0) {
+                    throw new errors_js_1.SessionError('bad-node-handler', 'onNode settleBoundMs must be a finite positive number when supplied', {
+                        settleBoundMsType: typeof declared
+                    });
+                }
+                settleBoundMs = Math.min(Math.round(declared), MAX_TIMER_MS);
+            }
         }
         let set = this.nodeHandlers.get(tag);
         if (!set) {
@@ -2176,6 +2489,14 @@ class ClientFacade {
         if (!registration) {
             registration = { handler, refs: 0 };
             set.add(registration);
+        }
+        // HB-1035 addendum 37: a repeat registration of the
+        // same handler keeps the LARGEST declared bound — one
+        // owner's shorter (or absent) declaration must never
+        // shorten the ack wait another owner declared for
+        // the shared registration.
+        if (settleBoundMs !== undefined) {
+            registration.settleBoundMs = Math.max(registration.settleBoundMs ?? 0, settleBoundMs);
         }
         registration.refs += 1;
         let active = true;
@@ -2393,6 +2714,7 @@ class ClientFacade {
         // not retained on a client the host may hold indefinitely.
         this.earlyFrames = [];
         this.earlyFramesBytes = 0;
+        this.earlyFramesDropped = 0;
         // HB-726: no reassembler timer may outlive the client — a
         // deadline armed on a partial frame would otherwise fire
         // during/after shutdown and close a transport that is
@@ -2409,7 +2731,16 @@ class ClientFacade {
         // A still-pending pairing-code request is cancelled with
         // snapshot rollback as part of shutdown (recorded semantics:
         // rollback on expiry, cancel, and end).
-        await this.pairingCodeManager.dispose();
+        // HB-676 addendum 137: the save drain below must run
+        // even if the manager dispose fails — a rejection
+        // here used to skip it, letting a late save land
+        // after end() returned over a successor's creds.
+        try {
+            await this.pairingCodeManager.dispose();
+        }
+        catch {
+            // The drain below owns what happens next.
+        }
         // HB-944 / HB-948 add. 2: the manager dispose above joins
         // the manager's own saves, but THIS client's saves (the
         // finishPairing completion save, the doConnect recovery
@@ -2846,6 +3177,14 @@ class ClientFacade {
             // throwing a misleading client-closed and leaving the
             // pending expiry to roll registered credentials back.
             this.events.emit('creds', { creds: publicCredsView(normalized) });
+            // HB-690 addendum 5: the creds emit is synchronous —
+            // an end() from its listener started teardown, and
+            // announcing completion past it resolves success
+            // on a closing client. The credentials are saved;
+            // the next start promotes them.
+            if (this.ended || this.machine.state === 'closed') {
+                throw new errors_js_1.SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state });
+            }
             this.pairingCodeManager.markPairingCompleted();
             // HB-1035 addendum 22: housekeeping waits for the
             // success stanza; when it already landed during the
@@ -2863,10 +3202,20 @@ class ClientFacade {
             // reconnect's post-handshake path performs the promotion
             // to registered (and onRegistered) when it lands.
             this.events.emit('creds', { creds: publicCredsView(normalized) });
+            if (this.ended || this.machine.state === 'closed') {
+                throw new errors_js_1.SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state });
+            }
             this.pairingCodeManager.markPairingCompleted();
             return;
         }
         this.events.emit('creds', { creds: publicCredsView(normalized) });
+        // HB-690 addendum 5: same re-check on the validating
+        // branch — without it, validation-ok announced
+        // `registered` after end() had already begun and
+        // completePairing resolved on the closing client.
+        if (this.ended || this.machine.state === 'closed') {
+            throw new errors_js_1.SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state });
+        }
         // A pending pairing-code request ends here, on the pair-success
         // path — without rollback: the credentials just saved are the
         // registered ones (the companion handler itself never registers).
@@ -2879,7 +3228,7 @@ class ClientFacade {
             this.onRegistered();
         }
     }
-    requestPairingCode(phoneNumber, customCode) {
+    async requestPairingCode(phoneNumber, customCode) {
         // HB-731 add. 1: a request started AFTER end() was never
         // refused — the manager staged provisional credentials, the
         // query failed not-open, and the rollback then wrote the
@@ -2887,9 +3236,89 @@ class ClientFacade {
         // a successor client's registered credentials. Refuse a
         // closed client up front, mirroring query()/prewarm().
         if (this.ended) {
-            return Promise.reject(new errors_js_1.SessionError('client-closed', 'the client has been closed'));
+            throw new errors_js_1.SessionError('client-closed', 'the client has been closed');
         }
-        return this.pairingCodeManager.requestPairingCode(phoneNumber, customCode);
+        // Phone normalization runs at this boundary first
+        // (the manager re-normalizes harmlessly): a malformed
+        // number takes its own verdict whatever the pairing
+        // state, and never switches the channel on its way
+        // to refusal.
+        (0, pairing_code_js_1.normalizePairingPhone)(phoneNumber);
+        // HB-1033 addendum 4: the custom code takes the same
+        // validate-before-switch pattern — validated only
+        // inside the manager, a bad code switched the machine
+        // to awaiting-code and paused the QR chain before
+        // refusing, wedging the attempt with no pending code
+        // and no deadline.
+        if (customCode !== undefined) {
+            (0, pairing_code_js_1.validatePairingCustomCode)(customCode);
+        }
+        // HB-1033 addendum 3: a code request in scan mode
+        // switches the machine's channel first — the QR
+        // chain pauses (refs kept) instead of cycling on
+        // beside a pending code until its exhaustion drops
+        // the transport mid-pending. Outside an awaiting
+        // state there is no channel to request on.
+        const state = this.machine.state;
+        if (state === 'awaiting-scan') {
+            this.switchPairingChannel('code');
+        }
+        else if (state !== 'awaiting-code') {
+            throw new errors_js_1.SessionError('pairing-not-awaiting', `a pairing code can only be requested while awaiting a challenge, not while pairing is ${state}`, {
+                state
+            });
+        }
+        try {
+            return await this.pairingCodeManager.requestPairingCode(phoneNumber, customCode);
+        }
+        catch (err) {
+            this.chargePairingCodeFailure(err);
+            throw err;
+        }
+    }
+    /**
+     * HB-721 addendum 6: a classified pairing-code failure
+     * (429, node error, no-ref, query failure/timeout, save
+     * failure) charges one attempt against the PairingMachine
+     * budget — the code channel used to spend nothing, so a
+     * host loop after a 429 hit the server without bound and
+     * the machine never reached `failed`. Host-input and
+     * conflict verdicts charge nothing. When the charge
+     * spends the budget the machine drives to `failed`
+     * through the ordinary edges and the transport closes,
+     * so the cooldown and resetPairing() escape apply to
+     * this channel exactly as to the others.
+     */
+    chargePairingCodeFailure(err) {
+        if (this.ended || this.machine.state !== 'awaiting-code' || !isKernelError(err)) {
+            return;
+        }
+        const chargeCodes = new Set([
+            'session/rate-limited',
+            'session/node-error',
+            'session/pairing-no-ref',
+            'session/pairing-query-failed',
+            'session/pairing-query-timeout',
+            'session/creds-save-failed'
+        ]);
+        if (!chargeCodes.has(err.code)) {
+            return;
+        }
+        const exhausted = this.machine.chargeAttempt();
+        this.persistPairingWindow();
+        if (!exhausted) {
+            return;
+        }
+        try {
+            this.transition('attempt-failed', false);
+            if (this.machine.can('attempts-exhausted')) {
+                this.transition('attempts-exhausted');
+            }
+        }
+        catch {
+            // The machine already moved; the close below stands.
+        }
+        this.closeForServer(408, 'pairing-attempts-exhausted');
     }
     cancelPairingCode() {
         if (this.ended) {
@@ -2903,6 +3332,13 @@ class ClientFacade {
                 state: this.machine.state
             });
         }
+        // HB-721 addendum 7: the reset cancels the failed
+        // attempt's pending pairing-code — pending record,
+        // expiry timer and rollback snapshot used to survive
+        // into the next attempt, whose code request then met
+        // the dead attempt's conflict (or its timer rolled
+        // the old snapshot over the new attempt).
+        this.pairingCodeManager.resetPendingPairing();
         this.transition('reset');
         // The memoized version resolution must not survive a pairing
         // reset (HB-721): the next connect re-resolves, so a version
@@ -3155,7 +3591,22 @@ class ClientFacade {
      * the caller's best-effort catch, never into the receive
      * loop.
      */
-    async updateSessionCreds(patch) {
+    /** HB-1050 addendum 3: session-creds patches serialize on this chain (see updateSessionCreds). */
+    sessionCredsChain = Promise.resolve();
+    updateSessionCreds(patch) {
+        // HB-1050 addendum 3: patches serialize. Two
+        // overlapping patches used to interleave: B read
+        // `previous` = A's unpersisted set, A's save failed
+        // (no rollback — B had superseded), B's save failed
+        // and rolled memory back to A — a set the store
+        // never held, breaking addendum 2's invariant on
+        // the double failure. Serialized, B reads its
+        // previous only after A's verdict lands.
+        const run = this.sessionCredsChain.then(() => this.updateSessionCredsOnce(patch));
+        this.sessionCredsChain = run.catch(() => { });
+        return run;
+    }
+    async updateSessionCredsOnce(patch) {
         if (!this.currentCreds || this.ended) {
             return;
         }
@@ -3336,12 +3787,42 @@ class ClientFacade {
             this.handlePairDevice(node, pairDevice);
             return;
         }
-        const pairSuccess = children.some((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'pair-success');
+        const pairSuccess = children.find((entry) => typeof entry === 'object' && entry !== null && entry.tag === 'pair-success');
         if (pairSuccess) {
-            // The QR chain has nothing left to do; completion itself
-            // still lands through completePairing().
-            this.stopQrChain();
-            this.noteServerTime(node);
+            // HB-609 addendum 95: only a completable
+            // pair-success stops the QR chain — the md set iq
+            // carrying device-identity bytes, in an awaiting
+            // or validating state. Any other pair-success
+            // child (a result iq, no device-identity) stopped
+            // the chain and erased the pairDeviceSeen
+            // exhaustion witness, wedging awaiting-scan with
+            // no timer and no completion the host could land.
+            const state = this.machine.state;
+            const identityChildren = isArrayValue(pairSuccess.content) ? pairSuccess.content : [];
+            const completable = node.attrs?.type === 'set' &&
+                node.attrs?.xmlns === 'md' &&
+                (state === 'awaiting-scan' || state === 'awaiting-code' || state === 'validating') &&
+                identityChildren.some((entry) => typeof entry === 'object' &&
+                    entry !== null &&
+                    entry.tag === 'device-identity' &&
+                    isByteArray(entry.content) &&
+                    entry.content.length > 0);
+            if (completable) {
+                // The QR chain has nothing left to do; completion itself
+                // still lands through completePairing().
+                this.stopQrChain();
+                this.noteServerTime(node);
+            }
+            else if (state === 'awaiting-scan' || state === 'awaiting-code') {
+                // A pair-success that cannot complete is a
+                // protocol violation against a live attempt:
+                // end it observably like ref exhaustion
+                // instead of freezing the chain. In
+                // validating, a host completion is already
+                // landing and owns the outcome.
+                this.stopQrChain();
+                this.closeForServer(408, 'pair-success-malformed');
+            }
         }
     }
     /**
@@ -3456,8 +3937,21 @@ class ClientFacade {
                     return;
                 }
             }
-            else {
-                this.pendingPairDeviceIqId = id;
+            else if (!this.pendingPairDeviceIqIds.includes(id)) {
+                // HB-1026 addendum 5: the owed result queues
+                // instead of overwriting a single slot — two
+                // pair-device iqs in the early-frame window
+                // used to leave the first unanswered, the very
+                // condition the addendum 3 answer exists to
+                // prevent (the server drops the pairing session
+                // on its timer for an unanswered iq). At the
+                // cap the oldest owed id drops: the window is
+                // one handshake, so the cap is a hostile-server
+                // bound, not a shape a real pairing reaches.
+                if (this.pendingPairDeviceIqIds.length >= PENDING_PAIR_DEVICE_IQ_LIMIT) {
+                    this.pendingPairDeviceIqIds.shift();
+                }
+                this.pendingPairDeviceIqIds.push(id);
             }
         }
         this.maybeStartQrChain();
@@ -3473,18 +3967,21 @@ class ClientFacade {
             this.closeForServer(408, 'qr-refs-exhausted');
         }
     }
-    /** HB-1026 addendum 3: send the pair-device iq result owed from the early-frame window. */
+    /** HB-1026 addenda 3 + 5: send every pair-device iq result owed from the early-frame window, oldest first. */
     flushPendingPairDeviceIq() {
-        const id = this.pendingPairDeviceIqId;
-        this.pendingPairDeviceIqId = undefined;
-        if (id === undefined || !this.isOpen || this.ended) {
+        const ids = this.pendingPairDeviceIqIds;
+        this.pendingPairDeviceIqIds = [];
+        if (ids.length === 0 || !this.isOpen || this.ended) {
             return;
         }
-        try {
-            this.sendNode({ tag: 'iq', attrs: { to: iq_js_1.SERVER_JID, type: 'result', id } });
-        }
-        catch {
-            // The send-poison close path owns a failed handoff.
+        for (const id of ids) {
+            try {
+                this.sendNode({ tag: 'iq', attrs: { to: iq_js_1.SERVER_JID, type: 'result', id } });
+            }
+            catch {
+                // The send-poison close path owns a failed handoff.
+                return;
+            }
         }
     }
     /**
@@ -3685,7 +4182,18 @@ class ClientFacade {
         if (this.machine.state === 'registered') {
             this.onRegistered();
         }
-        this.stopQrChain();
+        // HB-609 addendum 93: the QR chain stops only when
+        // pairing is actually done (validating — pair-success
+        // already moved the machine — or registered). A
+        // success landing in awaiting-scan/awaiting-code is
+        // premature: stopping the chain there cleared the
+        // refs and the pairDeviceSeen exhaustion guard,
+        // wedging the attempt in awaiting-scan with no
+        // deadline and no QR ever issued again. The witness
+        // above still stands for housekeeping.
+        if (this.machine.state === 'validating' || this.machine.state === 'registered') {
+            this.stopQrChain();
+        }
         this.noteServerTime(node);
         const lid = node.attrs?.lid;
         const meId = this.currentCreds?.me?.id;
@@ -3827,7 +4335,10 @@ class ClientFacade {
         // and persisted out of order.
         for (const dirty of (0, iq_js_1.childrenNamed)(node, 'dirty', 8)) {
             const type = (0, iq_js_1.attrOf)(dirty, 'type');
-            if (type !== 'account_sync' && type !== 'groups') {
+            // HB-1035 addendum 36: communities marks take
+            // the per-type chain like groups — they are
+            // answered now, not dropped.
+            if (type !== 'account_sync' && type !== 'groups' && type !== 'communities') {
                 void this.handleDirtyMark(dirty).catch(() => {
                     // Best-effort sync duty; never crash the receive loop.
                 });
@@ -3959,6 +4470,13 @@ class ClientFacade {
                     ]
                 });
                 (0, iq_js_1.requireIqResult)(participating, 'participating');
+                // HB-1035 addendum 35: the fetched result
+                // reaches the host surface before the clean
+                // vouches for it — the fetch used to be
+                // discarded here, so the clean certified a
+                // sync no cache ever received and the host
+                // refetched what the core had just fetched.
+                this.emitParticipatingSync('groups', participating);
                 await this.sendDirtyClean('groups');
             }
             catch (err) {
@@ -3966,6 +4484,44 @@ class ClientFacade {
                 // server's next mark retries instead of being
                 // coalesced into a fetch that never happened.
                 this.dirtyGroupsFetchedAt = 0;
+                throw err;
+            }
+            return;
+        }
+        if (type === 'communities') {
+            // HB-1035 addendum 36: the recorded parity
+            // answers a communities mark with the
+            // participating communities fetch, then the
+            // `groups` clean. The mark used to draw
+            // neither, so the server re-marked it on
+            // every reconnect. Coalescing follows the
+            // groups window discipline.
+            const now = Date.now();
+            if (now - this.dirtyCommunitiesFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
+                return;
+            }
+            this.dirtyCommunitiesFetchedAt = now;
+            try {
+                const participating = await this.query({
+                    tag: 'iq',
+                    attrs: { to: iq_js_1.GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
+                    content: [
+                        {
+                            tag: 'participating',
+                            attrs: {},
+                            content: [
+                                { tag: 'participants', attrs: {} },
+                                { tag: 'description', attrs: {} }
+                            ]
+                        }
+                    ]
+                });
+                (0, iq_js_1.requireIqResult)(participating, 'participating');
+                this.emitParticipatingSync('communities', participating);
+                await this.sendDirtyClean('groups');
+            }
+            catch (err) {
+                this.dirtyCommunitiesFetchedAt = 0;
                 throw err;
             }
         }
@@ -4077,9 +4633,10 @@ class ClientFacade {
      * HB-1035 addendum 14 (facet 2): persist the keys a
      * received appStateSyncKeyShare carried. Records merge by
      * keyId (a re-share replaces its record), newest last,
-     * capped at MAX_APP_STATE_SYNC_KEYS with the oldest
-     * evicted first (written eviction policy: key rotation
-     * keeps the newest keys; an evicted key's patches can no
+     * capped at MAX_APP_STATE_SYNC_KEYS with the
+     * lowest-ranked evicted first (addendum 34; written
+     * eviction policy: key rotation keeps the newest
+     * keys; an evicted key's patches can no
      * longer verify, which the resync reports as a failed
      * collection rather than adopting unverified state).
      * Resolves only once the merged records are durable; then
@@ -4089,6 +4646,17 @@ class ClientFacade {
      */
     /** HB-1035 addendum 26: SessionPort subscription for app-state key requests. */
     onAppStateKeyRequest(handler) {
+        // HB-989 addendum 2: this registration takes the same
+        // gate as onNode — a post-end() subscription is a dead
+        // registration the host believes is live, and a
+        // non-function or revoked handler pollutes the set for
+        // the client's life. Refuse both structured.
+        if (this.ended) {
+            throw new errors_js_1.SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' });
+        }
+        if (!isLiveFunction(handler)) {
+            throw new errors_js_1.SessionError('bad-node-handler', 'onAppStateKeyRequest requires a handler function');
+        }
         this.appStateKeyRequestHandlers.add(handler);
         // A subscriber arriving after the registration resync
         // already reported missing keys (the messages service
@@ -4137,26 +4705,120 @@ class ClientFacade {
             }
         }
     }
-    async noteAppStateSyncKeyShare(keys) {
+    /** HB-1035 addenda 35/36: SessionPort subscription for core participating results. */
+    onParticipatingSync(handler) {
+        // HB-989 addendum 2: the same registration gate as
+        // onAppStateKeyRequest — a post-end() subscription
+        // is a dead registration, and a non-function or
+        // revoked handler pollutes the set for the
+        // client's life.
+        if (this.ended) {
+            throw new errors_js_1.SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' });
+        }
+        if (!isLiveFunction(handler)) {
+            throw new errors_js_1.SessionError('bad-node-handler', 'onParticipatingSync requires a handler function');
+        }
+        this.participatingSyncHandlers.add(handler);
+        return () => {
+            this.participatingSyncHandlers.delete(handler);
+        };
+    }
+    /**
+     * HB-1035 addenda 35/36: hand one core participating
+     * result to the subscribers. Handler failures are
+     * contained: a broken subscriber loses this result
+     * only — the fetch happened, so the clean that
+     * follows still vouches for the fetch itself, and
+     * the session never breaks on a subscriber.
+     */
+    emitParticipatingSync(kind, result) {
+        for (const handler of this.participatingSyncHandlers) {
+            try {
+                (0, thenable_js_1.settleThenable)(handler({ kind, result }));
+            }
+            catch {
+                // Contained: this subscriber loses the result.
+            }
+        }
+    }
+    // ---- tc-token port surface (HB-1069) -------------------------------------
+    //
+    // The SessionPort tc-token methods delegate to the manager
+    // composed at construction. Without a tcTokenStore the
+    // manager is absent and every method answers its absent
+    // verdict (undefined/false) — the send and presence paths
+    // then attach nothing, exactly as before.
+    async buildTcTokenNode(jid) {
+        return this.tcTokenManager?.buildTcTokenNode(jid);
+    }
+    async issueTcTokenIfNeeded(jid) {
+        if (this.tcTokenManager === undefined) {
+            return false;
+        }
+        return this.tcTokenManager.issueTcTokenIfNeeded(jid);
+    }
+    async readTcToken(jid) {
+        return this.tcTokenManager?.readTcToken(jid);
+    }
+    async noteAppStateSyncKeyShare(keys, origin) {
+        // HB-1035 addendum 30: only this account's own devices
+        // may plant app-state keys in the core store. A share
+        // whose stanza origin is a peer resolves without
+        // intake — the receive path commits it as ordinary
+        // content — instead of merging peer-chosen key
+        // material over the phone's records. An origin the
+        // caller did not state keeps the historical intake
+        // (the port's in-tree caller passes it).
+        if (origin !== undefined && origin.fromSelf !== true) {
+            return;
+        }
         if (this.ended) {
             throw new errors_js_1.SessionError('client-closed', 'the client was closed before the app-state key share could be stored');
         }
         if (!this.currentCreds) {
             throw new errors_js_1.SessionError('no-credentials', 'app-state key share arrived before any credentials were loaded');
         }
+        // HB-1035 addendum 33: intake isolates per entry.
+        // Each entry is validated against the credentials
+        // domain (keyId 1..1024 bytes, keyData exactly 32,
+        // fingerprint 1..1024 when present, timestamp an
+        // epoch-second safe integer within the year-2100
+        // ceiling) BEFORE the merge — one entry outside
+        // the domain used to fail the whole share at the
+        // creds boundary, and redelivery offered the same
+        // share to fail identically forever. Unusable
+        // entries are skipped and counted; the share
+        // refuses whole only when no entry is usable.
         const incoming = [];
+        let skipped = 0;
         for (const key of keys) {
-            if (!isByteArray(key?.keyId) || bundleByteLength(key.keyId) < 0 || !isByteArray(key?.keyData) || bundleByteLength(key.keyData) < 0) {
-                throw new errors_js_1.SessionError('bad-credentials', 'an app-state key share entry must carry byte keyId and keyData');
+            const keyIdLength = isByteArray(key?.keyId) ? bundleByteLength(key.keyId) : -1;
+            const keyDataLength = isByteArray(key?.keyData) ? bundleByteLength(key.keyData) : -1;
+            const fingerprint = key?.fingerprint;
+            const fingerprintPresent = fingerprint !== undefined;
+            const fingerprintLength = isByteArray(fingerprint) ? bundleByteLength(fingerprint) : -1;
+            const timestampUsable = key?.timestamp === undefined ||
+                (typeof key.timestamp === 'number' && Number.isSafeInteger(key.timestamp) && key.timestamp >= 0 && key.timestamp <= creds_js_1.MAX_EPOCH_SECONDS);
+            if (keyIdLength < 1 ||
+                keyIdLength > 1024 ||
+                keyDataLength !== 32 ||
+                (fingerprintPresent && (fingerprintLength < 1 || fingerprintLength > 1024)) ||
+                !timestampUsable) {
+                skipped += 1;
+                continue;
             }
             incoming.push({
-                keyId: Buffer.from(bundleIntrinsicSubarray(key.keyId, 0, bundleByteLength(key.keyId))).toString('base64'),
-                keyData: Buffer.from(bundleIntrinsicSubarray(key.keyData, 0, bundleByteLength(key.keyData))).toString('base64'),
-                ...(isByteArray(key.fingerprint) && bundleByteLength(key.fingerprint) >= 0
-                    ? { fingerprint: Buffer.from(bundleIntrinsicSubarray(key.fingerprint, 0, bundleByteLength(key.fingerprint))).toString('base64') }
+                keyId: Buffer.from(bundleIntrinsicSubarray(key.keyId, 0, keyIdLength)).toString('base64'),
+                keyData: Buffer.from(bundleIntrinsicSubarray(key.keyData, 0, keyDataLength)).toString('base64'),
+                ...(fingerprintPresent && isByteArray(fingerprint)
+                    ? { fingerprint: Buffer.from(bundleIntrinsicSubarray(fingerprint, 0, fingerprintLength)).toString('base64') }
                     : {}),
                 ...(typeof key.timestamp === 'number' ? { timestamp: key.timestamp } : {})
             });
+        }
+        this.events.emit('appstate-key-share', { accepted: incoming.length, skipped });
+        if (incoming.length === 0) {
+            throw new errors_js_1.SessionError('bad-credentials', 'an app-state key share carried no usable key entry', { skipped });
         }
         const merged = [...(this.currentCreds.appStateSyncKeys ?? [])];
         for (const record of incoming) {
@@ -4166,14 +4828,31 @@ class ClientFacade {
             }
             merged.push(record);
         }
+        // HB-1035 addendum 34: eviction follows the
+        // selection rank (addendum 29) — the lowest
+        // clamped timestamp leaves first, oldest arrival
+        // breaking ties. Arrival-order FIFO used to evict
+        // the active key when a historical share pushed
+        // the store past the cap, violating the written
+        // "newest kept" policy.
+        const nowSeconds = Math.floor(Date.now() / 1000);
         while (merged.length > creds_js_1.MAX_APP_STATE_SYNC_KEYS) {
-            merged.shift();
+            let victim = 0;
+            let victimRank = Math.min(merged[0]?.timestamp ?? 0, nowSeconds);
+            for (let index = 1; index < merged.length; index += 1) {
+                const rank = Math.min(merged[index]?.timestamp ?? 0, nowSeconds);
+                if (rank < victimRank) {
+                    victim = index;
+                    victimRank = rank;
+                }
+            }
+            merged.splice(victim, 1);
         }
-        // The creds snapshot boundary re-validates every record
-        // (canonical base64, exact keyData length, caps): a
-        // share carrying unusable key material fails here,
-        // structured, and the receive path leaves the message
-        // uncommitted for redelivery.
+        // The creds snapshot boundary re-validates every
+        // record (canonical base64, exact keyData length,
+        // caps); the per-entry intake above already held
+        // each record to that domain, so a failure here is
+        // a boundary disagreement, surfaced structured.
         await this.updateSessionCreds({ appStateSyncKeys: merged });
         // HB-1035 addendum 26: a landed share answers its
         // request — clear the dedupe marks so a later loss
@@ -4349,9 +5028,22 @@ class ClientFacade {
         const provider = {
             keys: () => {
                 const records = this.currentCreds?.appStateSyncKeys ?? [];
+                // HB-1035 addendum 29: a record stamped far in
+                // the future (corrupt store, skewed sender
+                // clock, replayed share) used to win the
+                // active-key selection forever — every genuine
+                // later share carries a smaller timestamp.
+                // Selection ranks by the timestamp clamped to
+                // now, so a future stamp never outranks a
+                // present one; ties keep the latest record,
+                // which is the genuine share that arrived
+                // last. keysFor (per-id decryption) is
+                // unaffected.
+                const nowSeconds = Math.floor(Date.now() / 1000);
+                const rank = (record) => Math.min(record.timestamp ?? 0, nowSeconds);
                 let newest;
                 for (const record of records) {
-                    if (newest === undefined || (record.timestamp ?? 0) >= (newest.timestamp ?? 0)) {
+                    if (newest === undefined || rank(record) >= rank(newest)) {
                         newest = record;
                     }
                 }
@@ -4449,6 +5141,15 @@ class ClientFacade {
         // path charges the pairing budget for it.
         if (code === 515) {
             this.serverRestartRequired = true;
+            // HB-1053 addendum 2: count the burst. A session
+            // that stayed open past the stability window
+            // before this 515 was a working session the
+            // server legitimately asked to restart — the
+            // burst restarts with it.
+            if (this.isOpen && Date.now() - this.sessionOpenedAt >= RESTART_515_STABLE_MS) {
+                this.restart515Burst = 0;
+            }
+            this.restart515Burst += 1;
         }
         this.stopQrChain();
         const transport = this.transport;
@@ -4507,12 +5208,28 @@ class ClientFacade {
             // lastInboundAt through onTransportData. A failed ping
             // is not fatal by itself — the liveness check above
             // decides when silence becomes a lost connection.
+            // HB-1023 addendum 3: one ping in flight at a time —
+            // a delayed answer used to pile up a pending ping
+            // (slot, timer, wire) per tick while other frames
+            // kept liveness green. The liveness check above
+            // still runs every tick.
+            if (this.keepAlivePingInFlight !== undefined) {
+                return;
+            }
+            const pingToken = {};
+            this.keepAlivePingInFlight = pingToken;
             void this.query({
                 tag: 'iq',
                 attrs: { to: iq_js_1.SERVER_JID, type: 'get', xmlns: 'w:p' },
                 content: [{ tag: 'ping', attrs: {} }]
-            }).catch(() => {
+            })
+                .catch(() => {
                 // Best-effort ping; liveness owns the verdict.
+            })
+                .then(() => {
+                if (this.keepAlivePingInFlight === pingToken) {
+                    this.keepAlivePingInFlight = undefined;
+                }
             });
         }, interval);
         this.keepAliveTimer.unref?.();
@@ -4522,6 +5239,7 @@ class ClientFacade {
             clearInterval(this.keepAliveTimer);
             this.keepAliveTimer = undefined;
         }
+        this.keepAlivePingInFlight = undefined;
     }
     ensurePreKeyUpload(prefetch) {
         if (this.preKeyUploadInFlight) {
@@ -4642,7 +5360,23 @@ class ClientFacade {
         // v3-invented wrapper (<key><registration-id>…) was never a
         // shape the server accepts. Key values go out as the raw
         // 32-byte form; the signal store's 0x05 type prefix is stripped.
-        const rawKey = (key) => bundleByteLength(key) === 33 && key[0] === 0x05 ? key.subarray(1, bundleByteLength(key)) : key.subarray(0, bundleByteLength(key));
+        // HB-1004 addendum 285: every key crosses through the
+        // intrinsic subarray into a fresh copy — the identity
+        // key is the provider's live view, and its own
+        // `subarray` member (shadowed to answer zeros, or to
+        // throw) used to corrupt the uploaded identity
+        // silently or lose the structured verdict. The prefix
+        // byte is judged on the intrinsic copy too.
+        const rawKey = (key) => {
+            try {
+                const length = bundleByteLength(key);
+                const copy = new Uint8Array(bundleIntrinsicSubarray(key, 0, length));
+                return length === 33 && copy[0] === 0x05 ? copy.subarray(1) : copy;
+            }
+            catch {
+                throw new errors_js_1.SessionError('prekey-bundle-failed', 'a pre-key bundle key could not be copied from the signal provider');
+            }
+        };
         const node = {
             tag: 'iq',
             attrs: { to: iq_js_1.SERVER_JID, type: 'set', xmlns: 'encrypt' },
@@ -4845,6 +5579,7 @@ class ClientFacade {
             this.transport = transport;
             this.serverRestartRequired = false;
             this.failureClose = false;
+            this.pendingServerClose = undefined;
             this.sendPoisoned = false;
             // HB-726: the old reassembler owns a deadline timer that
             // must not outlive it — replacing it without disposing
@@ -4854,6 +5589,7 @@ class ClientFacade {
             this.reassembler = this.createReassembler();
             this.earlyFrames = [];
             this.earlyFramesBytes = 0;
+            this.earlyFramesDropped = 0;
             // HB-895 add. 3: the subscriptions are built
             // incrementally and each subscribe is wrapped — the
             // literal array let a synchronously-throwing subscribe
@@ -4990,6 +5726,16 @@ class ClientFacade {
                         }
                         this.unpersistedRegistration = false;
                         this.events.emit('creds', { creds: publicCredsView(this.currentCreds) });
+                        // HB-690 addendum 4: the creds emit is
+                        // synchronous — a listener calling end()
+                        // here must stop the promotion, not watch
+                        // validation-ok announce a registration
+                        // on a closing client.
+                        if (this.ended) {
+                            throw new errors_js_1.SessionError('client-closed', 'the client was closed while the recovered registration was being announced', {
+                                state: this.machine.state
+                            });
+                        }
                         this.pairingCodeManager.markPairingCompleted();
                     }
                     // Spec Bagian 5: handshake finished, prior session
@@ -5008,8 +5754,28 @@ class ClientFacade {
                     this.transition('handshake-done');
                 }
             }
+            // HB-690 addendum 4: transition() emits
+            // pairingState synchronously — a listener calling
+            // end() on validation-ok/handshake-done started
+            // teardown (isOpen=false in performEnd), and this
+            // block then set isOpen=true again, emitted
+            // 'open', and resolved connect() on a closing
+            // client. Re-check ended before opening.
+            if (this.ended) {
+                throw new errors_js_1.SessionError('client-closed', 'the client was closed while the session was being validated', {
+                    state: this.machine.state
+                });
+            }
             this.isOpen = true;
-            this.reconnectTimer.reset();
+            this.sessionOpenedAt = Date.now();
+            // HB-1053 addendum 2: a reconnect inside a 515
+            // burst keeps its backoff — resetting at every
+            // open held the restart loop at the base delay
+            // forever. A first restart (or any ordinary
+            // reconnect) resets as before.
+            if (this.restart515Burst < 2) {
+                this.reconnectTimer.reset();
+            }
             // HB-1026 addendum 3: a pair-device iq that arrived
             // in the early-frame window is answered now that
             // sends are legal — before the QR chain starts, so
@@ -5036,6 +5802,12 @@ class ClientFacade {
             }
         }
         catch (err) {
+            // HB-1053 addendum 3: capture the server verdict
+            // before cleanup clears it — a terminal code that
+            // landed pre-open must drive the machine to
+            // failed below, not burn the budget over five
+            // futile reconnect cycles.
+            const attemptServerClose = this.pendingServerClose;
             this.cleanupFailedAttempt();
             let exhausted = false;
             if (!this.ended &&
@@ -5050,13 +5822,28 @@ class ClientFacade {
                 // budget, so its loop can reach `failed` (and the
                 // resetPairing() escape) instead of retrying forever.
                 try {
-                    // HB-1053 addendum 1: a 515 that landed
-                    // before the session opened is a restart
-                    // request, not a failed attempt — move to
-                    // recovering along the transport-lost edge
-                    // (which never charges from connecting or
-                    // handshake) instead of attempt-failed.
-                    if (this.serverRestartRequired && this.machine.can('transport-lost')) {
+                    // HB-1053 addendum 3: a terminal server
+                    // verdict (401/403/411/440) that landed
+                    // before the session opened takes the same
+                    // direct failed path as a post-open one —
+                    // the wasOpen gate in onTransportClosed
+                    // used to skip it and the budget burned
+                    // over five cycles replaying the refusal.
+                    if (attemptServerClose !== undefined && TERMINAL_SERVER_CLOSE_CODES.has(attemptServerClose.code)) {
+                        this.transition('attempt-failed');
+                        if (this.machine.can('attempts-exhausted')) {
+                            this.transition('attempts-exhausted');
+                        }
+                        exhausted = this.machine.state === 'failed';
+                        // HB-1053 addendum 1: a 515 that landed
+                        // before the session opened is a restart
+                        // request, not a failed attempt — move to
+                        // recovering along the transport-lost edge
+                        // (which never charges from connecting or
+                        // handshake) instead of attempt-failed.
+                        // Addendum 2: only within the burst cap.
+                    }
+                    else if (this.serverRestartRequired && this.restart515Burst <= MAX_RESTART_515_BURST && this.machine.can('transport-lost')) {
                         exhausted = this.transition('transport-lost', false).attemptsExhausted;
                     }
                     else {
@@ -5157,7 +5944,12 @@ class ClientFacade {
         this.currentCreds = (0, creds_js_1.normalizeCredentials)({
             identityKey: pairOf((0, crypto_js_1.generateX25519KeyPair)()),
             noiseKey: pairOf((0, crypto_js_1.generateX25519KeyPair)()),
-            registrationId: Math.floor(Math.random() * 16384),
+            // HB-609 addendum 92: the fresh mint takes the
+            // identity-seed domain [1, 16383] — a 0 (1/16384
+            // of fresh installs) passed the creds boundary
+            // and then wedged seeding with corrupt-identity
+            // before pairing could start.
+            registrationId: mintRegistrationId(),
             // HB-1026: the pairing QR payload carries the ADV secret;
             // a fresh identity must mint one or no QR can scan.
             advSecretKey: (0, node_crypto_1.randomBytes)(32)
@@ -5179,6 +5971,22 @@ class ClientFacade {
      * store holds the 33-byte 0x05-prefixed form.
      */
     async seedSignalIdentityFromCreds(creds) {
+        // HB-609 addendum 92: a stored registrationId of 0
+        // (host-written or pre-fix mint) heals by re-mint
+        // before seeding, the bootstrap-store treatment —
+        // the seed boundary refuses 0 as corrupt-identity,
+        // so leaving it wedged every load. The healed set
+        // persists best-effort; a failed save still seeds
+        // with the healed id and the next save carries it.
+        if (creds.registrationId === 0) {
+            creds.registrationId = mintRegistrationId();
+            try {
+                await this.saveCredsBounded((0, creds_js_1.snapshotCredentials)(creds));
+            }
+            catch {
+                // Best-effort: the healed id stands in memory.
+            }
+        }
         const provider = this.ownedSignalProvider;
         if (!provider) {
             return;
@@ -5427,7 +6235,17 @@ class ClientFacade {
             }
             throw new errors_js_1.SessionError(code, `${what}: ${safeErrorMessage(err)}`);
         }
-        return pending;
+        // HB-676 addendum 139: returning the host result from
+        // this async method assimilated a foreign thenable
+        // natively and discarded whatever its then() handed
+        // back — a thenable whose operation succeeds but
+        // whose then() returns a rejected promise orphaned
+        // that rejection (proven on the store.load and
+        // transport.connect paths). Adopt the result like
+        // every sibling boundary: the adopted promise settles
+        // exactly as the host result does, and the then()
+        // return is settled instead of orphaned.
+        return (0, thenable_js_1.adoptThenable)(pending);
     }
     /**
      * Re-validate that the attempt's transport is still the attached
@@ -5460,7 +6278,15 @@ class ClientFacade {
         let timer;
         try {
             return await Promise.race([
-                promise,
+                // HB-676 addendum 139: adopt the incoming
+                // promise before the race — Promise.race
+                // assimilates a foreign thenable natively and
+                // discards its then() return, orphaning a
+                // rejection the host result itself never
+                // carries. Callers pass host-port results
+                // here (boundPreKeyUpload's promise above
+                // all), so the race adopts like hostCall.
+                (0, thenable_js_1.adoptThenable)(promise),
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => reject(error), timeoutMs);
                     timer.unref?.();
@@ -5850,6 +6676,16 @@ class ClientFacade {
         if (earlyFailed || this.failureClose) {
             throw new errors_js_1.SessionError('handshake-frame-failed', 'an encrypted frame received during the handshake could not be processed');
         }
+        // HB-535 addendum 1: frames the early queue refused
+        // never reached decrypt, so the cipher's receive
+        // counter no longer matches the peer's send counter
+        // — opening here would announce a session whose
+        // next live frame fails authentication. The overflow
+        // fails the handshake like a frame that failed
+        // decrypt; the queue cap itself stays.
+        if (this.earlyFramesDropped > 0) {
+            throw new errors_js_1.SessionError('handshake-frame-overflow', `the peer pipelined ${this.earlyFramesDropped} encrypted frames past the early-frame queue during the handshake; the transport cipher is desynchronized`, { dropped: this.earlyFramesDropped, fatal: true });
+        }
         // HB-898 add. 2: a stanza handler that closed the transport
         // synchronously while routing the LAST early frame detached
         // it mid-loop — the frame itself was valid, so neither
@@ -5987,9 +6823,6 @@ class ClientFacade {
         if (transport !== this.transport) {
             return;
         }
-        // HB-1023: any inbound data on the attached transport is
-        // liveness evidence for the keepalive check.
-        this.lastInboundAt = Date.now();
         let frames;
         try {
             frames = this.reassembler.push(data);
@@ -6017,6 +6850,16 @@ class ClientFacade {
             return;
         }
         this.syncPartialFrameSignal();
+        // HB-1023 addendum 1: liveness credit goes to data
+        // that produced at least one complete frame — a peer
+        // dripping zero-length headers (dropped by the
+        // reassembler, no frame, no partial deadline) used to
+        // refresh the keepalive clock forever and pin a
+        // zombie session open. Partial bytes keep their
+        // reassembler deadline instead.
+        if (frames.length > 0) {
+            this.lastInboundAt = Date.now();
+        }
         for (const frame of frames) {
             if (!this.cipher) {
                 if (this.frameWaiter) {
@@ -6029,6 +6872,18 @@ class ClientFacade {
                     this.earlyFramesBytes + frame.byteLength <= EARLY_FRAME_MAX_BYTES) {
                     this.earlyFrames.push(frame);
                     this.earlyFramesBytes += frame.byteLength;
+                }
+                else {
+                    // HB-535 addendum 1: the queue cap stays,
+                    // but a refused frame is never dropped
+                    // silently — the transport cipher's
+                    // receive counter only advances on
+                    // decrypt, so every later frame would
+                    // decrypt under the dropped frame's
+                    // nonce and fail authentication. Count
+                    // the drop; runHandshake fails the
+                    // attempt on it.
+                    this.earlyFramesDropped += 1;
                 }
                 continue;
             }
@@ -6156,6 +7011,13 @@ class ClientFacade {
         }
         const ackable = node.tag === 'message' || node.tag === 'notification' || node.tag === 'receipt';
         const handlerSettlements = [];
+        // HB-1035 addendum 37: the ack bound for THIS stanza
+        // is the largest settle bound its settling handlers
+        // declared, floored at ACK_SETTLE_BOUND_MS — a bounded
+        // pipeline slower than the floor (the messages
+        // receive pipeline) keeps its chance to decline
+        // inside its own bound instead of being acked past.
+        let ackBoundMs = ACK_SETTLE_BOUND_MS;
         // HB-1035 addendum 17: a handler that throws, rejects,
         // or answers ACK_DECLINED did not commit the stanza —
         // the ack is declined so the server redelivers, and
@@ -6189,6 +7051,9 @@ class ClientFacade {
                         const settled = (0, thenable_js_1.adoptThenable)(result);
                         if (ackable) {
                             handlerSettlements.push(settled);
+                            if (registration.settleBoundMs !== undefined) {
+                                ackBoundMs = Math.max(ackBoundMs, registration.settleBoundMs);
+                            }
                         }
                         else {
                             void settled.then(undefined, (err) => {
@@ -6314,12 +7179,12 @@ class ClientFacade {
                                 this.ackBoundTimers.delete(bound);
                             }
                             ackOnce();
-                        }, ACK_SETTLE_BOUND_MS);
+                        }, ackBoundMs);
                         bound.unref?.();
                         this.ackBoundTimers.add(bound);
                     }
                     else if (this.ackOverflowEntries.size < MAX_ACK_OVERFLOW_ENTRIES) {
-                        overflowEntry = { deadline: Date.now() + ACK_SETTLE_BOUND_MS, ackOnce };
+                        overflowEntry = { deadline: Date.now() + ackBoundMs, ackOnce };
                         this.ackOverflowEntries.add(overflowEntry);
                         if (this.ackOverflowTimer === undefined) {
                             this.armAckOverflowTimer();
@@ -6406,7 +7271,7 @@ class ClientFacade {
             return;
         }
         this.sessionGeneration += 1;
-        this.pendingPairDeviceIqId = undefined;
+        this.pendingPairDeviceIqIds = [];
         const wasOpen = this.isOpen;
         // HB-721 add. 1 + add. 2: ANY transport drop clears the
         // version memo. A registered session's reconnect must
@@ -6427,9 +7292,24 @@ class ClientFacade {
         // exhaustion) carries its structured code/reason into the
         // close announcement, overriding the bare transport info.
         const serverClose = this.pendingServerClose;
-        this.pendingServerClose = undefined;
+        // HB-1053 addendum 3: a terminal verdict that lands
+        // before the session opened is not consumed here —
+        // the wasOpen gate below skips its handling, so the
+        // record stays for doConnect's catch, which drives
+        // the machine to failed instead of reconnecting
+        // into the same refusal. The failed attempt's
+        // cleanup clears it once the catch has read it.
+        if (wasOpen || !(serverClose !== undefined && TERMINAL_SERVER_CLOSE_CODES.has(serverClose.code))) {
+            this.pendingServerClose = undefined;
+        }
         if (serverClose) {
             info = { unexpected: true, code: serverClose.code, reason: serverClose.reason };
+        }
+        // HB-1053 addendum 2: a close that is not a 515
+        // breaks the restart burst — the next 515 starts a
+        // fresh count.
+        if (serverClose?.code !== 515) {
+            this.restart515Burst = 0;
         }
         this.sendPoisoned = false;
         // HB-1035 addendum 12: ack bound timers belong to the
@@ -6440,6 +7320,9 @@ class ClientFacade {
         // belongs to the connection that just died — the next
         // session's first groups mark fetches afresh.
         this.dirtyGroupsFetchedAt = 0;
+        // HB-1035 addendum 36: the communities window
+        // belongs to the dead connection the same way.
+        this.dirtyCommunitiesFetchedAt = 0;
         // HB-1035 addendum 14 (3.0.22): the account_sync
         // coalesce state belongs to the dead connection too —
         // the next session answers its first mark afresh
@@ -6558,8 +7441,10 @@ class ClientFacade {
                 this.machine.state === 'registered') {
                 try {
                     // HB-1053 addendum 1: a 515 restart-required
-                    // close reconnects without spending budget.
-                    this.transition('transport-lost', serverClose?.code !== 515);
+                    // close reconnects without spending budget —
+                    // within the burst cap (addendum 2); past it
+                    // the restart charges like any drop.
+                    this.transition('transport-lost', !(serverClose?.code === 515 && this.restart515Burst <= MAX_RESTART_515_BURST));
                 }
                 catch {
                     // state already moved; recovery scheduling below stands
@@ -6597,7 +7482,7 @@ class ClientFacade {
     cleanupFailedAttempt() {
         this.isOpen = false;
         this.sessionGeneration += 1;
-        this.pendingPairDeviceIqId = undefined;
+        this.pendingPairDeviceIqIds = [];
         // HB-1035 addendum 23: ack bound timers belong to the
         // failed attempt's session — this cleanup detaches the
         // transport before closing it, so onTransportClosed
@@ -6767,6 +7652,8 @@ class ClientFacade {
 const pairOf = (pair) => {
     return { public: pair.publicKey, private: pair.privateKey };
 };
+/** HB-609 addendum 92: one registrationId domain everywhere — the identity seed's [1, 16383]. */
+const mintRegistrationId = () => 1 + Math.floor(Math.random() * 16383);
 /**
  * HB-750 addendum 3: two credential sets name the same
  * registration when the server-issued identity, the

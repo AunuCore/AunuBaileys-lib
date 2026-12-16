@@ -125,16 +125,63 @@ const reqJid = (value, what) => {
     }
     return value;
 };
+// HB-729 addendum 22: an unrecognised key at a relay
+// options/spec boundary is refused, not dropped — a
+// misspelt timeout or card field used to degrade the
+// surface to its weaker default in silence. The refusal
+// carries the surface's own code.
+const rejectUnknownRelayKeys = (record, known, fail, code, what) => {
+    let keys = [];
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        fail(code, `${what} could not be read`);
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            fail(code, `${what} received an unrecognised key: ${key}`, { key });
+        }
+    }
+};
+const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
+const MAX_RELAY_TIMER_MS = 2_147_483_647;
+const sanitizeRelayTimeout = (value, what) => {
+    if (value === undefined) {
+        return DEFAULT_RELAY_TIMEOUT_MS;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+        return serviceFail('invalid-request', `${what} must be a positive safe integer when supplied`);
+    }
+    return Math.min(MAX_RELAY_TIMER_MS, value);
+};
 /**
  * HB-676 addendum 94: one sender-port handoff, wrapped like
  * the sticker surfaces wrap theirs (addendum 86) — a raw
  * synchronous throw or rejection from a host sender wrapper
  * used to escape these surfaces with no code. A structured
  * port failure keeps its own code.
+ *
+ * HB-1043 addendum 14: the handoff is bounded — a sender
+ * port that never settles used to hang the surface (and
+ * the location card's partial-delivery verdict) forever.
+ * Expiry is a may-still-deliver timeout verdict; the
+ * abandoned call stays subscribed through the race.
  */
-const sendViaPort = async (what, send) => {
+const sendViaPort = async (what, send, timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) => {
+    let timer;
     try {
-        return await adoptThenable(send());
+        return await Promise.race([
+            adoptThenable(send()),
+            new Promise((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new KernelError('service/sender-timeout', `${what} sender port did not settle within ${timeoutMs} ms and may still deliver`, {
+                        timeoutMs,
+                        mayStillDeliver: true
+                    }));
+                }, timeoutMs);
+            })
+        ]);
     }
     catch (error) {
         if (isKernelErrorValue(error)) {
@@ -143,6 +190,11 @@ const sendViaPort = async (what, send) => {
         return serviceFail('sender-failed', `${what} sender port failed`, {
             reason: safeErrorMessage(error)
         });
+    }
+    finally {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+        }
     }
 };
 // HB-1004 addenda 58/64: read a sender port's send method
@@ -314,6 +366,9 @@ export class BroadcastRelay {
         // structured invalid-request verdict, never a raw escape.
         let legacyOption;
         let sendTimeoutOption;
+        if (optionsInput !== undefined) {
+            rejectUnknownRelayKeys(optionsInput, new Set(['legacyInteractive', 'sendTimeoutMs']), serviceFail, 'invalid-request', 'broadcast relay options');
+        }
         try {
             legacyOption = optionsInput?.['legacyInteractive'];
             sendTimeoutOption = optionsInput?.['sendTimeoutMs'];
@@ -468,6 +523,198 @@ export class BroadcastRelay {
 export const broadcastJidList = async (sender, jidList, content, options) => {
     return new BroadcastRelay(sender).relay(jidList, content, options);
 };
+/** Local v3 bound on the member devices one list distribution names. */
+export const MAX_BROADCAST_LIST_DEVICES = 1024;
+/** Pin one named method of a sender port, read exactly once (the pinSend discipline, per method name). */
+const pinPortMethod = (sender, method) => {
+    if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender)) {
+        return undefined;
+    }
+    try {
+        const fn = sender[method];
+        return typeof fn === 'function' ? fn : undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
+const isDigitDeviceAddress = (value) => {
+    const kind = classifyAddress(value);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return false;
+    }
+    const parsed = parseJid(value);
+    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+};
+/**
+ * Validate the member-device list of one broadcast-list
+ * distribution (HB-1062): 1..MAX_BROADCAST_LIST_DEVICES
+ * user addresses (a device suffix is kept — distribution
+ * is per device), deduplicated on the full device form.
+ */
+export const validateBroadcastListDevices = (input) => {
+    if (!isArrayValue(input) || input.length === 0) {
+        return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list distribution needs a non-empty array of member device JIDs');
+    }
+    if (input.length > MAX_BROADCAST_LIST_DEVICES) {
+        return serviceFail('broadcast-list-invalid-devices', `a broadcast-list distribution is capped at ${MAX_BROADCAST_LIST_DEVICES} devices`, {
+            count: input.length
+        });
+    }
+    const devices = [];
+    const seen = new Set();
+    for (let index = 0; index < input.length; index += 1) {
+        let entry;
+        try {
+            entry = input[index];
+        }
+        catch {
+            return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list device list could not be read (an accessor threw)');
+        }
+        if (typeof entry !== 'string' || entry.length === 0 || entry.length > 512 || !isDigitDeviceAddress(entry)) {
+            return serviceFail('broadcast-list-invalid-devices', 'every broadcast-list member must be a user device address', {
+                index
+            });
+        }
+        if (!seen.has(entry)) {
+            seen.add(entry);
+            devices.push(entry);
+        }
+    }
+    return devices;
+};
+/** Validate one broadcast-list address and answer its canonical spelling. */
+const validateBroadcastListJid = (input) => {
+    const [listJid] = validateBroadcastJidList([input]);
+    return listJid;
+};
+export class BroadcastListRelay {
+    sender;
+    constructor(sender) {
+        this.sender = sender;
+    }
+    /**
+     * Send one content value to a broadcast list sender-key
+     * style (HB-1062): the content is built once through the
+     * shared outgoing builder, the sender key is distributed
+     * to the member devices when the port offers
+     * distribution, and one sender-key stanza goes to the
+     * list address. A distribution failure is recorded and
+     * the send still proceeds — the retry form below is how
+     * an undistributed device recovers.
+     */
+    async relay(listJidInput, deviceJidsInput, content, optionsInput) {
+        if (optionsInput !== undefined && !isRecord(optionsInput)) {
+            return serviceFail('invalid-request', 'broadcast-list relay options must be an object when supplied');
+        }
+        let legacyOption;
+        let sendTimeoutOption;
+        if (optionsInput !== undefined) {
+            rejectUnknownRelayKeys(optionsInput, new Set(['legacyInteractive', 'sendTimeoutMs']), serviceFail, 'invalid-request', 'broadcast-list relay options');
+        }
+        try {
+            legacyOption = optionsInput?.['legacyInteractive'];
+            sendTimeoutOption = optionsInput?.['sendTimeoutMs'];
+        }
+        catch {
+            return serviceFail('invalid-request', 'broadcast-list relay options could not be read');
+        }
+        if (legacyOption !== undefined && typeof legacyOption !== 'boolean') {
+            return serviceFail('invalid-request', 'broadcast-list relay legacyInteractive must be a boolean when supplied');
+        }
+        if (sendTimeoutOption !== undefined && (typeof sendTimeoutOption !== 'number' || !Number.isSafeInteger(sendTimeoutOption) || sendTimeoutOption < 1)) {
+            return serviceFail('invalid-request', 'broadcast-list relay sendTimeoutMs must be a positive safe integer when supplied');
+        }
+        const timeoutMs = sendTimeoutOption === undefined ? DEFAULT_RELAY_TIMEOUT_MS : Math.min(MAX_RELAY_TIMER_MS, sendTimeoutOption);
+        if (this.sender === undefined || isArrayValue(this.sender)) {
+            return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay was created without a sender port');
+        }
+        const sender = this.sender;
+        const sendSenderKey = pinPortMethod(sender, 'sendSenderKey');
+        if (sendSenderKey === undefined) {
+            return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no sendSenderKey() method');
+        }
+        const distributeSenderKey = pinPortMethod(sender, 'distributeSenderKey');
+        const listJid = validateBroadcastListJid(listJidInput);
+        const devices = validateBroadcastListDevices(deviceJidsInput);
+        const legacyInteractive = legacyOption !== false;
+        content = snapshotPlainValue(content);
+        const built = buildOutgoing(content, { legacyInteractive });
+        const failures = [];
+        const distributedTo = [];
+        if (distributeSenderKey !== undefined) {
+            try {
+                await sendViaPort('broadcast-list distribution', () => distributeSenderKey.call(sender, listJid, [...devices]), timeoutMs);
+                distributedTo.push(...devices);
+            }
+            catch (error) {
+                failures.push({
+                    jid: listJid,
+                    code: isKernelErrorValue(error) ? (safeErrorCode(error) ?? 'service/broadcast-list-distribution-failed') : 'service/broadcast-list-distribution-failed',
+                    message: safeErrorMessage(error)
+                });
+            }
+        }
+        await sendViaPort('broadcast-list send', () => sendSenderKey.call(sender, listJid, new Uint8Array(built.protoBytes), {
+            legacyInteractive,
+            mentionFormat: 'keep',
+            ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
+        }), timeoutMs);
+        const result = {
+            listJid,
+            protoBytes: built.protoBytes,
+            requiresBiz: built.requiresBiz,
+            distributedTo,
+            failures
+        };
+        if (built.messageSecret !== undefined) {
+            result.messageSecret = new Uint8Array(built.messageSecret);
+        }
+        return result;
+    }
+    /**
+     * The recorded retry form (HB-1062): re-send the stanza
+     * bytes with `to` naming the list and `participant`
+     * naming the one device that missed it, without a
+     * participants node. The port owns the stanza shape;
+     * this surface owns the address verdicts.
+     */
+    async retry(listJidInput, participantDeviceInput, protoBytesInput, optionsInput) {
+        if (optionsInput !== undefined && !isRecord(optionsInput)) {
+            return serviceFail('invalid-request', 'broadcast-list retry options must be an object when supplied');
+        }
+        if (optionsInput !== undefined) {
+            rejectUnknownRelayKeys(optionsInput, new Set(['timeoutMs']), serviceFail, 'invalid-request', 'broadcast-list retry options');
+        }
+        const timeoutMs = sanitizeRelayTimeout(hostRead(() => optionsInput?.['timeoutMs'], () => serviceFail('invalid-request', 'broadcast-list retry options could not be read')), 'broadcast-list retry timeoutMs');
+        if (this.sender === undefined || isArrayValue(this.sender)) {
+            return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay was created without a sender port');
+        }
+        const sender = this.sender;
+        const retryToDevice = pinPortMethod(sender, 'retryToDevice');
+        if (retryToDevice === undefined) {
+            return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no retryToDevice() method');
+        }
+        const listJid = validateBroadcastListJid(listJidInput);
+        const [participant] = validateBroadcastListDevices([participantDeviceInput]);
+        let protoLength = -1;
+        try {
+            protoLength = protoBytesInput instanceof Uint8Array ? actualByteLength(protoBytesInput) : -1;
+        }
+        catch {
+            protoLength = -1;
+        }
+        if (protoLength <= 0) {
+            return serviceFail('broadcast-list-invalid-retry', 'a broadcast-list retry needs the non-empty proto bytes of the original send');
+        }
+        await sendViaPort('broadcast-list retry', () => retryToDevice.call(sender, listJid, participant, new Uint8Array(protoBytesInput)), timeoutMs);
+        return { listJid, participant: participant };
+    }
+}
+/** Convenience: relay one content value to a broadcast list through a sender-key port. */
+export const broadcastListSend = async (sender, listJid, deviceJids, content, options) => {
+    return new BroadcastListRelay(sender).relay(listJid, deviceJids, content, options);
+};
 export const DEFAULT_TARGET_LUFS = -16;
 export const DEFAULT_TRUE_PEAK_DBTP = -1;
 /** Validates and resolves loudness parameters at the boundary; every number is sanitised here. */
@@ -476,6 +723,7 @@ export const validateAudioNormalizeParams = (input) => {
         return serviceFail('audio-normalize-invalid-params', 'audio normalisation parameters must be an object when present');
     }
     const record = (input ?? {});
+    rejectUnknownRelayKeys(record, new Set(['targetLufs', 'truePeakDbtp', 'loudnessRangeLu']), serviceFail, 'audio-normalize-invalid-params', 'audio normalisation parameters');
     // HB-1004 addendum 64: pin each field from one read — the
     // presence check and the range check used to read the same
     // getter twice, so a flip/throw escaped raw.
@@ -513,8 +761,16 @@ const reqAudioBytes = (value) => {
 /** Loudness normaliser with an injectable processor port. One instance, no module-level state. */
 export class AudioNormalizer {
     processor;
-    constructor(processor) {
+    timeoutMs;
+    constructor(processor, options) {
         this.processor = processor;
+        if (options !== undefined && !isRecord(options)) {
+            serviceFail('invalid-request', 'audio normaliser options must be an object when supplied');
+        }
+        if (options !== undefined) {
+            rejectUnknownRelayKeys(options, new Set(['timeoutMs']), serviceFail, 'invalid-request', 'audio normaliser options');
+        }
+        this.timeoutMs = sanitizeRelayTimeout(hostRead(() => options?.['timeoutMs'], () => serviceFail('invalid-request', 'audio normaliser options could not be read')), 'audio normaliser timeoutMs');
     }
     async normalizeAudio(audioInput, paramsInput) {
         const audio = reqAudioBytes(audioInput);
@@ -523,21 +779,42 @@ export class AudioNormalizer {
             return serviceFail('audio-normalize-no-processor', 'no audio normalisation processor is configured: the recorded surface is loudness normalisation, but no processing engine is recorded in this tree, so a processor port must be injected');
         }
         let raw;
+        let timer;
         try {
             // Copies across the port boundary (HB-1004 addendum
             // 52): the caller's audio buffer and the resolved
             // params object used to ride as live aliases, so a
             // processor mutating either rewrote the caller's
             // input and the params this result reports.
-            raw = await adoptThenable(this.processor({
-                audio: new Uint8Array(audio),
-                params: snapshotPlainValue(params)
-            }));
+            // HB-1043 addendum 14: the processor await is
+            // bounded — a processor that never settles used
+            // to hang the surface with no verdict.
+            raw = await Promise.race([
+                adoptThenable(this.processor({
+                    audio: new Uint8Array(audio),
+                    params: snapshotPlainValue(params)
+                })),
+                new Promise((_resolve, reject) => {
+                    timer = setTimeout(() => {
+                        reject(new KernelError('service/audio-normalize-processor-timeout', `the audio normalisation processor did not settle within ${this.timeoutMs} ms`, {
+                            timeoutMs: this.timeoutMs
+                        }));
+                    }, this.timeoutMs);
+                })
+            ]);
         }
         catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
             return serviceFail('audio-normalize-processor-failed', 'the audio normalisation processor failed', {
                 reason: safeErrorMessage(error)
             });
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
         }
         if (!isBytes(raw) || actualByteLength(raw) === 0) {
             return serviceFail('audio-normalize-invalid-response', 'the audio normalisation processor must answer with a non-empty Uint8Array');
@@ -546,8 +823,8 @@ export class AudioNormalizer {
     }
 }
 /** Convenience matching the recorded surface name: normalise audio through an injected processor. */
-export const normalizeAudioWith = async (processor, audio, params) => {
-    return new AudioNormalizer(processor).normalizeAudio(audio, params);
+export const normalizeAudioWith = async (processor, audio, params, options) => {
+    return new AudioNormalizer(processor, options).normalizeAudio(audio, params);
 };
 // ---- N: keep / unkeep keep-in-chat (port-based, PARTIAL) ----------------------------
 /**
@@ -600,6 +877,7 @@ export const validateKeepMessageKey = (input) => {
         return serviceFail('keep-in-chat-invalid-key', 'a keep operation needs a message key object');
     }
     const record = input;
+    rejectUnknownRelayKeys(record, new Set(['chat', 'id', 'fromMe', 'participant']), serviceFail, 'keep-in-chat-invalid-key', 'a keep message key');
     const reqKeyString = (value, what) => {
         // HB-1018 addendum 1: a whitespace-bearing key field
         // names no message — refuse it like the empty string.
@@ -643,8 +921,16 @@ export const validateKeepMessageKey = (input) => {
 /** Keep / unkeep surface over an injected port. One instance, no module-level state. */
 export class KeepInChat {
     port;
-    constructor(port) {
+    timeoutMs;
+    constructor(port, options) {
         this.port = port;
+        if (options !== undefined && !isRecord(options)) {
+            serviceFail('invalid-request', 'keep-in-chat options must be an object when supplied');
+        }
+        if (options !== undefined) {
+            rejectUnknownRelayKeys(options, new Set(['timeoutMs']), serviceFail, 'invalid-request', 'keep-in-chat options');
+        }
+        this.timeoutMs = sanitizeRelayTimeout(hostRead(() => options?.['timeoutMs'], () => serviceFail('invalid-request', 'keep-in-chat options could not be read')), 'keep-in-chat timeoutMs');
     }
     async keepMessage(keyInput) {
         const applied = await this.apply(keyInput, true);
@@ -666,27 +952,50 @@ export class KeepInChat {
         if (typeof setKept !== 'function') {
             return serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected');
         }
+        let timer;
         try {
             // A copy across the port boundary (HB-1004 addendum
             // 52): the validated key used to ride as a live alias
             // and the same object was returned, so a port
             // mutating it retargeted the reported key.
-            await adoptThenable(setKept.call(port, { key: snapshotPlainValue(key), keep }));
+            // HB-1043 addendum 14: the port await is bounded —
+            // a port that never settles used to hang the
+            // surface; expiry is may-still-apply, since the
+            // bound cannot cancel the port call.
+            await Promise.race([
+                adoptThenable(setKept.call(port, { key: snapshotPlainValue(key), keep })),
+                new Promise((_resolve, reject) => {
+                    timer = setTimeout(() => {
+                        reject(new KernelError('service/keep-in-chat-port-timeout', `the keep-in-chat port did not settle within ${this.timeoutMs} ms and may still apply`, {
+                            timeoutMs: this.timeoutMs,
+                            mayStillDeliver: true
+                        }));
+                    }, this.timeoutMs);
+                })
+            ]);
         }
         catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
             return serviceFail('keep-in-chat-port-failed', 'the keep-in-chat port failed', {
                 reason: safeErrorMessage(error)
             });
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
         }
         return { key, keep };
     }
 }
 /** Convenience matching the recorded surface names. */
-export const keepInChat = async (port, key) => {
-    return new KeepInChat(port).keepMessage(key);
+export const keepInChat = async (port, key, options) => {
+    return new KeepInChat(port, options).keepMessage(key);
 };
-export const unkeepInChat = async (port, key) => {
-    return new KeepInChat(port).unkeepMessage(key);
+export const unkeepInChat = async (port, key, options) => {
+    return new KeepInChat(port, options).unkeepMessage(key);
 };
 export const LOCATION_CARD_DEFERRED = ['location-header-single-message'];
 /**
@@ -700,6 +1009,7 @@ export const buildLocationButtonCard = (specInput) => {
         return contentFail('location-card-invalid-spec', 'a location button card needs a specification object');
     }
     const record = specInput;
+    rejectUnknownRelayKeys(record, new Set(['latitude', 'longitude', 'name', 'address', 'bodyText', 'footerText', 'buttonId']), contentFail, 'location-card-invalid-spec', 'a location button card specification');
     const specFail = () => contentFail('location-card-invalid-spec', 'a location button card specification could not be read (an accessor threw)');
     const location = {
         latitude: hostRead(() => record['latitude'], specFail),
@@ -765,7 +1075,14 @@ export const buildLocationButtonCard = (specInput) => {
  * of naming a secretless build nobody received. The location is not
  * a biz-required kind, so its bytes are unchanged by the rebuild.
  */
-export const sendLocationButtonCard = async (sender, jidInput, spec) => {
+export const sendLocationButtonCard = async (sender, jidInput, spec, options) => {
+    if (options !== undefined && !isRecord(options)) {
+        return serviceFail('invalid-request', 'location card options must be an object when supplied');
+    }
+    if (options !== undefined) {
+        rejectUnknownRelayKeys(options, new Set(['timeoutMs']), serviceFail, 'invalid-request', 'location card options');
+    }
+    const timeoutMs = sanitizeRelayTimeout(hostRead(() => options?.['timeoutMs'], () => serviceFail('invalid-request', 'location card options could not be read')), 'location card timeoutMs');
     // The sender port is shape-guarded (S-1849): a null sender used
     // to throw a raw TypeError reading 'send' on the first send out
     // of this public API, instead of the structured refusal the
@@ -787,7 +1104,7 @@ export const sendLocationButtonCard = async (sender, jidInput, spec) => {
     const locationResult = await sendViaPort('location card', () => send.call(sender, jid, snapshotPlainValue(built.location), {
         legacyInteractive: true,
         mentionFormat: 'keep'
-    }));
+    }), timeoutMs);
     // Read the location id exactly once, here (HB-1004 addendum
     // 52): it used to be read twice inside the failure branch, so
     // a getter answering a string then throwing replaced the
@@ -812,7 +1129,7 @@ export const sendLocationButtonCard = async (sender, jidInput, spec) => {
             // relay): the sender must not rewrite the secret
             // this result reports.
             ...(cardBuild.messageSecret !== undefined ? { messageSecret: new Uint8Array(cardBuild.messageSecret) } : {})
-        }));
+        }), timeoutMs);
     }
     catch (err) {
         // The location is already in the chat (HB-664): a bare sender
@@ -824,15 +1141,30 @@ export const sendLocationButtonCard = async (sender, jidInput, spec) => {
         // carrying the fact (and, when the sender returned one, the
         // id) of the location send, so the caller can retry ONLY the
         // card.
+        // HB-1004 addendum 186: guarded code read — a
+        // throwing code getter replaced this structured
+        // partial error with a raw throw, and repeating the
+        // whole call duplicated the location.
+        const cause = isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'unknown') : 'unknown';
+        // HB-676 addendum 143: a card handoff that TIMED OUT
+        // may still have delivered the card — the partial
+        // verdict must say so, or the "retry the card only"
+        // guidance duplicates a card already in the chat. A
+        // definite failure carries no such mark.
+        let causeMayStillDeliver = cause === 'service/sender-timeout';
+        if (!causeMayStillDeliver && isKernelErrorValue(err)) {
+            try {
+                causeMayStillDeliver = err.context?.['mayStillDeliver'] === true;
+            }
+            catch {
+                causeMayStillDeliver = false;
+            }
+        }
         return contentFail('location-card-partial', 'the location message was sent but its button card failed; retry the card only — repeating the whole call would duplicate the location', {
             locationSent: true,
             ...(locationId !== undefined ? { locationMessageId: locationId } : {}),
-            // HB-1004 addendum 186: guarded code read — a
-            // throwing code getter replaced this
-            // structured partial error with a raw throw,
-            // and repeating the whole call duplicated
-            // the location.
-            cause: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
+            ...(causeMayStillDeliver ? { mayStillDeliver: true } : {}),
+            cause
         });
     }
     const sent = {
@@ -864,7 +1196,14 @@ export const buildViewOnceText = (textInput, versionInput) => {
     return { content, viewOnce: version, protoBytes };
 };
 /** Delivers a view-once text's finished proto bytes through a proto sender port. */
-export const sendViewOnceText = async (sender, jidInput, text, version) => {
+export const sendViewOnceText = async (sender, jidInput, text, version, options) => {
+    if (options !== undefined && !isRecord(options)) {
+        return serviceFail('invalid-request', 'view-once text options must be an object when supplied');
+    }
+    if (options !== undefined) {
+        rejectUnknownRelayKeys(options, new Set(['timeoutMs']), serviceFail, 'invalid-request', 'view-once text options');
+    }
+    const timeoutMs = sanitizeRelayTimeout(hostRead(() => options?.['timeoutMs'], () => serviceFail('invalid-request', 'view-once text options could not be read')), 'view-once text timeoutMs');
     // The sender port is shape-guarded (HB-781): a null/non-function
     // sender used to throw a raw TypeError out of this public API;
     // the module's sibling surfaces already refuse a missing port
@@ -877,7 +1216,7 @@ export const sendViewOnceText = async (sender, jidInput, text, version) => {
     // A copy across the port boundary (HB-1004 addendum 52): the
     // built protoBytes used to ride as a live alias, so a sender
     // mutating them rewrote the bytes this result reports as sent.
-    await sendViaPort('view-once text', () => sender(jid, new Uint8Array(built.protoBytes)));
+    await sendViaPort('view-once text', () => sender(jid, new Uint8Array(built.protoBytes)), timeoutMs);
     return built;
 };
 /**
@@ -898,6 +1237,7 @@ export const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput
     // and validate them — the caller's live key used to encode
     // one chat into protoBytes and aim the sender at another.
     const keyRecord = keyInput;
+    rejectUnknownRelayKeys(keyRecord, new Set(['chat', 'id', 'fromMe', 'participant']), contentFail, 'sticker-reaction-invalid-key', 'a sticker reaction key');
     const keyFail = () => contentFail('sticker-reaction-invalid-key', 'a sticker reaction key could not be read (an accessor threw)');
     const keyChat = hostRead(() => keyRecord['chat'], keyFail);
     const keyId = hostRead(() => keyRecord['id'], keyFail);
@@ -944,7 +1284,14 @@ export const buildStickerReaction = (keyInput, textInput, senderTimestampMsInput
     return { content, protoBytes };
 };
 /** Sends a sticker reaction through a sender port. */
-export const sendStickerReaction = async (sender, jidInput, key, text, senderTimestampMs) => {
+export const sendStickerReaction = async (sender, jidInput, key, text, senderTimestampMs, options) => {
+    if (options !== undefined && !isRecord(options)) {
+        return serviceFail('invalid-request', 'sticker reaction options must be an object when supplied');
+    }
+    if (options !== undefined) {
+        rejectUnknownRelayKeys(options, new Set(['timeoutMs']), serviceFail, 'invalid-request', 'sticker reaction options');
+    }
+    const timeoutMs = sanitizeRelayTimeout(hostRead(() => options?.['timeoutMs'], () => serviceFail('invalid-request', 'sticker reaction options could not be read')), 'sticker reaction timeoutMs');
     // The sender port is shape-guarded (S-1849): a null sender used
     // to throw a raw TypeError reading 'send' out of this public
     // API; the module's sibling surfaces refuse a missing port
@@ -986,7 +1333,7 @@ export const sendStickerReaction = async (sender, jidInput, key, text, senderTim
     // HB-1004 add. 55: a snapshot crosses the sender port, so
     // a sender mutating what it was handed cannot rewrite the
     // content this call returns as sent.
-    await sendViaPort('sticker reaction', () => send.call(sender, jid, snapshotPlainValue(built.content)));
+    await sendViaPort('sticker reaction', () => send.call(sender, jid, snapshotPlainValue(built.content)), timeoutMs);
     return built;
 };
 // ---- minors: footerAudio and product-header (DEFERRED, explicit refusal) ------------------

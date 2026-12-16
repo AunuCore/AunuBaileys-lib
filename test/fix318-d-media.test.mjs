@@ -58,7 +58,7 @@ const chunkBytes = (fourCC, data) => {
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = chunkBytes('VP8L', data)
@@ -150,7 +150,9 @@ test('HB-1018 add. 15: inspect drops a whitespace-only mimetype and a padded url
 	assert.equal(verdict.status, 'ready')
 	assert.equal(verdict.media.directPath, '/v/x')
 	assert.equal(verdict.media.url, undefined)
-	assert.equal(verdict.media.mimetype, undefined)
+	// HB-974 add. 54: a whitespace-only mimetype substitutes
+	// the plain default.
+	assert.equal(verdict.media.mimetype, 'image/jpeg')
 
 	const control = inspectMediaDownload({
 		imageMessage: {

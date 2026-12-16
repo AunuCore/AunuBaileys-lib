@@ -168,15 +168,19 @@ test('(a) receive order is decrypt -> commit -> receipt: the receipt leaves only
 
 	const built = buildOutgoing({ text: 'Halo B' })
 	portB.inject(await incomingNodeFor(a, built.protoBytes, 'IN-1'))
-	await waitFor(() => upserts.length === 1, 'upsert event')
-	assert.deepEqual(order, ['commit', 'receipt'])
+	await waitFor(() => upserts.length === 1 && order.length === 3, 'upsert event and marker clear')
+	// Batch 3.0.25 amendment (HB-698 add. 47): the commit
+	// carries the durable announcePending marker; after the
+	// announce the marker clears in a second commit. The
+	// receipt still leaves only after the first commit.
+	assert.deepEqual(order, ['commit', 'receipt', 'commit'])
 	assert.equal(upserts[0].content.text, 'Halo B')
 	assert.equal(portB.receipts().length, 1)
 	assert.equal(portB.receipts()[0].attrs.id, 'IN-1')
 	service.dispose()
 })
 
-test('(b) dedup: the same node twice yields one upsert, one store entry, and a delivery receipt per delivery (HB-621/627: a redelivery of a committed id is re-receipted, never re-decrypted)', async () => {
+test('(b) dedup: the same node twice yields one upsert, one store entry, and one delivery receipt (HB-561 add. 1: a redelivery of a receipted id is never re-decrypted and draws no second receipt)', async () => {
 	const { a, b } = await pairedProviders()
 	const portB = new FakePort(b, B_JID)
 	const bus = new TypedBus()
@@ -192,9 +196,10 @@ test('(b) dedup: the same node twice yields one upsert, one store entry, and a d
 	await new Promise((resolve) => setTimeout(resolve, 30))
 	assert.equal(upserts.length, 1)
 	assert.ok(service.messageStore.get(A_JID, 'IN-DUP'))
-	// R2 change (HB-621/627): the second delivery hits the dedup branch and
-	// re-sends the delivery receipt instead of decrypting again — 2 receipts.
-	assert.equal(portB.receipts().length, 2)
+	// Batch 3.0.25 amendment (HB-561 add. 1): the second
+	// delivery hits the dedup branch and, the id already
+	// receipted, sends no second receipt — 1 receipt total.
+	assert.equal(portB.receipts().length, 1)
 	service.dispose()
 })
 
@@ -343,7 +348,9 @@ test('poll vote encryption round-trips through decryptVote, and the receive path
 	// the existing session.)
 	await serviceB.send(A_JID, {
 		pollVote: {
-			pollKey: { chat: GROUP, id: poll.id },
+			// HB-914 addendum 13: a group poll key names its
+			// creator as participant.
+			pollKey: { chat: GROUP, id: poll.id, participant: A_JID },
 			encPayload: encrypted.encPayload,
 			encIv: encrypted.encIv
 		}

@@ -211,13 +211,16 @@ test('HB-974 add. 32: an over-ceiling sync timestamp and a zero-width prop hash 
 test('HB-974 add. 32 control: in-domain marks still move', async () => {
 	await withLegacyDir(
 		(creds) => {
-			creds.lastAccountSyncTimestamp = 4_102_444_800
+			// HB-974 addendum 47: a far-future mark is dropped
+			// as corrupt — the in-domain control uses a
+			// current mark.
+			creds.lastAccountSyncTimestamp = Math.floor(Date.now() / 1000)
 			creds.lastPropHash = 'abc123'
 		},
 		{},
 		async (dir) => {
 			const result = await convertLegacyAuthState(dir)
-			assert.equal(result.creds.lastAccountSyncTimestamp, 4_102_444_800)
+			assert.ok(Math.abs(result.creds.lastAccountSyncTimestamp - Math.floor(Date.now() / 1000)) <= 5)
 			assert.equal(result.creds.lastPropHash, 'abc123')
 		}
 	)

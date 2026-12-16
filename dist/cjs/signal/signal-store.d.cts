@@ -7,6 +7,21 @@
 export declare const intrinsicByteLength: (bytes: Uint8Array) => number;
 import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js';
 export declare const isLowOrderCurvePoint: (uCoordinate: Uint8Array) => boolean;
+/**
+ * HB-609 addendum 91: a Curve25519 u-coordinate is canonical
+ * only below the field prime p = 2^255 - 19. The engine's
+ * field arithmetic reduces modulo p (and masks bit 255), so
+ * a non-canonical spelling (bit 255 set, or u in [p, 2^255))
+ * is the SAME point to DH/verify but a different byte string
+ * to every bytewise consumer — the TOFU pin, the distribution
+ * signing-key compare, the chain map keys. A genuine key
+ * pair's u is always canonical, so the shared predicate
+ * refuses the alias spellings at every boundary at once.
+ * The comparison runs on the little-endian bytes against
+ * p's own little-endian spelling (0xed, then 0xff..0xff,
+ * top byte 0x7f), most significant byte first.
+ */
+export declare const isCanonicalCurvePoint: (uCoordinate: Uint8Array) => boolean;
 export interface StoredIdentityKeyPair {
     publicKey: Uint8Array;
     privateKey: Uint8Array;
@@ -18,6 +33,28 @@ export interface StoredIdentityKeyPair {
  * stored `chainKey` corresponds to; `skippedMessageKeys` holds message
  * keys for iterations that were jumped over, oldest first.
  */
+/**
+ * HB-627 addenda 19/20: one inclusive range of iterations
+ * (group) or counters (1:1) whose message keys were
+ * evicted UNUSED. The scalar watermarks beside these
+ * ranges cannot tell a consumed iteration interleaved
+ * below the watermark from a genuinely shed one; the
+ * ranges record exactly what was shed, so classification
+ * by membership keeps consumed iterations on their replay
+ * verdict. Ranges are kept sorted, disjoint and merged;
+ * past the written cap the closest pair merges (bridging
+ * the smallest gap) rather than dropping a verdict.
+ */
+export interface EvictedIterationRange {
+    from: number;
+    through: number;
+}
+export declare const MAX_EVICTED_RANGES = 256;
+export declare const mergeEvictedRanges: (ranges: EvictedIterationRange[]) => EvictedIterationRange[];
+export declare const evictedRangesContain: (ranges: EvictedIterationRange[], iteration: number) => boolean;
+export declare const noteEvictedRange: (ranges: EvictedIterationRange[] | undefined, from: number, through: number) => EvictedIterationRange[];
+/** The ranges a legacy scalar-only record stands for. */
+export declare const legacyEvictedRanges: (evictedThrough: number | undefined) => EvictedIterationRange[];
 export interface SenderKeyState {
     keyId: number;
     iteration: number;
@@ -40,6 +77,15 @@ export interface SenderKeyState {
      * behind `iteration`.
      */
     skippedEvictedThrough?: number;
+    /**
+     * HB-627 addendum 19: the explicit evicted-unused
+     * ranges behind the watermark. When present,
+     * classification is by range membership — the scalar
+     * alone swept consumed iterations below it into the
+     * evicted verdict on every merge jump. Absent on
+     * legacy states, whose scalar keeps its meaning.
+     */
+    skippedEvictedRanges?: EvictedIterationRange[];
     /**
      * The distribution message for this chain as first created
      * (iteration 0, original chain key), present on our own sending
@@ -66,6 +112,15 @@ export interface SessionPruneTombstone {
     chainId: string;
     evictedThrough: number;
     wholeChain: boolean;
+    /**
+     * HB-627 addendum 20: the explicit counters the prune
+     * evicted unused (for a whole-chain prune, the slots
+     * the chain held at removal). When present,
+     * classification is by range membership — the scalar
+     * alone swept consumed counters below it into the
+     * pruned verdict. Absent on legacy tombstones.
+     */
+    evictedRanges?: EvictedIterationRange[];
 }
 /**
  * Copy semantics: a store MAY return live references to its stored

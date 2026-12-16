@@ -132,8 +132,17 @@ const catalogPage = (ids, nextCursor) =>
 
 test('getAllCatalogProducts: walks the cursor chain and merges pages', async () => {
 	const port = new FakePort()
+	// Batch 3.0.25 amendment (HB-1072, item 100): getCatalog
+	// now answers through the recorded Mex read first and
+	// only falls back to the iq read when Mex does not
+	// answer. This walk judges the iq fallback chain, so
+	// the Mex query is refused and the iq pages answer.
 	let call = 0
-	port.responder = () => {
+	port.responder = (queriedNode) => {
+		if (queriedNode.attrs.xmlns === 'w:mex') {
+			throw new Error('mex surface unavailable')
+		}
+
 		call += 1
 		return call === 1 ? catalogPage(['p1'], 'c2') : catalogPage(['p2'], undefined)
 	}
@@ -145,8 +154,10 @@ test('getAllCatalogProducts: walks the cursor chain and merges pages', async () 
 	)
 	assert.equal(out.pagesFetched, 2)
 	assert.equal(out.truncated, false)
-	// The second query carried the first page's cursor.
-	const params = port.queries[1].content[0].content
+	// The second iq query carried the first page's cursor.
+	const iqQueries = port.queries.filter((queriedNode) => queriedNode.attrs.xmlns === 'w:biz:catalog')
+	assert.equal(iqQueries.length, 2)
+	const params = iqQueries[1].content[0].content
 	const after = params.find((entry) => entry.tag === 'after')
 	assert.equal(new TextDecoder().decode(after.content), 'c2')
 })

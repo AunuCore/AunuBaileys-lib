@@ -14,6 +14,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { snapshotPlainValue } from '../dist/esm/services/content.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { MediaService } from '../dist/esm/services/media.js'
 import { PhotoReactions } from '../dist/esm/services/photo-reactions.js'
 import { buildSoundSticker } from '../dist/esm/services/sound-sticker.js'
@@ -133,8 +134,10 @@ const chunk = (cc, data) => {
 	out.set(data, 8)
 	return out
 }
+// Batch 3.0.25 amendment (item 210): one image-data
+// byte past the VP8L header.
 const vp8lWebP = () => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6)
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 7 | (7 << 14), true)
 	const body = chunk('VP8L', data)
@@ -152,7 +155,9 @@ const descriptorUpload = (counter) => async (bytes) => {
 		url: 'https://mmg.whatsapp.net/v/abc',
 		directPath: '/v/abc',
 		fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-		fileEncSha256: new Uint8Array(32).fill(7),
+		// Batch 3.0.25 amendment (item 76): the enc hash is
+		// the one this mediaKey produces over the bytes.
+		fileEncSha256: computeMediaEncSha256(new Uint8Array(32), 'sticker', bytes),
 		mediaKey: new Uint8Array(32),
 		mediaKeyTimestamp: 1_700_000_000
 	}

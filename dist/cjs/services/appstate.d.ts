@@ -311,4 +311,59 @@ export declare class AppStatePatcher implements DomainService {
 }
 /** Encode a one-bool-field inner action message (star/pin/archive/read shape). */
 export declare const boolAction: (value: boolean) => Uint8Array;
+/**
+ * HB-1062 recorded schema facts: the broadcast-list schema
+ * is `business_broadcast_list`, it lives in the `regular`
+ * collection at apiVersion 1, and its mutations are SET
+ * and REMOVE (the patch hash is the patcher's ordinary LT
+ * fold — no schema-specific hash construction is
+ * recorded). The SyncActionValue field number and the
+ * inner action layout are NOT recorded in the ledger, so
+ * the spec builders below take the recorded action bytes
+ * from the caller instead of inventing a field number:
+ * this layer allocates the collection, the version, the
+ * index head (the schema name, the index convention every
+ * recorded schema in this tree follows), the operation,
+ * and the record/event derivation around them.
+ */
+export declare const BUSINESS_BROADCAST_LIST_SCHEMA = "business_broadcast_list";
+export declare const BUSINESS_BROADCAST_LIST_COLLECTION = "regular";
+export declare const BUSINESS_BROADCAST_LIST_API_VERSION = 1;
+/** Local v3 bound on the participants one broadcast-list record names. */
+export declare const MAX_BROADCAST_LIST_PARTICIPANTS = 1024;
+export interface BroadcastListRecord {
+    /** List id (the digit user part of the `<id>@broadcast` address). */
+    id: string;
+    name?: string;
+    /** Member user addresses, in caller order. */
+    participants: string[];
+}
+/** The recorded action a broadcast-list mutation carries: its SyncActionValue field and inner bytes. */
+export interface BroadcastListRecordedAction {
+    actionField: number;
+    actionInner: Uint8Array;
+}
+/** Validate one broadcast-list id: the digit user part of a broadcast address, or the address itself. */
+export declare const validateBroadcastListId: (input: unknown) => string;
+/** Validate one broadcast-list record for a SET mutation or an upsert event. */
+export declare const validateBroadcastListRecord: (input: unknown) => BroadcastListRecord;
+/** The SET patch spec for one broadcast-list record (HB-1062). */
+export declare const broadcastListSetSpec: (recordInput: unknown, actionInput: unknown) => AppStatePatchSpec;
+/** The REMOVE patch spec for one broadcast-list id (HB-1062). */
+export declare const broadcastListRemoveSpec: (idInput: unknown, actionInput: unknown) => AppStatePatchSpec;
+/**
+ * Derive the 'broadcast-lists.upsert' / 'broadcast-lists.delete'
+ * event an applied app-state action represents (HB-1062),
+ * or undefined when the action is not a broadcast-list
+ * mutation. The list id rides the index; the record body
+ * is host-derived from the action's recorded inner bytes,
+ * exactly as other applied actions surface.
+ */
+export declare const broadcastListEventFromAction: (action: AppliedAppStateAction) => {
+    event: "broadcast-lists.upsert";
+    id: string;
+} | {
+    event: "broadcast-lists.delete";
+    id: string;
+} | undefined;
 //# sourceMappingURL=appstate.d.ts.map

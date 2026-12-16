@@ -398,7 +398,11 @@ test('HB-700: redeliveries of a commit-failed message never escalate or reset th
 	await settle()
 	assert.equal(events.escalations.length, 0, 'no escalation from redeliveries of a known commit failure')
 	assert.deepEqual(signal.resetPeerIds, [], 'the healthy session was not reset over a store problem')
-	assert.equal(port.receipts().filter((node) => node.attrs?.type === 'retry').length, 0, 'no retry receipt was drawn by a store failure')
+	// Batch 3.0.25 amendment (HB-609 add. 96): the recoverable
+	// record now draws a recovery receipt on the decrypt-failed
+	// redeliveries — the peer re-encrypts fresh, so the message
+	// is recovered instead of lost; escalation/reset stay off.
+	assert.equal(port.receipts().filter((node) => node.attrs?.type === 'retry').length, 3, 'each recoverable redelivery drew its recovery receipt')
 
 	// Control: with the store recovered, healthy text on the same
 	// session still decrypts and commits — the session survived.
@@ -406,7 +410,8 @@ test('HB-700: redeliveries of a commit-failed message never escalate or reset th
 	port.inject(incomingTextNode(B_JID, 'H-1'))
 	await waitFor(() => events.upserts.length === 1, 'healthy text commits after the storm')
 	assert.equal(events.upserts[0].id, 'H-1')
-	assert.equal(port.receipts().length, 1, 'the healthy message drew its delivery receipt')
+	// 3 recovery receipts (add. 96) + this delivery receipt.
+	assert.equal(port.receipts().filter((node) => node.attrs?.type !== 'retry').length, 1, 'the healthy message drew its delivery receipt')
 	service.dispose()
 })
 

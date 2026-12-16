@@ -30,6 +30,17 @@ const MAX_TIMER_MS = 2_147_483_647;
  * reconnect path already treats as a dropped session.
  */
 const MAX_INBOUND_MESSAGE_BYTES = 16 * 1024 * 1024;
+/**
+ * HB-982 addendum 131: largest queued outbound backlog tolerated
+ * before a send refuses. A peer that stops reading used to grow
+ * the socket's send buffer without bound — memory proportional
+ * to however much the session queued (acks are peer-driven) —
+ * and sendTracked promises never settled. Past the cap the send
+ * refuses structured and the socket terminates into the
+ * failure-close path, exactly like a failed write (HB-891
+ * addendum 4).
+ */
+const MAX_SEND_BUFFER_BYTES = 16 * 1024 * 1024;
 /** HB-982 addendum 48: upgrade-header budgets — 10.001 headers (one value 100.000 chars) were snapshotted and re-sent whole on every reconnect. */
 const MAX_WS_HEADERS = 64;
 const MAX_WS_HEADER_NAME_LENGTH = 256;
@@ -299,6 +310,29 @@ class WsTransport {
             // configuration failure, not a TypeError (HB-772).
             throw new errors_js_1.TransportError('bad-options', 'WsTransport requires an options object with a url');
         }
+        // HB-729 addendum 23: a typo'd key (`keepAliveMS`) used
+        // to drop silently — keepalive stayed off, or a
+        // `reconnect:{enable:false}` typo left reconnect armed.
+        // Unknown keys refuse up front; the enumeration is
+        // guarded against a throwing ownKeys trap.
+        {
+            let keys;
+            try {
+                keys = Object.keys(options);
+            }
+            catch {
+                throw new errors_js_1.TransportError('bad-options', 'WsTransport options could not be read');
+            }
+            const known = new Set(['url', 'headers', 'connectTimeoutMs', 'keepAliveMs', 'partialFrameTimeoutMs', 'reconnect']);
+            if (keys.length > 64) {
+                throw new errors_js_1.TransportError('bad-options', 'WsTransport options carry too many keys');
+            }
+            for (const key of keys) {
+                if (!known.has(key)) {
+                    throw new errors_js_1.TransportError('bad-options', `WsTransport options received an unrecognised key: ${key}`, { key });
+                }
+            }
+        }
         // HB-1004 addendum 56: snapshot every option once at
         // construction, nested reconnect/headers included. The live
         // options object used to be read on every connect, so a host
@@ -403,6 +437,27 @@ class WsTransport {
         }
         let reconnect;
         if (reconnectOption && typeof reconnectOption === 'object') {
+            // HB-729 addendum 23: the nested backoff record
+            // takes the same unknown-key refusal — a typo'd
+            // `baseMS` silently reverted the schedule.
+            {
+                let keys;
+                try {
+                    keys = Object.keys(reconnectOption);
+                }
+                catch {
+                    throw new errors_js_1.TransportError('bad-options', 'WsTransport reconnect options could not be read');
+                }
+                const known = new Set(['baseMs', 'factor', 'maxMs']);
+                if (keys.length > 64) {
+                    throw new errors_js_1.TransportError('bad-options', 'WsTransport reconnect options carry too many keys');
+                }
+                for (const key of keys) {
+                    if (!known.has(key)) {
+                        throw new errors_js_1.TransportError('bad-options', `WsTransport reconnect options received an unrecognised key: ${key}`, { key });
+                    }
+                }
+            }
             // HB-1004 addendum 127: same guarded read for the
             // nested backoff fields.
             let baseMs;
@@ -425,7 +480,16 @@ class WsTransport {
         else {
             reconnect = reconnectOption;
         }
-        this.diagnosticUrl = `${parsedUrl.protocol}//${parsedUrl.host}${parsedUrl.pathname}`;
+        // HB-1018 addendum 107: the diagnostic form is
+        // protocol//host only. Userinfo and query were
+        // already dropped (addendum 91), but the path rode
+        // verbatim into every connect/send/socket error —
+        // a signed URL carrying its token in the path
+        // leaked the whole token to onError and any log
+        // behind it on each failed connection. The host
+        // names the endpoint a diagnostic needs; the path
+        // is the host's routing detail, not the failure's.
+        this.diagnosticUrl = `${parsedUrl.protocol}//${parsedUrl.host}`;
         this.options = {
             url,
             ...(headers !== undefined ? { headers } : {}),
@@ -649,6 +713,37 @@ class WsTransport {
             });
         });
     }
+    /**
+     * HB-982 addendum 131: refuse a send that would push the
+     * socket's queued backlog past the cap. The refusal
+     * terminates the socket into the failure-close path (the
+     * HB-891 addendum 4 treatment): a peer that stopped
+     * reading is a broken session, and queueing more only
+     * grows memory while every tracked send hangs.
+     */
+    assertSendBufferRoom(socket, data) {
+        let buffered = 0;
+        let dataLength = 0;
+        try {
+            buffered = socket.bufferedAmount;
+            dataLength = data.byteLength;
+        }
+        catch {
+            return;
+        }
+        if (typeof buffered !== 'number' || !Number.isFinite(buffered) || buffered + dataLength <= MAX_SEND_BUFFER_BYTES) {
+            return;
+        }
+        if (this.socket === socket && this._state === 'open') {
+            try {
+                socket.terminate();
+            }
+            catch {
+                // The close path owns whatever follows.
+            }
+        }
+        throw new errors_js_1.TransportError('send-buffer-full', `send buffer on connection to ${this.diagnosticUrl} is full (${buffered} bytes queued, cap ${MAX_SEND_BUFFER_BYTES}); the peer is not reading`, { bufferedAmount: buffered, capBytes: MAX_SEND_BUFFER_BYTES });
+    }
     send(data) {
         if (this._state !== 'open' || !this.socket) {
             throw new errors_js_1.TransportError('not-open', `cannot send while transport is ${this._state}`);
@@ -661,10 +756,19 @@ class WsTransport {
             throw new errors_js_1.TransportError('bad-data', 'send requires a Uint8Array');
         }
         const socket = this.socket;
+        this.assertSendBufferRoom(socket, data);
         try {
             socket.send(data, (err) => {
                 if (err) {
-                    this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`));
+                    // HB-1058 addendum 1: a host-ordered close
+                    // errors the queued writes — that is the
+                    // shutdown working, not a peer failure, so
+                    // the send-failed verdict takes the same
+                    // closeExpected gate fail() and the socket
+                    // error handler already carry.
+                    if (!this.closeExpected && this.socket === socket) {
+                        this.emitError(wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`));
+                    }
                     // HB-891 addendum 4: an async write failure
                     // left the socket open and the session
                     // desynchronized — the frame is lost but
@@ -696,12 +800,30 @@ class WsTransport {
             return Promise.reject(new errors_js_1.TransportError('bad-data', 'sendTracked requires a Uint8Array'));
         }
         const socket = this.socket;
+        try {
+            this.assertSendBufferRoom(socket, data);
+        }
+        catch (err) {
+            const error = isTransportErrorValue(err) ? err : wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`);
+            // HB-1058 addendum 1: the rejection always stands;
+            // the onError verdict is gated like send()'s.
+            if (!this.closeExpected && this.socket === socket) {
+                this.emitError(error);
+            }
+            return Promise.reject(copyTransportError(error));
+        }
         return new Promise((resolve, reject) => {
             try {
                 socket.send(data, (err) => {
                     if (err) {
                         const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`);
-                        this.emitError(error);
+                        // HB-1058 addendum 1: see send() — a
+                        // host-ordered close erroring this queued
+                        // write rejects the tracked send but emits
+                        // no peer-failure verdict.
+                        if (!this.closeExpected && this.socket === socket) {
+                            this.emitError(error);
+                        }
                         // HB-891 addendum 4: as send() — a failed
                         // write terminates the socket into the
                         // failure-close path.
@@ -721,7 +843,9 @@ class WsTransport {
             }
             catch (err) {
                 const error = wrapSocketError(err, 'send-failed', `send on connection to ${this.diagnosticUrl} failed`);
-                this.emitError(error);
+                if (!this.closeExpected && this.socket === socket) {
+                    this.emitError(error);
+                }
                 reject(copyTransportError(error));
             }
         });

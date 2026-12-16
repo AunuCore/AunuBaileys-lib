@@ -27,7 +27,7 @@ export interface WebpChunk {
  * structured error when a chunk's declared size overruns the file —
  * the writer-side behaviour; readers use their own guarded walk.
  */
-export declare const readWebpChunks: (webp: Uint8Array) => WebpChunk[];
+export declare const readWebpChunks: (webpInput: Uint8Array) => WebpChunk[];
 /**
  * Canvas size of a WebP: from the VP8X header when the file is
  * extended, otherwise from the image chunk itself ('VP8 ' lossy or

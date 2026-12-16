@@ -505,7 +505,9 @@ test('HB-752 control: a group chatstate with a participant attributes the typing
 	const { port, events } = makePresenceReceiver()
 	port.emitNode('chatstate', chatstate({ from: GROUP, participant: ACTOR }))
 	assert.equal(events.length, 1)
-	assert.equal(events[0].id, ACTOR)
+	// HB-752 addendum 4: the chat slot names the group;
+	// the presences key names the typer.
+	assert.equal(events[0].id, GROUP)
 	assert.equal(events[0].presences[ACTOR].lastKnownPresence, 'composing')
 })
 

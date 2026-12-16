@@ -30,6 +30,7 @@ import { PairingCodeManager } from '../dist/esm/kernel/session/pairing-code.js'
 import { ReconnectTimer } from '../dist/esm/kernel/transport/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { IqClient } from '../dist/esm/services/iq.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { ChatsService } from '../dist/esm/services/chats.js'
 import { AppStatePatcher } from '../dist/esm/services/appstate.js'
 import { MediaService } from '../dist/esm/services/media.js'
@@ -624,7 +625,7 @@ test('HB-676 add. 56: then()-returning-rejected stays isolated at fokus-4 await 
 
 const webpBytes = () => {
 	const bits = 0
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))
@@ -701,11 +702,13 @@ const oggAudio = () => {
 }
 // HB-957 addendum 2 fixture amendment: the descriptor hash
 // is the SHA-256 of the bytes handed to the port.
-const uploadedDescriptor = (bytes) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const uploadedDescriptor = (bytes, mediaType = 'sticker') => ({
 	url: 'https://mmg.whatsapp.net/v/x',
 	directPath: '/v/x',
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: new Uint8Array(32).fill(2),
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(3), mediaType, bytes),
 	mediaKey: new Uint8Array(32).fill(3)
 })
 
@@ -733,7 +736,7 @@ test('HB-676 add. 57: then()-returning-rejected stays isolated at media port awa
 	})
 
 	await delta(async () => {
-		const built = await buildSoundSticker((bytes) => evil(uploadedDescriptor(bytes)), webpBytes(), oggAudio())
+		const built = await buildSoundSticker((bytes, mediaType) => evil(uploadedDescriptor(bytes, mediaType)), webpBytes(), oggAudio())
 		assert.ok(built.protoBytes.length > 0)
 	})
 
@@ -749,7 +752,7 @@ test('HB-676 add. 57: then()-returning-rejected stays isolated at media port awa
 			PEER,
 			webpBytes(),
 			oggAudio(),
-			(bytes) => evil(uploadedDescriptor(bytes))
+			(bytes, mediaType) => evil(uploadedDescriptor(bytes, mediaType))
 		)
 		assert.equal(sends, 1)
 	})
@@ -1921,7 +1924,7 @@ test('HB-676 add. 75: then()-returning-rejected stays isolated at routeNode and 
 			url: rig.url,
 			certRootPublicKey: rig.rootPublicKey,
 			certRootSerial: 0,
-			creds: registeredCreds75(),
+			initialCreds: registeredCreds75(),
 			reconnect: { enabled: false }
 		})
 		let handled = 0
@@ -1971,7 +1974,7 @@ test('HB-676 add. 75: then()-returning-rejected stays isolated at routeNode and 
 				url: rig.url,
 				certRootPublicKey: rig.rootPublicKey,
 				certRootSerial: 0,
-				creds: registeredCreds75(),
+				initialCreds: registeredCreds75(),
 				reconnect: { enabled: false },
 				transportFactory: wrap
 			})

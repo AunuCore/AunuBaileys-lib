@@ -47,6 +47,7 @@ import { TypedBus } from '../dist/esm/bus/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { MediaService, NEWSLETTER_MEDIA_PATH } from '../dist/esm/services/media.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { MemoryMessageStore, MessagesService } from '../dist/esm/services/messages.js'
 import { buildMessageProto } from '../dist/esm/services/message-proto.js'
 import { PhotoReactions } from '../dist/esm/services/photo-reactions.js'
@@ -769,7 +770,9 @@ test('HB-974 control: a complete upload descriptor is cached and reused across s
 				url: 'https://mmg.whatsapp.net/s',
 				mimetype: 'image/webp',
 				fileSha256: sha256(bytes),
-				fileEncSha256: new Uint8Array(32).fill(4),
+				// Batch 3.0.25 amendment (item 76): the enc hash is the
+				// one this mediaKey produces over the uploaded bytes.
+				fileEncSha256: computeMediaEncSha256(KEY, 'sticker', bytes),
 				mediaKey: KEY
 			}
 		},

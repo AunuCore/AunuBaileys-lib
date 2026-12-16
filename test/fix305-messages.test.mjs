@@ -413,18 +413,41 @@ test('HB-609 add.6: invalid-peer-id / invalid-group-id validation failures never
 	two.service.dispose()
 })
 
-test('HB-609 add.7: group no-sender-key / corrupt-sender-key-state load failures never escalate', async () => {
-	for (const code of ['no-sender-key', 'corrupt-sender-key-state']) {
+// Batch 3.0.25 amendment (HB-609 add. 83): the add. 7
+// blanket non-escalation is superseded by persistence
+// accounting — a transient load-phase failure still
+// never escalates, a persistent one reaches the host
+// recovery surface: no-sender-key at the threshold
+// multiple (3), corrupt-sender-key-state on its first
+// failure. Escalation stays reset-free (no 1:1 strike).
+test('HB-609 add.7/add.83: transient group load failures never escalate; persistent ones reach the host surface', async () => {
+	{
 		const { signal, port, events, service } = makeStubService()
-		signal.decryptGroupErrorCode = code
-		for (const id of ['G-1', 'G-2', 'G-3']) {
+		signal.decryptGroupErrorCode = 'no-sender-key'
+		for (const id of ['G-1', 'G-2']) {
 			port.inject(incomingGroupNode(B_JID, id))
 		}
 
 		await settle()
-		assert.equal(events.decryptFailures.length, 3, code)
-		assert.ok(events.decryptFailures.every((e) => e.code === `signal/${code}`))
-		assert.equal(events.escalations.length, 0, `${code} must not escalate`)
+		assert.equal(events.decryptFailures.length, 2)
+		assert.equal(events.escalations.length, 0, 'transient no-sender-key must not escalate')
+		port.inject(incomingGroupNode(B_JID, 'G-3'))
+		await settle()
+		assert.equal(events.decryptFailures.length, 3)
+		assert.equal(events.escalations.length, 1, 'the third persistent failure escalates once')
+		assert.deepEqual(signal.resetPeerIds, [], 'group escalation never resets a 1:1 session')
+		service.dispose()
+	}
+
+	{
+		const { signal, port, events, service } = makeStubService()
+		signal.decryptGroupErrorCode = 'corrupt-sender-key-state'
+		port.inject(incomingGroupNode(B_JID, 'G-1'))
+		await settle()
+		assert.equal(events.decryptFailures.length, 1)
+		assert.ok(events.decryptFailures.every((e) => e.code === 'signal/corrupt-sender-key-state'))
+		assert.equal(events.escalations.length, 1, 'corruption escalates on its first failure')
+		assert.deepEqual(signal.resetPeerIds, [], 'group escalation never resets a 1:1 session')
 		service.dispose()
 	}
 })
@@ -472,7 +495,11 @@ test('HB-736: a distribution processing failure is recorded uncommitted — its 
 	assert.equal(events.decryptFailures.length, 4, 'the processing failure and every redelivery failure are surfaced')
 	assert.equal(events.escalations.length, 0, 'redeliveries of a never-committed distribution never escalate')
 	assert.deepEqual(signal.resetPeerIds, [], 'the healthy 1:1 session was not reset')
-	assert.equal(port.retryReceipts().length, 0)
+	// Batch 3.0.25 amendment (HB-609 add. 96): the uncommitted
+	// record draws a recovery receipt on each decrypt-failed
+	// redelivery so the peer re-encrypts instead of the message
+	// being lost; escalation stays off.
+	assert.equal(port.retryReceipts().length, 3, 'each recoverable redelivery drew its recovery receipt')
 	service.dispose()
 })
 

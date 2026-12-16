@@ -123,7 +123,7 @@ test('HB-1035 add.6: registration fires props, blocklist and privacy init querie
 		await waitFor(() => findIq(rig, 'abt'), 'props init query')
 		const props = findIq(rig, 'abt')
 		assert.equal(props.attrs.type, 'get')
-		assert.equal(props.attrs.to, 's.whatsapp.net', 'HB-1035 addendum 14: server iq `to` is the dictionary-token form')
+		assert.equal(props.attrs.to, '@s.whatsapp.net', 'HB-1035 addendum 32: server iq `to` is the JID-pair form')
 		assert.equal(props.content?.[0]?.tag, 'props')
 		assert.equal(props.content[0].attrs?.protocol, '1')
 		assert.equal(props.content[0].attrs?.hash, undefined)
@@ -173,7 +173,7 @@ test('HB-1035 add.6: dirty account_sync cleans with the previous mark, then pers
 		await waitFor(() => findClean(rig, 'account_sync'), 'account_sync clean iq')
 		const clean = findClean(rig, 'account_sync')
 		assert.equal(clean.attrs.type, 'set')
-		assert.equal(clean.attrs.to, 's.whatsapp.net')
+		assert.equal(clean.attrs.to, '@s.whatsapp.net')
 		assert.equal(clean.content[0].attrs?.timestamp, '111')
 		await waitFor(() => client.creds()?.lastAccountSyncTimestamp === 222, 'new sync mark persisted')
 	} finally {

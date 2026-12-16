@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { PhotoReactions, ReactionTapWatcher } from '../dist/esm/services/photo-reactions.js'
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
@@ -125,7 +126,9 @@ test('item 106: descriptor byte fields are capped by intrinsic length before cop
 
 	// Control: an in-cap descriptor snapshots and sends.
 	const healthy = new PhotoReactions({
-		upload: async (bytes) => good(bytes, { fileEncSha256: new Uint8Array(32).fill(3) }),
+		// Batch 3.0.25 amendment (item 76): the control's enc
+		// hash is the one its mediaKey produces.
+		upload: async (bytes) => good(bytes, { fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(2), 'sticker', bytes) }),
 		send: async () => {
 			sends += 1
 		}

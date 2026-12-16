@@ -155,8 +155,14 @@ export declare class PairingCodeManager {
     private requestInFlight;
     /** Set by cancelPairingCode() while a request is still in flight (HB-677): the pending state does not exist yet at that point, so there is nothing to roll back yet — the flag is what the in-flight request checks before it may create the pending state. Cleared at the next request's entry. */
     private requestCancelled;
+    /** HB-721 addendum 7: the rollback a pairing reset kicked off — tracked so the next request (and dispose) waits for the reset attempt's snapshot restore instead of racing it. */
+    private resetRollback;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     private inFlightRequest;
+    /** HB-721 addendum 6: epoch ms until which a classified 429 cooldown refuses new requests locally, before any query leaves. */
+    private rateLimitCooldownUntil;
+    /** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm rateLimitCooldownUntil. While set, the gate refuses locally (fail closed). */
+    private rateLimitCooldownPendingMs;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     private closed;
     /**
@@ -233,9 +239,35 @@ export declare class PairingCodeManager {
      * pre-request snapshot and leaves no pending state behind.
      */
     requestPairingCode(phoneInput: unknown, customCode?: unknown): Promise<string>;
+    private requestPairingCodeGated;
+    private noteRateLimit;
+    /**
+     * HB-1043 addendum 9: the companion-hello query races the
+     * manager's own timeout — timeoutMs used to be forwarded
+     * to the port and trusted, so a port ignoring it hung the
+     * request (and dispose, which awaits it) forever and the
+     * snapshot rollback never ran. The timer is the manager's
+     * injected one, cleared on settle; a timeout rejects
+     * structured and the caller's rollback proceeds.
+     */
+    private queryBounded;
     private performRequestPairingCode;
     /** Cancel the pending pairing-code request, rolling the provisional credentials back from the snapshot. Returns false when nothing was pending. */
     cancelPairingCode(): Promise<boolean>;
+    /**
+     * HB-721 addendum 7: the pairing machine was reset — the
+     * pending code of the reset attempt ends here, with its
+     * rollback, instead of surviving into the next attempt
+     * (its expiry timer rolling the old snapshot over the
+     * new attempt, its pending record refusing the new
+     * request as a conflict). The detach is synchronous —
+     * no pending state outlives the reset — and the rollback
+     * is tracked for the next request and dispose to await.
+     * An in-flight request is flagged cancelled, the
+     * cancelPairingCode shape: it rolls back and refuses
+     * when the server answers.
+     */
+    resetPendingPairing(): void;
     /** Pairing completed through the normal completion path: the pending state ends without rollback. */
     markPairingCompleted(): void;
     /**
@@ -338,6 +370,20 @@ export declare class PairingCodeManager {
      * P3): its timeout failure is swallowed exactly like any other
      * persistence failure.
      */
+    /**
+     * HB-1050 addendum 4: the snapshot a rollback restores.
+     * The pre-request snapshot predates any advSecretKey
+     * the QR channel minted and persisted while the code
+     * was pending — restoring it verbatim stripped the mint
+     * out from under an already-issued (possibly scanned)
+     * QR, whose device-identity verification then failed
+     * against the live set forever. The adv secret is
+     * identity material, not provisional pairing state: a
+     * live mint the snapshot lacks rides the restore. A
+     * live set that cannot be read or whose adv the creds
+     * boundary refuses falls back to the plain snapshot.
+     */
+    private rollbackSnapshot;
     private rollbackTo;
 }
 //# sourceMappingURL=pairing-code.d.ts.map

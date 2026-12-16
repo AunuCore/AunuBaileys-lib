@@ -352,7 +352,10 @@ const makeClient = (rig, options = {}) => {
 			holder.transport = new FakeTransport(rig)
 			return holder.transport
 		},
-		reconnect: { enabled: true, maxAttempts: 0, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+		// Batch 3.0.25 amendment (HB-729 add. 23): unknown
+		// reconnect keys now refuse at construction; the
+		// fast-recovery intent rides the real backoff shape.
+		reconnect: { enabled: true, backoff: { baseMs: 5, factor: 1, maxMs: 10 } },
 		...options
 	})
 	return { client, holder }
@@ -773,7 +776,8 @@ test('HB-721 add. 3: a closeless handshake failure clears the version memo, so t
 			rig.garbageHello = transports === 1
 			return new FakeTransport(rig)
 		},
-		reconnect: { enabled: true, maxAttempts: 0, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+		// Batch 3.0.25 amendment (HB-729 add. 23): see makeClient.
+		reconnect: { enabled: true, backoff: { baseMs: 5, factor: 1, maxMs: 10 } },
 		fetchLatestVersion: async () => {
 			fetchCalls += 1
 			return fetchCalls === 1 ? [2, 3000, 1111111111] : [2, 3000, 2222222222]

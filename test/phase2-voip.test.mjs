@@ -197,17 +197,25 @@ test('voip: tracked-call registry is bounded at the recorded local cap', () => {
 
 // ---- D-1488-A: DEFERRED outbound surfaces ---------------------------------------------------
 
-test('voip: outbound offer/accept/terminate are structured DEFERRED, never fabricated stanzas', async () => {
+test('voip: outbound offer/accept/terminate send the recorded transition stanzas (HB-1071)', async () => {
 	const port = new FakePort()
+	port.responder = () => node('iq', { type: 'result' })
 	const service = new VoipSignalingService(port)
-	await rejectsCode('voip/deferred-wire-shape')(service.offerCall(PEER))
-	await rejectsCode('voip/deferred-wire-shape')(service.acceptCall('c1'))
-	await rejectsCode('voip/deferred-wire-shape')(service.terminateCall('c1'))
-	assert.equal(port.queries.length, 0, 'a deferred surface must not send anything')
-	assert.equal(port.sent.length, 0)
-	assert.ok(VOIP_DEFERRED_WIRE_SURFACES.includes('outbound-offer-stanza'))
+	const offered = await service.offerCall(PEER, { callId: 'c1' })
+	assert.equal(offered.phase, 'ringing')
+	assert.equal(port.queries.length, 1)
+	assert.equal(port.queries[0].content[0].tag, 'offer')
+	assert.equal(port.queries[0].content[0].attrs['call-id'], 'c1')
+	assert.equal(port.queries[0].content[0].attrs['call-creator'], ME)
+	const ended = await service.terminateCall('c1')
+	assert.equal(ended.phase, 'ended')
+	assert.equal(port.queries[1].content[0].tag, 'terminate')
+	await rejectsCode('voip/invalid-input')(service.acceptCall('nope'))
+	await rejectsCode('voip/invalid-input')(service.terminateCall('nope'))
+	assert.ok(!VOIP_DEFERRED_WIRE_SURFACES.includes('outbound-offer-stanza'))
 	assert.ok(VOIP_DEFERRED_WIRE_SURFACES.includes('relay-transport-wire-protocol'))
 	assert.ok(VOIP_DEFERRED_WIRE_SURFACES.includes('media-engine-implementation'))
+	service.dispose()
 })
 
 // ---- D-1488-A: media engine + feeder ports ------------------------------------------------------
@@ -401,12 +409,12 @@ test('username: local format guard accepts structural names and rejects the rest
 
 // ---- D-1488-C: USync username query ------------------------------------------------------------------------
 
-// The server address in `to` is the bare dictionary token
-// (03): the JID-pair form (fa 00 03) an earlier addendum
-// froze was refuted by the field flight — the healthy flow
-// addresses the server with the bare token (fix320-server-jid).
+// The server address in `to` is the JID pair with an empty
+// user (fa 00 03): HB-1035 addendum 32 refuted addendum 14's
+// bare-token reading — the donor encoder addresses the server
+// with the JID-pair form (fix320-server-jid, fix325).
 const USYNC_USERNAME_GOLDEN =
-	'00f80819110304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103'
+	'00f8081911fa000304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103'
 
 test('username: query node golden vector matches the recorded usync pattern bytes', () => {
 	const built = buildUsernameQueryNode([PEER], { sid: '0123456789abcdef' })

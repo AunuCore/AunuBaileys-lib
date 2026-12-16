@@ -358,9 +358,19 @@ test('communities: communityFetchAllParticipating parses the communities node an
 		sent.content[0].content.map((child) => child.tag),
 		['participants', 'description']
 	)
-	assert.equal(bus.emitted.length, 1)
+	// HB-865 addendum 5: the bulk also invalidates each refreshed
+	// id so the group cache refetches instead of serving the
+	// pre-read entry (the full records never merge).
+	assert.equal(bus.emitted.length, 3)
 	assert.equal(bus.emitted[0].event, 'groups.update')
 	assert.equal(bus.emitted[0].payload.groups.length, 2)
+	assert.deepEqual(
+		bus.emitted.slice(1).map((entry) => [entry.event, entry.payload.id]),
+		[
+			['group-participants.update', COMMUNITY_JID],
+			['group-participants.update', '120363000000000055@g.us']
+		]
+	)
 })
 
 // ---- guards -------------------------------------------------------------------

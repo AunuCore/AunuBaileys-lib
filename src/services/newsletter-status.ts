@@ -38,7 +38,7 @@ import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { assertIqOk, attrOf, isCleanIdentifier, stanzaErrorOf } from './iq.js'
+import { SERVER_JID, assertIqOk, attrOf, childOf, isCleanIdentifier, iterateChildren, stanzaErrorOf, textOf } from './iq.js'
 import { buildMessageProto, contentKindOf, parseMessageProto, type ContentInput } from './message-proto.js'
 import { assertSendableMedia, generateMessageId } from './messages.js'
 import type { NewsletterMetadata } from './newsletter.js'
@@ -298,11 +298,53 @@ export interface ChannelStatusPublishInput {
 	id: string
 	/** Status content: any content value the tree message encoder supports. */
 	content: ContentInput
-	/** Stanza type attribute; the recorded example is 'text'. Defaults to 'text'. */
+	/** Stanza type attribute; the recorded example is 'text'. Defaults to 'text', or 'media' when a media id is carried (D-1704-C addendum 2). */
 	type?: string
+	/** D-1704-C addendum 2: uploaded-media id stamped as the stanza's media_id attribute. */
+	mediaId?: string
+	/** D-1704-C addendum 2: media kind stamped as the <plaintext> mediatype attribute (the recorded image/video publish). */
+	mediaType?: string
+	/** D-1704-C addendum 2: merge the recorded newsletter-status attribution into the content context (object-level; see buildChannelStatusAttribution). */
+	attribution?: boolean
 }
 
-/** Build the recorded channel-status publish stanza (D-1704-C addendum 1). */
+/** D-1704-C addendum 2: the recorded status-attribution type for a newsletter status (statusAttributions type 9). */
+export const NEWSLETTER_STATUS_ATTRIBUTION_TYPE = 9
+
+export interface ChannelStatusAttribution {
+	statusAttributions: { type: number }[]
+	featureEligibilities: { canBeReshared: boolean }
+}
+
+/**
+ * D-1704-C addendum 2: the recorded attribution object a
+ * channel-status publish carries — a statusAttributions entry of
+ * type NEWSLETTER_STATUS_ATTRIBUTION_TYPE (9) and a
+ * featureEligibilities.canBeReshared of true. The proto layer
+ * encodes it into the content's ContextInfo (statusAttributions
+ * field 65, featureEligibilities field 49 with canBeReshared
+ * field 4) when the publish content carries it.
+ */
+export const buildChannelStatusAttribution = (): ChannelStatusAttribution => ({
+	statusAttributions: [{ type: NEWSLETTER_STATUS_ATTRIBUTION_TYPE }],
+	featureEligibilities: { canBeReshared: true }
+})
+
+/**
+ * Merge the recorded channel-status attribution into one content
+ * value's context (object level, D-1704-C addendum 2). A
+ * non-object content cannot carry a context and is refused
+ * structured instead of silently dropping the attribution.
+ */
+export const applyChannelStatusAttribution = (content: ContentInput): ContentInput => {
+	if (!isRecord(content)) {
+		return fail('invalid-input', 'channel status attribution needs object content to carry its context')
+	}
+
+	return { ...(content as Record<string, unknown>), channelStatusAttribution: buildChannelStatusAttribution() } as unknown as ContentInput
+}
+
+/** Build the recorded channel-status publish stanza (D-1704-C addenda 1-2). */
 export const buildChannelStatusPublishNode = (input: ChannelStatusPublishInput): BinaryNode => {
 	const record = reqRecord(input, 'channel status publish input')
 	const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'))
@@ -312,13 +354,36 @@ export const buildChannelStatusPublishNode = (input: ChannelStatusPublishInput):
 		fail('invalid-input', 'a channel status needs content')
 	}
 
+	// D-1704-C addendum 2: a media publish stamps media_id on
+	// the <status> stanza and mediatype on its <plaintext>
+	// child, with type 'media' for the recorded image/video
+	// publish. Both facets take the clean-identifier binding
+	// every other stamped identifier here takes.
+	const mediaIdRaw = hostRead(() => record['mediaId'], 'invalid-input')
+	const mediaId = mediaIdRaw !== undefined ? reqString(mediaIdRaw, 'channel status mediaId') : undefined
+	if (mediaId !== undefined && !isCleanIdentifier(mediaId)) {
+		fail('invalid-input', 'channel status mediaId must be a clean identifier', { what: 'mediaId' })
+	}
+
+	const mediaTypeRaw = hostRead(() => record['mediaType'], 'invalid-input')
+	const mediaType = mediaTypeRaw !== undefined ? reqString(mediaTypeRaw, 'channel status mediaType') : undefined
+	if (mediaType !== undefined && !isCleanIdentifier(mediaType)) {
+		fail('invalid-input', 'channel status mediaType must be a clean identifier', { what: 'mediaType' })
+	}
+
+	const attributionRaw = hostRead(() => record['attribution'], 'invalid-input')
+	if (attributionRaw !== undefined && typeof attributionRaw !== 'boolean') {
+		fail('invalid-input', 'channel status attribution must be a boolean when present', { what: 'attribution' })
+	}
+
 	const typeRaw = hostRead(() => record['type'], 'invalid-input')
-	const type = typeRaw !== undefined ? reqString(typeRaw, 'channel status type') : 'text'
-	const protoBytes = buildMessageProto(contentRaw as ContentInput)
+	const type = typeRaw !== undefined ? reqString(typeRaw, 'channel status type') : mediaId !== undefined ? 'media' : 'text'
+	const content = attributionRaw === true ? applyChannelStatusAttribution(contentRaw as ContentInput) : (contentRaw as ContentInput)
+	const protoBytes = buildMessageProto(content)
 	return {
 		tag: 'status',
-		attrs: { to: jid, id, type },
-		content: [{ tag: 'plaintext', attrs: {}, content: protoBytes }]
+		attrs: { to: jid, id, type, ...(mediaId !== undefined ? { media_id: mediaId } : {}) },
+		content: [{ tag: 'plaintext', attrs: mediaType !== undefined ? { mediatype: mediaType } : {}, content: protoBytes }]
 	}
 }
 
@@ -408,6 +473,105 @@ export const parseChannelStatusNode = (node: unknown): ChannelStatusReceived => 
 	}
 }
 
+// ---- channel status list (D-1704-C addendum 2) --------------------------------------
+//
+// The recorded status-list read: an iq to the server in the
+// 'newsletter' namespace, type get, whose <statuses> child names
+// the channel (type="jid", jid, count). The reply carries one
+// <status> entry per status — id, server_id, t, type, is_sender —
+// with a <plaintext> child whose mediatype names the media kind.
+
+export interface ChannelStatusListEntry {
+	id: string
+	serverId?: string
+	/** Stanza `t` (epoch seconds) as ms, when stated strictly. */
+	messageTimestamp?: number
+	type?: string
+	isSender: boolean
+	mediaType?: string
+}
+
+/** D-1704-C addendum 2: status entries one list parse examines (invariant A). */
+const MAX_CHANNEL_STATUS_LIST_ENTRIES = 1024
+
+/** Build the recorded channel-status list iq (D-1704-C addendum 2). */
+export const buildChannelStatusListNode = (jid: string, count?: number): BinaryNode => {
+	const channelJid = reqNewsletterJid(jid)
+	// The count is a bounded positive integer; an unusable
+	// count takes the recorded default page instead of
+	// departing as a fabricated bound.
+	const boundedCount =
+		typeof count === 'number' && Number.isFinite(count) ? Math.min(MAX_CHANNEL_STATUS_LIST_ENTRIES, Math.max(1, Math.trunc(count))) : 25
+	return {
+		tag: 'iq',
+		attrs: { to: SERVER_JID, xmlns: 'newsletter', type: 'get' },
+		content: [{ tag: 'statuses', attrs: { type: 'jid', jid: channelJid, count: String(boundedCount) } }]
+	}
+}
+
+/**
+ * Parse a channel-status list reply (D-1704-C addendum 2): the
+ * <status> entries under the reply's <statuses> child (or the
+ * reply node itself when it is the statuses container). An entry
+ * without a clean id states no status and is skipped; `t` parses
+ * strictly like the receive parser's; is_sender 'true' is the
+ * only sender spelling.
+ */
+export const parseChannelStatusList = (node: unknown): ChannelStatusListEntry[] => {
+	if (!isRecord(node)) {
+		return fail('invalid-response', 'a channel status list reply must be a stanza node')
+	}
+
+	const reply = node as unknown as BinaryNode
+	let container: BinaryNode | undefined
+	try {
+		container = reply.tag === 'statuses' ? reply : childOf(reply, 'statuses')
+	} catch {
+		container = undefined
+	}
+
+	if (container === undefined) {
+		return fail('invalid-response', 'a channel status list reply carried no <statuses> node')
+	}
+
+	const entries: ChannelStatusListEntry[] = []
+	let examined = 0
+	for (const { tag, node: entry } of iterateChildren(container)) {
+		examined += 1
+		if (examined > MAX_CHANNEL_STATUS_LIST_ENTRIES) {
+			break
+		}
+
+		if (tag !== 'status') {
+			continue
+		}
+
+		const id = attrOf(entry, 'id')
+		if (!isCleanIdentifier(id)) {
+			continue
+		}
+
+		const serverId = attrOf(entry, 'server_id')
+		const tRaw = attrOf(entry, 't')
+		const tSeconds = typeof tRaw === 'string' && /^[0-9]+$/.test(tRaw) ? Number(tRaw) : Number.NaN
+		const type = attrOf(entry, 'type')
+		const plain = childOf(entry, 'plaintext')
+		const mediaType = plain !== undefined ? attrOf(plain, 'mediatype') : undefined
+		entries.push({
+			id,
+			...(isCleanIdentifier(serverId) ? { serverId } : {}),
+			...(Number.isSafeInteger(tSeconds) && tSeconds > 0 && tSeconds <= MAX_STATUS_TIMESTAMP_SECONDS
+				? { messageTimestamp: tSeconds * 1000 }
+				: {}),
+			...(isCleanIdentifier(type) ? { type } : {}),
+			isSender: attrOf(entry, 'is_sender') === 'true',
+			...(isCleanIdentifier(mediaType) ? { mediaType } : {})
+		})
+	}
+
+	return entries
+}
+
 // ---- channel status receive wiring (D-1704-C, receive side) -------------------------
 //
 // The parser above has existed since the publish shape was recorded;
@@ -477,6 +641,16 @@ export const buildChannelStatusAckNode = (node: unknown): BinaryNode | undefined
 	const recipient = attrOf(stanza, 'recipient')
 	if (isCleanIdentifier(recipient)) {
 		attrs['recipient'] = recipient
+	}
+
+	// D-1704-C addendum 2: the recorded status ack layout
+	// (class="status") also carries the stanza's server_id
+	// and echoes a <status server_id> child — the server
+	// names the status by its server id, not only by the
+	// stanza id the ack's own id attribute echoes.
+	if (isCleanIdentifier(serverIdAttr)) {
+		attrs['server_id'] = serverIdAttr
+		return { tag: 'ack', attrs, content: [{ tag: 'status', attrs: { server_id: serverIdAttr } }] }
 	}
 
 	return { tag: 'ack', attrs }
@@ -585,11 +759,9 @@ export class ChannelStatusReceiver implements DomainService {
 					return
 				}
 
-				try {
-					this.handleStatusNode(node)
-				} catch {
+				void this.handleStatusNode(node, generation).catch(() => {
 					// Peer data must never break the receive loop.
-				}
+				})
 			})
 		} catch (error) {
 			this.subscriptionGeneration += 1
@@ -684,7 +856,7 @@ export class ChannelStatusReceiver implements DomainService {
 		}
 	}
 
-	private handleStatusNode(node: BinaryNode): void {
+	private async handleStatusNode(node: BinaryNode, generation: number): Promise<void> {
 		let received: ChannelStatusReceived | undefined
 		try {
 			received = parseChannelStatusNode(node)
@@ -699,30 +871,38 @@ export class ChannelStatusReceiver implements DomainService {
 			// and every redelivery emitted again. The status
 			// is acked after its emit; a redelivery of an
 			// already-emitted (channelJid, id) is acked
-			// without a second emit. The dedupe mark lands
-			// only after the emit succeeds — an emit that
-			// throws leaves the stanza unacked and unmarked,
-			// so its redelivery retries the emit instead of
-			// being swallowed.
+			// without a second emit.
+			// HB-1051 addendum 2: the ack departed before an
+			// async emit settled — a rejecting emit lost the
+			// status permanently (acked, marked, never
+			// delivered), and a sync emit throw escaped to
+			// the receive-loop catch with no ack at all, so
+			// the redelivery looped on the same throw. The
+			// emit is awaited first: the dedupe mark lands
+			// only after it succeeds, and an emit failure
+			// (sync or async) withholds both mark and ack,
+			// so the redelivery retries the emit.
 			dedupeKey = JSON.stringify([received.channelJid, received.id])
 			if (!this.seenStatuses.has(dedupeKey)) {
-				const emitResult: unknown = this.busEmit?.('newsletter.channel-status', { status: received })
+				try {
+					await adoptThenable(this.busEmit?.('newsletter.channel-status', { status: received }) as unknown as PromiseLike<unknown>)
+				} catch {
+					return
+				}
+
 				this.seenStatuses.set(dedupeKey, true)
 				while (this.seenStatuses.size > MAX_CHANNEL_STATUS_DEDUPE) {
 					const oldest = this.seenStatuses.keys().next().value as string
 					this.seenStatuses.delete(oldest)
 				}
-
-				// HB-676 addendum 118: an async emit result was
-				// discarded — its rejection orphaned after the
-				// dedupe mark landed. Settle it; a rejected
-				// emit releases the mark so the redelivery
-				// retries the emit.
-				const markKey = dedupeKey
-				void adoptThenable(emitResult as PromiseLike<unknown>).then(undefined, () => {
-					this.seenStatuses.delete(markKey)
-				})
 			}
+		}
+
+		// HB-1051 addendum 2: the subscription is re-checked
+		// before the ack departs — a dispose during the emit
+		// await must not ack for a dead subscription.
+		if (!this.subscribed || generation !== this.subscriptionGeneration) {
+			return
 		}
 
 		const ack = buildChannelStatusAckNode(node)
@@ -730,17 +910,11 @@ export class ChannelStatusReceiver implements DomainService {
 			// HB-676 addendum 118: the ack send's async result
 			// was discarded the same way — a rejected ack
 			// orphaned and the dedupe mark kept the status
-			// from ever re-acking. Settle it; an ack failure
-			// (sync or async) releases the mark so the
-			// redelivery emits and acks again.
+			// from ever re-acking. The ack is awaited; an ack
+			// failure (sync or async) releases the mark so
+			// the redelivery emits and acks again.
 			try {
-				const ackResult: unknown = this.portSendNode(ack)
-				const markKey = dedupeKey
-				void adoptThenable(ackResult as PromiseLike<unknown>).then(undefined, () => {
-					if (markKey !== undefined) {
-						this.seenStatuses.delete(markKey)
-					}
-				})
+				await adoptThenable(this.portSendNode(ack) as unknown as PromiseLike<unknown>)
 			} catch {
 				if (dedupeKey !== undefined) {
 					this.seenStatuses.delete(dedupeKey)
@@ -770,8 +944,14 @@ export interface ChannelStatusPostInput {
 	jid: string
 	/** Status content: any content value the tree message encoder supports. */
 	content: ContentInput
-	/** Stanza type attribute. Required for non-text content; text content defaults to 'text'. */
+	/** Stanza type attribute. Required for non-text content; text content defaults to 'text', a media publish to 'media'. */
 	type?: string
+	/** D-1704-C addendum 2: uploaded-media id for a media publish. */
+	mediaId?: string
+	/** D-1704-C addendum 2: media kind for a media publish. */
+	mediaType?: string
+	/** D-1704-C addendum 2: merge the recorded newsletter-status attribution into the content context. */
+	attribution?: boolean
 }
 
 export interface ChannelStatusPostResult {
@@ -782,6 +962,11 @@ export interface ChannelStatusPostResult {
 
 export class ChannelStatusService implements DomainService {
 	readonly name = 'channel-status'
+	// HB-631 addendum 11: the send-only services carried no
+	// dispose latch — a disposed service kept posting. The
+	// latch refuses every public surface after dispose;
+	// start() clears it (the chats shape).
+	private disposedFlag = false
 
 	constructor(
 		private readonly port: SessionPort,
@@ -801,15 +986,25 @@ export class ChannelStatusService implements DomainService {
 		}
 	}
 
-	// Send-only surface: no port subscription is owned, so there is
-	// nothing to release — start/dispose are no-ops, mirroring the
-	// tree's other send-only services (ChatsService).
-	start(): void {}
+	// Send-only surface: no port subscription is owned, so
+	// start/dispose only move the HB-631 addendum 11 latch.
+	start(): void {
+		this.disposedFlag = false
+	}
 
-	dispose(): void {}
+	dispose(): void {
+		this.disposedFlag = true
+	}
+
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the channel status service has been disposed', {})
+		}
+	}
 
 	/** Post one status to a channel the caller owns or administers. */
 	async postStatus(input: ChannelStatusPostInput): Promise<ChannelStatusPostResult> {
+		this.assertLive()
 		const record = reqRecord(input, 'channel status post input')
 		const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'))
 		// HB-1004 addendum 114: pin content and type once — each
@@ -823,10 +1018,19 @@ export class ChannelStatusService implements DomainService {
 
 		const content = contentRaw as ContentInput
 		const kind = contentKindOf(content)
+		// D-1704-C addendum 2: a media publish carries its
+		// media facets through to the builder; the recorded
+		// type for it is 'media', so a media post needs no
+		// explicit type the way other non-text kinds do.
+		const mediaIdRaw = hostRead(() => record['mediaId'], 'invalid-input')
+		const mediaTypeRaw = hostRead(() => record['mediaType'], 'invalid-input')
+		const attributionRaw = hostRead(() => record['attribution'], 'invalid-input')
 		let type: string
 		const typeRaw = hostRead(() => record['type'], 'invalid-input')
 		if (typeRaw !== undefined) {
 			type = reqString(typeRaw, 'channel status type')
+		} else if (mediaIdRaw !== undefined) {
+			type = 'media'
 		} else if (kind === 'text') {
 			type = 'text'
 		} else {
@@ -883,7 +1087,15 @@ export class ChannelStatusService implements DomainService {
 		}
 
 		const id = generateMessageId()
-		const node = buildChannelStatusPublishNode({ jid, id, content, type })
+		const node = buildChannelStatusPublishNode({
+			jid,
+			id,
+			content,
+			type,
+			...(mediaIdRaw !== undefined ? { mediaId: mediaIdRaw as string } : {}),
+			...(mediaTypeRaw !== undefined ? { mediaType: mediaTypeRaw as string } : {}),
+			...(attributionRaw !== undefined ? { attribution: attributionRaw as boolean } : {})
+		})
 		// HB-676 addendum 93: sendNode is typed void, so an
 		// async host implementation is type-legal — discarding
 		// its result orphaned the rejection and resolved the
@@ -909,6 +1121,7 @@ export class ChannelStatusService implements DomainService {
 
 	/** Post a plain-text status to a channel the caller owns or administers. */
 	async postTextStatus(jid: string, text: string): Promise<ChannelStatusPostResult> {
+		this.assertLive()
 		// HB-1018 addendum 16: whitespace-only text posted as a
 		// false success; it is empty, like '' already was.
 		if (typeof text !== 'string' || text.trim().length === 0 || hasLoneSurrogate(text)) {
@@ -917,6 +1130,39 @@ export class ChannelStatusService implements DomainService {
 
 		return this.postStatus({ jid, content: { text } })
 	}
+
+	/**
+	 * D-1704-C addendum 2: read one channel's status list
+	 * through the recorded list iq. The service is send-only
+	 * by construction, so a port without a query slot is a
+	 * structured invalid-port refusal here, never a raw
+	 * TypeError on first use.
+	 */
+	async fetchStatuses(jid: string, count?: number): Promise<ChannelStatusListEntry[]> {
+		this.assertLive()
+		const node = buildChannelStatusListNode(jid, count)
+		const querySlot = readPortMethod(this.port, 'query')
+		if (!isLiveFunction(querySlot)) {
+			return fail('invalid-port', 'ChannelStatusService.fetchStatuses requires a session port with query')
+		}
+
+		let result: BinaryNode
+		try {
+			const query = (querySlot as SessionPort['query']).bind(this.port)
+			result = await adoptThenable(query(node))
+		} catch (error) {
+			if (isKernelErrorValue(error)) {
+				throw error
+			}
+
+			return fail('send-failed', `the channel status list query failed: ${safeErrorMessage(error)}`, {
+				reason: safeErrorMessage(error)
+			})
+		}
+
+		assertIqOk(result, 'newsletter-status:list')
+		return parseChannelStatusList(result)
+	}
 }
 
 // ---- ack parsing ------------------------------------------------------------------
@@ -924,6 +1170,8 @@ export class ChannelStatusService implements DomainService {
 export interface NewsletterStatusAck {
 	id?: string
 	serverId?: string
+	/** D-1704-C addendum 2: the <status server_id> echo child the recorded ack layout carries, when stated. */
+	echoedServerId?: string
 }
 
 /**
@@ -939,14 +1187,6 @@ export const parseNewsletterStatusAck = (node: unknown): NewsletterStatusAck => 
 	}
 
 	const ackNode = node as unknown as BinaryNode
-	const info = stanzaErrorOf(ackNode)
-	if (info !== undefined) {
-		fail('ack-error', `the newsletter status was rejected${info.text ? `: ${info.text}` : ''}`, {
-			...(info.code !== undefined ? { stanzaCode: info.code } : {}),
-			...(info.text !== undefined ? { stanzaText: info.text } : {})
-		})
-	}
-
 	const attrsRaw = hostRead(() => ackNode.attrs, 'invalid-ack')
 	const attrs = isRecord(attrsRaw) ? attrsRaw : {}
 	// HB-1018 addendum 9: a whitespace-bearing ack id/server_id
@@ -957,13 +1197,42 @@ export const parseNewsletterStatusAck = (node: unknown): NewsletterStatusAck => 
 		typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) && !hasLoneSurrogate(value) ? value : undefined
 	const id = nonBlankAttr(hostRead(() => attrs['id'], 'invalid-ack'))
 	const serverId = nonBlankAttr(hostRead(() => attrs['server_id'], 'invalid-ack'))
-	if (id === undefined && serverId === undefined) {
+	// D-1704-C addendum 2: the recorded ack layout also
+	// echoes a <status server_id> child and may carry an
+	// <application_error> facet beside the stanza error —
+	// both were discarded, so a rejection named neither
+	// the status it rejected nor its application cause.
+	// The echo surfaces on the ack (and in the rejection
+	// context); an application_error is a rejection like
+	// the stanza error, surfaced in the same context.
+	const echoNode = childOf(ackNode, 'status')
+	const echoedServerId = echoNode !== undefined ? nonBlankAttr(attrOf(echoNode, 'server_id')) : undefined
+	const applicationErrorNode = childOf(ackNode, 'application_error')
+	const applicationCode = applicationErrorNode !== undefined ? nonBlankAttr(attrOf(applicationErrorNode, 'code')) : undefined
+	const applicationTextRaw = applicationErrorNode !== undefined ? (attrOf(applicationErrorNode, 'text') ?? textOf(applicationErrorNode)) : undefined
+	const applicationText =
+		typeof applicationTextRaw === 'string' && applicationTextRaw.length > 0 ? applicationTextRaw.slice(0, 256) : undefined
+	const info = stanzaErrorOf(ackNode)
+	if (info !== undefined || applicationErrorNode !== undefined) {
+		const text = info?.text ?? applicationText
+		fail('ack-error', `the newsletter status was rejected${text ? `: ${text}` : ''}`, {
+			...(info?.code !== undefined ? { stanzaCode: info.code } : {}),
+			...(info?.text !== undefined ? { stanzaText: info.text } : {}),
+			...(applicationCode !== undefined ? { applicationCode } : {}),
+			...(applicationText !== undefined ? { applicationText } : {}),
+			...(serverId !== undefined ? { serverId } : {}),
+			...(echoedServerId !== undefined ? { echoedServerId } : {})
+		})
+	}
+
+	if (id === undefined && serverId === undefined && echoedServerId === undefined) {
 		fail('invalid-ack', 'a newsletter status ack carries neither an id nor a server_id')
 	}
 
 	return {
 		...(id !== undefined ? { id } : {}),
-		...(serverId !== undefined ? { serverId } : {})
+		...(serverId !== undefined ? { serverId } : {}),
+		...(echoedServerId !== undefined ? { echoedServerId } : {})
 	}
 }
 

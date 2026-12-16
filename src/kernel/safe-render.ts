@@ -72,6 +72,24 @@ const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(
 	'byteOffset'
 )?.get as ((this: Uint8Array) => number) | undefined
 
+/**
+ * A plain view over the intrinsic bytes (same buffer, no copy),
+ * for header-only walks that must not materialise a peer
+ * document. Undefined when the view is unmeasurable.
+ */
+export const intrinsicBytesView = (bytes: Uint8Array): Uint8Array | undefined => {
+	try {
+		const length = intrinsicByteLength(bytes)
+		if (length < 0 || !typedArrayBufferGetter || !typedArrayByteOffsetGetter) {
+			return undefined
+		}
+
+		return new Uint8Array(typedArrayBufferGetter.call(bytes), typedArrayByteOffsetGetter.call(bytes), length)
+	} catch {
+		return undefined
+	}
+}
+
 /** A copy of the view's intrinsic bytes, ignoring any shadowed length claim. */
 export const copyIntrinsicBytes = (bytes: Uint8Array): Uint8Array => {
 	// HB-1004 addendum 270: the copy used to ride the view's

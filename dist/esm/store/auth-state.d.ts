@@ -1,6 +1,22 @@
 import { type CredsStore, type PairingWindowStore } from '../kernel/session/creds.js';
 import { type SignalStore } from '../signal/signal-store.js';
 /**
+ * HB-676 addendum 91: one wrap for every host-backend call. A
+ * backend answering with a wrong-shaped value already took the
+ * structured corrupt-record verdict, but a backend method that
+ * threw synchronously or rejected with a plain Error escaped
+ * load/save raw — a host branching on structured codes received
+ * an unclassifiable Error indistinguishable from a programming
+ * bug. KernelErrors pass through untouched (the backend's own
+ * structured verdict); anything else becomes
+ * `auth-state/backend-failed` carrying a sanitized reason. The
+ * invoke thunk keeps a synchronous throw inside the wrap, and
+ * adoptThenable keeps the HB-676 addenda 58/65/72 thenable
+ * settlement.
+ */
+/** HB-1043 addendum 12: default bound on one host-backend call. Mirrors the file-lock deadline — a legitimate backend call (a lock wait, a large file rewrite) settles well inside it, and a host with slower storage raises it through backendTimeoutMs. */
+export declare const DEFAULT_BACKEND_TIMEOUT_MS = 60000;
+/**
  * The one persistence contract every backend implements. Keys and
  * values are strings; byte material is base64 inside JSON records
  * built by the adapter, never by backends. `list` returns every FULL
@@ -53,6 +69,13 @@ export interface AuthStateOptions {
      * resumes once a later save fits within its collection's cap.
      */
     onEvict?: (eviction: AuthStoreEviction) => void;
+    /**
+     * Bound on one host-backend call in ms (HB-1043 addendum 12):
+     * a backend call that never settles fails structured at the
+     * bound instead of parking its load/save forever. Default
+     * 60_000.
+     */
+    backendTimeoutMs?: number;
 }
 export interface AuthState {
     credsStore: CredsStore & PairingWindowStore;
@@ -105,6 +128,8 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private fileStamp;
     private stampKnown;
     private tail;
+    /** HB-1059 addendum 5: queued + running writes on the tail chain (see enqueueWrite). */
+    private writeDepth;
     private writeCounter;
     private readonly instanceId;
     private closed;
@@ -221,8 +246,17 @@ export declare class SqlKeyValueStore implements AuthKeyValueStore {
     private readonly dialect;
     private readonly table;
     private ready;
-    constructor(client: SqlAuthClient, dialect: SqlDialect, table?: string);
+    /**
+     * HB-1043 addendum 24: wait for every SQL write
+     * issued so far to really settle. The auth-state
+     * adapter drains this through its write funnel so a
+     * write that lost its timeout race lands before the
+     * next write on its chain, never behind it.
+     */
+    drainBackendWrites(): Promise<void>;
+    constructor(client: SqlAuthClient, dialect: SqlDialect, table?: string, backendTimeoutMs?: number);
     private placeholder;
+    private checkDialectKey;
     private ensureTable;
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
@@ -265,13 +299,22 @@ export interface MongoAuthCollection {
      * against the one-argument shape keeps working (it simply
      * returns whole documents, whose values the list path
      * ignores as before).
+     * HB-982 addendum 144: the options also carry a limit
+     * (the walk bound plus one) so a conforming driver
+     * bounds the materialisation in the query; a cursor
+     * that can step document by document (next/close, the
+     * real driver's shape) is iterated instead of
+     * toArray'd, and the walk stops at the same bound.
      */
     find(filter: Record<string, unknown>, options?: {
         projection?: {
             _id: 1;
         };
+        limit?: number;
     }): {
         toArray(): Promise<MongoAuthDocument[]>;
+        next?(): Promise<MongoAuthDocument | null>;
+        close?(): Promise<void> | void;
     };
 }
 export declare class MongoKeyValueStore implements AuthKeyValueStore {
@@ -279,7 +322,8 @@ export declare class MongoKeyValueStore implements AuthKeyValueStore {
     private readonly updateOne;
     private readonly deleteOne;
     private readonly find;
-    constructor(collection: MongoAuthCollection);
+    private readonly backendTimeoutMs;
+    constructor(collection: MongoAuthCollection, backendTimeoutMs?: number);
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
@@ -318,7 +362,7 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
     private readonly keysCommand;
     private readonly scanCommand;
     private readonly keyPrefix;
-    constructor(client: RedisAuthClient, keyPrefix?: string);
+    constructor(client: RedisAuthClient, keyPrefix?: string, backendTimeoutMs?: number);
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;

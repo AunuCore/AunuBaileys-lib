@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { MediaService, isValidMediaDirectPath } from '../dist/esm/services/media.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
 import { buildSoundSticker, sendSoundSticker } from '../dist/esm/services/sound-sticker.js'
 import { buildSticker, sendSticker } from '../dist/esm/services/sticker.js'
@@ -57,7 +58,7 @@ const chunk = (cc, data) => {
 	return out
 }
 const vp8l = () => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 7 | (7 << 14), true)
 	const body = chunk('VP8L', data)
@@ -74,7 +75,9 @@ const descriptor = (url, directPath) => async (bytes) => ({
 	url,
 	directPath,
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: sha,
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(32), 'sticker', bytes),
 	mediaKey: new Uint8Array(32)
 })
 

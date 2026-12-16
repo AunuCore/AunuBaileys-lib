@@ -73,6 +73,18 @@ class PrivacyService {
     name = 'privacy';
     iq;
     /**
+     * HB-631 addendum 6: the disposed latch — dispose()
+     * was a no-op, so every privacy query and the
+     * settings emit still departed from a disposed
+     * service (the groups/chats shape).
+     */
+    disposedFlag = false;
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the privacy service was disposed', {});
+        }
+    }
+    /**
      * The bus emit snapshot bound once at construction
      * (HB-1004 addendum 268): setPrivacy used to read a
      * fresh `emit` off the host bus after its iq had
@@ -122,9 +134,14 @@ class PrivacyService {
             bus === undefined ? undefined : emitSlot.bind(bus);
         this.iq = new iq_js_1.IqClient(port);
     }
-    start() { }
-    dispose() { }
+    start() {
+        this.disposedFlag = false;
+    }
+    dispose() {
+        this.disposedFlag = true;
+    }
     async fetchPrivacySettings() {
+        this.assertLive();
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'privacy',
@@ -178,6 +195,7 @@ class PrivacyService {
         return settings;
     }
     async setPrivacy(category, value) {
+        this.assertLive();
         // HB-940: category and value rode verbatim as attrs, and
         // the encoder drops non-string attrs silently — a
         // wrong-typed category/value (or an empty value) departed
@@ -209,7 +227,7 @@ class PrivacyService {
         // from the verdict, so a throwing or rejecting
         // host bus loses the event, never reports this
         // landed write as failed.
-        if (this.busEmit !== undefined) {
+        if (!this.disposedFlag && this.busEmit !== undefined) {
             try {
                 (0, thenable_js_1.settleThenable)(this.busEmit('settings.update', { category, value }));
             }

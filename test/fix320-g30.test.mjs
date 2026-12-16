@@ -222,10 +222,13 @@ test('hb609-add60-broadcast-recovery: the failure counter is one per poster sess
 	failMode = true
 	s.port.inject(encNode({ from: STATUS, participant: PEER, id: 'F5' }))
 	await settle(60)
+	// Batch 3.0.25 amendment (HB-609 add. 101): the strike
+	// path escalates only at threshold multiples, like the
+	// MAC/group paths — failure 4 draws no second event.
 	assert.deepEqual(
 		s.ev.escalation.map((event) => event.failures),
-		[3, 4],
-		'the run escalates at 3 and 4, then the 1:1 success breaks it — the last failure is a fresh first strike with no escalation'
+		[3],
+		'the run escalates at the threshold multiple 3 only, then the 1:1 success breaks it — the last failure is a fresh first strike with no escalation'
 	)
 	assert.equal(resets, 1)
 	assert.equal(s.ev.upsert.length, 1)
@@ -582,18 +585,37 @@ test('hb982-add84-recv-key-caps: an overlong edit target id never reaches the st
 		getInbound: async () => undefined,
 		upsert: async () => {}
 	}
+	// The builder refuses an overlong key id outright
+	// (HB-982 add. 84 builder side), so the wire bytes are
+	// hand-built: field 82 secretEncryptedMessage carrying
+	// targetMessageKey { chat, id }, encPayload, encIv and
+	// secretEncType 2.
+	const lenField = (field, bytes) => {
+		const head = []
+		let tag = (field << 3) | 2
+		while (tag > 0x7f) {
+			head.push((tag & 0x7f) | 0x80)
+			tag >>= 7
+		}
+
+		head.push(tag)
+		let len = bytes.length
+		while (len > 0x7f) {
+			head.push((len & 0x7f) | 0x80)
+			len >>= 7
+		}
+
+		head.push(len)
+		return [...head, ...bytes]
+	}
+	const strField = (field, text) => lenField(field, [...new TextEncoder().encode(text)])
+	const keyBytes = [...strField(1, PEER), ...strField(3, hugeId)]
+	const editBytes = [...lenField(1, keyBytes), ...lenField(2, [1, 2, 3]), ...lenField(3, new Array(12).fill(0)), (4 << 3) | 0, 2]
+	const protoBytes = new Uint8Array(lenField(82, editBytes))
 	const s = makeService({
 		store,
 		signal: {
-			decryptFromPeer: async () =>
-				buildMessageProto({
-					secretEncryptedMessage: {
-						targetMessageKey: { chat: PEER, id: hugeId },
-						encPayload: new Uint8Array([1, 2, 3]),
-						encIv: new Uint8Array(12),
-						secretEncType: 2
-					}
-				})
+			decryptFromPeer: async () => protoBytes
 		}
 	})
 	s.port.inject(encNode({ from: PEER, id: 'E1' }))

@@ -123,6 +123,18 @@ export declare class NewsletterService implements DomainService {
     private readonly bus?;
     readonly name = "newsletter";
     private readonly iq;
+    private disposedFlag;
+    /**
+     * HB-631 addendum 16: the lifecycle epoch. The latch
+     * refuses calls started after a dispose, but a
+     * mutator in flight across a dispose -> start cycle
+     * emitted into the new lifecycle (regressing the
+     * host store), and a batch kept executing its
+     * remaining items there. Mutators and the batch pin
+     * the epoch at their head; dispose and a revive
+     * start move it.
+     */
+    private lifecycleEpoch;
     /**
      * HB-975 addendum 66 (service side): the bus emit slot,
      * snapshotted and bound at construction — every emit site
@@ -133,6 +145,8 @@ export declare class NewsletterService implements DomainService {
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
+    private epochCurrent;
+    private assertLive;
     private emitEvent;
     getNewsletterMetadata(jid: string): Promise<NewsletterMetadata>;
     /**

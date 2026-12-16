@@ -16,6 +16,12 @@ export declare const sliceWellFormed: (value: string, cap: number) => string;
  * must measure the view itself, never the claim.
  */
 export declare const intrinsicByteLength: (bytes: Uint8Array) => number;
+/**
+ * A plain view over the intrinsic bytes (same buffer, no copy),
+ * for header-only walks that must not materialise a peer
+ * document. Undefined when the view is unmeasurable.
+ */
+export declare const intrinsicBytesView: (bytes: Uint8Array) => Uint8Array | undefined;
 /** A copy of the view's intrinsic bytes, ignoring any shadowed length claim. */
 export declare const copyIntrinsicBytes: (bytes: Uint8Array) => Uint8Array;
 /**

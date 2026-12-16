@@ -166,6 +166,11 @@ class UsernameService {
     port;
     name = 'username';
     sidGenerator;
+    // HB-631 addendum 11: the send-only services carried no
+    // dispose latch — a disposed service kept querying. The
+    // latch refuses every public surface after dispose;
+    // start() clears it (the chats shape).
+    disposedFlag = false;
     constructor(port, options = {}) {
         this.port = port;
         if (!port || typeof port !== 'object' || typeof port.query !== 'function') {
@@ -184,8 +189,17 @@ class UsernameService {
         }
         this.sidGenerator = sidGenerator;
     }
-    start() { }
-    dispose() { }
+    start() {
+        this.disposedFlag = false;
+    }
+    dispose() {
+        this.disposedFlag = true;
+    }
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the username service has been disposed', {});
+        }
+    }
     /**
      * Look up the usernames of one or more users over USync. Lists
      * larger than the recorded 256-user query cap are sent as
@@ -193,6 +207,7 @@ class UsernameService {
      * silently left unchecked.
      */
     async queryUsernames(jids) {
+        this.assertLive();
         const users = reqJids(jids);
         const results = await this.queryUsernamesRaw(users);
         // Per-jid accounting (HB-591 addendum 4): every requested
@@ -241,6 +256,7 @@ class UsernameService {
     }
     /** Look up one user's username; undefined when the reply carried no entry for it. */
     async queryUsername(jid) {
+        this.assertLive();
         const target = reqJid(jid, 'username query jid');
         // The RAW reply entries, not the accounted list (HB-591
         // addendum 4): the old `?? results[0]` fallback returned a
@@ -258,6 +274,7 @@ class UsernameService {
      * first, so callers get format feedback today.
      */
     async setUsername(username) {
+        this.assertLive();
         (0, exports.validateUsernameFormat)(username);
         throw new errors_js_1.KernelError('username/deferred-wire-shape', 'the wire shape for setting a username is not recorded in this tree, so no stanza is fabricated for it', { surface: 'username-set' });
     }

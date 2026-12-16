@@ -15,7 +15,9 @@ const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const proto_js_1 = require("../kernel/session/proto.js");
+const tokens_js_1 = require("../kernel/codec/tokens.js");
 const appstate_js_1 = require("./appstate.js");
+const chats_js_1 = require("./chats.js");
 const iq_js_1 = require("./iq.js");
 const media_js_1 = require("./media.js");
 const usync_protocols_js_1 = require("./usync-protocols.js");
@@ -126,6 +128,26 @@ const bindUsyncTarget = (jid, what) => {
  */
 const canonicalPhoneDigits = (value) => (value.split('@')[0]?.split(':')[0] ?? '').replace(/\D/g, '').replace(/^0+(?=\d)/, '');
 /**
+ * HB-849 addendum 25: the WIRE contact text of an
+ * onWhatsApp answer takes the phone-format alphabet
+ * before its digits earn any credit — mining digits
+ * out of 'x628111y' credited the requested number
+ * 628111 with a verdict the entry never stated (the
+ * host-input side of canonicalPhoneDigits is the
+ * recorded design, HB-591 addendum 5; only the wire
+ * facet is bound here). The judgement mirrors
+ * barePhonePnAddressOf: an optional leading '+', then
+ * digits with space/dot/dash/parenthesis grouping; a
+ * letter anywhere refuses the text.
+ */
+const wireContactDigits = (value) => {
+    if (value === undefined || value.length > iq_js_1.MAX_IDENTIFIER_LENGTH || !/^\+?[0-9(][0-9 .()-]*$/.test(value)) {
+        return '';
+    }
+    const digits = value.replace(/\D/g, '').replace(/^0+(?=\d)/, '');
+    return /^(?:0|[1-9][0-9]{0,31})$/.test(digits) ? digits : '';
+};
+/**
  * HB-795 addendum 32: a picture target departs in
  * canonical spelling — a bare digit string keys as its
  * phone-number address, a device suffix and leading
@@ -221,12 +243,24 @@ const reqNonBlankId = (value, message) => {
     return value;
 };
 const MAX_CONTACT_NAME_LENGTH = 4096;
+/**
+ * HB-1018 addendum 99: the display-text alphabet the
+ * group parser enforces (addendum 96) — contact names
+ * and status text refuse C0/DEL/C1 controls (tab/
+ * newline/carriage-return stay legal formatting) and
+ * the bidi embedding/override and isolate controls.
+ */
+const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 const reqNonBlank = (value, message) => {
     // HB-1018 addendum 74: a lone surrogate is not a contact
     // name — it rode into the patch and the emit verbatim.
     // HB-982 addendum 73: no length cap stood beside it — a
     // 100k name rode into the patch and the emit whole.
-    if (typeof value !== 'string' || value.length > MAX_CONTACT_NAME_LENGTH || value.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(value)) {
+    if (typeof value !== 'string' ||
+        value.length > MAX_CONTACT_NAME_LENGTH ||
+        value.trim().length === 0 ||
+        (0, safe_render_js_1.hasLoneSurrogate)(value) ||
+        DISPLAY_TEXT_FORBIDDEN.test(value)) {
         throw new errors_js_1.KernelError('service/invalid-request', message, {});
     }
     return value;
@@ -258,12 +292,30 @@ const MAX_ONWHATSAPP_TOTAL = MAX_USYNC_USERS * 16;
 const MAX_BLOCKLIST_ENTRIES = 4096;
 /** HB-878 addendum 23: children the profile-picture scan examines before giving up (the sibling examined-budget shape). */
 const MAX_PICTURE_EXAMINED = 8192;
+/** HB-1069 addendum 3: the tc-token attach read bound — the same written bound the presence attach races the same read against. */
+const TC_TOKEN_ATTACH_TIMEOUT_MS = 5_000;
 class ContactsService {
     port;
     bus;
     name = 'contacts';
     iq;
     patcher;
+    /**
+     * HB-631 addendum 6: the disposed latch — dispose()
+     * was a no-op, so every query, patch and emit still
+     * departed from a disposed service, and the patcher
+     * this service owns was never disposed, so its queued
+     * patches sent after teardown. Only an owned patcher
+     * is disposed here; a host-injected patcher stays
+     * the host's lifecycle (the chats shape).
+     */
+    disposedFlag = false;
+    ownsPatcher;
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the contacts service was disposed', {});
+        }
+    }
     /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted
      * and bound at construction (the addendum 187 shape) —
@@ -272,6 +324,15 @@ class ContactsService {
      * raw after the query had already landed.
      */
     busEmit;
+    /**
+     * HB-1069: the tc-token attach slot, snapshotted like
+     * the bus emit — the profile-picture query carries the
+     * stored trusted-contact token for regular users
+     * (never for our own picture: the recorded behaviour
+     * is that the server never answers a self query
+     * carrying one).
+     */
+    portBuildTcTokenNode;
     constructor(port, bus, patcher) {
         this.port = port;
         this.bus = bus;
@@ -293,6 +354,25 @@ class ContactsService {
         if (typeof querySlot !== 'function' || !isLiveCallable(querySlot)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService port.query must be a function', {});
         }
+        // HB-1069: the optional tc-token slot takes the
+        // same snapshot discipline — a present slot that
+        // is not a live function is refused at
+        // construction, an absent slot keeps the plain
+        // picture query.
+        let tcTokenSlot;
+        try {
+            tcTokenSlot = port.buildTcTokenNode;
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService port.buildTcTokenNode could not be read', {});
+        }
+        if (tcTokenSlot !== undefined && (typeof tcTokenSlot !== 'function' || !isLiveCallable(tcTokenSlot))) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService port.buildTcTokenNode must be a function when supplied', {});
+        }
+        this.portBuildTcTokenNode =
+            tcTokenSlot === undefined
+                ? undefined
+                : (jid) => (0, thenable_js_1.adoptThenable)(tcTokenSlot.call(port, jid));
         if (bus !== undefined) {
             if (typeof bus !== 'object' || bus === null || isArrayValue(bus)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService bus must be an event bus with an emit() method', {});
@@ -327,10 +407,24 @@ class ContactsService {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
         }
+        this.ownsPatcher = patcher === undefined;
         this.patcher = patcher ?? new appstate_js_1.AppStatePatcher(port);
     }
-    start() { }
-    dispose() { }
+    start() {
+        this.disposedFlag = false;
+    }
+    dispose() {
+        this.disposedFlag = true;
+        if (this.ownsPatcher) {
+            try {
+                this.patcher.dispose();
+            }
+            catch {
+                // Teardown never surfaces a patcher failure;
+                // the latch above already refuses new work.
+            }
+        }
+    }
     /**
      * HB-1004 addendum 209: the patcher is a host
      * injection — its applyPatch was evaluated as
@@ -343,6 +437,7 @@ class ContactsService {
      * provider verdict.
      */
     async applyPatch(spec) {
+        this.assertLive();
         let result;
         try {
             result = this.patcher.applyPatch(spec);
@@ -364,7 +459,10 @@ class ContactsService {
      * (the group-service shape).
      */
     emitEvent(event, payload) {
-        if (this.busEmit === undefined) {
+        // HB-631 addendum 6: no emit leaves a disposed
+        // service, including a call still in flight when
+        // dispose() lands.
+        if (this.disposedFlag || this.busEmit === undefined) {
             return;
         }
         try {
@@ -376,6 +474,7 @@ class ContactsService {
     }
     /** Run one single-protocol USync query and return the <list> node. */
     async usync(protocol, queryElement, users) {
+        this.assertLive();
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'usync',
@@ -403,6 +502,7 @@ class ContactsService {
         return listNode;
     }
     async fetchStatus(jid) {
+        this.assertLive();
         // HB-943: a non-string or empty jid was dropped by the
         // encoder, so the query departed with a <user> naming
         // nobody and resolved as if that user had been asked
@@ -440,7 +540,15 @@ class ContactsService {
                 }
                 statusNode ??= candidate;
                 const text = (0, iq_js_1.textOf)(candidate);
-                if (text && text.length > 0 && text.length <= MAX_STATUS_TEXT_LENGTH && !(0, safe_render_js_1.hasLoneSurrogate)(text)) {
+                // HB-1018 addendum 99: a whitespace-only or
+                // control/bidi-bearing status states
+                // nothing — it surfaced verbatim (a
+                // U+202E status spoofs its rendering).
+                if (text &&
+                    text.trim().length > 0 &&
+                    text.length <= MAX_STATUS_TEXT_LENGTH &&
+                    !(0, safe_render_js_1.hasLoneSurrogate)(text) &&
+                    !DISPLAY_TEXT_FORBIDDEN.test(text)) {
                     statusNode = candidate;
                     rawStatus = text;
                     break;
@@ -465,6 +573,7 @@ class ContactsService {
         };
     }
     async onWhatsApp(numbers) {
+        this.assertLive();
         // HB-822: the argument shape is validated at the boundary —
         // a non-array used to throw a raw TypeError out of .filter.
         if (!isArrayValue(numbers)) {
@@ -635,7 +744,7 @@ class ContactsService {
                     continue;
                 }
                 const contactTextEarly = (0, iq_js_1.textOf)(contactNode);
-                const contactDigits = contactTextEarly ? canonicalPhoneDigits(contactTextEarly) : '';
+                const contactDigits = wireContactDigits(contactTextEarly);
                 // HB-795 addendum 32: the answer is matched
                 // and reported in canonical spelling — a
                 // device-suffixed or leading-zero answer
@@ -718,15 +827,36 @@ class ContactsService {
     }
     /** D-1741-B: USync `business` protocol — a contact's verified name + profile tag. */
     async fetchBusinessInfo(jid) {
+        this.assertLive();
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchBusinessInfo requires a non-empty string jid');
         const requestedJid = bindUsyncTarget(jid, 'fetchBusinessInfo');
         const list = await this.usync('business', (0, usync_protocols_js_1.buildBusinessQueryElement)(), [(0, usync_protocols_js_1.buildBusinessUserElement)({ jid: requestedJid })]);
         const user = selectReturnedUser(list, requestedJid, 'business');
-        return (0, usync_protocols_js_1.parseBusinessUser)(user);
+        const info = (0, usync_protocols_js_1.parseBusinessUser)(user);
+        // HB-1018 addendum 99: the business parser surfaces
+        // verifiedName/profileTag on a bare length check —
+        // a U+202E-bearing verified name spoofs the
+        // rendered business identity. Display text that
+        // is trim-empty, overlong, lone-surrogate or
+        // control/bidi-bearing states nothing and is
+        // omitted at this surface.
+        const displayUsable = (value) => value !== undefined &&
+            value.trim().length > 0 &&
+            value.length <= MAX_STATUS_TEXT_LENGTH &&
+            !(0, safe_render_js_1.hasLoneSurrogate)(value) &&
+            !DISPLAY_TEXT_FORBIDDEN.test(value);
+        if (!displayUsable(info.verifiedName)) {
+            delete info.verifiedName;
+        }
+        if (!displayUsable(info.profileTag)) {
+            delete info.profileTag;
+        }
+        return info;
     }
     /** D-1741-C: USync `sidelist` protocol — the side-list entry type for a contact known via LID addressing. */
     async fetchSidelistInfo(jid) {
+        this.assertLive();
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchSidelistInfo requires a non-empty string jid');
         const requestedJid = bindUsyncTarget(jid, 'fetchSidelistInfo');
@@ -743,6 +873,7 @@ class ContactsService {
      * assemble the whole USync stanza itself to use it.
      */
     async deleteSidelistEntry(jid) {
+        this.assertLive();
         reqNonBlankId(jid, 'deleteSidelistEntry requires a non-empty string jid');
         // HB-795 addendum 32: the delete carried the raw
         // jid while the read beside it canonicalised —
@@ -752,6 +883,7 @@ class ContactsService {
     }
     /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
     async fetchDeviceFeatures(jid) {
+        this.assertLive();
         // HB-943: same unguarded <user> jid as fetchStatus above.
         reqNonBlankId(jid, 'fetchDeviceFeatures requires a non-empty string jid');
         const requestedJid = bindUsyncTarget(jid, 'fetchDeviceFeatures');
@@ -759,7 +891,89 @@ class ContactsService {
         const user = selectReturnedUser(list, requestedJid, 'feature');
         return (0, usync_protocols_js_1.parseFeatureUser)(user);
     }
+    /** HB-1069: our own picture never carries a tc-token. */
+    isSelfPictureTarget(target) {
+        let me;
+        try {
+            me = this.port.creds()?.me;
+        }
+        catch {
+            return false;
+        }
+        if (me === undefined || typeof me !== 'object') {
+            return false;
+        }
+        const targetParsed = (0, jid_js_1.parseJid)(target);
+        if (targetParsed === undefined) {
+            return false;
+        }
+        for (const own of [me.id, me.lid]) {
+            if (typeof own !== 'string') {
+                continue;
+            }
+            const ownParsed = (0, jid_js_1.parseJid)(own);
+            if (ownParsed !== undefined && ownParsed.user === targetParsed.user && ownParsed.server === targetParsed.server) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /**
+     * HB-1069: read and judge the stored tc-token node for
+     * one picture target. Any failure or off-shape answer
+     * degrades to no token — the picture query itself is
+     * never refused over a token read.
+     */
+    async tcTokenNodeFor(target) {
+        if (this.portBuildTcTokenNode === undefined) {
+            return undefined;
+        }
+        let node;
+        let timer;
+        try {
+            // HB-1069 addendum 3: the attach read is raced
+            // against the written bound the presence and
+            // messages attaches already use — a token read
+            // that never settles used to park the picture
+            // query forever, against this method's own
+            // contract that the query is never refused over
+            // a token read. A timeout degrades to no token;
+            // the race keeps handlers on the losing read,
+            // so its late settlement is never an orphan.
+            node = await Promise.race([
+                this.portBuildTcTokenNode(target),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(undefined), TC_TOKEN_ATTACH_TIMEOUT_MS);
+                })
+            ]);
+        }
+        catch {
+            return undefined;
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+        }
+        if (typeof node !== 'object' || node === null || isArrayValue(node)) {
+            return undefined;
+        }
+        const candidate = node;
+        if (candidate.tag !== tokens_js_1.TC_TOKEN_WIRE_TAG) {
+            return undefined;
+        }
+        const t = candidate.attrs?.t;
+        if (typeof t !== 'string' || !/^[0-9]{1,12}$/.test(t) || Number(t) > 4_102_444_800) {
+            return undefined;
+        }
+        const content = candidate.content;
+        if (!(content instanceof Uint8Array) || content.length === 0 || content.length > 8192) {
+            return undefined;
+        }
+        return { tag: tokens_js_1.TC_TOKEN_WIRE_TAG, attrs: { t }, content: (0, safe_render_js_1.copyIntrinsicBytes)(content) };
+    }
     async profilePictureUrl(jid, type = 'preview') {
+        this.assertLive();
         // HB-911: a non-string or empty jid used to ride into the
         // `target` extra attribute, which the encoder silently drops
         // — the query departed without a target and resolved
@@ -779,12 +993,27 @@ class ContactsService {
         // verbatim — a leading-zero or device spelling
         // asked for a ghost's picture.
         const target = canonicalPictureTarget(jid);
+        // HB-1069: the picture query carries the stored
+        // trusted-contact token as the <picture> child's
+        // content for regular users — never for groups,
+        // newsletters, bots, or our own picture (the
+        // recorded behaviour: the server never answers a
+        // self query carrying one). A token read that
+        // fails or answers off-shape degrades to the
+        // plain query; it never refuses the picture.
+        const pictureChild = { tag: 'picture', attrs: { type, query: 'url' } };
+        if (this.portBuildTcTokenNode !== undefined && (0, chats_js_1.isTcTokenRegularUser)(target) && !this.isSelfPictureTarget(target)) {
+            const tokenNode = await this.tcTokenNodeFor(target);
+            if (tokenNode !== undefined) {
+                pictureChild.content = [tokenNode];
+            }
+        }
         const result = await this.iq.queryIq({
             to: iq_js_1.SERVER_JID,
             xmlns: 'w:profile:picture',
             type: 'get',
             extraAttrs: { target },
-            child: { tag: 'picture', attrs: { type, query: 'url' } }
+            child: pictureChild
         });
         // HB-609 addendum 58: the first <picture> child
         // used to decide — a url-less first picture
@@ -816,6 +1045,7 @@ class ContactsService {
         return undefined;
     }
     async fetchBlocklist() {
+        this.assertLive();
         const result = await this.iq.queryIq({ to: iq_js_1.SERVER_JID, xmlns: 'blocklist', type: 'get' });
         const listNode = (0, iq_js_1.childOf)(result, 'list');
         if (!listNode) {
@@ -881,6 +1111,7 @@ class ContactsService {
         return blocklist;
     }
     async updateBlockStatus(jid, action) {
+        this.assertLive();
         // HB-934: a non-string or empty jid was dropped by the
         // encoder, so the iq departed without a `jid` attr, the call
         // resolved as a silent success, and the blocklist.update
@@ -922,6 +1153,28 @@ class ContactsService {
         this.emitEvent('blocklist.update', { blocklist: [canonicalJid], action });
     }
     async addOrEditContact(jid, contact) {
+        this.assertLive();
+        // HB-729 addendum 17: an unrecognised contact key
+        // (a typo'd 'fristName') was dropped while the
+        // recognised fields patched and the call resolved
+        // as a full success — the host believed the first
+        // name had been stored. Refuse keys outside
+        // {fullName, firstName} up front, before any
+        // patch is built (the chat-theme judgement).
+        if (contact && typeof contact === 'object' && !isArrayValue(contact)) {
+            let contactKeys;
+            try {
+                contactKeys = Object.keys(contact);
+            }
+            catch {
+                throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact contact could not be read (an accessor threw)', {});
+            }
+            for (const key of contactKeys) {
+                if (key !== 'fullName' && key !== 'firstName') {
+                    throw new errors_js_1.KernelError('service/invalid-request', `addOrEditContact contact received an unrecognised key: ${key}`, { key });
+                }
+            }
+        }
         // HB-951: only fullName was validated — an empty-string jid
         // is a valid string for the proto writer, so the patch went
         // out indexed ["contact", ""] and resolved as a success
@@ -953,7 +1206,8 @@ class ContactsService {
             (typeof firstName !== 'string' ||
                 firstName.length > MAX_CONTACT_NAME_LENGTH ||
                 firstName.trim().length === 0 ||
-                (0, safe_render_js_1.hasLoneSurrogate)(firstName))) {
+                (0, safe_render_js_1.hasLoneSurrogate)(firstName) ||
+                DISPLAY_TEXT_FORBIDDEN.test(firstName))) {
             throw new errors_js_1.KernelError('service/invalid-request', 'addOrEditContact firstName must be a non-blank string within the length cap when present', {});
         }
         // HB-795 addendum 32: the patch index, the proto
@@ -989,6 +1243,7 @@ class ContactsService {
         });
     }
     async removeContact(jid) {
+        this.assertLive();
         // HB-935: a non-string jid rode verbatim into the patch
         // index (["contact", 42]) and the REMOVE resolved as a
         // silent success against an index naming no contact.

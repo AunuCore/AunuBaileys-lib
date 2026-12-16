@@ -797,7 +797,9 @@ test('HB-627 add. 1: a committed 1:1 ratchet (msg) message redelivered after a r
 		second.port.inject(stanza)
 	}
 
-	await waitFor(() => second.port.receiptsFor('RST-MSG-1').length === 3, 'each redelivery re-sent its delivery receipt')
+	await waitFor(() => second.port.receiptsFor('RST-MSG-1').length === 1, 'the first post-restart redelivery re-sent its delivery receipt')
+	await settle()
+	assert.equal(second.port.receiptsFor('RST-MSG-1').length, 1, 'HB-561 add. 1: later redeliveries draw no duplicate receipt once one is confirmed')
 	assert.equal(second.signal.decryptCalls, 0, 'decryption was never attempted on the redeliveries')
 	assert.equal(second.events.decryptFailure.length, 0, 'no decrypt failure was counted')
 	assert.equal(second.events.escalation.length, 0, 'no escalation fired')
@@ -812,7 +814,9 @@ test('HB-621 add. 1: a committed 1:1 pre-key (pkmsg) message redelivered after a
 		second.port.inject(stanza)
 	}
 
-	await waitFor(() => second.port.receiptsFor('RST-PK-1').length === 3, 'each redelivery re-sent its delivery receipt')
+	await waitFor(() => second.port.receiptsFor('RST-PK-1').length === 1, 'the first post-restart redelivery re-sent its delivery receipt')
+	await settle()
+	assert.equal(second.port.receiptsFor('RST-PK-1').length, 1, 'HB-561 add. 1: later redeliveries draw no duplicate receipt once one is confirmed')
 	assert.equal(second.signal.decryptCalls, 0, 'decryption was never attempted on the redeliveries')
 	assert.equal(second.events.decryptFailure.length, 0, 'no decrypt failure was counted')
 	assert.equal(second.events.escalation.length, 0, 'no escalation fired')
@@ -827,7 +831,9 @@ test('HB-627 add. 2: a committed group message redelivered after a restart is de
 		second.port.inject(stanza)
 	}
 
-	await waitFor(() => second.port.receiptsFor('RST-GRP-1').length === 2, 'each redelivery re-sent its delivery receipt')
+	await waitFor(() => second.port.receiptsFor('RST-GRP-1').length === 1, 'the first post-restart redelivery re-sent its delivery receipt')
+	await settle()
+	assert.equal(second.port.receiptsFor('RST-GRP-1').length, 1, 'HB-561 add. 1: later redeliveries draw no duplicate receipt once one is confirmed')
 	assert.equal(second.signal.decryptGroupCalls, 0, 'group decryption was never attempted on the redeliveries')
 	assert.equal(second.events.decryptFailure.length, 0, 'no spurious decrypt failure was emitted')
 	assert.equal(second.events.escalation.length, 0, 'no spurious escalation was emitted')
@@ -863,7 +869,9 @@ test('HB-910: a committed 1:1 message whose id collides with our outbound record
 		second.port.inject(stanza)
 	}
 
-	await waitFor(() => second.port.receiptsFor('RST-COLLIDE-1').length === 3, 'each redelivery re-sent its delivery receipt')
+	await waitFor(() => second.port.receiptsFor('RST-COLLIDE-1').length === 1, 'the first post-restart redelivery re-sent its delivery receipt')
+	await settle()
+	assert.equal(second.port.receiptsFor('RST-COLLIDE-1').length, 1, 'HB-561 add. 1: later redeliveries draw no duplicate receipt once one is confirmed')
 	assert.equal(second.signal.decryptCalls, 0, 'decryption was never attempted on the redeliveries')
 	assert.equal(second.events.decryptFailure.length, 0, 'no decrypt failure was counted')
 	assert.equal(second.events.escalation.length, 0, 'no escalation fired')
@@ -886,7 +894,9 @@ test('HB-910 control: a host store without getInbound still dedupes a non-collid
 		second.port.inject(stanza)
 	}
 
-	await waitFor(() => second.port.receiptsFor('RST-FALLBACK-1').length === 3, 'each redelivery re-sent its delivery receipt')
+	await waitFor(() => second.port.receiptsFor('RST-FALLBACK-1').length === 1, 'the first post-restart redelivery re-sent its delivery receipt')
+	await settle()
+	assert.equal(second.port.receiptsFor('RST-FALLBACK-1').length, 1, 'HB-561 add. 1: later redeliveries draw no duplicate receipt once one is confirmed')
 	assert.equal(second.signal.decryptCalls, 0, 'decryption was never attempted on the redeliveries')
 	assert.equal(second.events.decryptFailure.length, 0, 'no decrypt failure was counted')
 	assert.equal(second.events.escalation.length, 0, 'no escalation fired')

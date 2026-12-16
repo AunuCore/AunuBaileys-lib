@@ -25,6 +25,7 @@ import { ReconnectTimer, WsTransport, backoffDelay } from '../dist/esm/kernel/tr
 import { applyMigration, convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { AppStatePatcher } from '../dist/esm/services/appstate.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { ChatsService } from '../dist/esm/services/chats.js'
 import { CommunitiesService } from '../dist/esm/services/communities.js'
 import { GroupsService } from '../dist/esm/services/groups.js'
@@ -558,7 +559,7 @@ test('HB-975 add. 30: array input records refuse in focus-4 methods', async () =
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))
@@ -584,11 +585,13 @@ const mediaPort = () => {
 
 // HB-957 addendum 2 fixture amendment: the descriptor hash
 // is the SHA-256 of the bytes handed to the port.
-const uploadDescriptor = (bytes) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const uploadDescriptor = (bytes, mediaType = 'sticker') => ({
 	url: 'https://mmg.whatsapp.net/v/x',
 	mimetype: 'image/webp',
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: new Uint8Array(32).fill(8),
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(9), mediaType, bytes),
 	mediaKey: new Uint8Array(32).fill(9),
 	fileLength: 100,
 	directPath: '/v/x',

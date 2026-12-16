@@ -59,7 +59,9 @@ const webp = (...chunks) => {
 }
 const vp8l = (w, h) => {
 	const bits = (w - 1) | ((h - 1) << 14)
-	return chunk('VP8L', [0x2f, ...u32le(bits)])
+	// Batch 3.0.25 amendment (item 210): VP8L data carries a
+	// byte past the 5-byte header.
+	return chunk('VP8L', [0x2f, ...u32le(bits), 0])
 }
 const vp8x = (w, h, flags = 0) =>
 	chunk('VP8X', [flags, 0, 0, 0, (w - 1) & 0xff, ((w - 1) >> 8) & 0xff, ((w - 1) >> 16) & 0xff, (h - 1) & 0xff, ((h - 1) >> 8) & 0xff, ((h - 1) >> 16) & 0xff])
@@ -310,23 +312,46 @@ test('HB-982 add. 74: resolveDownloadUrl caps the url locator at 8192 before any
 	await expectCode(() => svc.downloadMedia({ mediaType: 'image', mediaKey: new Uint8Array(32), directPath: '/' + 'a'.repeat(9000) }), 'service/invalid-request')
 })
 
+// Batch 3.0.25 amendment (item 114): peer-crafted EXIF files
+// are assembled with typed-array writes (the array-spread
+// chunk helper cannot carry the ~100 MB T11b document).
+const peerExifWebp = (doc) => {
+	const exif = exifChunkData(doc)
+	const head = webp(vp8x(100, 100, 0x08))
+	const tail = new Uint8Array(vp8l(100, 100))
+	const exifChunk = new Uint8Array(8 + exif.length + (exif.length % 2))
+	exifChunk.set([0x45, 0x58, 0x49, 0x46], 0)
+	new DataView(exifChunk.buffer).setUint32(4, exif.length, true)
+	exifChunk.set(exif, 8)
+	const out = new Uint8Array(head.length + exifChunk.length + tail.length)
+	out.set(head, 0)
+	out.set(exifChunk, head.length)
+	out.set(tail, head.length + exifChunk.length)
+	new DataView(out.buffer).setUint32(4, out.length - 8, true)
+	return out
+}
+
 test('HB-982 add. 74: EXIF pack fields are length-capped at writer and reader (T11)', async () => {
 	await expectCode(() => buildStickerExifPayload({ packName: 'x'.repeat(100000) }), 'service/invalid-request')
 	await expectCode(() => buildStickerExifPayload({ packId: 'x'.repeat(2000) }), 'service/invalid-request')
 	const ok = await settle(() => buildStickerExifPayload({ packName: 'x'.repeat(1024) }))
 	assert.equal(ok.ok, true)
-	const peer = writeWebpExif(plainWebp, exifChunkData({ 'sticker-pack-name': 'x'.repeat(2000), 'sticker-pack-id': 'p1' }))
+	// Batch 3.0.25 amendment (item 114): the writer now refuses
+	// oversize EXIF itself, so the peer-crafted file the reader
+	// trials judge is assembled by hand.
+	const peer = peerExifWebp({ 'sticker-pack-name': 'x'.repeat(2000), 'sticker-pack-id': 'p1' })
 	const read = readStickerExifFromWebP(peer)
 	assert.equal(read?.packName, undefined)
 	assert.equal(read?.packId, 'p1')
-	const oversizeDoc = writeWebpExif(plainWebp, exifChunkData({ 'sticker-pack-name': 'x'.repeat(100000), 'sticker-pack-id': 'p1' }))
+	const oversizeDoc = peerExifWebp({ 'sticker-pack-name': 'x'.repeat(100000), 'sticker-pack-id': 'p1' })
 	assert.equal(readStickerExifFromWebP(oversizeDoc), undefined)
 })
 
 test('HB-982 add. 74: reader emojis walk is budgeted and stops at 64 unique (T11b)', async () => {
 	const bigEmoji = 'a'.repeat(50000)
 	const doc = { emojis: Array.from({ length: 2000 }, (_, i) => bigEmoji + i) }
-	const exifBytes = writeWebpExif(plainWebp, exifChunkData(doc))
+	// Batch 3.0.25 amendment (item 114): hand-assembled peer file.
+	const exifBytes = peerExifWebp(doc)
 	const t0 = Date.now()
 	const read = readStickerExifFromWebP(exifBytes)
 	const elapsed = Date.now() - t0
@@ -336,7 +361,7 @@ test('HB-982 add. 74: reader emojis walk is budgeted and stops at 64 unique (T11
 	assert.ok(elapsed < 300, `emojis walk took ${elapsed}ms`)
 	assert.equal(read, undefined)
 	const many = { emojis: Array.from({ length: 200 }, (_, i) => `e${i}`) }
-	const manyRead = readStickerExifFromWebP(writeWebpExif(plainWebp, exifChunkData(many)))
+	const manyRead = readStickerExifFromWebP(peerExifWebp(many))
 	assert.equal(manyRead?.emojis?.length, 64)
 	const small = readStickerExifFromWebP(writeWebpExif(plainWebp, buildStickerExifPayload({ emojis: ['😀', '🔥'] })))
 	assert.equal(small?.emojis?.length, 2)

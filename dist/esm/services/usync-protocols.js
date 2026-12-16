@@ -7,7 +7,7 @@
 // These builders/parsers are pure; ContactsService runs them over
 // its recorded USync transport.
 import { KernelError } from '../kernel/errors.js';
-import { attrOf, childOf, textOf } from './iq.js';
+import { attrOf, childOf, iterateChildren, textOf } from './iq.js';
 /** Query element: <business> with <verified_name/> + <profile v='2'/>. */
 export const buildBusinessQueryElement = (profileVersion = '2') => ({
     tag: 'business',
@@ -102,7 +102,22 @@ export const buildFeatureQueryElement = (features = USYNC_FEATURES) => ({
     attrs: {},
     content: features.map((feature) => ({ tag: feature, attrs: {} }))
 });
-/** Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape). */
+/** HB-982 addendum 128: feature children one parse examines (the sibling examined-budget shape). */
+const MAX_FEATURE_EXAMINED = 8192;
+/** HB-982 addendum 128: longest feature value / error text surfaced — a stated token, never a body. */
+const MAX_FEATURE_TEXT_LENGTH = 256;
+const RECORDED_FEATURE_TAGS = new Set(USYNC_FEATURES);
+/**
+ * Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape).
+ * HB-982 addendum 128: the walk ran over the raw content array
+ * with no examined budget and no binding to the recorded feature
+ * set — 20.000 arbitrary tags surfaced as features and a revoked
+ * content proxy threw raw out of a parser contracted to
+ * service/invalid-response. The walk runs through the guarded
+ * child iterator under a budget, only recorded feature tags
+ * surface (first copy wins), and values and error text take the
+ * length cap.
+ */
 export const parseFeatureUser = (user) => {
     if (!user) {
         throw new KernelError('service/invalid-response', 'usync feature response carried no user node', {});
@@ -117,16 +132,25 @@ export const parseFeatureUser = (user) => {
         const errorText = textOf(errorNode);
         return {
             features: {},
-            ...(errorCode !== undefined ? { errorCode } : {}),
-            ...(errorText !== undefined ? { errorText } : {})
+            ...(errorCode !== undefined && errorCode.length <= MAX_FEATURE_TEXT_LENGTH ? { errorCode } : {}),
+            ...(errorText !== undefined && errorText.length <= MAX_FEATURE_TEXT_LENGTH ? { errorText } : {})
         };
     }
     const features = {};
-    for (const child of Array.isArray(featureNode.content) ? featureNode.content : []) {
-        if (child === null || typeof child !== 'object') {
+    let examined = 0;
+    for (const { tag, node: child } of iterateChildren(featureNode)) {
+        examined += 1;
+        if (examined > MAX_FEATURE_EXAMINED) {
+            break;
+        }
+        if (!RECORDED_FEATURE_TAGS.has(tag) || features[tag] !== undefined) {
             continue;
         }
-        features[child.tag] = attrOf(child, 'value') ?? textOf(child) ?? '';
+        const value = attrOf(child, 'value') ?? textOf(child) ?? '';
+        if (value.length > MAX_FEATURE_TEXT_LENGTH) {
+            continue;
+        }
+        features[tag] = value;
     }
     return { features };
 };

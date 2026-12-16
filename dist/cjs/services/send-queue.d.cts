@@ -98,10 +98,15 @@ export declare class SendQueue {
      * does; entries for other chats proceed meanwhile.
      */
     private readonly zombies;
+    /** HB-676 addendum 123: resolved when a new entry arrives while the pump waits on zombies, so an entry for an unblocked chat is not stranded behind another chat's hung port call. Recreated per wait. */
+    private arrivalSignal;
+    private resolveArrival;
     constructor(port: SendQueuePort, options?: SendQueueOptions);
     /** Entries waiting to be sent (the in-flight entry is not counted). */
     get pending(): number;
     get isDisposed(): boolean;
+    /** Timed-out port calls still in flight (HB-676 addendum 123): observability for the zombie cap. */
+    get zombieCount(): number;
     /**
      * Enqueue one message. The returned promise settles with the send
      * port's own result or failure for this entry.

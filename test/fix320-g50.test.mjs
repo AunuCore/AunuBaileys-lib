@@ -146,7 +146,9 @@ const vp8x = (w, h, flags = 0, extra = 0, reserved = 0) => chunk('VP8X', vp8xDat
 
 const vp8 = (w, h, keyframe = true) => {
 	const data = new Uint8Array(15)
-	data[0] = keyframe ? 0x10 : 0x11
+	// HB-1037 addendum 12: the frame tag's frameSize must
+	// cover the dimension bytes (7 of the 12 payload bytes).
+	data[0] = (keyframe ? 0x10 : 0x11) | (7 << 5)
 	data[3] = 0x9d
 	data[4] = 0x01
 	data[5] = 0x2a
@@ -416,7 +418,10 @@ test('HB-801 add. 5: Ogg granule/head/tags/reserved residue is not complete', ()
 		['audioGranuleZero', oggStream({ audioGranule: 0, lastGranule: 0 })]
 	]) {
 		assert.equal(parseOggOpusPackets(stream).complete, false, label)
-		assert.equal(repacketizeOggOpusToCode3(stream), stream, label)
+		// HB-801 add. 12: untouched bytes as a copy.
+		const out = repacketizeOggOpusToCode3(stream)
+		assert.deepEqual(out, stream, label)
+		assert.notEqual(out, stream, label)
 	}
 })
 
@@ -1130,7 +1135,10 @@ test('HB-982 add. 96: zero-segment Ogg pages cannot amplify packet allocation', 
 	const parsed = parseOggOpusPackets(stream)
 	assert.equal(parsed.complete, false)
 	assert.ok(parsed.packets.length < 51000, `packets=${parsed.packets.length}`)
-	assert.equal(repacketizeOggOpusToCode3(stream), stream)
+	// HB-801 add. 12: untouched bytes as a copy.
+	const out = repacketizeOggOpusToCode3(stream)
+	assert.deepEqual(out, stream)
+	assert.notEqual(out, stream)
 })
 
 // ---- HB-982 add. 97 (697): waveform cap ---------------------------------------

@@ -33,38 +33,133 @@ import { sha256HexOf } from './poll.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
 };
+// HB-1004 addendum 288: instanceof on a revoked thrown
+// value throws afresh inside the catch that exists to
+// produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 288: Array.isArray on a revoked proxy
+// throws a raw TypeError; the guarded probe answers
+// false so the site's structured refusal runs instead.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isRecordValue = (value) => {
+    try {
+        return typeof value === 'object' && value !== null && !isArrayValue(value);
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 288: a revoked callable proxy throws
+// on prototype probing; probe liveness guarded.
+const isLiveFunction = (value) => {
+    try {
+        return typeof value === 'function' && Object.getPrototypeOf(value) !== undefined;
+    }
+    catch {
+        return false;
+    }
+};
+const hostReadQuiz = (read, message) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        return fail('quiz-invalid-input', message);
+    }
+};
+// HB-1018 addendum 100: a poll id takes the identifier
+// predicate the poll register boundary uses — bounded,
+// no whitespace/control/invisible/lone-surrogate
+// characters. A whitespace or 100,000-character id used
+// to register a descriptor no poll lookup could match.
+const isQuizPollId = (value) => typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= 1024 &&
+    !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value);
 const MAX_QUIZ_DESCRIPTORS = 1_000;
 /** The tree encoder's recorded poll option cap. */
 const MAX_POLL_OPTIONS = 64;
 /** Build the local quiz descriptor for one poll input, validating every recorded rule at the boundary. */
 export const buildQuizPoll = (input) => {
-    if (!input || typeof input !== 'object') {
+    if (!isRecordValue(input)) {
         fail('quiz-invalid-input', 'buildQuizPoll requires an input object');
     }
     const record = input;
     // HB-1004 addendum 41: snapshot every field exactly once.
     // The name getter used to answer validation with a real name
     // and the descriptor/pollCreation reads with '' and a number.
-    const name = record['name'];
+    // HB-1004 addendum 288: the reads are guarded — a
+    // throwing getter or iterator used to escape raw.
+    const unreadable = 'a quiz poll input could not be read (an accessor threw)';
+    const name = hostReadQuiz(() => record['name'], unreadable);
     // HB-1018 addendum 52: a blank or control-bearing name
     // names no quiz.
     if (typeof name !== 'string' || name.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name)) {
         fail('quiz-invalid-input', 'a quiz poll requires a non-empty name');
     }
-    const values = record['values'];
-    if (!Array.isArray(values) || values.length < 2) {
+    const values = hostReadQuiz(() => record['values'], unreadable);
+    if (!isArrayValue(values)) {
         fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
-            count: Array.isArray(values) ? values.length : -1
+            count: -1
         });
     }
+    // HB-982 addendum 133: the pinned length is judged
+    // before the walk and the walk must account for it —
+    // an iterator yielding fewer entries than the length
+    // promised built a descriptor from a list whose tail
+    // was never judged (the walk cap alone cannot see
+    // entries that were never presented).
+    let valuesLength = -1;
+    try {
+        valuesLength = values.length;
+    }
+    catch {
+        fail('quiz-invalid-input', unreadable);
+    }
+    if (!Number.isSafeInteger(valuesLength) || valuesLength < 0) {
+        fail('quiz-invalid-input', unreadable);
+    }
     const valuesSnapshot = [];
-    for (const value of values) {
-        valuesSnapshot.push(value);
-        if (valuesSnapshot.length > MAX_POLL_OPTIONS) {
-            fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
-                count: valuesSnapshot.length
-            });
+    try {
+        for (const value of values) {
+            valuesSnapshot.push(value);
+            if (valuesSnapshot.length > MAX_POLL_OPTIONS) {
+                fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
+                    count: valuesSnapshot.length
+                });
+            }
         }
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        fail('quiz-invalid-input', unreadable);
+    }
+    if (valuesSnapshot.length !== valuesLength) {
+        fail('quiz-invalid-input', unreadable);
+    }
+    if (valuesSnapshot.length < 2) {
+        fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
+            count: valuesSnapshot.length
+        });
     }
     for (const value of valuesSnapshot) {
         if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
@@ -72,7 +167,7 @@ export const buildQuizPoll = (input) => {
         }
     }
     const options = valuesSnapshot;
-    const correctAnswer = record['correctAnswer'];
+    const correctAnswer = hostReadQuiz(() => record['correctAnswer'], unreadable);
     let correctAnswerIndex;
     if (correctAnswer !== undefined) {
         if (typeof correctAnswer !== 'string') {
@@ -96,8 +191,8 @@ export const buildQuizPoll = (input) => {
         }
         return value;
     };
-    const hideVoter = record['hideVoter'];
-    const canAddOption = record['canAddOption'];
+    const hideVoter = hostReadQuiz(() => record['hideVoter'], unreadable);
+    const canAddOption = hostReadQuiz(() => record['canAddOption'], unreadable);
     const descriptor = {
         name: name,
         values: [...options],
@@ -115,31 +210,69 @@ export const buildQuizPoll = (input) => {
     return descriptor;
 };
 const copyDescriptor = (descriptor) => {
+    if (!isRecordValue(descriptor)) {
+        fail('quiz-invalid-input', 'a quiz descriptor must be built by buildQuizPoll');
+    }
     const record = descriptor;
-    const name = record['name'];
-    const values = record['values'];
-    const pollCreation = record['pollCreation'];
-    const correctAnswerIndex = record['correctAnswerIndex'];
-    const hideVoters = record['hideVoters'];
-    const canAddOption = record['canAddOption'];
+    // HB-1004 addendum 288: every read below is guarded —
+    // a forged descriptor with a throwing getter or
+    // iterator used to escape raw from register().
+    const unreadable = 'a quiz descriptor could not be read (an accessor threw)';
+    const name = hostReadQuiz(() => record['name'], unreadable);
+    const values = hostReadQuiz(() => record['values'], unreadable);
+    const pollCreation = hostReadQuiz(() => record['pollCreation'], unreadable);
+    const correctAnswerIndex = hostReadQuiz(() => record['correctAnswerIndex'], unreadable);
+    const hideVoters = hostReadQuiz(() => record['hideVoters'], unreadable);
+    const canAddOption = hostReadQuiz(() => record['canAddOption'], unreadable);
     if (typeof name !== 'string' ||
         name.trim().length === 0 ||
         /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name) ||
-        !Array.isArray(values) ||
-        values.length === 0 ||
-        !pollCreation ||
-        typeof pollCreation !== 'object' ||
+        !isArrayValue(values) ||
+        !isRecordValue(pollCreation) ||
         typeof hideVoters !== 'boolean' ||
         typeof canAddOption !== 'boolean') {
         fail('quiz-invalid-input', 'a quiz descriptor must be built by buildQuizPoll');
     }
+    // HB-982 addendum 133: pin and judge the length,
+    // then require the walk to account for it — the
+    // walk cap stops a lying iterator from overrunning
+    // 64, but only the accounting stops it from
+    // underrunning the pinned length and registering a
+    // descriptor whose tail was never judged.
+    let valuesLength = -1;
+    try {
+        valuesLength = values.length;
+    }
+    catch {
+        fail('quiz-invalid-input', unreadable);
+    }
+    if (!Number.isSafeInteger(valuesLength) || valuesLength < 0) {
+        fail('quiz-invalid-input', unreadable);
+    }
+    const valuesSnapshot = [];
+    try {
+        for (const value of values) {
+            valuesSnapshot.push(value);
+            if (valuesSnapshot.length > MAX_POLL_OPTIONS) {
+                fail('quiz-invalid-input', `a quiz descriptor requires between 2 and ${MAX_POLL_OPTIONS} option names`);
+            }
+        }
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        fail('quiz-invalid-input', unreadable);
+    }
+    if (valuesSnapshot.length !== valuesLength) {
+        fail('quiz-invalid-input', unreadable);
+    }
     // HB-950 addendum 4: the copy mirrors buildQuizPoll's
     // domain — a forged descriptor with a single value (or
     // past the option cap) was stored whole.
-    if (values.length < 2 || values.length > MAX_POLL_OPTIONS) {
+    if (valuesSnapshot.length < 2) {
         fail('quiz-invalid-input', `a quiz descriptor requires between 2 and ${MAX_POLL_OPTIONS} option names`);
     }
-    const valuesSnapshot = [...values];
     for (const value of valuesSnapshot) {
         if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
             fail('quiz-invalid-input', 'a quiz descriptor values must be non-empty strings');
@@ -153,10 +286,10 @@ const copyDescriptor = (descriptor) => {
         fail('quiz-invalid-input', 'a quiz descriptor correctAnswerIndex must index its values');
     }
     const creation = pollCreation;
-    const creationName = creation['name'];
-    const creationOptions = creation['options'];
-    const selectableCount = creation['selectableCount'];
-    if (typeof creationName !== 'string' || !Array.isArray(creationOptions)) {
+    const creationName = hostReadQuiz(() => creation['name'], unreadable);
+    const creationOptions = hostReadQuiz(() => creation['options'], unreadable);
+    const selectableCount = hostReadQuiz(() => creation['selectableCount'], unreadable);
+    if (typeof creationName !== 'string' || !isArrayValue(creationOptions)) {
         fail('quiz-invalid-input', 'a quiz descriptor pollCreation must carry a name and options');
     }
     // HB-950 addendum 4: the pollCreation half is validated
@@ -169,7 +302,21 @@ const copyDescriptor = (descriptor) => {
     if (creationName !== name) {
         fail('quiz-invalid-input', 'a quiz descriptor pollCreation name must match the descriptor name');
     }
-    const creationOptionsSnapshot = [...creationOptions];
+    const creationOptionsSnapshot = [];
+    try {
+        for (const option of creationOptions) {
+            creationOptionsSnapshot.push(option);
+            if (creationOptionsSnapshot.length > MAX_POLL_OPTIONS) {
+                fail('quiz-invalid-input', 'a quiz descriptor pollCreation options must match the descriptor values');
+            }
+        }
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        fail('quiz-invalid-input', unreadable);
+    }
     if (creationOptionsSnapshot.length !== valuesSnapshot.length ||
         creationOptionsSnapshot.some((option, index) => option !== valuesSnapshot[index])) {
         fail('quiz-invalid-input', 'a quiz descriptor pollCreation options must match the descriptor values');
@@ -205,18 +352,33 @@ const copyDescriptor = (descriptor) => {
 export class QuizPollTracker {
     polls;
     descriptors = new BoundedMap({ maxEntries: MAX_QUIZ_DESCRIPTORS });
+    pollsGetResults;
+    pollsGetPoll;
     constructor(polls) {
         this.polls = polls;
         // HB-829: refuse a missing poll manager at construction
         // with a structured error instead of letting the first
         // getResults call throw a raw TypeError.
-        if (!polls || typeof polls !== 'object') {
+        // HB-829 addendum 1: an array or a record without the
+        // live getResults/getPoll slots is no manager either
+        // — it used to pass construction and fail raw (or
+        // silently ungraded) at first use. The slots are
+        // pinned once, bound to the manager.
+        if (!isRecordValue(polls)) {
             fail('quiz-invalid-input', 'QuizPollTracker requires a poll manager');
         }
+        const unreadable = 'QuizPollTracker poll manager could not be read (an accessor threw)';
+        const getResults = hostReadQuiz(() => polls.getResults, unreadable);
+        const getPoll = hostReadQuiz(() => polls.getPoll, unreadable);
+        if (!isLiveFunction(getResults) || !isLiveFunction(getPoll)) {
+            fail('quiz-invalid-input', 'QuizPollTracker requires a poll manager with getResults and getPoll functions');
+        }
+        this.pollsGetResults = getResults.bind(polls);
+        this.pollsGetPoll = getPoll.bind(polls);
     }
     /** Bind a descriptor to a poll id (the id returned when the poll was created). */
     register(pollId, descriptor) {
-        if (typeof pollId !== 'string' || pollId.length === 0 || !descriptor || typeof descriptor !== 'object') {
+        if (!isQuizPollId(pollId) || !isRecordValue(descriptor)) {
             fail('quiz-invalid-input', 'register requires a poll id and a descriptor built by buildQuizPoll');
         }
         // HB-1004 addendum 41: store a snapshot, not the caller's
@@ -236,7 +398,7 @@ export class QuizPollTracker {
      * is included.
      */
     getResults(pollId) {
-        const base = this.polls.getResults(pollId);
+        const base = this.pollsGetResults(pollId);
         if (base === undefined) {
             return undefined;
         }
@@ -246,7 +408,7 @@ export class QuizPollTracker {
             result.correctAnswer = descriptor.values[descriptor.correctAnswerIndex];
         }
         if (descriptor?.hideVoters !== true) {
-            const poll = this.polls.getPoll(pollId);
+            const poll = this.pollsGetPoll(pollId);
             if (poll !== undefined) {
                 result.voters = poll.voters.filter((voter) => poll.votes.get(voter) !== undefined);
             }
@@ -265,7 +427,7 @@ export class QuizPollTracker {
         if (descriptor === undefined || descriptor.correctAnswerIndex === undefined) {
             return 'ungraded';
         }
-        const poll = this.polls.getPoll(pollId);
+        const poll = this.pollsGetPoll(pollId);
         if (poll === undefined) {
             return 'no-vote';
         }

@@ -7,6 +7,8 @@ import type { HistorySyncNotificationInput } from './message-proto.js';
 export declare const PROCESSABLE_HISTORY_TYPES: readonly number[];
 /** Default pause horizon for a RECENT sync: a chunk arriving later than this after the previous one reads as paused. */
 export declare const HISTORY_SYNC_PAUSED_TIMEOUT_MS = 120000;
+/** Default bound on one history media download (HB-1043 addendum 25): the media service's own timeout class. */
+export declare const HISTORY_SYNC_DOWNLOAD_TIMEOUT_MS = 120000;
 /** The downloader the pipeline needs: the media service's download entry point, structurally. */
 export interface HistorySyncDownloader {
     downloadMedia(request: DownloadRequest): Promise<Uint8Array>;
@@ -29,6 +31,8 @@ export interface HistorySyncServiceOptions {
     shouldSyncHistoryMessage?: (input: HistorySyncRouteInput) => boolean;
     /** Pause horizon for RECENT syncs in ms (injectable so tests can use a short one). Default: HISTORY_SYNC_PAUSED_TIMEOUT_MS. */
     pausedTimeoutMs?: number;
+    /** Bound on one history media download in ms (HB-1043 addendum 25). Default: HISTORY_SYNC_DOWNLOAD_TIMEOUT_MS. */
+    downloadTimeoutMs?: number;
 }
 /** The processed result of one history document — the 'messaging-history.set' payload fields before routing metadata is attached. */
 export interface ProcessedHistory {
@@ -64,6 +68,9 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
     private readonly downloader;
     private readonly shouldSyncHistoryMessage;
     private readonly pausedTimeoutMs;
+    private readonly downloadTimeoutMs;
+    /** HB-1043 addendum 25: in-flight download waits dispose() settles at once; each wait removes its own entry as it settles, so nothing accumulates on the instance (addendum 26). */
+    private readonly disposedWaiters;
     /** True until the first chunk this instance processes (see the isLatest boundary note in the file header). */
     private processedAnyChunk;
     private bootstrapCompleted;
@@ -75,7 +82,7 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
     /** Emit one history event through the bound snapshot, isolated (HB-1004 addendum 268). */
     private emitHistory;
     start(): void;
-    /** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. */
+    /** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. In-flight downloads settle at once (HB-1043 addendum 25) instead of parking their handleNotification callers past the dispose. */
     dispose(): void;
     /**
      * Route one parsed history-sync notification. Returns true when
@@ -85,7 +92,7 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
      * its receive pipeline.
      */
     handleNotification(input: HistorySyncRouteInput): Promise<boolean>;
-    /** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. */
+    /** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. Undefined only when dispose settled an in-flight download (HB-1043 addendum 25). */
     private fetchChunkBytes;
     /** The status tracker: exact recorded semantics, one verdict per sync episode. */
     private trackStatus;

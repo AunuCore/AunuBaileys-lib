@@ -1,9 +1,3 @@
-/**
- * The encoder's user-address binding, exported so the sticker
- * surfaces judge mentions by exactly the predicate the encoder
- * applies (HB-974 addendum 27) instead of a looser copy that
- * only lands its verdict after an upload.
- */
 export declare const isDigitUserAddress: (value: string) => boolean;
 export interface QuotedRef {
     id: string;
@@ -46,11 +40,44 @@ export interface ForwardedNewsletterInfo {
     accessibilityText?: string;
     forwardingScore?: number;
 }
+/**
+ * One status attribution entry (D-1704-C addendum 2): the
+ * recorded attribution type of a status post, carried on the
+ * wire as a StatusAttribution sub-message (type field 1)
+ * inside ContextInfo field 65. The recorded type domain is
+ * the schema enum (0..8) plus the newsletter-status type 9
+ * the channel-status publish carries.
+ */
+export interface StatusAttributionInput {
+    type: number;
+}
+/**
+ * The recorded feature-eligibility facet (D-1704-C addendum
+ * 2): whether the status may be reshared, carried on the
+ * wire as the FeatureEligibilities sub-message (canBeReshared
+ * field 4) inside ContextInfo field 49.
+ */
+export interface FeatureEligibilitiesInput {
+    canBeReshared?: boolean;
+}
+/**
+ * The channel-status attribution a content value carries
+ * (D-1704-C addendum 2): the statusAttributions entries plus
+ * the feature eligibilities, merged onto the content by the
+ * channel-status publish surface and encoded here into the
+ * content's ContextInfo (fields 65 and 49).
+ */
+export interface ChannelStatusAttributionInput {
+    statusAttributions?: StatusAttributionInput[];
+    featureEligibilities?: FeatureEligibilitiesInput;
+}
 interface Contextual {
     mentions?: string[];
     quoted?: QuotedRef;
     /** The sender's group member label (HB-1052), carried on the wire as ContextInfo field 62. */
     memberLabel?: MemberLabelInput;
+    /** The channel-status attribution (D-1704-C addendum 2), carried on the wire as ContextInfo fields 65 and 49. */
+    channelStatusAttribution?: ChannelStatusAttributionInput;
     forwardedNewsletter?: ForwardedNewsletterInfo;
     /**
      * Group status mark (D-2387-A, recorded fact): on the wire this
@@ -105,6 +132,16 @@ export interface ImageInput extends MediaInput {
 }
 export interface VideoInput extends MediaInput {
     seconds?: number;
+    /**
+     * The media bytes themselves, when the caller holds them
+     * (HB-1073): a local computation source only, never a
+     * wire field. Without an explicit seconds the encoder
+     * stamps the duration computed from these bytes (MP4
+     * mvhd), bounded by the computation's 64 MiB cap and
+     * its stampable domain; an explicit seconds always wins,
+     * and bytes that compute nothing stamp no seconds.
+     */
+    mediaBytes?: Uint8Array;
     gifPlayback?: boolean;
     height?: number;
     width?: number;
@@ -114,6 +151,17 @@ export interface VideoInput extends MediaInput {
 }
 export interface AudioInput extends MediaInput {
     seconds?: number;
+    /**
+     * The media bytes themselves, when the caller holds them
+     * (HB-1073): a local computation source only, never a
+     * wire field. Without an explicit seconds the encoder
+     * stamps the duration computed from these bytes (MP3 /
+     * AMR / MP4 / Ogg-Opus), bounded by the computation's
+     * 64 MiB cap and its stampable domain; an explicit
+     * seconds always wins, and bytes that compute nothing
+     * stamp no seconds.
+     */
+    mediaBytes?: Uint8Array;
     ptt?: boolean;
     waveform?: Uint8Array;
 }
@@ -265,16 +313,64 @@ export interface ProductInput extends Contextual {
     businessOwnerJid?: string;
     image?: MediaInput;
 }
+export interface AiRichUnifiedResponse {
+    /** GenAI unified-response payload as a JSON string (field 1). */
+    data?: string;
+    /** The same payload gzip-compressed (field 2). */
+    gzipData?: Uint8Array;
+}
+/**
+ * One rich sub-message (HB-1066): messageType 1,
+ * messageText 3, and the recorded per-kind metadata
+ * payloads — gridImage 2, image 4, code 5, table 6,
+ * dynamic 7, latex 8, map 9, contentItems 10. The
+ * metadata payloads ride as their recorded sub-message
+ * bytes: this layer allocates the fields and preserves
+ * them byte-exact across generate↔relay without
+ * inventing inner shapes the catalog has not recorded.
+ */
+export interface AiRichSubmessage {
+    messageType?: number;
+    messageText?: string;
+    gridImage?: Uint8Array;
+    image?: Uint8Array;
+    code?: Uint8Array;
+    table?: Uint8Array;
+    dynamic?: Uint8Array;
+    latex?: Uint8Array;
+    map?: Uint8Array;
+    contentItems?: Uint8Array;
+}
 export interface AiRichInput extends Contextual {
     text: string;
     /** Further text sub-messages, in order, after the primary text sub-message. The rich shape carries repeated sub-messages; the surface keeps the first one as `text` so single-text values stay unchanged. */
     additionalTexts?: string[];
+    /**
+     * The full sub-message list (HB-1066), metadata
+     * included. When present it is authoritative:
+     * `additionalTexts` must be absent, and `text`
+     * mirrors the first text sub-message ('' when the
+     * response carries metadata only). Parse always
+     * surfaces it beside the derived text fields.
+     */
+    submessages?: AiRichSubmessage[];
+    /** The unified-response payload (field 3, HB-1066). */
+    unifiedResponse?: AiRichUnifiedResponse;
 }
 export declare const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>>;
 export interface RichTagCardSubmessage {
     /** Recorded sub-message type (2 = text). Defaults to 2 when a text is carried. */
     messageType?: number;
     messageText?: string;
+    /** Recorded per-kind metadata payloads (HB-1066), carried as their sub-message bytes. */
+    gridImage?: Uint8Array;
+    image?: Uint8Array;
+    code?: Uint8Array;
+    table?: Uint8Array;
+    dynamic?: Uint8Array;
+    latex?: Uint8Array;
+    map?: Uint8Array;
+    contentItems?: Uint8Array;
 }
 /**
  * Rich tag card (HB-604): a rich response tagged as coming from a
@@ -296,6 +392,14 @@ export interface RichTagCardInput {
     caps?: (string | number)[];
     /** Bot JID stamped into the inner forward info; defaults to the recorded bot address. */
     botJid?: string;
+    /** Bot metadata disclaimer text (field 11, HB-1067); the recorded envelope stamps it even when empty. */
+    messageDisclaimerText?: string;
+    /** Bot metadata response id (field 26, HB-1067). */
+    botResponseId?: string;
+    /** Bot metadata prompt-template key (field 47 → BotPromptTemplateMetadata.promptKey 1, HB-1065/HB-1068). */
+    promptKey?: string;
+    /** The unified-response payload on the inner rich message (field 3, HB-1066). */
+    unifiedResponse?: AiRichUnifiedResponse;
 }
 export interface ForwardInput {
     content: ContentInput;
@@ -585,6 +689,133 @@ export interface SenderKeyDistributionInput {
 }
 /** The single shape key of a content value; malformed unions are rejected structurally. */
 export declare const contentKindOf: (content: ContentInput) => string;
+/**
+ * Recorded rich sub-message type values (HB-1075): the
+ * catalog records TEXT 2 and CODE 5 (its golden vector);
+ * the table/latex/image sub-message type values are not
+ * recorded, so their builders below take the type from
+ * the caller instead of inventing one. The donor's typed
+ * inner shapes (tokenized code, table rows, latex source,
+ * reelItem, carousel) stay deferred until byte-verified
+ * vectors exist — HB-1075's own adoption condition — and
+ * what is allocated here is the recorded-bytes sub-message
+ * surface for code/table/latex/inlineImage with parity
+ * vectors in the catalog.
+ */
+export declare const RICH_SUBMESSAGE_TYPE: Readonly<{
+    readonly TEXT: 2;
+    readonly CODE: 5;
+}>;
+/** Build a code sub-message from its recorded bytes (HB-1075; type 5 is the catalog-recorded value). */
+export declare const richCodeSubmessage: (recordedBytes: Uint8Array) => AiRichSubmessage;
+/** Build a table sub-message from its recorded bytes (HB-1075); the type value is caller-recorded. */
+export declare const richTableSubmessage: (recordedBytes: Uint8Array, messageType: number) => AiRichSubmessage;
+/** Build a latex sub-message from its recorded bytes (HB-1075); the type value is caller-recorded. */
+export declare const richLatexSubmessage: (recordedBytes: Uint8Array, messageType: number) => AiRichSubmessage;
+/** Build an inline-image sub-message from its recorded bytes (HB-1075; rides the recorded image field 4). */
+export declare const richInlineImageSubmessage: (recordedBytes: Uint8Array, messageType: number) => AiRichSubmessage;
+export declare const MESSAGE_ASSOCIATION_TYPES: Readonly<Record<string, number>>;
+/** The paired-media association type the HB-1049 parent facet records (unnamed in the ledger). */
+export declare const PAIRED_MEDIA_ASSOCIATION_TYPE = 24;
+export interface MessageAssociationInput {
+    /** Association type: a recorded name or a raw enum value. */
+    type: string | number;
+    /** Key of the parent message this message associates to. */
+    parent: MessageKeyInput;
+}
+/** The recorded messageContextInfo.messageAssociation record shape. */
+export interface MessageAssociationRecord {
+    associationType: number;
+    parentMessageKey: MessageKeyInput;
+}
+/**
+ * Validate one generic message association (HB-1049
+ * addendum 1): the type resolves through the recorded
+ * table, the parent key takes the full message-key
+ * verdict, and an association naming an album parent is
+ * refused — the recorded surface rejects the
+ * albumParentKey conflict instead of letting two parent
+ * mechanisms claim one child.
+ */
+export declare const validateMessageAssociation: (input: unknown, content?: ContentInput) => MessageAssociationRecord;
+/**
+ * Parse a decoded record's messageContextInfo.messageAssociation
+ * (HB-1049 addendum 1). Record-level, like the envelope
+ * facets whose byte field numbers this tree does not
+ * record: a malformed association reads as absent, never
+ * a throw on wire data.
+ */
+export declare const parseMessageAssociationRecord: (record: unknown) => MessageAssociationRecord | undefined;
+/** One live-photo (motion photo) pairing (HB-1049 addendum 1). */
+export interface LivePhotoPairing {
+    /** The association the video child carries: MOTION_PHOTO against the cover parent. */
+    association: MessageAssociationRecord;
+    /** Presentation offset of the motion segment in milliseconds, when the caller records one. */
+    motionPhotoPresentationOffsetMs?: number;
+}
+/**
+ * Build the live-photo pairing for a cover parent
+ * (HB-1049 addendum 1): the native form sends the cover
+ * image as parent and the video as a MOTION_PHOTO child
+ * associated to it. The motion_jpeg container form (XMP
+ * APP1 segment plus appended MP4) records segment names
+ * only in the ledger — its packet bytes are not recorded,
+ * so this layer allocates the pairing surface and the
+ * catalog states the container bound.
+ */
+export declare const buildLivePhotoPairing: (parent: MessageKeyInput, motionPhotoPresentationOffsetMs?: number) => LivePhotoPairing;
+/**
+ * One entry of an UnCountedAssociatedMessageList
+ * (HB-1049 addendum 2): a WebMessageInfo (key 1, message
+ * 2, messageTimestamp 3, status 4, participant 5,
+ * pushName 19, messageSecret 49 — the layout the history
+ * layer records). The message rides as its recorded
+ * proto bytes so generate and relay stay byte-identical;
+ * `uncountedEntryFromContent` builds them through the one
+ * shared encoder.
+ */
+export interface UnCountedAssociatedEntry {
+    key: MessageKeyInput;
+    messageBytes?: Uint8Array;
+    messageTimestamp?: number;
+    status?: number;
+    participant?: string;
+    pushName?: string;
+    messageSecret?: Uint8Array;
+}
+export interface UnCountedAssociatedMessageList {
+    entries: UnCountedAssociatedEntry[];
+    parentMessage?: MessageKeyInput;
+    associationType?: number;
+}
+/** Local v3 bounds for one uncounted associated list (invariant A: the wire carries no count, the surface still caps). */
+export declare const MAX_UNCOUNTED_ASSOCIATED_ENTRIES = 512;
+/** Build one uncounted entry from a content value through the shared encoder (generate↔relay parity). */
+export declare const uncountedEntryFromContent: (key: MessageKeyInput, content: ContentInput) => UnCountedAssociatedEntry;
+/**
+ * Encode an UnCountedAssociatedMessageList (HB-1049
+ * addendum 2 recorded layout: repeated messages 1,
+ * parentMessage 2, associationType 3).
+ */
+export declare const buildUnCountedAssociatedMessageList: (input: UnCountedAssociatedMessageList) => Uint8Array;
+/** Parse an UnCountedAssociatedMessageList; an entry without a sound key is dropped, never a throw on wire data. */
+export declare const parseUnCountedAssociatedMessageList: (bytes: Uint8Array) => UnCountedAssociatedMessageList | undefined;
+export interface UnCountedAssociatedMessageBytesList {
+    /** The recorded message bytes, one per associated message. */
+    messageBytesList: Uint8Array[];
+    parentMessage?: MessageKeyInput;
+    associationType?: number;
+}
+/**
+ * Encode the WithMessageBytes variant (HB-1049 addendum
+ * 2): the ledger records the variant as the bytes-list
+ * sibling of the container above; its parent/type
+ * numbering follows the sibling's recorded layout, which
+ * the catalog states as this variant's bound.
+ */
+export declare const buildUnCountedAssociatedMessageBytesList: (input: UnCountedAssociatedMessageBytesList) => Uint8Array;
+/** Parse the WithMessageBytes variant; malformed entries drop, never a throw on wire data. */
+export declare const parseUnCountedAssociatedMessageBytesList: (bytes: Uint8Array) => UnCountedAssociatedMessageBytesList | undefined;
 export type ViewOnceVersion = 'v1' | 'v2' | 'v2ext';
 export interface MessageBuildOptions {
     /** 32-byte message secret stamped into the message context info (schema field 3 of the context-info message). */
@@ -602,6 +833,17 @@ export interface MessageBuildOptions {
      * explicit hosts. Hostnames only; at most 64.
      */
     allowedMediaHosts?: readonly string[];
+    /**
+     * Generic message association (HB-1049 addendum 1): the
+     * recorded surface names messageContextInfo.messageAssociation
+     * {associationType, parentMessageKey}, but no field number
+     * for it (or its inner fields) is recorded in this tree's
+     * sources, so the byte encoder refuses the facet by name
+     * instead of inventing numbers — the forwarded-newsletter
+     * precedent. The validated record surface is
+     * validateMessageAssociation / parseMessageAssociationRecord.
+     */
+    association?: MessageAssociationInput;
 }
 /**
  * Envelope keys of a decoded message RECORD (the object shape a

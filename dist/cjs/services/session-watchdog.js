@@ -124,14 +124,29 @@ const globalEpisodeFallback = () => {
     holder[key] = created;
     return created;
 };
+// HB-795 addendum 57: the shared stamp takes the epoch
+// domain safeNow() already enforces on its own readings —
+// a foreign episode carrying NaN/Infinity (or a stamp past
+// the ceiling) used to be adopted as-is, and its quiet
+// arithmetic silenced the watchdog permanently.
+const isValidEpisodeStamp = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_EPOCH_MS;
 const sharedEpisodeFor = (bus, create) => {
     try {
         const existing = bus[SHARED_EPISODE_KEY];
         if (typeof existing === 'object' &&
             existing !== null &&
-            typeof existing.lastInboundAt === 'number' &&
+            isValidEpisodeStamp(existing.lastInboundAt) &&
             typeof existing.firedForEpisode === 'boolean') {
-            return existing;
+            // HB-795 addendum 55: an episode minted by the
+            // other module copy (or an older build) may carry
+            // no owner count — normalise it to zero live
+            // owners so this construction's increment and the
+            // last dispose's retirement stay exact.
+            const episode = existing;
+            if (typeof episode.owners !== 'number' || !Number.isSafeInteger(episode.owners) || episode.owners < 0) {
+                episode.owners = 0;
+            }
+            return episode;
         }
         const episode = create();
         Object.defineProperty(bus, SHARED_EPISODE_KEY, { value: episode, writable: true, configurable: true });
@@ -140,12 +155,41 @@ const sharedEpisodeFor = (bus, create) => {
     catch {
         const fallback = globalEpisodeFallback();
         const existing = fallback.get(bus);
-        if (existing !== undefined) {
+        if (existing !== undefined && isValidEpisodeStamp(existing.lastInboundAt)) {
             return existing;
         }
         const episode = create();
         fallback.set(bus, episode);
         return episode;
+    }
+};
+/**
+ * HB-795 addendum 55: retire an episode whose last owner
+ * disposed — remove it from the bus (and the fallback map)
+ * so the next watchdog over this bus mints a fresh episode
+ * whose clock starts at its own construction. Removal is
+ * identity-checked: an episode another owner already
+ * replaced is never deleted under it.
+ */
+const retireSharedEpisode = (bus, episode) => {
+    try {
+        if (bus[SHARED_EPISODE_KEY] === episode) {
+            Reflect.deleteProperty(bus, SHARED_EPISODE_KEY);
+        }
+    }
+    catch {
+        // A bus that refuses the delete keeps the episode;
+        // the fallback removal below still runs.
+    }
+    try {
+        const fallback = globalEpisodeFallback();
+        if (fallback.get(bus) === episode) {
+            fallback.delete(bus);
+        }
+    }
+    catch {
+        // The fallback map is best-effort storage; a refusal
+        // here must not break dispose.
     }
 };
 class SessionWatchdogService {
@@ -157,7 +201,11 @@ class SessionWatchdogService {
     isHealthy;
     nowFn;
     shared;
+    /** The bus this watchdog's episode rides, kept so the last dispose can retire it (HB-795 addendum 55). */
+    episodeBus;
     timer;
+    /** HB-676 addendum 140: sequence of recovered reports this instance emitted; an async rejection re-arms only while its own report is still the latest. */
+    recoveredEmitSeq = 0;
     // HB-631 addendum 5: dispose() is terminal. Without the
     // latch, markInbound/checkNow after dispose still emitted
     // recovered/deaf reports on a bus whose owner had torn the
@@ -169,6 +217,33 @@ class SessionWatchdogService {
         // HB-975 addendum 29: an array is not an options record.
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService requires an options object with a bus', {});
+        }
+        // HB-729 addendum 19: an unknown option key is a typo
+        // that silently dropped the wiring it named — an
+        // `isConncted` probe fell back to the permissive
+        // default and the watchdog reported deaf on no
+        // evidence. Refuse keys outside the written set.
+        // The enumeration itself is guarded: an options
+        // object whose keys cannot be read takes the same
+        // structured refusal as every other options read.
+        let optionKeys;
+        try {
+            optionKeys = Object.keys(options);
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'SessionWatchdogService options could not be read (an accessor threw)', {});
+        }
+        for (const optionKey of optionKeys) {
+            if (optionKey !== 'bus' &&
+                optionKey !== 'quietAfterMs' &&
+                optionKey !== 'checkIntervalMs' &&
+                optionKey !== 'isConnected' &&
+                optionKey !== 'isHealthy' &&
+                optionKey !== 'now') {
+                throw new errors_js_1.KernelError('service/invalid-request', `SessionWatchdogService options carry an unknown key "${optionKey.slice(0, 64)}"`, {
+                    key: optionKey.slice(0, 64)
+                });
+            }
         }
         // HB-1004 addenda 134/141: a throwing bus/emit/option
         // getter takes the same structured refusal as a missing
@@ -244,7 +319,11 @@ class SessionWatchdogService {
         // begins watching it, not from some earlier epoch. A
         // sibling watchdog over the same bus joins the
         // episode already running (HB-795 add. 24).
-        this.shared = sharedEpisodeFor(bus, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false }));
+        this.episodeBus = bus;
+        this.shared = sharedEpisodeFor(bus, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false, owners: 0 }));
+        // HB-795 addendum 55: join the episode as a counted
+        // owner (see SharedWatchdogEpisode.owners).
+        this.shared.owners += 1;
     }
     start() {
         if (this.disposed || this.timer !== undefined) {
@@ -269,10 +348,20 @@ class SessionWatchdogService {
         }
     }
     dispose() {
+        // HB-795 addendum 55: the owner count falls exactly
+        // once — a repeated dispose must not retire an
+        // episode a live sibling still owns.
+        if (this.disposed) {
+            return;
+        }
         this.disposed = true;
         if (this.timer !== undefined) {
             clearInterval(this.timer);
             this.timer = undefined;
+        }
+        this.shared.owners -= 1;
+        if (this.shared.owners <= 0) {
+            retireSharedEpisode(this.episodeBus, this.shared);
         }
     }
     /** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
@@ -290,13 +379,31 @@ class SessionWatchdogService {
             // throwing emit re-arms the episode so the next
             // markInbound retries the report (HB-676 add. 30).
             this.shared.firedForEpisode = false;
+            // HB-676 addendum 140: the emit sequence stamps
+            // this report — an async rejection arriving after
+            // a newer episode already fired (or a newer
+            // recovered report already left) must not re-arm
+            // over that newer state.
+            this.recoveredEmitSeq += 1;
+            const emitSeq = this.recoveredEmitSeq;
             try {
                 // HB-676 addendum 79: settle the emit result —
                 // a host bus whose emit is async (assignable
                 // to void) and rejects orphaned that
                 // rejection with no owner. A synchronous
                 // throw still lands in the catch below.
-                (0, thenable_js_1.settleThenable)(this.emit('session.watchdog', { state: 'recovered' }));
+                // HB-676 addendum 140: adoption also gives the
+                // rejection a handler — settling alone left
+                // the episode closed over a report that never
+                // arrived, so it was never retried. A rejected
+                // emit re-arms the episode exactly like the
+                // synchronous throw, while this report is
+                // still the latest word on the episode.
+                void (0, thenable_js_1.adoptThenable)(this.emit('session.watchdog', { state: 'recovered' })).then(undefined, () => {
+                    if (this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
+                        this.shared.firedForEpisode = true;
+                    }
+                });
             }
             catch {
                 this.shared.firedForEpisode = true;
@@ -311,7 +418,21 @@ class SessionWatchdogService {
         if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
             return false;
         }
-        const quietForMs = this.safeNow() - this.shared.lastInboundAt;
+        // HB-795 addendum 57: a stamp a sibling wrote from a
+        // different injected clock can sit years in this
+        // reader's future (an epoch-ceiling clock is in-domain
+        // for its own safeNow), and the raw subtraction then
+        // kept quietForMs negative for years — deaf never
+        // reported. A stamp outside the domain, or further
+        // ahead of this reader's clock than one check cadence
+        // of skew, is not this session's episode: restart the
+        // episode at this reader's now.
+        const now = this.safeNow();
+        if (!isValidEpisodeStamp(this.shared.lastInboundAt) || this.shared.lastInboundAt > now + this.checkIntervalMs) {
+            this.shared.lastInboundAt = now;
+            this.shared.firedForEpisode = false;
+        }
+        const quietForMs = now - this.shared.lastInboundAt;
         if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.shared.firedForEpisode) {
             return false;
         }
@@ -331,7 +452,19 @@ class SessionWatchdogService {
             // markInbound) — the episode stays marked fired
             // before the emit, and only a synchronous throw
             // un-marks it below.
-            (0, thenable_js_1.settleThenable)(this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` }));
+            // HB-676 addendum 140: an async rejection un-marks
+            // it too, under the same stamp guard as the
+            // synchronous catch — settling alone burned the
+            // episode: the deaf report never arrived and was
+            // never retried. Inbound traffic landing in the
+            // meantime moved the stamp and closed the episode
+            // with its own recovered report, so the stale
+            // rejection changes nothing then.
+            void (0, thenable_js_1.adoptThenable)(this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` })).then(undefined, () => {
+                if (this.shared.lastInboundAt === episodeStamp) {
+                    this.shared.firedForEpisode = false;
+                }
+            });
         }
         catch {
             if (this.shared.lastInboundAt === episodeStamp) {
@@ -342,9 +475,15 @@ class SessionWatchdogService {
         return true;
     }
     getState() {
+        // HB-795 addendum 57: report the same validated stamp
+        // checkNow judges — a raw future/NaN stamp reported a
+        // negative or NaN quiet span to the host.
+        const now = this.safeNow();
+        const stamp = this.shared.lastInboundAt;
+        const usable = isValidEpisodeStamp(stamp) && stamp <= now + this.checkIntervalMs;
         return {
-            lastInboundAt: this.shared.lastInboundAt,
-            quietForMs: this.safeNow() - this.shared.lastInboundAt,
+            lastInboundAt: usable ? stamp : now,
+            quietForMs: usable ? Math.max(0, now - stamp) : 0,
             running: this.timer !== undefined,
             firedForEpisode: this.shared.firedForEpisode
         };

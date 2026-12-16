@@ -760,6 +760,12 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 	// is the SPK-only sentinel, not an engine-invalid bundle —
 	// the one-time prekey drops out and the bundle injects and
 	// re-sends like any valid SPK-only bundle.
+	// Batch 3.0.25 amendment (HB-614 add. 20, item 278): the
+	// bundle's registration (9999) disagrees with the stored
+	// session's (1111), so the injection now resets every
+	// session candidate first and re-injects under the rebuilt
+	// session — the SPK-only bundle still injects and re-sends,
+	// never under the stale session.
 	{
 		const { signal, port, store, service } = makeService()
 		seedOutbound(store, B_JID, 'm1')
@@ -767,7 +773,7 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 		port.inject(bundleReceipt('m1', { registrationId: 9999, prekeyId: 0 }))
 		await waitFor(() => port.messagesTo(B_JID).length === 1, 'prekeyId 0: re-sent as SPK-only bundle')
 		assert.deepEqual(signal.bundlePeerIds, [B_SESSION_PEER], 'prekeyId 0: the SPK-only bundle injected')
-		assert.deepEqual(signal.resetPeerIds, [], 'prekeyId 0: no reset for a valid bundle')
+		assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, B_PEER], 'prekeyId 0: the registration mismatch reset the stale candidates before injecting')
 		service.dispose()
 	}
 
@@ -788,13 +794,16 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 	}
 
 	// Control: a genuinely valid bundle still injects and re-sends.
+	// Batch 3.0.25 amendment (HB-614 add. 20, item 278): its
+	// registration likewise disagrees with the stored
+	// session's, so the candidates reset before the injection.
 	const { signal, port, store, service } = makeService()
 	seedOutbound(store, B_JID, 'm1')
 	signal.sessionInfoByPeer.set(B_SESSION_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
 	port.inject(bundleReceipt('m1', { registrationId: 9999, prekeyId: 5 }))
 	await waitFor(() => port.messagesTo(B_JID).length === 1, 'valid bundle receipt re-sent')
 	assert.deepEqual(signal.bundlePeerIds, [B_SESSION_PEER])
-	assert.deepEqual(signal.resetPeerIds, [])
+	assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, B_PEER])
 	service.dispose()
 })
 

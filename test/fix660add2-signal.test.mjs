@@ -49,6 +49,53 @@ const bundleFor = async (provider, preKeyStart = 500) => {
 	}
 }
 
+/**
+ * Corrupt the inner message's MAC (last byte of envelope
+ * field 4) in place: the envelope and the inner fields stay
+ * decodable, so the failure reaches the cryptographic check.
+ * Batch 3.0.25 amendment (HB-609 add. 84, item 31): flipping
+ * the body's last byte now lands on the field-6 varint and
+ * answers signal/invalid-ciphertext at the mirror instead.
+ */
+const corruptInnerMac = (body) => {
+	const corrupted = new Uint8Array(body)
+	let index = 1
+	const readVarint = () => {
+		let value = 0
+		let shift = 0
+		for (;;) {
+			const byte = corrupted[index]
+			index += 1
+			value += (byte & 0x7f) * 2 ** shift
+			if ((byte & 0x80) === 0) {
+				return value
+			}
+
+			shift += 7
+		}
+	}
+	while (index < corrupted.length) {
+		const tag = readVarint()
+		const field = Math.floor(tag / 8)
+		const wire = tag % 8
+		if (wire === 2) {
+			const length = readVarint()
+			if (field === 4) {
+				corrupted[index + length - 1] ^= 0xff
+				return corrupted
+			}
+
+			index += length
+		} else if (wire === 0) {
+			readVarint()
+		} else {
+			throw new Error(`unexpected wire type ${wire}`)
+		}
+	}
+
+	throw new Error('envelope field 4 not found')
+}
+
 /** Pair a -> b from b's bundle; returns the bundle so its pre-key id is known. */
 const pairFromBundle = async (a, b, bundle) => {
 	await a.processPeerBundle(B_ID, bundle)
@@ -155,7 +202,7 @@ test('HB-660 add.2: a permanently failing pre-key removal still returns the plai
 	assert.equal(storeFailures.length, 2, 'the second failed removal surfaced once more')
 })
 
-test('HB-660 add.2 control: a genuine pkmsg decrypt failure still reports signal/decrypt-failed and never store-failed', async () => {
+test('HB-660 add.2 control: a genuine pkmsg decrypt failure still reports a content failure and never store-failed', async () => {
 	const storeB = new FlakyPreKeyStore()
 	const storeFailures = []
 	const a = new EngineSignalProvider()
@@ -165,13 +212,16 @@ test('HB-660 add.2 control: a genuine pkmsg decrypt failure still reports signal
 
 	const ct = await a.encryptForPeer(B_ID, enc.encode('genuine'))
 	assert.equal(ct.kind, 'pkmsg')
-	// Corrupt the tail of the body: the envelope still parses, so the
+	// Corrupt the inner MAC: the envelope still parses, so the
 	// failure must reach the cryptographic check, not a guard.
-	const corrupted = new Uint8Array(ct.body)
-	corrupted[corrupted.length - 1] ^= 0xff
+	const corrupted = corruptInnerMac(ct.body)
+	// Batch 3.0.25 amendment (HB-609 add. 84, item 31; the
+	// HB-609 add. 41 Bad-MAC arm): an inner-MAC failure is a
+	// content failure (signal/invalid-ciphertext), never a
+	// strike and never a fabricated store failure.
 	await assert.rejects(
 		() => b.decryptFromPeer(A_ID, ct.kind, corrupted),
-		(err) => err.name === 'SignalError' && err.code === 'signal/decrypt-failed'
+		(err) => err.name === 'SignalError' && err.code === 'signal/invalid-ciphertext'
 	)
 	assert.equal(storeFailures.length, 0, 'no store failure was fabricated for a cryptographic failure')
 	assert.equal(storeB.removePreKeyCalls, 0, 'the pre-key was never removed: the decrypt failed before the removal step')

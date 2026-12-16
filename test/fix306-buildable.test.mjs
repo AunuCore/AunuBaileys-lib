@@ -352,7 +352,9 @@ test('D-1721-A: a configuration change closes the group early', () => {
 
 test('D-1721-A: non-code-0 and non-Opus input is returned untouched', () => {
 	const notOgg = new Uint8Array([1, 2, 3, 4, 5])
-	assert.equal(repacketizeOggOpusToCode3(notOgg), notOgg)
+	// HB-801 addendum 12: untouched paths return a copy.
+	assert.deepEqual(repacketizeOggOpusToCode3(notOgg), notOgg)
+	assert.notEqual(repacketizeOggOpusToCode3(notOgg), notOgg)
 
 	const headAndTagsOnly = concatAll([testPage(0x02, 0, SERIAL, 0, opusHead), testPage(0x04, 0, SERIAL, 1, opusTags)])
 	assert.deepEqual(repacketizeOggOpusToCode3(headAndTagsOnly), headAndTagsOnly)
@@ -445,9 +447,14 @@ class StatusFakePort {
 	}
 }
 
+const flush = async () => {
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => setImmediate(resolve))
+}
+
 const CHANNEL = '120363000000000001@newsletter'
 
-test('D-1704-C: a channel status stanza is decoded, emitted, and acked (HB-1051)', () => {
+test('D-1704-C: a channel status stanza is decoded, emitted, and acked (HB-1051)', async () => {
 	const port = new StatusFakePort()
 	const bus = new TypedBus()
 	const events = []
@@ -457,6 +464,9 @@ test('D-1704-C: a channel status stanza is decoded, emitted, and acked (HB-1051)
 
 	const protoBytes = buildMessageProto({ text: 'Status kanal' })
 	port.emitStatus(node('status', { from: CHANNEL, id: 'ST-1', type: 'text', t: '1700000002' }, [node('plaintext', {}, protoBytes)]))
+	// Batch 3.0.25 (HB-1051 addendum 2): the ack now waits
+	// for the emit to settle, so emit+ack land a tick later.
+	await flush()
 	assert.equal(events.length, 1)
 	assert.equal(events[0].status.id, 'ST-1')
 	assert.equal(events[0].status.channelJid, CHANNEL)

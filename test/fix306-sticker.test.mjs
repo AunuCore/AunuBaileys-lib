@@ -10,6 +10,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { buildMessageProto, parseMessageProto } from '../dist/esm/services/message-proto.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { stampSoundSha256IntoWebP } from '../dist/esm/services/sound-sticker.js'
 import { buildSticker, inspectStickerWebp, sendSticker } from '../dist/esm/services/sticker.js'
 import {
@@ -57,9 +58,12 @@ const riffWrap = (chunks) => {
 	return out
 }
 
+// Batch 3.0.25 amendment (item 210): a header-only VP8L
+// body is no longer a lawful fixture — the payload
+// carries one image-data byte past the 5-byte header.
 const vp8lData = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6)
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	return data
@@ -71,6 +75,10 @@ const vp8lWebP = (width, height) => riffWrap([chunkBytes('VP8L', vp8lData(width,
 /** A minimal lossy WebP: 'VP8 ' chunk with the 0x9d 0x01 0x2a start code and 14-bit dimensions. */
 const vp8WebP = (width, height) => {
 	const data = new Uint8Array(10)
+	// Batch 3.0.25 amendment (items 111/210): the frame
+	// tag names a shown keyframe (show_frame=1) whose
+	// frame size (7) fits the chunk.
+	data[0] = 0x10 | (7 << 5)
 	data[3] = 0x9d
 	data[4] = 0x01
 	data[5] = 0x2a
@@ -290,6 +298,10 @@ const sha256Of = (bytes) => new Uint8Array(createHash('sha256').update(bytes).di
 const sha = new Uint8Array(32).fill(0x11)
 const enc = new Uint8Array(32).fill(0x22)
 const mkey = new Uint8Array(32).fill(0x33)
+// Batch 3.0.25 amendment (item 76): upload answers carry
+// the enc hash their mediaKey actually produces over the
+// uploaded bytes — a fabricated enc hash is now refused.
+const encOf = (bytes) => computeMediaEncSha256(mkey, 'sticker', bytes)
 const uploadDescriptor = {
 	url: 'https://mmg.whatsapp.net/m/abc',
 	fileSha256: sha,
@@ -304,7 +316,7 @@ const makePorts = () => {
 	const sent = []
 	const upload = async (bytes, mediaType, options) => {
 		uploads.push({ bytes, mediaType, options })
-		return { ...uploadDescriptor, fileSha256: sha256Of(bytes) }
+		return { ...uploadDescriptor, fileSha256: sha256Of(bytes), fileEncSha256: encOf(bytes) }
 	}
 	const sender = {
 		send: async (jid, content) => {
@@ -326,7 +338,7 @@ test('helper: buildSticker uploads the raw WebP and stamps the probed metadata o
 		url: 'https://mmg.whatsapp.net/m/abc',
 		mimetype: 'image/webp',
 		fileSha256: sha256Of(bytes),
-		fileEncSha256: enc,
+		fileEncSha256: encOf(bytes),
 		mediaKey: mkey,
 		directPath: '/m/abc',
 		fileLength: bytes.length,

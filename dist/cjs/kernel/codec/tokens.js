@@ -6,7 +6,7 @@
 // not implementation code, and are recorded in the protocol strings audit
 // (spec/protocol-strings-audit.md).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.lookupToken = exports.TOKEN_LOOKUP = exports.DOUBLE_TOKENS = exports.SINGLE_TOKENS = exports.TAG = void 0;
+exports.lookupToken = exports.TOKEN_LOOKUP = exports.DOUBLE_TOKENS = exports.SINGLE_TOKENS = exports.TC_TOKEN_PRIVACY_XMLNS = exports.TC_TOKEN_TYPE_TRUSTED_CONTACT = exports.TC_TOKEN_WIRE_TAG = exports.TAG = void 0;
 /** Control tags used by the codec. Values are wire constants. */
 // The tables in this module are frozen, nested entries included
 // (HB-988 add. 6): encode/decode read them live, so writing through
@@ -30,6 +30,16 @@ exports.TAG = Object.freeze({
     NIBBLE_8: 255,
     PACKED_MAX: 127
 });
+/**
+ * HB-1069: the trusted-contact token wire names (the tc-token
+ * slice): the <tctoken> attach tag and the trusted_contact token
+ * type the privacy issuance names. Both strings already ride the
+ * dictionaries below; these consts name them for the services
+ * that build the stanzas.
+ */
+exports.TC_TOKEN_WIRE_TAG = 'tctoken';
+exports.TC_TOKEN_TYPE_TRUSTED_CONTACT = 'trusted_contact';
+exports.TC_TOKEN_PRIVACY_XMLNS = 'privacy';
 /** Single-byte dictionary: the byte value is the array index. Index 0 is the empty string (never a valid token). */
 exports.SINGLE_TOKENS = Object.freeze([
     '', 'xmlstreamstart', 'xmlstreamend', 's.whatsapp.net', 'type', 'participant',

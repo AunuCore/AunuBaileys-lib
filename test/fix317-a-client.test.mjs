@@ -130,7 +130,7 @@ test('HB-1018 add. 12: blank string payload fields are refused structured', () =
 		identityKey: { publicKey: creds.identityKey.public, privateKey: creds.identityKey.private },
 		noiseKey: { publicKey: creds.noiseKey.public, privateKey: creds.noiseKey.private }
 	}
-	const registration = { signedPreKey: { keyId: 1, publicKey: new Uint8Array(32), signature: new Uint8Array(64) } }
+	const registration = { signedPreKey: { keyId: 1, publicKey: generateX25519KeyPair().publicKey, signature: new Uint8Array(64) } }
 	assert.throws(
 		() => composeClientPayload(unregistered, { devicePropsOs: ' ' }, registration),
 		(err) => err.code === 'session/bad-client-payload-options'
@@ -189,13 +189,13 @@ test('HB-975 add. 6: non-function ReconnectManager hooks are refused at construc
 test('HB-729 add. 6: non-boolean reconnect.enabled is refused at construction', () => {
 	for (const enabled of ['false', 0, 'yes', null]) {
 		assert.throws(
-			() => createClient({ url: 'wss://example.invalid/ws', creds: registeredCreds(), reconnect: { enabled } }),
+			() => createClient({ url: 'wss://example.invalid/ws', initialCreds: registeredCreds(), reconnect: { enabled } }),
 			(err) => err.code === 'config/bad-client-options',
 			`enabled=${String(enabled)}`
 		)
 	}
 	for (const enabled of [true, false, undefined]) {
-		const client = createClient({ url: 'wss://example.invalid/ws', creds: registeredCreds(), reconnect: { enabled } })
+		const client = createClient({ url: 'wss://example.invalid/ws', initialCreds: registeredCreds(), reconnect: { enabled } })
 		assert.ok(client)
 	}
 })
@@ -208,7 +208,7 @@ test('HB-729 add. 6: non-boolean requireFullSync is refused in registration payl
 		identityKey: { publicKey: registered.identityKey.public, privateKey: registered.identityKey.private },
 		noiseKey: { publicKey: registered.noiseKey.public, privateKey: registered.noiseKey.private }
 	}
-	const registration = { signedPreKey: { keyId: 1, publicKey: new Uint8Array(32), signature: new Uint8Array(64) } }
+	const registration = { signedPreKey: { keyId: 1, publicKey: generateX25519KeyPair().publicKey, signature: new Uint8Array(64) } }
 	for (const requireFullSync of ['false', 0, 'yes']) {
 		assert.throws(
 			() => composeClientPayload(creds, { requireFullSync }, registration),

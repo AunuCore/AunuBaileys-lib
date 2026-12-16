@@ -132,23 +132,30 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2
 const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 
 const reqText = (value: unknown, kind: StickerConstructorKind, what: string, identifier = false): string => {
-	// HB-1018 addendum 15: whitespace-only is empty, so a blank
-	// input earns invalid-input instead of the deferred verdict.
-	if (
-		typeof value !== 'string' ||
-		(value as string).trim().length === 0 ||
-		CONTROL.test(value as string) ||
-		(identifier && CONTROL_OR_SPACE.test(value as string))
-	) {
+	if (typeof value !== 'string') {
 		fail('sticker-invalid-input', `${what} must be a non-empty string`, { constructor: kind, what })
 	}
 
+	// HB-982 addendum 125: the length cap is judged
+	// before the trim/control scans — a 32 MiB string
+	// used to pay both scans whole ahead of its cap
+	// verdict.
 	if ((value as string).length > MAX_STICKER_TEXT_LENGTH) {
 		fail('sticker-invalid-input', `${what} exceeds the ${MAX_STICKER_TEXT_LENGTH}-character cap`, {
 			constructor: kind,
 			what,
 			length: (value as string).length
 		})
+	}
+
+	// HB-1018 addendum 15: whitespace-only is empty, so a blank
+	// input earns invalid-input instead of the deferred verdict.
+	if (
+		(value as string).trim().length === 0 ||
+		CONTROL.test(value as string) ||
+		(identifier && CONTROL_OR_SPACE.test(value as string))
+	) {
+		fail('sticker-invalid-input', `${what} must be a non-empty string`, { constructor: kind, what })
 	}
 
 	return value as string

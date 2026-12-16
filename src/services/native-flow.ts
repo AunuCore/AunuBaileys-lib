@@ -397,6 +397,174 @@ export const validateReviewAndPayParams = (value: unknown): ReviewAndPayPayload 
 	}
 }
 
+// ---- bottom_sheet params (HB-1074) ----------------------------------------------------
+
+/**
+ * HB-1074 recorded shape: the `bottom_sheet` object rides
+ * `nativeFlowMessage.messageParamsJson` and folds every
+ * button into one sheet-opening button. Its recorded keys
+ * are `list_title` and `button_title` (the caller's
+ * option title/text), `in_thread_buttons_limit`, and one
+ * divider index per folded button. The divider key name
+ * and the folded buttons' inner params are not recorded
+ * beyond that phrase, so the builder carries each folded
+ * button's own params object verbatim beside its
+ * `divider_index` and the catalog states the bound; the
+ * opener button's name is likewise unrecorded, so the
+ * flow builder takes it from the caller instead of
+ * inventing one.
+ */
+export interface BottomSheetButtonInput {
+	/** The folded button's own params object, carried verbatim into the sheet. */
+	params: Record<string, unknown>
+	/** Divider index recorded for this button; defaults to the button's position. */
+	dividerIndex?: number
+}
+
+export interface BottomSheetInput {
+	/** Sheet list title (the recorded optionTitle). */
+	listTitle: string
+	/** Opener button title (the recorded optionText). */
+	buttonTitle: string
+	/** How many buttons stay in-thread before the sheet folds the rest; defaults to 0 (all folded). */
+	inThreadButtonsLimit?: number
+	buttons: BottomSheetButtonInput[]
+}
+
+export interface BottomSheetParams {
+	list_title: string
+	button_title: string
+	in_thread_buttons_limit: number
+	buttons: Array<Record<string, unknown>>
+}
+
+const MAX_BOTTOM_SHEET_TITLE_CHARS = 256
+
+const validateBottomSheetButtons = (value: unknown, what: string): Array<Record<string, unknown>> => {
+	if (!isArrayValue(value) || value.length === 0) {
+		fail('bottom-sheet-invalid', `${what} must be a non-empty array of folded buttons`, { what })
+	}
+
+	const buttons: Array<Record<string, unknown>> = []
+	const dividers = new Set<number>()
+	const snapshot = boundedSnapshot(value as unknown[], MAX_FLOW_BUTTONS, 'bottom-sheet-invalid', what)
+	for (let index = 0; index < snapshot.length; index += 1) {
+		const entry = reqRecord(snapshot[index], 'bottom-sheet-invalid', `${what}[${index}]`)
+		const divider = entry['divider_index']
+		if (typeof divider !== 'number' || !Number.isSafeInteger(divider) || divider < 0) {
+			fail('bottom-sheet-invalid', `${what}[${index}].divider_index must be a non-negative safe integer`, { what, index })
+		}
+
+		if (dividers.has(divider as number)) {
+			fail('bottom-sheet-invalid', `${what} carries divider_index ${divider} more than once`, { what, index })
+		}
+
+		dividers.add(divider as number)
+		buttons.push(entry)
+	}
+
+	return buttons
+}
+
+/** Validate one parsed bottom_sheet params object against the recorded keys (HB-1074). */
+export const validateBottomSheetParams = (value: unknown): BottomSheetParams => {
+	const record = reqRecord(value, 'bottom-sheet-invalid', 'bottom_sheet params')
+	const listTitle = reqText(record['list_title'], 'bottom-sheet-invalid', 'bottom_sheet.list_title')
+	const buttonTitle = reqText(record['button_title'], 'bottom-sheet-invalid', 'bottom_sheet.button_title')
+	if (listTitle.length > MAX_BOTTOM_SHEET_TITLE_CHARS || buttonTitle.length > MAX_BOTTOM_SHEET_TITLE_CHARS) {
+		fail('bottom-sheet-invalid', 'bottom_sheet titles exceed the title cap')
+	}
+
+	const buttons = validateBottomSheetButtons(record['buttons'], 'bottom_sheet.buttons')
+	const limit = record['in_thread_buttons_limit']
+	if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0 || limit > buttons.length) {
+		fail('bottom-sheet-invalid', 'bottom_sheet.in_thread_buttons_limit must be a safe integer within the folded button count')
+	}
+
+	return {
+		list_title: listTitle,
+		button_title: buttonTitle,
+		in_thread_buttons_limit: limit as number,
+		buttons
+	}
+}
+
+export interface BottomSheetBuildResult {
+	/** Canonical messageParamsJson carrying the bottom_sheet object. */
+	messageParamsJson: string
+	params: BottomSheetParams
+}
+
+/** Build the canonical bottom_sheet messageParamsJson from typed input (HB-1074). */
+export const buildBottomSheetParams = (input: BottomSheetInput): BottomSheetBuildResult => {
+	const record = reqRecord(input, 'bottom-sheet-invalid', 'bottom_sheet input')
+	const listTitle = reqText(record['listTitle'], 'bottom-sheet-invalid', 'bottom_sheet.listTitle')
+	const buttonTitle = reqText(record['buttonTitle'], 'bottom-sheet-invalid', 'bottom_sheet.buttonTitle')
+	if (listTitle.length > MAX_BOTTOM_SHEET_TITLE_CHARS || buttonTitle.length > MAX_BOTTOM_SHEET_TITLE_CHARS) {
+		fail('bottom-sheet-invalid', 'bottom_sheet titles exceed the title cap')
+	}
+
+	const rawButtons = record['buttons']
+	if (!isArrayValue(rawButtons) || rawButtons.length === 0) {
+		fail('bottom-sheet-invalid', 'a bottom_sheet needs at least one folded button')
+	}
+
+	const snapshot = boundedSnapshot(rawButtons as unknown[], MAX_FLOW_BUTTONS, 'bottom-sheet-invalid', 'bottom_sheet.buttons')
+	const buttons: Array<Record<string, unknown>> = []
+	for (let index = 0; index < snapshot.length; index += 1) {
+		const entry = reqRecord(snapshot[index], 'bottom-sheet-invalid', `bottom_sheet.buttons[${index}]`)
+		const params = reqRecord(entry['params'], 'bottom-sheet-invalid', `bottom_sheet.buttons[${index}].params`)
+		const divider = entry['dividerIndex']
+		if (divider !== undefined && (typeof divider !== 'number' || !Number.isSafeInteger(divider) || divider < 0)) {
+			fail('bottom-sheet-invalid', `bottom_sheet.buttons[${index}].dividerIndex must be a non-negative safe integer when supplied`, { index })
+		}
+
+		buttons.push({ ...params, divider_index: divider === undefined ? index : (divider as number) })
+	}
+
+	const limit = record['inThreadButtonsLimit']
+	if (limit !== undefined && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0 || limit > buttons.length)) {
+		fail('bottom-sheet-invalid', 'bottom_sheet.inThreadButtonsLimit must be a safe integer within the folded button count')
+	}
+
+	const params = validateBottomSheetParams({
+		list_title: listTitle,
+		button_title: buttonTitle,
+		in_thread_buttons_limit: limit === undefined ? 0 : limit,
+		buttons
+	})
+	const messageParamsJson = stringifyParams({ bottom_sheet: params }, 'bottom_sheet messageParamsJson')
+	if (byteLength(messageParamsJson) > MAX_NATIVE_FLOW_PARAMS_BYTES) {
+		fail('native-flow-params-too-large', 'bottom_sheet messageParamsJson exceeds the 64 KB params guard', {
+			bytes: byteLength(messageParamsJson)
+		})
+	}
+
+	return { messageParamsJson, params }
+}
+
+export interface BottomSheetFlowBuildResult extends BottomSheetBuildResult {
+	/** The one sheet-opening button the folded buttons collapse into. */
+	buttons: ValidatedNativeFlowButton[]
+}
+
+/**
+ * Fold typed buttons into the one-opener bottom-sheet flow
+ * (HB-1074): the opener carries the caller's recorded
+ * button name (unrecorded in the ledger, so never
+ * defaulted here) and empty params; every folded button
+ * rides the bottom_sheet params.
+ */
+export const buildBottomSheetFlow = (input: BottomSheetInput & { openerButtonName: string }): BottomSheetFlowBuildResult => {
+	const record = reqRecord(input, 'bottom-sheet-invalid', 'bottom_sheet flow input')
+	const openerButtonName = reqIdText(record['openerButtonName'], 'bottom-sheet-invalid', 'bottom_sheet.openerButtonName')
+	const built = buildBottomSheetParams(input)
+	return {
+		...built,
+		buttons: [{ name: openerButtonName, buttonParamsJson: '{}', params: {} }]
+	}
+}
+
 // ---- generic native-flow validation ---------------------------------------------------------
 
 export interface ValidatedNativeFlowButton {
@@ -415,6 +583,8 @@ export interface ValidatedNativeFlow {
 	wrappers: string[]
 	/** The normalized payload, present exactly when the sole button is review_and_pay. */
 	reviewAndPay?: ReviewAndPayPayload
+	/** The normalized bottom_sheet params, present exactly when messageParamsJson carries one (HB-1074). */
+	bottomSheet?: BottomSheetParams
 }
 
 const stringifyParams = (value: unknown, what: string): string => {
@@ -529,6 +699,15 @@ const validateFlow = (flow: Record<string, unknown>, wrappers: string[]): Valida
 	})
 
 	const result: ValidatedNativeFlow = { buttons, messageParamsJson, messageParams, messageVersion, wrappers }
+	// HB-1074: a bottom_sheet in the message params takes
+	// the typed verdict on the relay path too — a malformed
+	// sheet (missing titles, a limit past the folded count,
+	// a duplicated divider) refuses here instead of
+	// relaying as free-form JSON nobody validated.
+	if (isRecord(messageParams) && (messageParams as Record<string, unknown>)['bottom_sheet'] !== undefined) {
+		result.bottomSheet = validateBottomSheetParams((messageParams as Record<string, unknown>)['bottom_sheet'])
+	}
+
 	const reviewButton = buttons.find((button) => button.name === REVIEW_AND_PAY)
 	if (reviewButton !== undefined) {
 		if (buttons.length !== 1) {

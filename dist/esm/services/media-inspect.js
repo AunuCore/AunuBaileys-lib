@@ -15,7 +15,9 @@
 // and bounds its work: at most 16 wrapper layers are unwrapped and a
 // visited set stops wrapper cycles, so hostile or corrupt message
 // graphs terminate with an 'unavailable' verdict instead of hanging.
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { isValidMediaDirectPath, isValidMediaDownloadUrl } from './media.js';
+import { oggOpusDurationSamples } from './ogg-opus.js';
 const MAX_UNWRAP_DEPTH = 16;
 /** Largest fileLength the verdict carries: the downloader's 1 GiB ceiling (HB-974 addendum 29). */
 const MAX_FILE_LENGTH = 1024 * 1024 * 1024;
@@ -510,6 +512,8 @@ const findLocation = (node) => {
 // well-formed pair stands. A mimetype outside its domain is
 // dropped from the verdict, like the wrong-length hashes.
 const MIMETYPE_BASE_SHAPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+const MIMETYPE_PARAMETER_SHAPE = /^[a-z0-9!#$&^_.+-]+=[a-z0-9!#$&^_.+-]+$/i;
+const MIMETYPE_CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const MIMETYPE_DOMAINS = {
     image: 'image/',
     video: 'video/',
@@ -521,9 +525,41 @@ const MIMETYPE_DOMAINS = {
     'thumbnail-image': 'image/',
     'thumbnail-video': 'video/'
 };
+// HB-974 addendum 54: the plain default per media type,
+// mirroring the proto parse's substitution — a ready
+// verdict must carry a mimetype the relay encoder
+// accepts, and an absent or out-of-domain one used to
+// leave the verdict mimetype-less (or verbatim-broken)
+// for the encoder to refuse.
+const MIMETYPE_DEFAULTS = {
+    image: 'image/jpeg',
+    video: 'video/mp4',
+    audio: 'audio/ogg',
+    document: 'application/octet-stream',
+    sticker: 'image/webp',
+    gif: 'video/mp4',
+    ptt: 'audio/ogg',
+    product: 'image/jpeg',
+    'thumbnail-image': 'image/jpeg',
+    'thumbnail-video': 'video/mp4',
+    'group-history': 'application/octet-stream',
+    'md-msg-hist': 'application/octet-stream'
+};
+// HB-974 addendum 54: the full encoder domain, not the
+// base type alone — trim-equality, the length cap, no
+// control or lone-surrogate characters, and parameters
+// in token=value shape. A padded or parameter-broken
+// mimetype used to fit here and fail the relay encode
+// the ready verdict promised.
 const mimetypeFitsMediaType = (mimetype, mediaType) => {
-    const base = mimetype.split(';')[0].trim().toLowerCase();
-    if (!MIMETYPE_BASE_SHAPE.test(base)) {
+    const segments = mimetype.split(';');
+    const base = segments[0].trim().toLowerCase();
+    if (mimetype.length === 0 ||
+        mimetype.length > 256 ||
+        mimetype !== mimetype.trim() ||
+        MIMETYPE_CONTROL.test(mimetype) ||
+        !MIMETYPE_BASE_SHAPE.test(base) ||
+        segments.slice(1).some((segment) => !MIMETYPE_PARAMETER_SHAPE.test(segment.trim()))) {
         return false;
     }
     const domain = MIMETYPE_DOMAINS[mediaType];
@@ -597,9 +633,13 @@ const extractMedia = (record, mediaType) => {
         media.url = url;
     }
     const mimetype = nonEmptyString(mimetypeInput);
-    if (mimetype !== undefined && mimetypeFitsMediaType(mimetype, mediaType)) {
-        media.mimetype = mimetype;
-    }
+    // HB-974 addendum 54: an absent or out-of-domain
+    // mimetype substitutes the media type's plain
+    // default (the proto parse's discipline) — the
+    // verdict's media is what the host relays, and the
+    // encoder refuses both the missing and the broken
+    // forms this used to surface.
+    media.mimetype = mimetype !== undefined && mimetypeFitsMediaType(mimetype, mediaType) ? mimetype : MIMETYPE_DEFAULTS[mediaType];
     // The hashes must be exactly 32 bytes too (HB-633 addendum 3):
     // the downloader rejects any other length, so returning a
     // shorter or longer digest would earn a 'ready' verdict the
@@ -621,8 +661,12 @@ const extractMedia = (record, mediaType) => {
     // own ceiling — a length past the 1 GiB download cap
     // names no blob this tree would fetch, so it is omitted
     // the same way instead of riding into a ready verdict.
+    // HB-974 addendum 51: the floor matches the encoder
+    // domain too — 0 is outside 1..1 GiB, and carrying it
+    // verbatim earned a ready verdict whose relay encode
+    // refused the very media the inspector cleared.
     const fileLength = finiteNumber(fileLengthInput);
-    if (fileLength !== undefined && Number.isSafeInteger(fileLength) && fileLength >= 0 && fileLength <= MAX_FILE_LENGTH) {
+    if (fileLength !== undefined && Number.isSafeInteger(fileLength) && fileLength >= 1 && fileLength <= MAX_FILE_LENGTH) {
         media.fileLength = fileLength;
     }
     // HB-982 addendum 107: the plaintext digest is part of a
@@ -796,5 +840,558 @@ export const inspectMediaDownload = (input) => {
         return pendingVerdict();
     }
     return unavailable(viewOnce ? 'view-once-unavailable' : 'missing-media');
+};
+// ---- in-library media metadata computation (HB-1073) -----------------------------------
+//
+// Pure-JS metadata computation for media this tree sends:
+// an audio duration parser (MP3 frame walk, AMR-NB/WB
+// frame sizes, MP4 mvhd, Ogg/Opus granules) and MP4
+// video metadata (mvhd duration + tkhd dimensions).
+// Builders stamp seconds/width/height from these
+// computations instead of trusting caller claims for
+// bytes they can measure themselves. Every walk is
+// bounded (input cap, box/frame examined budgets) and
+// judges one intrinsic copy; malformed input computes
+// nothing (undefined), never a throw.
+/** Largest media input the metadata computation examines (the donor's 64 MiB stream cap class). */
+const MAX_METADATA_INPUT_BYTES = 64 * 1024 * 1024;
+const MAX_MP4_BOXES_EXAMINED = 4096;
+const MAX_MP3_FRAMES_EXAMINED = 1_000_000;
+const MAX_MP3_RESYNC_BYTES = 64 * 1024;
+const metadataBytes = (input) => {
+    if (!isBytes(input)) {
+        return undefined;
+    }
+    const length = intrinsicByteLength(input);
+    if (length <= 0 || length > MAX_METADATA_INPUT_BYTES) {
+        return undefined;
+    }
+    const copy = copyIntrinsicBytes(input);
+    return copy.length === length ? copy : undefined;
+};
+const readU32BE = (bytes, offset) => (((bytes[offset] ?? 0) << 24) | ((bytes[offset + 1] ?? 0) << 16) | ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0)) >>> 0;
+const readU64BE = (bytes, offset) => (BigInt(readU32BE(bytes, offset)) << 32n) | BigInt(readU32BE(bytes, offset + 4));
+const fourCCBE = (bytes, offset) => String.fromCharCode(bytes[offset] ?? 0, bytes[offset + 1] ?? 0, bytes[offset + 2] ?? 0, bytes[offset + 3] ?? 0);
+/** One MP4 box header at `offset`, bounded by `limit`; undefined when malformed. */
+const mp4BoxAt = (bytes, offset, limit) => {
+    if (offset + 8 > limit) {
+        return undefined;
+    }
+    const size32 = readU32BE(bytes, offset);
+    const type = fourCCBE(bytes, offset + 4);
+    let headerLength = 8;
+    let size;
+    if (size32 === 1) {
+        // 64-bit largesize form.
+        if (offset + 16 > limit) {
+            return undefined;
+        }
+        const large = readU64BE(bytes, offset + 8);
+        if (large > BigInt(Number.MAX_SAFE_INTEGER)) {
+            return undefined;
+        }
+        size = Number(large);
+        headerLength = 16;
+    }
+    else if (size32 === 0) {
+        // The box extends to the limit (only legal for the last box).
+        size = limit - offset;
+    }
+    else {
+        size = size32;
+    }
+    if (size < headerLength || offset + size > limit) {
+        return undefined;
+    }
+    return { type, start: offset + headerLength, end: offset + size };
+};
+/** Duration in seconds from an mvhd payload, when it carries a usable timescale. */
+const mp4MvhdDurationSeconds = (bytes, box) => {
+    const version = bytes[box.start] ?? 0;
+    let timescale;
+    let duration;
+    if (version === 1) {
+        if (box.start + 32 > box.end) {
+            return undefined;
+        }
+        timescale = readU32BE(bytes, box.start + 20);
+        duration = readU64BE(bytes, box.start + 24);
+    }
+    else if (version === 0) {
+        if (box.start + 20 > box.end) {
+            return undefined;
+        }
+        timescale = readU32BE(bytes, box.start + 12);
+        duration = BigInt(readU32BE(bytes, box.start + 16));
+    }
+    else {
+        return undefined;
+    }
+    if (timescale <= 0 || duration <= 0n) {
+        return undefined;
+    }
+    const seconds = Number(duration) / timescale;
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+};
+/**
+ * Track dimensions from a tkhd payload (16.16 fixed
+ * point). HB-1073 addendum 3: the payload's structure
+ * is judged first — a version byte outside {0, 1} or
+ * a payload shorter than that version's fixed layout
+ * (84 bytes v0, 96 v1) names no dimensions, however
+ * plausible its last 8 bytes look. Width/height sit
+ * at the version's fixed offsets. HB-1073 addendum
+ * 10: the offsets are the standard layout's — the
+ * earlier 84/96 pair sat 8 bytes past the width slot
+ * (past the payload's end on a standard box), so a
+ * standard MP4 never yielded dimensions at all.
+ */
+const mp4TkhdDimensions = (bytes, box) => {
+    const payloadLength = box.end - box.start;
+    const version = bytes[box.start] ?? 0;
+    let widthOffset;
+    if (version === 0) {
+        if (payloadLength < 84) {
+            return undefined;
+        }
+        widthOffset = box.start + 76;
+    }
+    else if (version === 1) {
+        if (payloadLength < 96) {
+            return undefined;
+        }
+        widthOffset = box.start + 88;
+    }
+    else {
+        return undefined;
+    }
+    const width = readU32BE(bytes, widthOffset) >>> 16;
+    const height = readU32BE(bytes, widthOffset + 4) >>> 16;
+    return width > 0 && height > 0 ? { width, height } : undefined;
+};
+/** Whether an mdia's hdlr names a video track. */
+const mp4TrackIsVideo = (bytes, mdia, budget) => {
+    let offset = mdia.start;
+    while (offset + 8 <= mdia.end) {
+        budget.examined += 1;
+        if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
+            return false;
+        }
+        const box = mp4BoxAt(bytes, offset, mdia.end);
+        if (box === undefined) {
+            return false;
+        }
+        if (box.type === 'hdlr') {
+            // version/flags (4) + pre_defined (4) + handler_type.
+            return box.start + 12 <= box.end && fourCCBE(bytes, box.start + 8) === 'vide';
+        }
+        offset = box.end;
+    }
+    return false;
+};
+/**
+ * MP4 (ISO-BMFF) metadata from the moov box: duration
+ * from mvhd, dimensions from the video track's tkhd
+ * (the first track with dimensions when no hdlr names
+ * one). Undefined when the bytes carry no usable moov.
+ */
+const computeMp4Metadata = (bytes) => {
+    const budget = { examined: 0 };
+    let moov;
+    let offset = 0;
+    while (offset + 8 <= bytes.length) {
+        budget.examined += 1;
+        if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
+            return undefined;
+        }
+        const box = mp4BoxAt(bytes, offset, bytes.length);
+        if (box === undefined) {
+            return undefined;
+        }
+        if (box.type === 'moov') {
+            moov = box;
+            break;
+        }
+        offset = box.end;
+    }
+    if (moov === undefined) {
+        return undefined;
+    }
+    let durationSeconds;
+    let fallbackDimensions;
+    let videoDimensions;
+    offset = moov.start;
+    while (offset + 8 <= moov.end) {
+        budget.examined += 1;
+        if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
+            // HB-1073 addendum 6: the budget stops the
+            // walk, it does not erase what the walk
+            // already proved — the trak loop below has
+            // always broken this way. The tail of this
+            // function still answers undefined when
+            // nothing was gathered.
+            break;
+        }
+        const box = mp4BoxAt(bytes, offset, moov.end);
+        if (box === undefined) {
+            // HB-1073 addendum 6: a malformed box later
+            // in the moov (a truncated free box from a
+            // streaming write) discarded the duration
+            // and dimensions earlier boxes proved.
+            break;
+        }
+        if (box.type === 'mvhd') {
+            // HB-1073 addendum 5: first complete wins — a
+            // later mvhd this walk cannot read (a version
+            // outside {0, 1}) must not erase the duration
+            // an earlier readable mvhd already proved.
+            const foundDuration = mp4MvhdDurationSeconds(bytes, box);
+            if (foundDuration !== undefined && durationSeconds === undefined) {
+                durationSeconds = foundDuration;
+            }
+        }
+        else if (box.type === 'trak') {
+            let dimensions;
+            let isVideo = false;
+            let trackOffset = box.start;
+            while (trackOffset + 8 <= box.end) {
+                budget.examined += 1;
+                if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
+                    // HB-1073 addendum 6: the same discipline
+                    // as the moov loop — stop this track's
+                    // walk and keep what it proved.
+                    break;
+                }
+                const child = mp4BoxAt(bytes, trackOffset, box.end);
+                if (child === undefined) {
+                    break;
+                }
+                if (child.type === 'tkhd') {
+                    // HB-1073 addendum 5: first complete
+                    // wins per track — a later truncated
+                    // tkhd must not erase dimensions an
+                    // earlier readable tkhd proved.
+                    const foundDimensions = mp4TkhdDimensions(bytes, child);
+                    if (foundDimensions !== undefined && dimensions === undefined) {
+                        dimensions = foundDimensions;
+                    }
+                }
+                else if (child.type === 'mdia') {
+                    isVideo = mp4TrackIsVideo(bytes, child, budget);
+                }
+                trackOffset = child.end;
+            }
+            if (dimensions !== undefined) {
+                fallbackDimensions ??= dimensions;
+                if (isVideo) {
+                    videoDimensions ??= dimensions;
+                }
+            }
+        }
+        offset = box.end;
+    }
+    const dimensions = videoDimensions ?? fallbackDimensions;
+    if (durationSeconds === undefined && dimensions === undefined) {
+        return undefined;
+    }
+    return {
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+        ...(dimensions !== undefined ? { width: dimensions.width, height: dimensions.height } : {})
+    };
+};
+// MP3 frame tables (MPEG audio): bitrates in kbps by
+// version/layer, sample rates by version.
+const MP3_BITRATES_MPEG1 = [
+    [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0],
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0],
+    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+];
+const MP3_BITRATES_MPEG2 = [
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+];
+const MP3_SAMPLE_RATES = {
+    3: [44100, 48000, 32000, 0],
+    2: [22050, 24000, 16000, 0],
+    0: [11025, 12000, 8000, 0]
+};
+/** One MP3 frame header at `offset`; undefined when the sync/header does not judge. */
+const mp3FrameAt = (bytes, offset) => {
+    if (offset + 4 > bytes.length) {
+        return undefined;
+    }
+    const header = readU32BE(bytes, offset);
+    if ((header >>> 21) !== 0x7ff) {
+        return undefined;
+    }
+    const versionBits = (header >>> 19) & 0x03;
+    const layerBits = (header >>> 17) & 0x03;
+    const bitrateIndex = (header >>> 12) & 0x0f;
+    const sampleRateIndex = (header >>> 10) & 0x03;
+    const padding = (header >>> 9) & 0x01;
+    if (versionBits === 1 || layerBits === 0 || bitrateIndex === 0 || bitrateIndex === 15 || sampleRateIndex === 3) {
+        return undefined;
+    }
+    const layer = 4 - layerBits; // 1, 2, or 3
+    const sampleRates = MP3_SAMPLE_RATES[versionBits];
+    const sampleRate = sampleRates[sampleRateIndex];
+    const bitrates = (versionBits === 3 ? MP3_BITRATES_MPEG1 : MP3_BITRATES_MPEG2)[layer - 1];
+    const bitrate = bitrates[bitrateIndex] * 1000;
+    if (sampleRate <= 0 || bitrate <= 0) {
+        return undefined;
+    }
+    let length;
+    let samples;
+    if (layer === 1) {
+        length = (Math.floor((12 * bitrate) / sampleRate) + padding) * 4;
+        samples = 384;
+    }
+    else if (layer === 2) {
+        length = Math.floor((144 * bitrate) / sampleRate) + padding;
+        samples = 1152;
+    }
+    else {
+        const coefficient = versionBits === 3 ? 144 : 72;
+        length = Math.floor((coefficient * bitrate) / sampleRate) + padding;
+        samples = versionBits === 3 ? 1152 : 576;
+    }
+    if (length < 4 || offset + length > bytes.length) {
+        return undefined;
+    }
+    return { length, samples, sampleRate };
+};
+/** MP3 duration by frame walk (ID3v2 skipped, bounded resync between frames). */
+const computeMp3DurationSeconds = (bytes) => {
+    let offset = 0;
+    // ID3v2: 'ID3' + version(2) + flags(1) + synchsafe size(4).
+    if (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+        // HB-1073 addendum 7: each size byte is masked to
+        // its synchsafe 7 bits — the unmasked OR
+        // composition let a set MSB (a malformed or
+        // plain-integer size) shift the frame walk past
+        // the first frame or past EOF, understating or
+        // erasing a duration the masked size proves.
+        const size = (((bytes[6] ?? 0) & 0x7f) << 21) | (((bytes[7] ?? 0) & 0x7f) << 14) | (((bytes[8] ?? 0) & 0x7f) << 7) | ((bytes[9] ?? 0) & 0x7f);
+        offset = 10 + size + (((bytes[5] ?? 0) & 0x10) !== 0 ? 10 : 0);
+        if (offset > bytes.length) {
+            return undefined;
+        }
+    }
+    // Find the first frame within the resync budget.
+    // HB-1073 addendum 9: the first frame must be
+    // confirmed by a frame at its exact end before it
+    // counts — a valid-looking header whose end lands
+    // on junk used to be counted once the mid-stream
+    // resync found real frames behind the junk, so a
+    // false first sync inflated the duration by a
+    // frame. An unconfirmed candidate is stepped over
+    // and the scan continues within the same budget.
+    let first = mp3FrameAt(bytes, offset);
+    let scanned = 0;
+    while (offset + 4 <= bytes.length) {
+        if (first !== undefined && mp3FrameAt(bytes, offset + first.length) !== undefined) {
+            break;
+        }
+        if (scanned >= MAX_MP3_RESYNC_BYTES) {
+            first = undefined;
+            break;
+        }
+        offset += 1;
+        scanned += 1;
+        first = mp3FrameAt(bytes, offset);
+    }
+    if (first === undefined || mp3FrameAt(bytes, offset + first.length) === undefined) {
+        return undefined;
+    }
+    let durationSeconds = 0;
+    let frames = 0;
+    let cursor = offset;
+    while (cursor + 4 <= bytes.length) {
+        const frame = mp3FrameAt(bytes, cursor);
+        if (frame === undefined) {
+            // HB-1073 addendum 4: the bounded resync runs
+            // between frames too, as this walk's contract
+            // promises — junk spliced mid-stream (a
+            // concatenated ID3v2 tag, padding) used to
+            // end the walk and stamp the prefix duration
+            // as the file's. A resync candidate must be
+            // confirmed by the frame at its exact end
+            // (the addendum 2 discipline), or end the
+            // stream exactly, before the walk resumes.
+            let resumed = false;
+            let scanned = 0;
+            while (cursor + 4 <= bytes.length && scanned < MAX_MP3_RESYNC_BYTES) {
+                cursor += 1;
+                scanned += 1;
+                const candidate = mp3FrameAt(bytes, cursor);
+                if (candidate !== undefined &&
+                    (cursor + candidate.length === bytes.length || mp3FrameAt(bytes, cursor + candidate.length) !== undefined)) {
+                    resumed = true;
+                    break;
+                }
+            }
+            if (!resumed) {
+                break;
+            }
+            continue;
+        }
+        frames += 1;
+        if (frames > MAX_MP3_FRAMES_EXAMINED) {
+            return undefined;
+        }
+        durationSeconds += frame.samples / frame.sampleRate;
+        cursor += frame.length;
+    }
+    // HB-1073 addendum 2: one frame is not a duration —
+    // a lone valid-looking header inside non-MP3 bytes
+    // (or an MP4 free box) used to mint a 0.026 s
+    // duration and shadow the container's real one.
+    // The second frame must confirm at the first
+    // frame's exact end before any duration is
+    // reported.
+    return frames >= 2 && durationSeconds > 0 ? durationSeconds : undefined;
+};
+// AMR frame sizes in bytes (header included) by frame
+// type; every frame carries 20 ms.
+const AMR_NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 1, 1, 1, 1];
+const AMR_WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1];
+const computeAmrDurationSeconds = (bytes) => {
+    let sizes;
+    let offset;
+    if (bytes.length >= 9 && fourCCBE(bytes, 0) === '#!AM' && bytes[4] === 0x52 && bytes[5] === 0x2d && bytes[6] === 0x57 && bytes[7] === 0x42 && bytes[8] === 0x0a) {
+        sizes = AMR_WB_FRAME_SIZES;
+        offset = 9;
+    }
+    else if (bytes.length >= 6 && fourCCBE(bytes, 0) === '#!AM' && bytes[4] === 0x52 && bytes[5] === 0x0a) {
+        sizes = AMR_NB_FRAME_SIZES;
+        offset = 6;
+    }
+    else {
+        return undefined;
+    }
+    let frames = 0;
+    while (offset < bytes.length) {
+        const frameType = ((bytes[offset] ?? 0) >> 3) & 0x0f;
+        const size = sizes[frameType];
+        if (offset + size > bytes.length) {
+            break;
+        }
+        frames += 1;
+        offset += size;
+    }
+    return frames > 0 ? frames * 0.02 : undefined;
+};
+/**
+ * HB-1073 addendum 1: the encoder's seconds fields
+ * are uint32 — a computed duration whose whole-second
+ * stamp would leave that domain is omitted, never
+ * clamped (a truncated duration is a false claim).
+ */
+const MAX_STAMPABLE_SECONDS = 4294967295;
+const stampableSeconds = (durationSeconds) => {
+    const seconds = Math.ceil(durationSeconds);
+    return seconds >= 1 && seconds <= MAX_STAMPABLE_SECONDS ? seconds : undefined;
+};
+/**
+ * The duration of an audio buffer in seconds, computed
+ * in-library (HB-1073): MP3 by frame walk, AMR-NB/WB
+ * by frame sizes, MP4/M4A by mvhd, Ogg/Opus by its
+ * granule-agreed sample count. Undefined when the
+ * bytes carry no computable duration, or when the
+ * duration's whole-second stamp leaves the encoder's
+ * uint32 domain (HB-1073 addendum 1).
+ */
+export const computeAudioDurationSeconds = (input) => {
+    try {
+        const bytes = metadataBytes(input);
+        if (bytes === undefined) {
+            return undefined;
+        }
+        const oggSamples = oggOpusDurationSamples(bytes);
+        // HB-1073 addendum 9: the container probes in
+        // the same order computeMediaMetadata uses —
+        // MP4 before MP3. An MP4 carrying valid MP3
+        // frames in a free box answered this API with
+        // the frames' duration and computeMediaMetadata
+        // with the mvhd duration: two exported answers
+        // for the same bytes.
+        const durationSeconds = oggSamples !== undefined
+            ? oggSamples / 48000
+            : (computeMp4Metadata(bytes)?.durationSeconds ?? computeMp3DurationSeconds(bytes) ?? computeAmrDurationSeconds(bytes));
+        if (durationSeconds === undefined || stampableSeconds(durationSeconds) === undefined) {
+            return undefined;
+        }
+        return durationSeconds;
+    }
+    catch {
+        return undefined;
+    }
+};
+/**
+ * MP4 video metadata computed in-library (HB-1073):
+ * the mvhd duration and the video track's tkhd
+ * dimensions — the facts a video builder stamps as
+ * seconds/width/height. Undefined when the bytes
+ * carry no usable moov or no dimensioned track.
+ */
+export const computeVideoMetadata = (input) => {
+    try {
+        const bytes = metadataBytes(input);
+        if (bytes === undefined) {
+            return undefined;
+        }
+        const metadata = computeMp4Metadata(bytes);
+        if (metadata?.durationSeconds === undefined || metadata.width === undefined || metadata.height === undefined) {
+            return undefined;
+        }
+        const seconds = stampableSeconds(metadata.durationSeconds);
+        if (seconds === undefined) {
+            return undefined;
+        }
+        return {
+            seconds,
+            durationSeconds: metadata.durationSeconds,
+            width: metadata.width,
+            height: metadata.height
+        };
+    }
+    catch {
+        return undefined;
+    }
+};
+/**
+ * Whatever media metadata the bytes prove (HB-1073):
+ * duration for audio shapes, duration + dimensions
+ * for MP4 video. Empty when nothing computes.
+ */
+export const computeMediaMetadata = (input) => {
+    try {
+        const bytes = metadataBytes(input);
+        if (bytes === undefined) {
+            return {};
+        }
+        const mp4 = computeMp4Metadata(bytes);
+        if (mp4 !== undefined && (mp4.durationSeconds !== undefined || mp4.width !== undefined)) {
+            // HB-1073 addendum 1: an out-of-domain duration
+            // is omitted; the dimensions it rode with still
+            // stand.
+            const seconds = mp4.durationSeconds !== undefined ? stampableSeconds(mp4.durationSeconds) : undefined;
+            return {
+                ...(seconds !== undefined ? { seconds, durationSeconds: mp4.durationSeconds } : {}),
+                ...(mp4.width !== undefined ? { width: mp4.width } : {}),
+                ...(mp4.height !== undefined ? { height: mp4.height } : {})
+            };
+        }
+        const durationSeconds = computeAudioDurationSeconds(bytes);
+        if (durationSeconds === undefined) {
+            return {};
+        }
+        const seconds = stampableSeconds(durationSeconds);
+        return seconds === undefined ? {} : { seconds, durationSeconds };
+    }
+    catch {
+        return {};
+    }
 };
 //# sourceMappingURL=media-inspect.js.map

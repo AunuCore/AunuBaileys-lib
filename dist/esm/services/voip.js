@@ -23,23 +23,29 @@
 // the missed-call timer) is LOCAL bookkeeping over those facts —
 // it defines no wire shape of its own.
 //
-// NOT recorded, and therefore NOT invented here: outbound
-// offer/accept/terminate stanza construction, the relay transport
-// wire protocol, audio/video frame formats, codec negotiation, and
-// any media-engine implementation. Those surfaces are DEFERRED:
-// VOIP_DEFERRED_WIRE_SURFACES names them and the outbound methods
-// throw a structured 'voip/deferred-wire-shape' instead of
-// fabricating a stanza. The relay / engine / frame-source ports
-// below are local injection contracts defined by this module —
-// opaque Uint8Array frames pass through untouched — not wire claims.
+// HB-1071 (D-1488-A addendum): the outbound offer/accept/
+// terminate stanzas are allocated from the recorded transition
+// shapes above — a <call> stanza whose offer/accept/terminate
+// child carries call-id and call-creator, a <video> child marking
+// video, and type="group" with group-jid on a group offer. No
+// media binary is ported: the relay transport wire protocol,
+// audio/video frame formats, codec negotiation beyond the
+// recorded codec names, and any media-engine implementation stay
+// DEFERRED (VOIP_DEFERRED_WIRE_SURFACES). The relay / engine /
+// frame-source ports below are local injection contracts defined
+// by this module — opaque Uint8Array frames pass through
+// untouched — not wire claims.
 //
 // All state lives in class instances (no module singleton). Every
 // malformed caller input is rejected at the boundary with a
 // structured KernelError whose code starts with 'voip/'.
+import { classifyAddress } from '../identity/identity.js';
+import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
+import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { BoundedMap } from '../store/bounded-map.js';
-import { CallsService, parseCallEvents } from './calls.js';
-import { attrOf, childrenOf } from './iq.js';
+import { CallsService, parseCallEvents, parseCallLink } from './calls.js';
+import { assertIqOk, attrOf, isCleanIdentifier, iterateChildren } from './iq.js';
 // ---- bounds (local) -------------------------------------------------------------
 /** Registry bound on simultaneously tracked calls (invariant A). */
 export const MAX_TRACKED_CALLS = 1_000;
@@ -60,13 +66,16 @@ export const MAX_FRAMES_PER_PUMP = 10_000;
  * than fabricate a stanza.
  */
 export const VOIP_DEFERRED_WIRE_SURFACES = [
-    'outbound-offer-stanza',
-    'outbound-accept-stanza',
-    'outbound-terminate-stanza',
     'relay-transport-wire-protocol',
     'media-frame-format-and-codec-negotiation',
     'media-engine-implementation'
 ];
+/** HB-1071: the recorded audio codec name of the donor stack. */
+export const VOIP_AUDIO_CODEC = 'opus';
+/** HB-1071: the recorded video codec name of the donor stack. */
+export const VOIP_VIDEO_CODEC = 'h.264';
+/** HB-1071: the recorded codec pair, by media kind. Negotiation beyond the names stays deferred. */
+export const VOIP_CODECS = { audio: VOIP_AUDIO_CODEC, video: VOIP_VIDEO_CODEC };
 // ---- errors and guards -------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`voip/${code}`, message, context);
@@ -77,7 +86,131 @@ const reqString = (value, what) => {
     }
     return value;
 };
-const deferredError = (surface) => new KernelError('voip/deferred-wire-shape', `the wire shape for "${surface}" is not recorded in this tree, so no stanza is fabricated for it`, { surface, deferred: [...VOIP_DEFERRED_WIRE_SURFACES] });
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const CANONICAL_VOIP_USERPART = /^(?:0|[1-9][0-9]{0,31})$/;
+/** The canonical user address a value names (device-stripped), or undefined — the calls binding (HB-897 addendum 9). */
+const canonicalVoipUserAddressOf = (value) => {
+    if (!isCleanIdentifier(value)) {
+        return undefined;
+    }
+    const kind = classifyAddress(value);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return undefined;
+    }
+    const parsed = parseJid(value);
+    return parsed !== undefined && CANONICAL_VOIP_USERPART.test(parsed.user) ? `${parsed.user}@${parsed.server}` : undefined;
+};
+/** The canonical group address a value names (device-stripped), or undefined. */
+const canonicalVoipGroupAddressOf = (value) => {
+    if (!isCleanIdentifier(value) || classifyAddress(value) !== 'group') {
+        return undefined;
+    }
+    const parsed = parseJid(value);
+    return parsed !== undefined && CANONICAL_VOIP_USERPART.test(parsed.user) ? `${parsed.user}@g.us` : undefined;
+};
+/** The canonical chat address (user or group) a value names, or undefined. */
+const canonicalVoipChatAddressOf = (value) => canonicalVoipUserAddressOf(value) ?? canonicalVoipGroupAddressOf(value);
+const reqVoipUserAddress = (value, what) => {
+    const address = canonicalVoipUserAddressOf(value);
+    if (address === undefined) {
+        fail('invalid-input', `${what} must be a user address`, { what });
+    }
+    return address;
+};
+const reqVoipCallId = (value, what) => {
+    if (!isCleanIdentifier(value)) {
+        fail('invalid-input', `${what} must be a clean call id`, { what });
+    }
+    return value;
+};
+/** Build the recorded outbound offer stanza (HB-1071). */
+export const buildVoipOfferNode = (input) => {
+    if (!input || typeof input !== 'object') {
+        fail('invalid-input', 'a voip offer input object is required');
+    }
+    const from = reqVoipUserAddress(input.from, 'offer from');
+    const callId = reqVoipCallId(input.callId, 'offer callId');
+    const groupJid = input.groupJid !== undefined ? canonicalVoipGroupAddressOf(input.groupJid) : canonicalVoipGroupAddressOf(input.to);
+    if (input.groupJid !== undefined && groupJid === undefined) {
+        fail('invalid-input', 'offer groupJid must be a group address', { what: 'groupJid' });
+    }
+    const to = groupJid ?? reqVoipUserAddress(input.to, 'offer to');
+    if (input.video !== undefined && typeof input.video !== 'boolean') {
+        fail('invalid-input', 'offer video must be a boolean when present', { what: 'video' });
+    }
+    return {
+        tag: 'call',
+        attrs: { from, to },
+        content: [
+            {
+                tag: 'offer',
+                attrs: {
+                    'call-id': callId,
+                    'call-creator': from,
+                    ...(groupJid !== undefined ? { type: 'group', 'group-jid': groupJid } : {})
+                },
+                ...(input.video === true ? { content: [{ tag: 'video', attrs: {} }] } : {})
+            }
+        ]
+    };
+};
+/** Build the recorded outbound accept stanza (HB-1071). */
+export const buildVoipAcceptNode = (input) => {
+    if (!input || typeof input !== 'object') {
+        fail('invalid-input', 'a voip accept input object is required');
+    }
+    const from = reqVoipUserAddress(input.from, 'accept from');
+    const to = canonicalVoipChatAddressOf(input.to);
+    if (to === undefined) {
+        fail('invalid-input', 'accept to must be a user or group address', { what: 'to' });
+    }
+    const target = to;
+    const callId = reqVoipCallId(input.callId, 'accept callId');
+    const creator = input.callCreator !== undefined ? reqVoipUserAddress(input.callCreator, 'accept callCreator') : reqVoipUserAddress(target, 'accept callCreator');
+    return {
+        tag: 'call',
+        attrs: { from, to: target },
+        content: [{ tag: 'accept', attrs: { 'call-id': callId, 'call-creator': creator } }]
+    };
+};
+/** Build the recorded outbound terminate stanza (HB-1071). */
+export const buildVoipTerminateNode = (input) => {
+    if (!input || typeof input !== 'object') {
+        fail('invalid-input', 'a voip terminate input object is required');
+    }
+    const from = reqVoipUserAddress(input.from, 'terminate from');
+    const to = canonicalVoipChatAddressOf(input.to);
+    if (to === undefined) {
+        fail('invalid-input', 'terminate to must be a user or group address', { what: 'to' });
+    }
+    const target = to;
+    const callId = reqVoipCallId(input.callId, 'terminate callId');
+    const creator = input.callCreator !== undefined ? reqVoipUserAddress(input.callCreator, 'terminate callCreator') : from;
+    return {
+        tag: 'call',
+        attrs: { from, to: target },
+        content: [{ tag: 'terminate', attrs: { 'call-id': callId, 'call-creator': creator } }]
+    };
+};
 /**
  * Parse one inbound <call> stanza into its transitions, following
  * exactly the recorded pattern of CallsService: the stanza needs a
@@ -86,22 +219,42 @@ const deferredError = (surface) => new KernelError('voip/deferred-wire-shape', `
  * malformed stanza simply yields no transitions.
  */
 export const parseCallTransitions = (node) => {
-    if (!node || typeof node !== 'object' || node.tag !== 'call') {
+    // HB-1004 addendum 293: the stanza tag probe is guarded
+    // and every child tag is pinned by the walk — a revoked
+    // node yields no transitions and a flipping tag getter
+    // cannot change a status after the walk judged it.
+    let stanzaTag;
+    try {
+        stanzaTag = node !== null && typeof node === 'object' ? node.tag : undefined;
+    }
+    catch {
+        return [];
+    }
+    if (stanzaTag !== 'call') {
         return [];
     }
     const stanza = node;
-    const from = attrOf(stanza, 'from');
-    if (!from) {
+    const from = canonicalVoipChatAddressOf(attrOf(stanza, 'from'));
+    if (from === undefined) {
         return [];
     }
     const transitions = [];
-    for (const child of childrenOf(stanza)) {
+    for (const { tag: childTag, node: child } of iterateChildren(stanza)) {
+        if (transitions.length >= 256) {
+            break;
+        }
         const callId = attrOf(child, 'call-id');
-        if (!callId) {
+        if (!isCleanIdentifier(callId)) {
             continue;
         }
-        const video = childrenOf(child).some((entry) => entry.tag === 'video');
-        transitions.push({ from, callId, status: child.tag, ...(video ? { video: true } : {}) });
+        let video = false;
+        for (const { tag: nestedTag } of iterateChildren(child)) {
+            if (nestedTag === 'video') {
+                video = true;
+                break;
+            }
+        }
+        transitions.push({ from, callId, status: childTag, ...(video ? { video: true } : {}) });
     }
     return transitions;
 };
@@ -196,13 +349,18 @@ const pushHistory = (history, status, at) => {
  * every applied transition is announced on the optional bus as a
  * normalised 'call.state' event. The recorded reject stanza is
  * sent through CallsService unchanged. Outbound offer/accept/
- * terminate are DEFERRED (no recorded wire shape) and throw
- * structurally.
+ * terminate (HB-1071) send the recorded transition stanzas
+ * through the port query, fold the result into the registry,
+ * and start/stop the injected media engine when one is present;
+ * a call link joins through the engine port only (no join
+ * stanza is recorded, so none is invented).
  */
 export class VoipSignalingService {
-    port;
     name = 'voip-signaling';
     calls;
+    portOnNode;
+    portQuery;
+    portCreds;
     engine;
     relay;
     onTransition;
@@ -221,11 +379,43 @@ export class VoipSignalingService {
     feeders = new Set();
     sequence = 0;
     unsubscribe;
+    subscribed = false;
+    subscriptionGeneration = 0;
+    outboundSequence = 0;
     constructor(port, options = {}) {
-        this.port = port;
-        if (!port || typeof port !== 'object' || typeof port.onNode !== 'function' || typeof port.query !== 'function') {
-            fail('invalid-port', 'VoipSignalingService requires a session port with onNode and query functions');
+        // HB-1071: the port slots are snapshotted and bound
+        // at construction (the CallsService shape) — the
+        // outbound sends below read query/creds, and a slot
+        // revoked after construction must take the
+        // structured invalid-port verdict, not a raw throw
+        // at first use. sendNode is required because the
+        // composed CallsService snapshots it.
+        const readSlot = (name) => {
+            try {
+                return port !== null && typeof port === 'object' ? port[name] : undefined;
+            }
+            catch {
+                return undefined;
+            }
+        };
+        const onNodeSlot = readSlot('onNode');
+        const querySlot = readSlot('query');
+        const sendNodeSlot = readSlot('sendNode');
+        if (!isLiveFunction(onNodeSlot) || !isLiveFunction(querySlot) || !isLiveFunction(sendNodeSlot)) {
+            fail('invalid-port', 'VoipSignalingService requires a session port with onNode, query and sendNode functions');
         }
+        const bindSlot = (slot) => {
+            try {
+                return slot.bind(port);
+            }
+            catch {
+                return fail('invalid-port', 'VoipSignalingService port slots could not be bound');
+            }
+        };
+        this.portOnNode = bindSlot(onNodeSlot);
+        this.portQuery = bindSlot(querySlot);
+        const credsSlot = readSlot('creds');
+        this.portCreds = isLiveFunction(credsSlot) ? bindSlot(credsSlot) : undefined;
         if (!options || typeof options !== 'object') {
             fail('invalid-input', 'VoipSignalingService options must be an object when supplied');
         }
@@ -241,21 +431,82 @@ export class VoipSignalingService {
                 : DEFAULT_MISSED_CALL_TIMEOUT_MS;
     }
     start() {
-        if (this.unsubscribe) {
+        if (this.subscribed) {
             return;
         }
-        this.unsubscribe = this.port.onNode('call', (node) => {
-            try {
-                this.handleCallNode(node);
+        const generation = this.subscriptionGeneration + 1;
+        this.subscriptionGeneration = generation;
+        let unsubscribe;
+        try {
+            unsubscribe = this.portOnNode('call', (node) => {
+                if (!this.subscribed || generation !== this.subscriptionGeneration) {
+                    return;
+                }
+                try {
+                    this.handleCallNode(node);
+                }
+                catch {
+                    // Peer data must never break the receive loop.
+                }
+            });
+        }
+        catch (error) {
+            this.subscriptionGeneration += 1;
+            if (isKernelErrorValue(error)) {
+                throw error;
             }
-            catch {
-                // Peer data must never break the receive loop.
+            fail('invalid-port', 'the voip signaling subscription could not be started');
+        }
+        if (typeof unsubscribe === 'function') {
+            if (!isLiveFunction(unsubscribe)) {
+                this.subscriptionGeneration += 1;
+                fail('invalid-port', 'the voip signaling subscription returned a dead unsubscribe handle');
             }
-        });
+            this.subscribed = true;
+            this.unsubscribe = unsubscribe;
+            return;
+        }
+        let thenable = false;
+        try {
+            thenable =
+                unsubscribe !== null &&
+                    (typeof unsubscribe === 'object' || typeof unsubscribe === 'function') &&
+                    typeof unsubscribe.then === 'function';
+        }
+        catch {
+            thenable = false;
+        }
+        if (unsubscribe !== undefined && !thenable) {
+            this.subscriptionGeneration += 1;
+            fail('invalid-port', 'the voip signaling subscription returned a non-function unsubscribe handle');
+        }
+        this.subscribed = true;
+        if (thenable) {
+            void adoptThenable(unsubscribe).then((resolved) => {
+                if (typeof resolved === 'function' && isLiveFunction(resolved)) {
+                    if (this.subscribed && generation === this.subscriptionGeneration) {
+                        this.unsubscribe = resolved;
+                    }
+                    else {
+                        try {
+                            settleThenable(resolved());
+                        }
+                        catch {
+                            // The generation guard already silences it.
+                        }
+                    }
+                }
+            }, () => {
+                // A failed adoption leaves the flag-held
+                // subscription; dispose still silences it.
+            });
+        }
     }
     dispose() {
-        this.unsubscribe?.();
+        this.subscriptionGeneration += 1;
+        const unsubscribe = this.unsubscribe;
         this.unsubscribe = undefined;
+        this.subscribed = false;
         for (const timer of this.missedTimers.values()) {
             clearTimeout(timer);
         }
@@ -266,6 +517,76 @@ export class VoipSignalingService {
         this.feeders.clear();
         this.tracked.clear();
         this.endedHistory.length = 0;
+        if (unsubscribe !== undefined) {
+            try {
+                settleThenable(unsubscribe());
+            }
+            catch {
+                fail('unsubscribe-failed', 'the voip signaling subscription could not be released');
+            }
+        }
+    }
+    /** The session's own canonical user address from one guarded creds snapshot. */
+    ownIdentity() {
+        let meId;
+        try {
+            meId = this.portCreds?.()?.me?.id;
+        }
+        catch {
+            meId = undefined;
+        }
+        const identity = canonicalVoipUserAddressOf(meId);
+        if (identity === undefined) {
+            fail('not-authenticated', 'cannot place a call before the session identity is known');
+        }
+        return identity;
+    }
+    /** Send one outbound call stanza through the port query and validate the iq reply (HB-1071). */
+    async sendCallNode(node, operation) {
+        let result;
+        try {
+            result = await adoptThenable(this.portQuery(node));
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            fail('send-failed', `the ${operation} stanza could not be sent`, { operation });
+        }
+        if (!result || typeof result !== 'object' || result.tag !== 'iq') {
+            fail('invalid-response', `the ${operation} stanza received no usable iq response`, { operation });
+        }
+        assertIqOk(result, `voip:${operation}`);
+    }
+    /** Start the injected engine for a call, when one is present; a failure is structured (HB-1071). */
+    async startEngineIfPresent(callId, kind) {
+        if (!this.engine) {
+            return;
+        }
+        try {
+            await adoptThenable(this.engine.startCall(callId, kind));
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            fail('engine-failed', 'the media engine failed to start the call', { callId, kind });
+        }
+    }
+    /** Stop the injected engine for a call, when one is present; a failure is structured (HB-1071). */
+    async stopEngineIfPresent(callId) {
+        if (!this.engine) {
+            return;
+        }
+        try {
+            await adoptThenable(this.engine.stopCall(callId));
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            fail('engine-failed', 'the media engine failed to stop the call', { callId });
+        }
     }
     /** The injected clock's value, sanitised at the point of use: a non-finite reading falls back to the wall clock. */
     now() {
@@ -495,17 +816,170 @@ export class VoipSignalingService {
             this.emitState(rejected);
         }
     }
-    /** DEFERRED: the outbound offer stanza shape is not recorded in this tree. */
-    async offerCall(_peerJid, _options) {
-        throw deferredError('outbound-offer-stanza');
+    /**
+     * HB-1071: place an outbound call — send the recorded
+     * offer stanza, track the ringing call, arm the
+     * no-answer window, and start the injected engine when
+     * one is present. Resolves the tracked snapshot.
+     */
+    async offerCall(peerJid, options) {
+        if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+            fail('invalid-input', 'offerCall options must be an object when supplied');
+        }
+        let video = false;
+        let callId;
+        let groupJid;
+        if (options !== undefined) {
+            try {
+                if (options.video !== undefined && typeof options.video !== 'boolean') {
+                    fail('invalid-input', 'offerCall video must be a boolean when supplied', { what: 'video' });
+                }
+                video = options.video === true;
+                callId = options.callId !== undefined ? reqVoipCallId(options.callId, 'offerCall callId') : undefined;
+                if (options.groupJid !== undefined) {
+                    groupJid = canonicalVoipGroupAddressOf(options.groupJid);
+                    if (groupJid === undefined) {
+                        fail('invalid-input', 'offerCall groupJid must be a group address', { what: 'groupJid' });
+                    }
+                }
+            }
+            catch (error) {
+                if (isKernelErrorValue(error)) {
+                    throw error;
+                }
+                fail('invalid-input', 'offerCall options could not be read');
+            }
+        }
+        const peerGroup = canonicalVoipGroupAddressOf(peerJid);
+        const peer = groupJid ?? peerGroup ?? reqVoipUserAddress(peerJid, 'offerCall peerJid');
+        const effectiveGroupJid = groupJid ?? peerGroup;
+        const from = this.ownIdentity();
+        const id = callId ?? `voip-${this.now().toString(36)}-${(++this.outboundSequence).toString(36)}`;
+        const node = buildVoipOfferNode({ to: peer, from, callId: id, video, ...(effectiveGroupJid !== undefined ? { groupJid: effectiveGroupJid } : {}) });
+        await this.sendCallNode(node, 'offer');
+        const at = this.now();
+        const tracked = {
+            callId: id,
+            peer,
+            status: 'offer',
+            phase: 'ringing',
+            video,
+            ...(effectiveGroupJid !== undefined ? { isGroup: true, groupJid: effectiveGroupJid } : {}),
+            outbound: true,
+            startedAt: at,
+            sequence: ++this.sequence,
+            history: [{ status: 'offer', at }]
+        };
+        this.tracked.set(id, tracked);
+        this.armMissedTimer(id);
+        this.emitState(tracked);
+        await this.startEngineIfPresent(id, video ? 'video' : 'audio');
+        return tracked;
     }
-    /** DEFERRED: the outbound accept stanza shape is not recorded in this tree. */
-    async acceptCall(_callId) {
-        throw deferredError('outbound-accept-stanza');
+    /**
+     * HB-1071: accept a tracked ringing call — send the
+     * recorded accept stanza, answer the registry entry,
+     * and start the injected engine when one is present.
+     */
+    async acceptCall(callId) {
+        const id = reqVoipCallId(callId, 'acceptCall callId');
+        const trackedRaw = this.tracked.get(id);
+        if (trackedRaw === undefined || isTerminalPhase(trackedRaw.phase)) {
+            fail('invalid-input', 'acceptCall names no ringing tracked call', { callId: id });
+        }
+        const tracked = trackedRaw;
+        const from = this.ownIdentity();
+        const creator = tracked.caller ?? reqVoipUserAddress(tracked.peer, 'acceptCall call creator');
+        const node = buildVoipAcceptNode({ to: tracked.peer, from, callId: id, callCreator: creator });
+        await this.sendCallNode(node, 'accept');
+        const at = this.now();
+        const accepted = {
+            ...tracked,
+            status: 'accept',
+            phase: 'accepted',
+            answeredAt: at,
+            sequence: ++this.sequence,
+            history: pushHistory(tracked.history, 'accept', at)
+        };
+        this.tracked.set(id, accepted);
+        this.clearMissedTimer(id);
+        this.emitState(accepted);
+        await this.startEngineIfPresent(id, accepted.video ? 'video' : 'audio');
+        return accepted;
     }
-    /** DEFERRED: the outbound terminate stanza shape is not recorded in this tree. */
-    async terminateCall(_callId) {
-        throw deferredError('outbound-terminate-stanza');
+    /**
+     * HB-1071: terminate a tracked call — send the recorded
+     * terminate stanza, close the registry entry as ended,
+     * and stop the injected engine when one is present. A
+     * call already in a terminal phase resolves its
+     * snapshot without a second stanza.
+     */
+    async terminateCall(callId) {
+        const id = reqVoipCallId(callId, 'terminateCall callId');
+        const trackedRaw = this.tracked.get(id);
+        if (trackedRaw === undefined) {
+            fail('invalid-input', 'terminateCall names no tracked call', { callId: id });
+        }
+        const tracked = trackedRaw;
+        if (isTerminalPhase(tracked.phase)) {
+            return tracked;
+        }
+        const from = this.ownIdentity();
+        const creator = tracked.outbound === true ? from : (tracked.caller ?? reqVoipUserAddress(tracked.peer, 'terminateCall call creator'));
+        const node = buildVoipTerminateNode({ to: tracked.peer, from, callId: id, callCreator: creator });
+        await this.sendCallNode(node, 'terminate');
+        const at = this.now();
+        const ended = {
+            ...tracked,
+            status: 'terminate',
+            phase: 'ended',
+            endedAt: at,
+            durationMs: at - (tracked.answeredAt ?? tracked.startedAt),
+            sequence: ++this.sequence,
+            history: pushHistory(tracked.history, 'terminate', at)
+        };
+        this.tracked.set(id, ended);
+        this.clearMissedTimer(id);
+        this.recordEnded(ended);
+        this.emitState(ended);
+        await this.stopEngineIfPresent(id);
+        return ended;
+    }
+    /**
+     * HB-1071: join a call through its link. The link is
+     * parsed by the recorded call-link shape; no join
+     * stanza is recorded, so the join starts the injected
+     * media engine and tracks the joined call — without an
+     * engine there is nothing to join with, a structured
+     * refusal.
+     */
+    async joinCallLink(url) {
+        const parsedLink = parseCallLink(url);
+        if (parsedLink === undefined) {
+            fail('invalid-input', 'joinCallLink requires a recorded call link url', { what: 'url' });
+        }
+        const link = parsedLink;
+        if (!this.engine) {
+            fail('engine-not-configured', 'no media engine was injected; joining a call link needs the engine port', {});
+        }
+        const at = this.now();
+        const tracked = {
+            callId: link.token,
+            peer: url,
+            status: 'accept',
+            phase: 'accepted',
+            video: link.kind === 'video',
+            outbound: true,
+            linkToken: link.token,
+            startedAt: at,
+            answeredAt: at,
+            sequence: ++this.sequence,
+            history: [{ status: 'accept', at }]
+        };
+        this.tracked.set(link.token, tracked);
+        this.emitState(tracked);
+        await this.startEngineIfPresent(link.token, link.kind);
+        return tracked;
     }
     /**
      * Start the injected media engine for a tracked call. Without an
@@ -550,15 +1024,13 @@ export class VoipSignalingService {
     }
 }
 /**
- * Opt-in facade wiring for the call stack: construct the call
- * services against a session port and register them on the host —
- * the composition pattern every domain service in this tree uses.
- * Each service subscribes to the 'call' tag exactly once (its own
- * role: stanza processing vs state tracking), the host refuses a
- * duplicate registration, and the host owns start/dispose, so a
- * disposed stack holds no subscription and no timer. Nothing is
- * wired unless the host calls this.
+ * HB-1071: create the call manager for one session port —
+ * the factory form of VoipSignalingService (offer / accept /
+ * terminate / reject / joinCallLink over the recorded stanzas,
+ * with the injected engine/relay ports). The caller owns
+ * start/dispose, like every service in this tree.
  */
+export const createCallManager = (port, options = {}) => new VoipSignalingService(port, options);
 export const registerCallServices = (host, port, options = {}) => {
     if (!host || typeof host !== 'object' || typeof host.register !== 'function') {
         fail('invalid-input', 'registerCallServices requires a service host with a register function');

@@ -33,6 +33,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { BIZ_REQUIRED_KINDS, kindStampsMessageSecret } from '../dist/esm/services/content.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { ServiceHost } from '../dist/esm/services/host.js'
 import { buildSocialPreview } from '../dist/esm/services/link-preview.js'
 import { MediaService, NEWSLETTER_MEDIA_PATH } from '../dist/esm/services/media.js'
@@ -150,7 +151,7 @@ const chunkBytes = (fourCC, data) => {
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = chunkBytes('VP8L', data)
@@ -164,11 +165,13 @@ const vp8lWebP = (width, height) => {
 
 // HB-957 addendum 2 fixture amendment: the descriptor hash
 // is the SHA-256 of the bytes handed to the port.
-const descriptor = (bytes, extra = {}) => ({
+const descriptor = (bytes, extra = {}, mediaType = 'sticker') => ({
 	url: 'https://mmg.whatsapp.net/s',
 	mimetype: 'image/webp',
 	fileSha256: sha256(bytes),
-	fileEncSha256: new Uint8Array(32).fill(4),
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(KEY), mediaType, bytes),
 	mediaKey: new Uint8Array(KEY),
 	mediaKeyTimestamp: 1_700_000_000,
 	...extra
@@ -364,7 +367,9 @@ test('HB-1004 add. 8: mutating audio during upload does not break the stamped so
 			}
 
 			audio.fill(0xff)
-			return descriptor(bytes)
+			// Batch 3.0.25 amendment (item 76): the enc hash follows
+			// the upload's own media type.
+			return descriptor(bytes, {}, mediaType)
 		},
 		vp8lWebP(64, 64),
 		audio
@@ -535,7 +540,8 @@ test('HB-1004 add. 21: a sticker descriptor url getter flipping to a number uses
 
 test('HB-1004 add. 21: a sound descriptor mediaKey getter flipping to a string uses the validated snapshot', async () => {
 	const built = await buildSoundSticker(
-		async (bytes) => flip(descriptor(bytes), 'mediaKey', new Uint8Array(KEY), 'bogus-key', 1),
+		// Batch 3.0.25 amendment (item 76): per-type enc hash.
+		async (bytes, mediaType) => flip(descriptor(bytes, {}, mediaType), 'mediaKey', new Uint8Array(KEY), 'bogus-key', 1),
 		vp8lWebP(64, 64),
 		oggAudio
 	)

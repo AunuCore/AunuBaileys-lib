@@ -383,7 +383,13 @@ test('HB-752 add. 1: presence authority is bound to user senders and group parti
 		presence(node('presence', { from: '120363@newsletter', type: 'available' }))
 		presence(node('presence', { from: '@s.whatsapp.net', type: 'available' }))
 		presence(node('presence', { from: USER, type: 'unavailable' }))
-		assert.deepEqual(emitted(), [USER, '628777@lid', USER])
+		// Batch 3.0.25 amendment (HB-752 add. 4): a group
+		// chatstate now emits the GROUP as id with the typing
+		// participant inside presences — the authority binding
+		// is unchanged, the chat context is no longer lost.
+		assert.deepEqual(emitted(), [USER, GROUP, USER])
+		const groupEvent = bus.events.filter(([name]) => name === 'presence.update')[1][1]
+		assert.deepEqual(Object.keys(groupEvent.presences), ['628777@lid'], 'the typing participant is the presence subject')
 	} finally {
 		svc.dispose()
 	}

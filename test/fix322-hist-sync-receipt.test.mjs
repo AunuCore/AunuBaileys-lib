@@ -189,7 +189,7 @@ test('HB-1035 add.14 facet 1: a handled history chunk draws hist_sync after its 
 	}
 })
 
-test('HB-1035 add.14 facet 1: a refused history chunk commits nothing and draws no hist_sync', async () => {
+test('HB-1035 add.14 facet 1: a refused history chunk commits no handled marker and draws no hist_sync', async () => {
 	const { rig, client, service, phone } = await startPhoneRig({
 		historySyncProcessor: { handleNotification: async () => false }
 	})
@@ -200,7 +200,13 @@ test('HB-1035 add.14 facet 1: a refused history chunk commits nothing and draws 
 		// hist_sync would have left well inside this window.
 		await new Promise((resolve) => setTimeout(resolve, 750))
 		assert.equal(histSyncFor(rig, 'HIST-3'), undefined, 'no hist_sync for an uncommitted chunk')
-		assert.equal(storedRecord(service, 'HIST-3'), undefined, 'nothing committed')
+		// HB-609 addendum 105: the refusal now leaves a
+		// durable refusal marker (the cap counter) — but
+		// never a handled commit: no historySync flag, no
+		// hist_sync, and the chunk stays unprocessed.
+		const marker = storedRecord(service, 'HIST-3')
+		assert.equal(marker?.historySync, undefined, 'no handled-history commit for a refused chunk')
+		assert.equal(marker?.historyRefusals, 1, 'the refusal is counted durably')
 	} finally {
 		service.dispose()
 		await client.end().catch(() => {})

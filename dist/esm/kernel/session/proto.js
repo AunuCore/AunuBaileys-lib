@@ -127,6 +127,14 @@ export class ProtoWriter {
         return this.varint(value);
     }
     boolField(field, value) {
+        // Type gate (HB-513 addendum 2): the ternary coerced
+        // any truthy host value to wire true — a config string
+        // 'false' flipped passive/requireFullSync semantics —
+        // while the three sibling writers refuse non-typed
+        // values structured. Only a boolean is encodable.
+        if (typeof value !== 'boolean') {
+            throw new SessionError('bad-protobuf-value', `bool field ${field} requires a boolean, got ${value === null ? 'null' : typeof value}`);
+        }
         return this.varintField(field, value ? 1 : 0);
     }
     bytesField(field, data) {
@@ -151,9 +159,13 @@ export class ProtoWriter {
         }
         this.tag(field, 2);
         this.varint(length);
-        const view = intrinsicSubarray(data, 0, length);
+        // HB-1004 addendum 302: walk the measured view's own
+        // elements — the intrinsic subarray builds its result
+        // through Symbol.species, and a fabricating (or
+        // shorter) species view silently substituted bytes
+        // (or undefined, encoded as 0) for the payload.
         for (let index = 0; index < length; index += 1) {
-            this.parts.push(view[index]);
+            this.parts.push(data[index]);
         }
         return this;
     }
@@ -205,7 +217,7 @@ export const readProtoFields = (data) => {
             const byte = bytes[cursor++];
             result |= BigInt(byte & 0x7f) << shift;
             if ((byte & 0x80) === 0) {
-                return result;
+                return { value: result, bytes: i + 1 };
             }
             shift += 7n;
         }
@@ -217,7 +229,8 @@ export const readProtoFields = (data) => {
                 limit: MAX_PROTO_FIELDS
             });
         }
-        const tag = readVarint();
+        const tagRead = readVarint();
+        const tag = tagRead.value;
         const fieldBig = tag >> 3n;
         if (fieldBig <= 0n) {
             throw new SessionError('bad-protobuf', 'protobuf field number 0 is invalid');
@@ -230,29 +243,31 @@ export const readProtoFields = (data) => {
         const field = Number(fieldBig);
         const wire = Number(tag & 7n);
         if (wire === 0) {
-            fields.push({ field, wire, varint: readVarint() });
+            const valueRead = readVarint();
+            fields.push({ field, wire, varint: valueRead.value, tagBytes: tagRead.bytes, valueBytes: valueRead.bytes });
         }
         else if (wire === 2) {
-            const lengthBig = readVarint();
+            const lengthRead = readVarint();
+            const lengthBig = lengthRead.value;
             if (lengthBig > BigInt(bytes.length - cursor)) {
                 throw new SessionError('bad-protobuf', 'length-delimited field overruns the payload');
             }
             const length = Number(lengthBig);
-            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + length) });
+            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + length), tagBytes: tagRead.bytes, valueBytes: lengthRead.bytes });
             cursor += length;
         }
         else if (wire === 1) {
             if (cursor + 8 > bytes.length) {
                 throw new SessionError('bad-protobuf', 'truncated 64-bit field in protobuf payload');
             }
-            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + 8) });
+            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + 8), tagBytes: tagRead.bytes });
             cursor += 8;
         }
         else if (wire === 5) {
             if (cursor + 4 > bytes.length) {
                 throw new SessionError('bad-protobuf', 'truncated 32-bit field in protobuf payload');
             }
-            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + 4) });
+            fields.push({ field, wire, bytes: bytes.subarray(cursor, cursor + 4), tagBytes: tagRead.bytes });
             cursor += 4;
         }
         else {

@@ -30,6 +30,7 @@ export declare class BoundedMap<K, V> {
     private notifyingEvictions;
     private evictionNoticeSuppressed;
     private lastNotifiedEvicted;
+    private earliestExpiry;
     constructor(options: BoundedMapOptions<K, V>);
     get size(): number;
     get(key: K): V | undefined;

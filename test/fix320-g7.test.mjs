@@ -16,6 +16,7 @@ import { KernelError } from '../dist/esm/kernel/errors.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { ChatsService } from '../dist/esm/services/chats.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { reconcileMentions } from '../dist/esm/services/content.js'
 import { CommunitiesService } from '../dist/esm/services/communities.js'
 import { ContactsService } from '../dist/esm/services/contacts.js'
@@ -163,7 +164,7 @@ const seededStore = () => {
 // Minimal VP8L WebP the sticker builders can size (fix319 pattern).
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))
@@ -179,11 +180,13 @@ const vp8lWebP = (width, height) => {
 }
 // HB-957 addendum 2: the descriptor answers the SHA-256 of
 // the bytes the port received.
-const uploadDescriptor = (bytes) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const uploadDescriptor = (bytes, mediaType = 'sticker') => ({
 	url: 'https://mmg.whatsapp.net/v/x',
 	directPath: '/v/x',
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: new Uint8Array(32).fill(2),
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(3), mediaType, bytes),
 	mediaKey: new Uint8Array(32).fill(3)
 })
 
@@ -509,7 +512,7 @@ const oggStream = () => {
 }
 
 test('HB-982 add. 63: a sound sticker with 257 copies of one mention builds with one', async () => {
-	const built = await buildSoundSticker(async (bytes) => uploadDescriptor(bytes), vp8lWebP(64, 64), oggStream(), {
+	const built = await buildSoundSticker(async (bytes, mediaType) => uploadDescriptor(bytes, mediaType), vp8lWebP(64, 64), oggStream(), {
 		mentions: Array(257).fill(PEER)
 	})
 	assert.deepEqual(built.content.stickerAudio.mentions, [PEER])

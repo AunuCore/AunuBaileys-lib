@@ -42,15 +42,27 @@ const sanitizeContextValue = (value: unknown, depth: number): unknown => {
 	}
 
 	if (isArray) {
+		// HB-1004 addendum 280: the array leg takes the same
+		// guard as the object leg below — an array Proxy whose
+		// index get trap throws used to escape raw out of the
+		// KernelError constructor through `.map`, replacing the
+		// structured error being built. An array that cannot be
+		// iterated skips sanitizing, like a shape probe failure.
 		let changed = false
-		const copy = (value as unknown[]).map((entry: unknown) => {
-			const next = sanitizeContextValue(entry, depth - 1)
-			if (next !== entry) {
-				changed = true
-			}
+		let copy: unknown[]
+		try {
+			copy = (value as unknown[]).map((entry: unknown) => {
+				const next = sanitizeContextValue(entry, depth - 1)
+				if (next !== entry) {
+					changed = true
+				}
 
-			return next
-		})
+				return next
+			})
+		} catch {
+			return value
+		}
+
 		return changed ? copy : value
 	}
 

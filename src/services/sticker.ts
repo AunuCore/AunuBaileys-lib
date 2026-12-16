@@ -27,7 +27,7 @@ import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.j
 import { adoptThenable } from '../kernel/thenable.js'
 import { parseInteropJid } from './interop.js'
 import type { BuilderSender } from './message-builder.js'
-import { isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH, type MediaType } from './media.js'
+import { computeMediaEncSha256, isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH, type MediaType } from './media.js'
 import { buildMessageProto, isDigitUserAddress, type ContentInput, type StickerInput } from './message-proto.js'
 import {
 	isWebPBuffer,
@@ -43,6 +43,77 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 
 const invalid = (message: string, context?: Record<string, unknown>): never =>
 	fail('invalid-request', message, context)
+
+/**
+ * HB-729 addenda 18/24: a typo'd option key (`isAvatr`,
+ * `newsleter`) was silently dropped on the sticker
+ * surfaces — keys outside the recorded set refuse at
+ * the boundary, the rejectUnknownThemeKeys discipline.
+ */
+const rejectUnknownStickerKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		return invalid(`${what} could not be read`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			return invalid(`${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
+const BUILD_STICKER_OPTION_KEYS: ReadonlySet<string> = new Set(['pack', 'isAvatar', 'isLottie', 'mentions', 'portTimeoutMs'])
+const STICKER_UPLOAD_OPTION_KEYS: ReadonlySet<string> = new Set(['newsletter', 'allowedUploadHosts'])
+
+/** HB-1043 addendum 11: default bound on one host-port await on the sticker surfaces, the MediaService timeout class. */
+const DEFAULT_PORT_TIMEOUT_MS = 120_000
+const MAX_PORT_TIMEOUT_MS = 2_147_483_647
+
+const sanitizePortTimeoutMs = (value: unknown, what: string): number => {
+	if (value === undefined) {
+		return DEFAULT_PORT_TIMEOUT_MS
+	}
+
+	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+		return invalid(`${what} must be a finite positive number of milliseconds`)
+	}
+
+	return Math.max(1, Math.min(MAX_PORT_TIMEOUT_MS, Math.round(value)))
+}
+
+/**
+ * HB-1043 addendum 11: one host-port await under a time
+ * bound — a port that never settles used to hang the
+ * caller forever. The timer is owned here and cleared
+ * as the port settles; a late settlement is consumed
+ * by the race handlers, never orphaned.
+ */
+const awaitPortBounded = async <T>(start: () => Promise<T> | T, timeoutMs: number, what: string): Promise<T> => {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await new Promise<T>((resolve, reject) => {
+			timer = setTimeout(() => {
+				reject(new KernelError('service/sticker-port-timeout', `${what} did not settle within ${timeoutMs} ms`, { timeoutMs }))
+			}, timeoutMs)
+			let started: Promise<T>
+			try {
+				started = adoptThenable(start())
+			} catch (error) {
+				reject(error)
+				return
+			}
+
+			started.then(resolve, reject)
+		})
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer)
+		}
+	}
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
 	// HB-1004 addendum 175: Array.isArray on a revoked
@@ -158,6 +229,8 @@ export interface BuildStickerOptions {
 	isLottie?: boolean
 	/** JIDs to mention via the sticker's contextInfo. */
 	mentions?: string[]
+	/** Bound on each host-port await (upload, send) in ms; defaults to 120000 (HB-1043 addendum 11). */
+	portTimeoutMs?: number
 }
 
 /** The uploaded-media descriptor a host upload answers with — the shape MediaService.uploadMedia returns. */
@@ -212,11 +285,12 @@ interface ResolvedBuildStickerOptions {
 	isAvatar?: boolean
 	isLottie?: boolean
 	mentions?: string[]
+	portTimeoutMs: number
 }
 
 const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildStickerOptions => {
 	if (input === undefined) {
-		return {}
+		return { portTimeoutMs: DEFAULT_PORT_TIMEOUT_MS }
 	}
 
 	if (!isRecord(input)) {
@@ -224,7 +298,8 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 	}
 
 	const record = input as Record<string, unknown>
-	const resolved: ResolvedBuildStickerOptions = {}
+	rejectUnknownStickerKeys(record, BUILD_STICKER_OPTION_KEYS, 'sticker options')
+	const resolved: ResolvedBuildStickerOptions = { portTimeoutMs: DEFAULT_PORT_TIMEOUT_MS }
 	// HB-1004 addendum 68: pin pack exactly once — validating one
 	// read and assigning a later one let a getter answer a record
 	// at the gate and anything else at the assignment.
@@ -346,6 +421,8 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 
 		resolved.mentions = snapshot
 	}
+
+	resolved.portTimeoutMs = sanitizePortTimeoutMs(read('portTimeoutMs'), 'sticker.portTimeoutMs')
 
 	return resolved
 }
@@ -560,6 +637,30 @@ const validateUploadedMedia = (raw: unknown, allowedUploadHosts: readonly string
 		return invalid('the sticker upload port answered a descriptor with neither a mediaKey nor the plaintext hash pair')
 	}
 
+	// HB-957 addendum 4: with a media key present the
+	// encrypted hash is exactly derivable — the shape
+	// check alone let a port answer a wrong
+	// fileEncSha256, and every recipient then failed
+	// the download hash verdict on a proto this build
+	// certified. Verify it against the deterministic
+	// encryption of the uploaded bytes.
+	if (descriptor.mediaKey !== undefined && descriptor.fileEncSha256 !== undefined) {
+		const expectedEncSha256 = computeMediaEncSha256(descriptor.mediaKey, 'sticker', uploadedBytes)
+		let encMatches = expectedEncSha256.length === descriptor.fileEncSha256.length
+		if (encMatches) {
+			for (let i = 0; i < expectedEncSha256.length; i++) {
+				if (expectedEncSha256[i] !== descriptor.fileEncSha256[i]) {
+					encMatches = false
+					break
+				}
+			}
+		}
+
+		if (!encMatches) {
+			return invalid('the sticker upload port answered a descriptor whose fileEncSha256 does not match the uploaded bytes under its mediaKey')
+		}
+	}
+
 	if (directPath !== undefined) {
 		// HB-1021: the descriptor locator is held to the same rule
 		// the downloader enforces.
@@ -663,6 +764,10 @@ export const buildSticker = async (
 		return invalid('sticker uploadOptions must be an object when present')
 	}
 
+	if (uploadOptions !== undefined) {
+		rejectUnknownStickerKeys(uploadOptions as Record<string, unknown>, STICKER_UPLOAD_OPTION_KEYS, 'sticker uploadOptions')
+	}
+
 	// HB-1004 addendum 166: the uploadOptions reads are
 	// guarded like the build options above — a throwing
 	// newsletter/allowedUploadHosts getter escaped raw
@@ -688,12 +793,21 @@ export const buildSticker = async (
 					...(uploadNewsletter !== undefined ? { newsletter: uploadNewsletter } : {}),
 					...(allowedUploadHosts !== undefined ? { allowedUploadHosts: [...allowedUploadHosts] } : {})
 				}
-	const info = inspectStickerWebp(bytesInput)
+	// HB-1004 addendum 276: probe the intrinsic copy that
+	// is uploaded — probing the caller's view let a lying
+	// view certify dimensions its intrinsic bytes do not
+	// carry, and the proto stamped the fabrication onto
+	// the uploaded copy.
 	// HB-1004 addendum 8: copy the caller's bytes before the
 	// upload await — uploading the live buffer let a mutation
 	// mid-upload send different bytes than the probed info
 	// describes, and the returned bytes aliased the caller's.
-	const source = new Uint8Array(bytesInput as Uint8Array)
+	if (!isBytes(bytesInput) || intrinsicByteLength(bytesInput) <= 0) {
+		return invalid('a sticker requires the WebP bytes as a non-empty Uint8Array')
+	}
+
+	const source = copyIntrinsicBytes(bytesInput)
+	const info = inspectStickerWebp(source)
 	const bytes = options.pack !== undefined ? writeStickerExifToWebP(source, options.pack) : source
 	// HB-807: the size cap is re-checked AFTER the EXIF stamp —
 	// inspectStickerWebp only saw the source bytes, so a large
@@ -707,8 +821,18 @@ export const buildSticker = async (
 	try {
 		// HB-1004 addendum 50: the upload port gets its own copy —
 		// mutating it must not change the bytes handed back.
-		uploadedRaw = await adoptThenable(upload(new Uint8Array(bytes), 'sticker', uploadOptionsSnapshot))
+		// HB-1043 addendum 11: the await is time-bounded —
+		// a port that never settles hung the build forever.
+		uploadedRaw = await awaitPortBounded(
+			() => upload(new Uint8Array(bytes), 'sticker', uploadOptionsSnapshot),
+			options.portTimeoutMs,
+			'the sticker upload port'
+		)
 	} catch (error) {
+		if (isKernelError(error) && error.code === 'service/sticker-port-timeout') {
+			throw error
+		}
+
 		return fail('sticker-upload-failed', 'the sticker upload port failed', {
 			reason: safeErrorMessage(error)
 		})
@@ -836,15 +960,29 @@ export const sendSticker = async (
 	// like the upload port's — a raw throw (synchronous or
 	// rejected) used to escape this surface with no code. A
 	// structured port failure keeps its own code.
+	// HB-1043 addendum 11: the send await is time-bounded
+	// like the upload await.
 	try {
-		await adoptThenable(send.call(sender, jidInput as string, built.content))
+		await awaitPortBounded(
+			() => send.call(sender, jidInput as string, built.content) as Promise<unknown>,
+			resolveBuildStickerOptions(optionsInput).portTimeoutMs,
+			'the sticker sender port'
+		)
 	} catch (error) {
+		// HB-676 addendum 146: the verdict carries the
+		// built sticker — the build already encrypted
+		// and uploaded its blob, so discarding it on a
+		// send failure orphaned that blob and a host
+		// retry re-uploaded a second copy. The caller
+		// retries the send with the carried content,
+		// no second upload.
 		if (isKernelError(error)) {
-			throw error
+			throw new KernelError(error.code, error.message, { ...error.context, builtSticker: built })
 		}
 
 		return fail('sticker-send-failed', 'the sticker sender port failed', {
-			reason: safeErrorMessage(error)
+			reason: safeErrorMessage(error),
+			builtSticker: built
 		})
 	}
 

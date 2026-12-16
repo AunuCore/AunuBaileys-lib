@@ -11,6 +11,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { buildSoundSticker } from '../dist/esm/services/sound-sticker.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { buildSticker } from '../dist/esm/services/sticker.js'
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
@@ -26,7 +27,7 @@ const chunk = (cc, data) => {
 	return out
 }
 const vp8lWebP = () => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 7 | (7 << 14), true)
 	const body = chunk('VP8L', data)
@@ -101,13 +102,15 @@ const oggAudio = () => {
 	return out
 }
 
-const descriptorUpload = (mediaKeyTimestamp, counter) => async (bytes) => {
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const descriptorUpload = (mediaKeyTimestamp, counter) => async (bytes, mediaType) => {
 	counter.count += 1
 	return {
 		url: 'https://mmg.whatsapp.net/v/abc',
 		directPath: '/v/abc',
 		fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-		fileEncSha256: new Uint8Array(32).fill(7),
+		fileEncSha256: computeMediaEncSha256(new Uint8Array(32), mediaType ?? 'sticker', bytes),
 		mediaKey: new Uint8Array(32),
 		mediaKeyTimestamp
 	}

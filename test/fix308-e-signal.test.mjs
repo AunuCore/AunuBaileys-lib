@@ -184,9 +184,15 @@ test('HB-609 add. 14 controls: compatible bodies still reach the engine exactly 
 		...fieldBytes(4, new Uint8Array([1, 2, 3])),
 		0, 0, 0, 0, 0, 0, 0, 0
 	])
+	// Batch 3.0.25 amendment (HB-609 add. 41/add. 84): a MAC
+	// failure on a fresh receiving chain is now classified a
+	// content failure (invalid-ciphertext) by the Bad-MAC arm,
+	// so the compatible body is refused for its MAC — the
+	// version rule still passes it (the refusal names the MAC,
+	// not the version tuple).
 	await assert.rejects(
 		b.decryptFromPeer(A_PEER, 'msg', compatible43),
-		(err) => isSignalError(err) && err.code !== 'signal/invalid-ciphertext'
+		(err) => isSignalError(err) && err.code === 'signal/invalid-ciphertext' && /MAC/.test(err.message)
 	)
 
 	// A compatible-version msg with a corrupt span is still

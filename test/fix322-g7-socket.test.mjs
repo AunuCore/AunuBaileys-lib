@@ -229,7 +229,12 @@ test('HB-1018 add. 91: connect-failed errors redact URL credentials and query to
 		assert.ok(!err.message.includes('g7pass'), `password leaked: ${err.message}`)
 		assert.ok(!err.message.includes('g7token'), `token leaked: ${err.message}`)
 		assert.ok(!err.message.includes('g7user'), `userinfo leaked: ${err.message}`)
-		assert.ok(err.message.includes(`ws://127.0.0.1:${port}/socket`), `diagnostic URL missing: ${err.message}`)
+		// Batch 3.0.25 amendment (HB-1018 add. 107, item 336):
+		// the diagnostic URL is now protocol//host only — the
+		// path is dropped too, so a token riding the path
+		// cannot leak through an error message.
+		assert.ok(err.message.includes(`ws://127.0.0.1:${port}`), `diagnostic URL missing: ${err.message}`)
+		assert.ok(!err.message.includes('/socket'), `path leaked: ${err.message}`)
 	}
 	transport.dispose()
 })
@@ -260,7 +265,10 @@ test('HB-1018 add. 91: the connection still uses the full credentialed URL', asy
 		const partial = errors.find((err) => err.code === 'transport/partial-frame-timeout')
 		assert.ok(partial, 'partial-frame-timeout must fire')
 		assert.ok(!partial.message.includes('g7pass') && !partial.message.includes('g7token'), `partial-frame error leaked: ${partial.message}`)
-		assert.ok(partial.message.includes(`ws://127.0.0.1:${port}/socket`))
+		// Batch 3.0.25 amendment (HB-1018 add. 107, item 336):
+		// protocol//host only in diagnostics; the path drops.
+		assert.ok(partial.message.includes(`ws://127.0.0.1:${port}`))
+		assert.ok(!partial.message.includes('/socket'))
 	} finally {
 		transport.dispose()
 		await new Promise((resolve) => wss.close(resolve))

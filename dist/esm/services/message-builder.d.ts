@@ -17,6 +17,17 @@ export interface BuilderSender {
         mentionFormat?: 'pn' | 'lid' | 'keep';
     }) => Promise<unknown>;
 }
+/**
+ * HB-1043 addendum 27: the default bound on one builder
+ * send handoff — mirrors the relay port default
+ * (DEFAULT_RELAY_TIMEOUT_MS in relay-extras.ts).
+ */
+export declare const BUILDER_SEND_TIMEOUT_MS = 30000;
+/** Per-send options a builder's send() accepts. */
+export interface BuilderSendOptions {
+    /** Bound on the sender handoff in ms; expiry is a may-still-deliver timeout verdict. Default BUILDER_SEND_TIMEOUT_MS. */
+    timeoutMs?: number;
+}
 export interface BuiltBuilderMessage {
     content: ContentInput;
     protoBytes: Uint8Array;
@@ -44,12 +55,13 @@ export declare class AIRichBuilder {
     constructor(sender?: BuilderSender | undefined);
     setTitle(title: string): this;
     setFooter(footer: string): this;
+    private pushPrimitive;
     addText(text: string): this;
     addCode(language: string, code: string): this;
     addTable(rows: string[][]): this;
     addSuggest(suggestions: string[]): this;
     build(): BuiltBuilderMessage;
-    send(jid: string): Promise<unknown>;
+    send(jid: string, options?: BuilderSendOptions): Promise<unknown>;
 }
 /** A carousel-ready card: the compiled interactive input plus the facets deferred while compiling it. */
 export interface BuilderCard {
@@ -83,7 +95,7 @@ export declare class ButtonBuilder {
     build(): BuiltBuilderMessage;
     /** Compiles this builder into one carousel card (see BuilderCard for the media rule). */
     toCard(): BuilderCard;
-    send(jid: string): Promise<unknown>;
+    send(jid: string, options?: BuilderSendOptions): Promise<unknown>;
 }
 /**
  * Fluent classic button builder, compiling to the legacy buttons
@@ -103,7 +115,7 @@ export declare class ButtonV2Builder {
     setThumbnail(url: string): this;
     addButton(label: string, id: string): this;
     build(): BuiltBuilderMessage;
-    send(jid: string): Promise<unknown>;
+    send(jid: string, options?: BuilderSendOptions): Promise<unknown>;
 }
 /**
  * Fluent carousel builder, compiling to the interactive shape's
@@ -122,7 +134,7 @@ export declare class CarouselBuilder {
     setFooter(footer: string): this;
     addCard(cards: readonly BuilderCard[]): this;
     build(): BuiltBuilderMessage;
-    send(jid: string): Promise<unknown>;
+    send(jid: string, options?: BuilderSendOptions): Promise<unknown>;
 }
 /**
  * Recorded toolkit surface. Its one recorded helper generates a video

@@ -75,9 +75,10 @@ test('HB-1023: registered session sends passive active and iq pings on the keepa
 		await waitFor(() => rig.receivedNodes.some(isPassiveActive), 'passive active iq')
 		await waitFor(() => rig.receivedNodes.filter(isPing).length >= 2, 'two iq pings')
 		const ping = rig.receivedNodes.find(isPing)
-		// HB-1035 addendum 14: the ping addresses the server in
-		// the dictionary-token form the healthy flow emits.
-		assert.equal(ping.attrs.to, 's.whatsapp.net')
+		// HB-1035 addendum 32: the ping addresses the server in
+		// the JID-pair form the donor encoder emits, which
+		// decodes to the '@'-prefixed spelling.
+		assert.equal(ping.attrs.to, '@s.whatsapp.net')
 		assert.equal(ping.attrs.type, 'get')
 	} finally {
 		await client.end().catch(() => {})

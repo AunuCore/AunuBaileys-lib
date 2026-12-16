@@ -614,7 +614,7 @@ test('HB-1004 add. 106: unprintable media failures keep their structured errors'
 })
 
 const minimalWebp = () => {
-	const vp8l = new Uint8Array(5)
+	const vp8l = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	vp8l[0] = 0x2f
 	new DataView(vp8l.buffer).setUint32(1, 511 | (511 << 14), true)
 	const chunk = new Uint8Array(8 + vp8l.length + (vp8l.length % 2))

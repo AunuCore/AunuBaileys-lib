@@ -676,9 +676,11 @@ test('HB-650: a response from a different sender does not settle a pending query
 
 		holder.transport.inject({ tag: 'iq', attrs: { id, type: 'result', from: '@s.whatsapp.net' } })
 		const reply = await queryPromise
-		// The iq layer canonicalizes the server sender to
-		// SERVER_JID ('s.whatsapp.net') on the settled reply.
-		assert.equal(reply.attrs.from, 's.whatsapp.net')
+		// The settled reply carries the server sender in the
+		// JID-pair spelling the wire form decodes to
+		// (HB-1035 addendum 32); binding treats it as the
+		// server address either way.
+		assert.equal(reply.attrs.from, '@s.whatsapp.net')
 	} finally {
 		await client.end()
 	}
@@ -710,8 +712,8 @@ test('HB-1029: a result from the bare server JID (@s.whatsapp.net) settles a que
 		})
 		const reply = await queryPromise
 		// Settled by the bare server JID; the settled reply
-		// carries the canonical SERVER_JID spelling.
-		assert.equal(reply.attrs.from, 's.whatsapp.net')
+		// carries the JID-pair spelling (HB-1035 addendum 32).
+		assert.equal(reply.attrs.from, '@s.whatsapp.net')
 	} finally {
 		await client.end()
 	}

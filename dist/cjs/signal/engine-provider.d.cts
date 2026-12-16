@@ -74,6 +74,8 @@ export declare class EngineSignalProvider implements SignalProvider {
      * Instance-owned (never module-level), per the dual-package rule.
      */
     private readonly chainContext;
+    /** Peer chains whose operation is currently awaiting the identity bootstrap (HB-913 addendum 5). */
+    private readonly identityBootstrapWaiters;
     /**
      * Sender-key ids this provider has already replaced per
      * (group, sender) state key (HB-695). Key ids are random, so a
@@ -117,7 +119,19 @@ export declare class EngineSignalProvider implements SignalProvider {
      * its chain settles, keeping the map inside the address
      * budget of the tombstone maps it serves.
      */
-    private readonly tombstonePersistChains;
+    private readonly tombstonePersists;
+    private readonly retiredSlotHealOwed;
+    /**
+     * HB-1048 addendum 3: distribution chain-key mismatch
+     * refusals per state key (insertion-ordered, oldest
+     * evicted past the per-key cap; state keys evicted
+     * oldest-first past the overall budget). A memo hit
+     * refuses the identical distribution against the
+     * identical stored chain without re-running the
+     * verification walk. In-memory only: a restart simply
+     * re-walks once and re-memoises.
+     */
+    private readonly distributionRefusals;
     /**
      * Recorded holders of our own group sender-key chains
      * (HB-1044 addendum 1), cached per group and persisted
@@ -238,6 +252,14 @@ export declare class EngineSignalProvider implements SignalProvider {
      * same as a synchronous throw: ignored.
      */
     private noteStoreFailure;
+    /**
+     * HB-1059 addendum 4: capture a one-time pre-key
+     * record before a removal retry and answer the
+     * rollback that re-saves it. A capture failure
+     * answers a rollback that surfaces the failure
+     * rather than guessing the key material.
+     */
+    private capturePreKeyForRollback;
     private retryStoreWrite;
     /**
      * Race `operation` against the operation timeout (HB-577). The
@@ -314,6 +336,8 @@ export declare class EngineSignalProvider implements SignalProvider {
     private chainOp;
     /** Run `operation` after every previously queued operation for `key` settles. */
     private serializeOp;
+    /** Whether the running chain operation's caller already timed out (HB-1059 addendum 3). */
+    private operationAbandoned;
     /**
      * Raw signed pre-key creation: generate, sign with the identity key,
      * save. Shared by ensureIdentity and the public methods — it must
@@ -493,6 +517,7 @@ export declare class EngineSignalProvider implements SignalProvider {
     private loadStoredIdentityPair;
     /** Identity material is generated once, through the store, then reused. */
     private ensureIdentity;
+    private ensureIdentityInner;
     identityKeyPair(): Promise<{
         publicKey: Uint8Array;
         privateKey: Uint8Array;
@@ -598,12 +623,30 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private rollbackSession;
     /**
-     * Best-effort read of the raw stored session record; undefined
-     * when absent or unreadable. A failed read is retried once and
-     * then surfaced on the host seam (HB-712 addendum 2): a silent
-     * skip leaves the live session's collateral ratchet damage in
-     * place with no trace, exactly as if no snapshot had existed.
-     * The read still never throws — the plaintext was already won.
+     * HB-660 addendum 12: retry an owed pin commit at the head
+     * of a peer operation, before anything is consumed. The
+     * pin belongs to an earlier operation that already
+     * succeeded; leaving it staged while this operation runs
+     * would let this operation's failure discard it (the
+     * discard now refuses owed pins, but the durable record
+     * is the real fix). A still-failing commit answers
+     * store-failed here — nothing has been consumed yet, so
+     * the redelivery that follows a store recovery is whole.
+     */
+    private commitOwedPeerIdentity;
+    /**
+     * Read of the raw stored session record before a decrypt;
+     * undefined only when the record is genuinely absent. A
+     * failed read is retried once, surfaced on the host seam,
+     * and then fails CLOSED with store-failed (HB-712 addendum
+     * 5): this capture runs BEFORE the engine touches the
+     * session, so answering undefined on a double failure let
+     * an archived-session decrypt step the open session's
+     * ratchet collaterally and persist the damage with no
+     * snapshot to restore from — the next live message died
+     * invalid-ciphertext permanently. Failing here costs one
+     * redelivery; proceeding costs the session. (The
+     * captureSessionRollback discipline, addendum 11.)
      */
     private snapshotSession;
     /** Surface a restore failure on the host seam without ever throwing (HB-712 addendum 2, JSON.parse facet). */
@@ -726,6 +769,22 @@ export declare class EngineSignalProvider implements SignalProvider {
     private loadSenderKeyStatePeeked;
     private loadPreviousSenderKeyState;
     /**
+     * HB-1048 addendum 2: are two same-keyId sender-key
+     * states copies of ONE chain, or two different chains
+     * sharing a key id (a resync fork beside the genuine
+     * chain it replaced)? The HB-695 addendum 11 duplicate
+     * synchronisations may only overwrite a true copy —
+     * overwriting the genuine fallback chain with the fork
+     * state would re-wedge the (group, sender) chain the
+     * demotion just healed. Copies are chain-consistent:
+     * stepping the earlier chain key to the later iteration
+     * lands on the later chain key. The stepping is bounded
+     * by one decrypt advance; a copy lagging further is
+     * left unsynchronised, the same residue a failed sync
+     * already leaves.
+     */
+    private senderKeyChainsConsistent;
+    /**
      * HB-695 addenda 7/8: retire a sender-key id whose chain has
      * left both slots, now that the replacement is durable. One
      * retry; a still-failing retirement is surfaced on the host
@@ -747,6 +806,25 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private mergeRedeliveredDistribution;
     private processGroupDistributionLocked;
+    /**
+     * HB-695 addendum 15: mark a retired-id slot owed an
+     * overwrite inside the 1,000-key budget every sibling
+     * memo keeps, evicting the oldest mark past the cap. An
+     * evicted mark loses its next heal attempt only: the
+     * distribution still proceeds on the in-memory list, and
+     * a later rotation's merged-list persist overwrites the
+     * slot regardless of the mark.
+     */
+    private noteRetiredSlotHealOwed;
+    /**
+     * HB-695 addendum 12: overwrite a shape-corrupt retired-id
+     * slot with the merged in-memory list, once the healing
+     * distribution's state save has landed. Best-effort with
+     * one retry and the host seam — the distribution itself
+     * already landed, and a still-failing overwrite leaves
+     * the owed mark for the next distribution to retry.
+     */
+    private healRetiredSlotIfOwed;
     /**
      * The retired sender-key ids for a state key, hydrated from
      * the store's durable slot on first use (HB-695 addendum 2).
@@ -773,6 +851,7 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private noteSessionPruneEvictions;
     private persistSessionPruneTombstones;
+    private writeSessionPruneTombstones;
     /**
      * HB-627 addendum 9: the tombstones for an address, hydrated
      * from the store's durable slot on first use (the HB-695
@@ -780,6 +859,8 @@ export declare class EngineSignalProvider implements SignalProvider {
      * the next call retries; the in-memory map answers meanwhile.
      */
     private sessionPruneTombstonesFor;
+    /** Mark an address's tombstones hydrated, keeping the memo bounded like the retired-id memo. */
+    private markTombstonesHydrated;
     /** One sender-key chain step: message key for the current position, then advance. */
     private stepChain;
     private messageKeysFor;

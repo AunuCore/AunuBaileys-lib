@@ -843,7 +843,9 @@ test('HB-982 add. 36: SQL and Mongo list fetch keys without stored values', asyn
 		}
 	})
 	assert.deepEqual(await mongo.list('default:session:'), ['default:session:a'])
-	assert.deepEqual(findArgs.options, { projection: { _id: 1 } })
+	// HB-982 addendum 144 adds the walk-bound limit; the
+	// projection still fetches keys without stored values.
+	assert.deepEqual(findArgs.options, { projection: { _id: 1 }, limit: 1_000_001 })
 	assert.ok(findArgs.filter._id.$regex.startsWith('^default:session:'), 'the prefix rides in the filter')
 })
 

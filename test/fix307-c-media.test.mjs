@@ -31,6 +31,7 @@ import test from 'node:test'
 
 import { KernelError } from '../dist/esm/kernel/errors.js'
 import { parseOggOpusPackets, repacketizeOggOpusToCode3 } from '../dist/esm/services/ogg-opus.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { buildSticker, STICKER_MAX_BYTES } from '../dist/esm/services/sticker.js'
 import { isWebPBuffer, readWebpChunks, webpCanvasSize, webpIsAnimated } from '../dist/esm/services/sticker-exif.js'
 import { buildMusicMessage, buildMusicSticker, isMusicHostAllowed } from '../dist/esm/services/status-stickers.js'
@@ -316,7 +317,7 @@ const riffWrap = (chunks) => {
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	return riffWrap([chunkBytes('VP8L', data)])
@@ -354,7 +355,11 @@ test('HB-807: buildSticker refuses a sticker the EXIF stamp pushes past the cap'
 		return {
 			url: 'https://mmg.whatsapp.net/m/abc',
 			fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-			fileEncSha256: new Uint8Array(32).fill(2),
+			// HB-957 addendum 4: the descriptor's encrypted
+			// hash is verified against the deterministic
+			// encryption under its mediaKey — answer the
+			// real one, like a conforming upload port.
+			fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(3), 'sticker', bytes),
 			mediaKey: new Uint8Array(32).fill(3),
 			directPath: '/m/abc',
 			mediaKeyTimestamp: 1700000000

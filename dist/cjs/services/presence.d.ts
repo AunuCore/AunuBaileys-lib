@@ -22,6 +22,33 @@ export declare class PresenceService implements DomainService {
     private subscriptionGeneration;
     private started;
     /**
+     * HB-631 addendum 6: the disposed latch, separate
+     * from `started` — dispose() only silenced the
+     * inbound handlers, so sendPresenceUpdate,
+     * presenceSubscribe and the self-echo emit still
+     * departed from a disposed service. Sending before
+     * the first start() stays legal (the latch starts
+     * clear); a dispose refuses outbound work until the
+     * next start().
+     */
+    private disposedFlag;
+    /**
+     * HB-631 addendum 15: the outbound lifecycle epoch.
+     * The latch refuses sends STARTED after a dispose,
+     * but a send already waiting on its tc-token attach
+     * departed from the disposed service, and across a
+     * dispose -> start cycle its self-echo regressed
+     * the host's presence store. Outbound calls pin the
+     * epoch at their head; dispose and a revive start
+     * move it. (The inbound side already rides
+     * subscriptionGeneration.)
+     */
+    private lifecycleEpoch;
+    private assertLive;
+    private epochCurrent;
+    /** Refuse a send that would depart from a dead lifecycle epoch. */
+    private assertEpoch;
+    /**
      * HB-1004 addendum 187: the bus emit slot, snapshotted and
      * bound at construction. emitPresence read `this.bus?.emit`
      * live on every call — a bus whose emit getter turned
@@ -40,6 +67,13 @@ export declare class PresenceService implements DomainService {
     private readonly portOnNode;
     private readonly portSendNode;
     private readonly portCreds;
+    /**
+     * HB-1069: the optional tc-token attach-node port,
+     * snapshotted like the required slots. Absent on a port
+     * without a token store — targeted presence stanzas then
+     * depart without a token node, as before.
+     */
+    private readonly portBuildTcTokenNode;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     /**
      * HB-1004 addendum 211: subscribe through the bound
@@ -53,8 +87,29 @@ export declare class PresenceService implements DomainService {
      * wrapped — a host sendNode throwing synchronously
      * escaped raw; a structured failure passes through,
      * anything else is the send verdict.
+     * HB-676 addendum 132: sendNode is typed void, so an
+     * async host implementation is type-legal — its
+     * discarded result orphaned the rejection and the
+     * caller resolved before the stanza departed (the
+     * self-echo announced a presence that never left).
+     * The send is awaited and an async failure takes
+     * the same send verdict as a sync throw.
      */
     private sendPresenceNode;
+    /**
+     * HB-1069: attach the peer's stored trusted-contact
+     * token to one targeted presence stanza (a subscribe or
+     * a chatstate naming a regular user). The attach is
+     * best-effort beside the presence verdict: the read is
+     * bounded, every failure degrades to "no token node",
+     * and the node the port answers is validated at this
+     * boundary (the recorded <tctoken t="..."> shape, token
+     * bytes within the stored-token cap) and copied before
+     * it rides the stanza. An untargeted stanza (the global
+     * available/unavailable announce) and a non-regular
+     * target attach nothing.
+     */
+    private attachTcToken;
     start(): void;
     /**
      * HB-899 addendum 14: attempt both retained handles; a

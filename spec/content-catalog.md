@@ -101,6 +101,17 @@ Vektor:
 }
 ```
 
+Vektor atribusi status channel (D-1704-C addendum 2): teks polos yang membawa `channelStatusAttribution` ter-encode pada bentuk extended text (satu-satunya bentuk teks ber-`contextInfo`), dengan `featureEligibilities` pada field 49 (`canBeReshared` field 4 = true) dan satu `statusAttributions` pada field 65 (`type` field 1 = 9, tipe status newsletter). Atribusi hanya ter-encode bila diminta; tipe di luar domain enum tercatat (0..9) dan `canBeReshared` non-boolean ditolak terstruktur sebelum encode. Bentuk konten tanpa slot `contextInfo` menolak atribusi dengan nama, tidak membuangnya senyap.
+
+```json
+{
+  "name": "channel-status-attribution-basic",
+  "shape": "extended text with quoted message",
+  "bytes": "32100a01788a010a8a030220018a04020809",
+  "notes": "Masukan { text: 'x', channelStatusAttribution: { statusAttributions: [{ type: 9 }], featureEligibilities: { canBeReshared: true } } }. Byte contextInfo-nya persis 8a030220018a04020809 (field 49 berisi field 4 = 1; field 65 berisi field 1 = 9); decode mengembalikan atribusi yang sama dan re-encode menghasilkan byte identik. Kontrol tanpa atribusi tetap 0a0178 (teks percakapan polos, tanpa contextInfo)."
+}
+```
+
 ### 4.3 Kartu interaktif
 
 | Kolom | Isi |
@@ -681,13 +692,13 @@ Vektor:
 |---|---|
 | Nama bentuk | Respons kaya AI |
 | Kunci konten publik | `aiRichResponse` |
-| Bentuk proto | Pesan respons kaya AI (field 97): messageType 1 (=1 STANDARD), submessages 2 (sub: messageType 1 (=2 TEXT), messageText 3), contextInfo 4 |
-| Aturan generate | text wajib tidak kosong; tepat satu sub-pesan teks pada permukaan v3 ini |
+| Bentuk proto | Pesan respons kaya AI (field 97): messageType 1 (=1 STANDARD), submessages 2 (sub: messageType 1 (=2 TEXT), messageText 3, metadata per jenis — gridImage 2, image 4, code 5, table 6, dynamic 7, latex 8, map 9, contentItems 10), unifiedResponse 3 (data 1 = string JSON, gzipData 2 = byte), contextInfo 4 |
+| Aturan generate | text wajib tidak kosong pada permukaan teks; permukaan `submessages` otoritatif bila dinyatakan (tiap sub wajib membawa tipe, teks tidak kosong, atau metadata; metadata adalah byte sub-pesan tercatatnya, 1..262144 byte, dipertahankan persis byte pada relay — bentuk dalam metadata tidak dikarang katalog ini); `additionalTexts` yang dinyatakan bersama `submessages` wajib mencerminkan teks turunan persis; `unifiedResponse.data` wajib JSON yang dapat di-parse (≤ 1000000 karakter), `gzipData` 1..1048576 byte, salah satu wajib ada (HB-1066) |
 | Syarat relay | Node `<biz>`: tidak. Stempel: tidak; label AI adalah pengubah terpisah (lihat sub-entri pengubah) |
 | Syarat kutipan dan sebutan | contextInfo baku |
 | Peringatan render | Pembawa tag rich AI |
 | Aturan pengalamatan | Mengikuti mode chat |
-| Status vektor | Terverifikasi — vektor `ai-rich-basic` |
+| Status vektor | Terverifikasi — vektor `ai-rich-basic`, `ai-rich-unified` |
 
 Vektor:
 
@@ -700,19 +711,28 @@ Vektor:
 }
 ```
 
+```json
+{
+  "name": "ai-rich-unified",
+  "shape": "Respons kaya AI",
+  "bytes": "8a06380801120808021a0448616c6f120908052a0508011201781a1f0a1d7b2274797065223a2274657874222c2274657874223a2248616c6f227d",
+  "notes": "Sub-pesan teks 'Halo' + sub-pesan code (messageType 5, metadata code field 5 berisi byte 0801120178) + unifiedResponse field 3 dengan data JSON field 1. Decode mengembalikan submessages utuh, teks turunan 'Halo', dan unifiedResponse.data persis; encode ulang menghasilkan byte yang sama (HB-1066)."
+}
+```
+
 #### Kartu tag kaya AI (rich-tag-card, HB-604)
 
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | Kartu tag kaya AI |
 | Kunci konten publik | `richTagCard` |
-| Bentuk proto | Amplop bot-forwarded (field 104: sub-pesan future-proof, message 1) membungkus respons kaya AI (field 97) yang contextInfo-nya (field 4) berisi stempel forward: forwardingScore 21 = 1, isForwarded 22 = true, forwardedAiBotMessageInfo 56 (botJid 2), forwardOrigin 67 = 4 (META_AI). Tag berada di info konteks pesan LUAR (field 35) botMetadata 7: invokerJid 5, modelMetadata 10 (modelNameOverride 3), capabilityMetadata 13 (capabilities 1, varint terpaket) |
-| Aturan generate | `text` tidak kosong atau `submessages` tidak kosong wajib ada; modelNameOverride string tidak kosong; invokerJid string alamat; caps adalah nama enum kapabilitas bot tercatat (nilai 0–90, tabel `BOT_CAPABILITY_TYPES`) atau angka integer ≥ 0 — nama yang tidak dikenal DITOLAK terstruktur, tidak pernah dibuang diam-diam; botJid bawaan `0@bot` |
+| Bentuk proto | Amplop bot-forwarded (field 104: sub-pesan future-proof, message 1) membungkus respons kaya AI (field 97) yang contextInfo-nya (field 4) berisi stempel forward: forwardingScore 21 = 1, isForwarded 22 = true, forwardedAiBotMessageInfo 56 (botJid 2), forwardOrigin 67 = 4 (META_AI). Tag berada di info konteks pesan LUAR (field 35) botMetadata 7: invokerJid 5, modelMetadata 10 (modelNameOverride 3), messageDisclaimerText 11, capabilityMetadata 13 (capabilities 1, varint terpaket), botResponseId 26, promptTemplateMetadata 47 (promptKey 1). Respons kaya dalam juga dapat membawa unifiedResponse 3 (data 1, gzipData 2) dan metadata sub-pesan per jenis (gridImage 2, image 4, code 5, table 6, dynamic 7, latex 8, map 9, contentItems 10) |
+| Aturan generate | `text` tidak kosong atau `submessages` tidak kosong wajib ada (sub boleh membawa metadata per jenis sebagai byte sub-pesan tercatatnya); modelNameOverride string tidak kosong; invokerJid string alamat; caps adalah nama enum kapabilitas bot tercatat (nilai 0–90, tabel `BOT_CAPABILITY_TYPES`) atau angka integer ≥ 0 — nama yang tidak dikenal DITOLAK terstruktur, tidak pernah dibuang diam-diam; botJid bawaan `0@bot`; messageDisclaimerText string ≤ 4096 karakter (string kosong adalah nilai tercatat yang sah — amplop tercatat menstempelnya); botResponseId dan promptKey string identifier tidak kosong ≤ 256 karakter tanpa whitespace/kontrol/bidi (HB-1065/HB-1067/HB-1068); unifiedResponse mengikuti aturan Respons kaya AI (HB-1066) |
 | Syarat relay | Node `<biz>`: tidak. Stempel messageSecret: WAJIB — jalur bangun bersama selalu menstempel (dihasilkan bila pemanggil tidak memasok), dan relay mempertahankan stempel serta tag secara utuh (paritas HB-502; implementasi tercatat lain dari kartu ini diketahui tidak menstempel) |
 | Syarat kutipan dan sebutan | Bentuk tercatat tidak membawa contextInfo kutipan/sebutan |
 | Peringatan render | Rendering di chat @lid adalah item uji-live yang TERTUNDA — belum terbukti dan belum terbantahkan |
 | Aturan pengalamatan | Agnostik alamat — BUKAN kind PN-only. Kriteria keanggotaan set PN-only adalah "terbukti rusak di bawah LID" (keluarga native-flow, HB-501); kartu ini keluarga bot-forwarded, bukan native-flow, tidak ada bukti kegagalan LID, dan semua implementasi tercatat memperlakukannya agnostik alamat (keputusan HB-604) |
-| Status vektor | Terverifikasi — vektor `rich-tag-card-basic` |
+| Status vektor | Terverifikasi — vektor `rich-tag-card-basic`, `rich-tag-card-botmeta` |
 
 Vektor:
 
@@ -722,6 +742,15 @@ Vektor:
   "shape": "Kartu tag kaya AI",
   "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a022b3a292a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d316a040a020607",
   "notes": "Kartu teks 'Halo', modelNameOverride 'AunuCore-1', invokerJid '6281@s.whatsapp.net', caps RICH_RESPONSE_TABLE (6) + RICH_RESPONSE_CODE (7). Diturunkan dari encode referensi bentuk tercatat (encoder proto referensi menghasilkan byte yang sama persis dengan urutan field tingkat-atas 35 lalu 104; vektor ini memakai urutan kanonik pohon: konten dulu, info konteks terakhir — kedua urutan ter-parse menjadi kartu yang sama, terbukti di tes)."
+}
+```
+
+```json
+{
+  "name": "rich-tag-card-botmeta",
+  "shape": "Kartu tag kaya AI",
+  "bytes": "c206260a248a06210801120808021a0448616c6f2213a80101b00101c2030712053040626f749804049a025e3a5c2a133632383140732e77686174736170702e6e6574520c1a0a41756e75436f72652d315a00d2012433663963316532612d303030302d343030302d383030302d303030303030303030303031fa020d0a0b6772656574696e672d7631",
+  "notes": "Kartu teks 'Halo' dengan botMetadata lengkap: invokerJid 5, modelNameOverride 10.3, messageDisclaimerText 11 = '' (5a00 — stempel kosong tercatat), botResponseId 26 = '3f9c1e2a-0000-4000-8000-000000000001', promptTemplateMetadata 47 (tag fa02) dengan promptKey 1 = 'greeting-v1'. Decode mengembalikan kelima field tag persis (HB-1065/HB-1067/HB-1068)."
 }
 ```
 
@@ -3639,3 +3668,87 @@ faset absen tetap absen; terima ujung-ke-ujung memancarkan
 | Syarat relay | Tidak berlaku (tidak pernah di-relay sebagai pesan chat) |
 | Perutean | `MessagesService` mengarahkan konten ini ke prosesor riwayat terinjeksi (`historySyncProcessor`) sesudah dedup dan TIDAK meng-commit-nya sebagai pesan chat; tanpa prosesor ter-wire, perilaku lama utuh. Pemrosesan dokumennya di `HistorySyncService` (`src/services/history-pipeline.ts`) + dekoder `src/services/history-proto.ts`; unduhan memakai tipe media `md-msg-hist` |
 | Status vektor | Terverifikasi (lokal) — vektor emas di `test/fix313-j-history.test.mjs` (dokumen HistorySync via ProtoWriter + deflate zlib; jalur inline; jalur unduh downloader palsu; tracker status) |
+
+<!-- batch 3.0.25 kelompok K: alokasi delta HB-1062, HB-1074, HB-1075, HB-1049 add. 1-2 -->
+
+## Daftar siaran sender-key + skema `business_broadcast_list` (HB-1062)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Kirim daftar siaran sender-key dan sinkron app-state daftar siaran bisnis |
+| Kunci publik | `BroadcastListRelay` / `broadcastListSend` (`src/services/relay-extras.ts`); `broadcastListSetSpec` / `broadcastListRemoveSpec` / `broadcastListEventFromAction` (`src/services/appstate.ts`) |
+| Bentuk tercatat | Daftar dialamatkan sebagai satu chat `<id>@broadcast` dan di-fanout gaya sender-key seperti grup: distribusi sender-key ke perangkat anggota lebih dulu, lalu satu stanza sender-key ke alamat daftar. Bentuk retry tercatat: stanza dikirim ulang dengan `to` menamai daftar dan `participant` menamai satu perangkat, tanpa node participants. Skema app-state `business_broadcast_list` berada di koleksi `regular` apiVersion 1, mutasi SET/REMOVE; phash adalah fold LT patcher biasa. Event `broadcast-lists.upsert` / `broadcast-lists.delete` |
+| Aturan generate | Alamat daftar wajib alamat broadcast digit (kanonis tanpa nol depan); perangkat anggota 1..1024 alamat pengguna (sufiks perangkat dipertahankan, dedupe bentuk perangkat penuh); konten dibangun sekali lewat builder bersama, distribusi yang gagal dicatat dan kirim tetap berjalan (retry adalah jalur pemulihan perangkat yang belum terdistribusi). Mutasi app-state: indeks `['business_broadcast_list', id]`, koleksi `regular`, apiVersion 1 |
+| Batas jujur | Nomor field SyncActionValue dan layout aksi dalam skema ini TIDAK tercatat di ledger — builder spec menerima byte aksi tercatat dari pemanggil (`actionField` + `actionInner`) dan tidak mengarang nomor field. Kepala indeks mengikuti konvensi indeks skema tercatat pohon ini (nama skema). Bentuk stanza sender-key/distribusi berada di balik port pengirim; lapisan ini memiliki vonis alamat dan urutan distribusi→kirim |
+| Syarat relay | Stanza sender-key tunggal ke alamat daftar; retry per perangkat tanpa node participants |
+| Status vektor | Terverifikasi (lokal) — `test/fix325-k-broadcast-list-sender-key.test.mjs` (urutan distribusi→kirim, kegagalan distribusi tercatat, bentuk retry, spec SET/REMOVE, derivasi event) |
+
+## Builder `bottom_sheet` untuk messageParamsJson native flow (HB-1074)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Parameter bottom sheet native flow |
+| Kunci publik | `buildBottomSheetParams` / `buildBottomSheetFlow` / `validateBottomSheetParams` (`src/services/native-flow.ts`) |
+| Bentuk tercatat | Objek `bottom_sheet` di dalam `nativeFlowMessage.messageParamsJson` melipat semua tombol menjadi satu tombol pembuka sheet. Kunci tercatat: `list_title`, `button_title`, `in_thread_buttons_limit`, dan satu divider index per tombol terlipat |
+| Aturan generate | Judul tidak kosong ≤256 karakter; tombol terlipat 1..256, tiap tombol membawa objek params-nya verbatim plus `divider_index` (bawaan posisi tombol; duplikat ditolak); `in_thread_buttons_limit` integer aman 0..jumlah tombol (bawaan 0 = semua terlipat). JSON kanonis ≤64 KB. Validator relay (`prepareNativeFlowMessageForRelay`) menerapkan vonis yang sama bila messageParamsJson membawa `bottom_sheet` |
+| Batas jujur | Nama kunci divider (`divider_index`) dan nama tombol pembuka tidak tercatat di ledger di luar frasa "satu divider index per tombol" — builder flow menerima nama pembuka dari pemanggil dan tidak mengarang bawaannya |
+| Syarat relay | Node `<biz>` dan stempel mengikuti syarat kartu interaktif induknya |
+| Status vektor | Terverifikasi (lokal) — `test/fix325-k-bottom-sheet.test.mjs` (JSON kanonis, penolakan bentuk rusak, vonis relay) |
+
+## Sub-pesan primitif rich tercatat-byte: code/table/latex/inlineImage (HB-1075)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Sub-pesan metadata rich sebagai byte tercatat |
+| Kunci publik | `richCodeSubmessage` / `richTableSubmessage` / `richLatexSubmessage` / `richInlineImageSubmessage` (`src/services/message-proto.ts`) |
+| Bentuk proto | Mengikuti entri Respons kaya AI: metadata per jenis pada sub-pesan — image 4, code 5, table 6, latex 8. Nilai messageType tercatat katalog ini: TEXT 2, CODE 5 (vektor `ai-rich-unified`) |
+| Aturan generate | Byte metadata wajib sub-pesan tercatat yang well-formed protobuf, 1..262144 byte, dipertahankan persis byte pada relay (paritas generate↔relay satu fungsi). Builder code menstempel messageType 5 tercatat; builder table/latex/inlineImage menerima nilai messageType tercatat dari pemanggil karena katalog ini belum mencatatnya |
+| Batas jujur | Bentuk dalam bertipe donor (code tertokenisasi, baris tabel, sumber latex, reelItem, carousel) tetap DEFERRED sesuai syarat adopsi HB-1075 sendiri — adopsi wajib vektor byte terverifikasi + bukti render sebelum primitif keluar dari daftar deferred di builder primitif; yang dialokasikan di sini adalah permukaan sub-pesan byte-tercatatnya beserta vektor paritasnya |
+| Syarat relay | Mengikuti entri Respons kaya AI |
+| Status vektor | Terverifikasi — vektor `ai-rich-recorded-submessages` |
+
+Vektor:
+
+```json
+{
+  "name": "ai-rich-recorded-submessages",
+  "shape": "Respons kaya AI",
+  "bytes": "8a06530801120808021a0448616c6f120908052a050801120178120a080632060a01611201621209080842050a03785e3212230804221f0a1d68747470733a2f2f6578616d706c652e696e76616c69642f692e706e67",
+  "notes": "Sub-pesan teks 'Halo' + code (messageType 5, field 5 byte 0801120178) + table (messageType 6, field 6) + latex (messageType 8, field 8) + inlineImage (messageType 4, field 4). Byte metadata adalah sub-pesan tercatatnya; decode mengembalikan submessages utuh dan encode ulang menghasilkan byte yang sama (HB-1075)."
+}
+```
+
+## Asosiasi pesan generik + live-photo MOTION_PHOTO (HB-1049 addendum 1)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Asosiasi pesan generik (`messageAssociation`) dan pasangan live-photo |
+| Kunci publik | `validateMessageAssociation` / `parseMessageAssociationRecord` / `buildLivePhotoPairing` / opsi `association` pada `buildMessageProto` (`src/services/message-proto.ts`) |
+| Bentuk tercatat | `messageContextInfo.messageAssociation {associationType, parentMessageKey}`. Nilai enum tercatat: STICKER_ANNOTATION 11, MOTION_PHOTO 12, POLL_ADD_OPTION 20; faset paired-media induk memakai type 24 (nama tidak tercatat). Live-photo bentuk native: cover JPEG sebagai induk, video anak berasosiasi MOTION_PHOTO ke kunci induk, `motionPhotoPresentationOffsetMs` opsional |
+| Aturan generate | Tipe wajib nama tercatat atau nilai enum mentah 0..2^31-1; kunci induk mengambil vonis kunci pesan penuh; asosiasi yang menamai induk album ditolak (`content/invalid-association`) — keanggotaan album adalah mekanisme induknya sendiri. Offset live-photo integer aman 0..3600000 |
+| Batas jujur | Nomor field messageAssociation di dalam messageContextInfo dan nomor sub-field-nya TIDAK tercatat di pohon ini — enkode byte = PARTIAL / wire-unrecorded; `buildMessageProto` atas opsi association memvalidasi lalu menolak `content/association-wire-unrecorded` (preseden forwarded-newsletter). Kontainer motion_jpeg (segmen APP1 XMP + MP4 tempel) hanya tercatat nama segmennya; byte paketnya tidak dikarang |
+| Syarat relay | Tidak berlaku sampai nomor field tercatat; permukaan record-level parse/generate teralokasi |
+| Status vektor | Terverifikasi (lokal) — `test/fix325-k-message-association.test.mjs` (tabel tipe, konflik album, penolakan wire-unrecorded, pasangan live-photo, parse record) |
+
+## Kontainer `UnCountedAssociatedMessageList` (HB-1049 addendum 2)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | Daftar pesan terasosiasi tak-terhitung |
+| Kunci publik | `buildUnCountedAssociatedMessageList` / `parseUnCountedAssociatedMessageList` / varian `buildUnCountedAssociatedMessageBytesList` / `parseUnCountedAssociatedMessageBytesList` / `uncountedEntryFromContent` (`src/services/message-proto.ts`) |
+| Bentuk proto | Tercatat dari sinkron skema: `messages` 1 (repeated WebMessageInfo), `parentMessage` 2 (MessageKey), `associationType` 3 (enum asosiasi yang sama dengan addendum 1). Entri WebMessageInfo mengikuti layout yang dicatat lapisan riwayat: key 1, message 2, messageTimestamp 3, status 4, participant 5, pushName 19, messageSecret 49 |
+| Aturan generate | Entri 1..512 (wire tidak membawa hitungan; permukaan tetap berbatas); byte pesan entri wajib proto pesan well-formed menurut parser bersama (≤1 MiB) sehingga relay tidak pernah membawa byte yang generate tolak; kunci entri/induk mengambil vonis kunci pesan penuh; associationType mengikuti tabel addendum 1 |
+| Batas jujur | Varian WithMessageBytes hanya tercatat sebagai saudara daftar-bytes kontainer ini; penomoran induk/tipe-nya mengikuti layout tercatat kontainer induk |
+| Syarat relay | Kontainer ini bukan pesan chat; paritasnya adalah round-trip encode↔parse byte-identik |
+| Status vektor | Terverifikasi — vektor `uncounted-associated-basic` |
+
+Vektor:
+
+```json
+{
+  "name": "uncounted-associated-basic",
+  "shape": "UnCountedAssociatedMessageList",
+  "bytes": "0a2b0a210a1536323832323240732e77686174736170702e6e657410011a064348494c443112060a047361747512220a1536323832323240732e77686174736170702e6e657410011a07504152454e5431180c",
+  "notes": "Satu entri WebMessageInfo (key CHILD1 dari 628222@s.whatsapp.net, pesan teks 'satu'), parentMessage PARENT1, associationType 12 (MOTION_PHOTO). Decode mengembalikan entri, induk, dan tipe persis; encode ulang menghasilkan byte yang sama (HB-1049 addendum 2)."
+}
+```

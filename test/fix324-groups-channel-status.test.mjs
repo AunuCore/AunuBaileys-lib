@@ -1,5 +1,10 @@
 // fix324-groups-channel-status.test.mjs — batch 3.0.24
-// items 95/96 (HB-1051 addendum 1, HB-676 addendum 118):
+// items 95/96 (HB-1051 addendum 1, HB-676 addendum 118).
+// Amended batch 3.0.25 (HB-1051 addendum 2): the receiver
+// now awaits the emit before acking, so the ack lands a
+// tick after emitStatus — the sent assertions below flush
+// first. Behaviour is not loosened: the same ack, the
+// same single emit, now ordered after the emit settles.
 // a channel status carrying only server_id (or an id over
 // the 256 cap) parsed and emitted but could never be
 // acked, and async emit/ack results dropped unhandled
@@ -43,7 +48,7 @@ const flush = async () => {
 	await new Promise((resolve) => setImmediate(resolve))
 }
 
-test('item 95: a server_id-only status parses and acks by server_id', () => {
+test('item 95: a server_id-only status parses and acks by server_id', async () => {
 	const stanza = statusStanza({ server_id: 'SRV-1' })
 	const parsed = parseChannelStatusNode(stanza)
 	assert.equal(parsed.id, 'SRV-1')
@@ -57,6 +62,7 @@ test('item 95: a server_id-only status parses and acks by server_id', () => {
 	const receiver = new ChannelStatusReceiver(port, bus)
 	receiver.start()
 	port.emitStatus(stanza)
+	await flush()
 	assert.equal(events.length, 1)
 	assert.equal(port.sent.length, 1, 'the emitted status is ackable')
 	assert.equal(port.sent[0].attrs.id, 'SRV-1')
@@ -132,7 +138,7 @@ test('item 96: an async emit rejection releases the dedupe mark for redelivery',
 	}
 })
 
-test('items 95/96 control: a healthy status emits once and acks once', () => {
+test('items 95/96 control: a healthy status emits once and acks once', async () => {
 	const port = makePort()
 	const bus = new TypedBus()
 	const events = []
@@ -140,6 +146,7 @@ test('items 95/96 control: a healthy status emits once and acks once', () => {
 	const receiver = new ChannelStatusReceiver(port, bus)
 	receiver.start()
 	port.emitStatus(statusStanza({ id: 'ST-1' }))
+	await flush()
 	assert.equal(events.length, 1)
 	assert.deepEqual(port.sent, [{ tag: 'ack', attrs: { class: 'status', id: 'ST-1', to: CHANNEL, type: 'text' } }])
 	receiver.dispose()

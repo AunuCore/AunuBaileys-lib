@@ -31,7 +31,7 @@ import { copyIntrinsicBytes } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { parseInteropJid } from './interop.js'
 import type { BuilderSender } from './message-builder.js'
-import { isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH, type MediaType } from './media.js'
+import { computeMediaEncSha256, isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH, type MediaType } from './media.js'
 import {
 	buildMessageProto,
 	isDigitUserAddress,
@@ -49,6 +49,78 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 
 const invalid = (message: string, context?: Record<string, unknown>): never =>
 	fail('invalid-request', message, context)
+
+/**
+ * HB-729 addendum 24: a typo'd option key (`maxSecond`,
+ * `pttt`, `newsleter`) was silently dropped on the
+ * sound-sticker surface — keys outside the recorded set
+ * refuse at the boundary, the rejectUnknownThemeKeys
+ * discipline.
+ */
+const rejectUnknownSoundKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		return invalid(`${what} could not be read`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			return invalid(`${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
+const SOUND_STICKER_OPTION_KEYS: ReadonlySet<string> = new Set(['seconds', 'ptt', 'maxSeconds', 'mentions', 'portTimeoutMs'])
+const SOUND_UPLOAD_OPTION_KEYS: ReadonlySet<string> = new Set(['newsletter', 'allowedUploadHosts'])
+
+/** HB-1043 addendum 11: default bound on one host-port await on the sound-sticker surface, the MediaService timeout class. */
+const DEFAULT_PORT_TIMEOUT_MS = 120_000
+const MAX_PORT_TIMEOUT_MS = 2_147_483_647
+
+const sanitizePortTimeoutMs = (value: unknown, what: string): number => {
+	if (value === undefined) {
+		return DEFAULT_PORT_TIMEOUT_MS
+	}
+
+	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+		return invalid(`${what} must be a finite positive number of milliseconds`)
+	}
+
+	return Math.max(1, Math.min(MAX_PORT_TIMEOUT_MS, Math.round(value)))
+}
+
+/**
+ * HB-1043 addendum 11: one host-port await under a time
+ * bound — a port that never settles used to hang the
+ * caller forever. The timer is owned here and cleared
+ * as the port settles; a late settlement is consumed
+ * by the race handlers, never orphaned.
+ */
+const awaitPortBounded = async <T>(start: () => Promise<T> | T, timeoutMs: number, what: string): Promise<T> => {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await new Promise<T>((resolve, reject) => {
+			timer = setTimeout(() => {
+				reject(new KernelError('service/sound-sticker-port-timeout', `${what} did not settle within ${timeoutMs} ms`, { timeoutMs }))
+			}, timeoutMs)
+			let started: Promise<T>
+			try {
+				started = adoptThenable(start())
+			} catch (error) {
+				reject(error)
+				return
+			}
+
+			started.then(resolve, reject)
+		})
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer)
+		}
+	}
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
 	// HB-1004 addendum 175: Array.isArray on a revoked
@@ -184,6 +256,8 @@ export interface SoundStickerOptions {
 	maxSeconds?: number
 	/** JIDs to mention via the sticker's contextInfo. */
 	mentions?: string[]
+	/** Bound on each host-port await (uploads, send) in ms; defaults to 120000 (HB-1043 addendum 11). */
+	portTimeoutMs?: number
 }
 
 /** The uploaded-media descriptor a host upload answers with — the shape MediaService.uploadMedia returns. */
@@ -238,11 +312,12 @@ interface ResolvedSoundStickerOptions {
 	ptt?: boolean
 	maxSeconds?: number
 	mentions?: string[]
+	portTimeoutMs: number
 }
 
 const resolveSoundStickerOptions = (input?: SoundStickerOptions): ResolvedSoundStickerOptions => {
 	if (input === undefined) {
-		return {}
+		return { portTimeoutMs: DEFAULT_PORT_TIMEOUT_MS }
 	}
 
 	if (!isRecord(input)) {
@@ -250,7 +325,8 @@ const resolveSoundStickerOptions = (input?: SoundStickerOptions): ResolvedSoundS
 	}
 
 	const record = input as Record<string, unknown>
-	const resolved: ResolvedSoundStickerOptions = {}
+	rejectUnknownSoundKeys(record, SOUND_STICKER_OPTION_KEYS, 'sound sticker options')
+	const resolved: ResolvedSoundStickerOptions = { portTimeoutMs: DEFAULT_PORT_TIMEOUT_MS }
 	// HB-1004 addendum 152: the option reads are guarded — a
 	// throwing seconds getter escaped raw instead of the
 	// structured sound-sticker verdict (the plain sticker
@@ -385,6 +461,8 @@ const resolveSoundStickerOptions = (input?: SoundStickerOptions): ResolvedSoundS
 		resolved.mentions = snapshot
 	}
 
+	resolved.portTimeoutMs = sanitizePortTimeoutMs(read('portTimeoutMs'), 'stickerAudio.portTimeoutMs')
+
 	return resolved
 }
 
@@ -515,7 +593,7 @@ const sanitizeAllowedUploadHosts = (value: unknown): string[] | undefined => {
 	return hosts
 }
 
-const validateUploadedMedia = (raw: unknown, what: string, allowedUploadHosts: readonly string[] | undefined, uploadedBytes: Uint8Array): SoundStickerUploadedMedia => {
+const validateUploadedMedia = (raw: unknown, what: string, allowedUploadHosts: readonly string[] | undefined, uploadedBytes: Uint8Array, mediaType: MediaType): SoundStickerUploadedMedia => {
 	if (!isRecord(raw)) {
 		return invalid(`the sound sticker upload port must answer a ${what} media descriptor object`)
 	}
@@ -620,6 +698,28 @@ const validateUploadedMedia = (raw: unknown, what: string, allowedUploadHosts: r
 		return invalid(`the sound sticker upload port answered a ${what} descriptor with neither a mediaKey nor the plaintext hash pair`)
 	}
 
+	// HB-957 addendum 4: with a media key present the
+	// encrypted hash is exactly derivable under the
+	// upload's media type (sticker→Image, audio/ptt→
+	// Audio) — verify it instead of trusting its shape,
+	// as on the plain sticker surface.
+	if (descriptor.mediaKey !== undefined && descriptor.fileEncSha256 !== undefined) {
+		const expectedEncSha256 = computeMediaEncSha256(descriptor.mediaKey, mediaType, uploadedBytes)
+		let encMatches = expectedEncSha256.length === descriptor.fileEncSha256.length
+		if (encMatches) {
+			for (let i = 0; i < expectedEncSha256.length; i++) {
+				if (expectedEncSha256[i] !== descriptor.fileEncSha256[i]) {
+					encMatches = false
+					break
+				}
+			}
+		}
+
+		if (!encMatches) {
+			return invalid(`the sound sticker upload port answered a ${what} descriptor whose fileEncSha256 does not match the uploaded bytes under its mediaKey`)
+		}
+	}
+
 	if (directPath !== undefined) {
 		// HB-1021: same locator rule as the downloader.
 		if (!isValidMediaDirectPath(directPath)) {
@@ -715,6 +815,10 @@ export const buildSoundSticker = async (
 	// port a snapshot instead of the caller's live value.
 	if (uploadOptions !== undefined && !isRecord(uploadOptions)) {
 		return invalid('sound sticker uploadOptions must be an object when present')
+	}
+
+	if (uploadOptions !== undefined) {
+		rejectUnknownSoundKeys(uploadOptions as Record<string, unknown>, SOUND_UPLOAD_OPTION_KEYS, 'sound sticker uploadOptions')
 	}
 
 	// HB-1004 addendum 166: the uploadOptions reads are
@@ -843,18 +947,33 @@ export const buildSoundSticker = async (
 		// upload, so a port mutating the live buffer made the
 		// uploaded audio disagree with its stamped hash while
 		// the build still succeeded.
+		// HB-1043 addendum 11: each upload await is
+		// time-bounded — one never-settling upload hung
+		// the pair (and the caller) forever.
 		uploaded = await Promise.all([
-			startUpload(() => upload(new Uint8Array(stampedSticker), 'sticker', uploadOptionsSnapshot)),
-			startUpload(() => upload(new Uint8Array(audioBytes), options.ptt === true ? 'ptt' : 'audio', uploadOptionsSnapshot))
+			awaitPortBounded(
+				() => startUpload(() => upload(new Uint8Array(stampedSticker), 'sticker', uploadOptionsSnapshot)),
+				options.portTimeoutMs,
+				'the sound sticker upload port'
+			),
+			awaitPortBounded(
+				() => startUpload(() => upload(new Uint8Array(audioBytes), options.ptt === true ? 'ptt' : 'audio', uploadOptionsSnapshot)),
+				options.portTimeoutMs,
+				'the sound sticker upload port'
+			)
 		])
 	} catch (error) {
+		if (isKernelError(error) && error.code === 'service/sound-sticker-port-timeout') {
+			throw error
+		}
+
 		return fail('sound-sticker-upload-failed', 'the sound sticker upload port failed', {
 			reason: safeErrorMessage(error)
 		})
 	}
 
-	const stickerUpload = validateUploadedMedia(uploaded[0], 'sticker', allowedUploadHosts, stampedSticker)
-	const audioUpload = validateUploadedMedia(uploaded[1], 'audio', allowedUploadHosts, audioBytes)
+	const stickerUpload = validateUploadedMedia(uploaded[0], 'sticker', allowedUploadHosts, stampedSticker, 'sticker')
+	const audioUpload = validateUploadedMedia(uploaded[1], 'audio', allowedUploadHosts, audioBytes, options.ptt === true ? 'ptt' : 'audio')
 	const sticker: StickerInput = {
 		url: stickerUpload.url,
 		mimetype: 'image/webp',
@@ -998,15 +1117,29 @@ export const sendSoundSticker = async (
 	// like the upload port's — a raw throw (synchronous or
 	// rejected) used to escape this surface with no code. A
 	// structured port failure keeps its own code.
+	// HB-1043 addendum 11: the send await is time-bounded
+	// like the upload awaits.
 	try {
-		await adoptThenable(send.call(sender, jidInput as string, built.content))
+		await awaitPortBounded(
+			() => send.call(sender, jidInput as string, built.content) as Promise<unknown>,
+			resolveSoundStickerOptions(optionsInput).portTimeoutMs,
+			'the sound sticker sender port'
+		)
 	} catch (error) {
+		// HB-676 addendum 146: the verdict carries the
+		// built sound sticker — the build already
+		// encrypted and uploaded both blobs, so
+		// discarding it on a send failure orphaned
+		// them and a host retry re-uploaded second
+		// copies. The caller retries the send with
+		// the carried content, no second upload.
 		if (isKernelError(error)) {
-			throw error
+			throw new KernelError(error.code, error.message, { ...error.context, builtSoundSticker: built })
 		}
 
 		return fail('sound-sticker-send-failed', 'the sound sticker sender port failed', {
-			reason: safeErrorMessage(error)
+			reason: safeErrorMessage(error),
+			builtSoundSticker: built
 		})
 	}
 

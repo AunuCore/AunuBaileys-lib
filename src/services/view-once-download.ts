@@ -24,7 +24,7 @@
 //   view-once, it is the media that is missing.
 
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, hasLoneSurrogate } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { isValidMediaDirectPath, isValidMediaDownloadUrl, type DownloadRequest, type MediaType } from './media.js'
 import type { StoredMessage } from './messages.js'
@@ -163,8 +163,8 @@ interface MediaCredentialSnapshot {
 }
 
 type ViewOnceMedia =
-	| { kind: 'image'; media: ImageInput; snapshot: MediaCredentialSnapshot; marked: boolean }
-	| { kind: 'video'; media: VideoInput; snapshot: MediaCredentialSnapshot; marked: boolean }
+	| { kind: 'image'; media: ImageInput; snapshot: MediaCredentialSnapshot; marked: boolean; envelopeMarked: boolean }
+	| { kind: 'video'; media: VideoInput; snapshot: MediaCredentialSnapshot; marked: boolean; envelopeMarked: boolean }
 
 /**
  * HB-1004 addendum 179: a message identity pinned at one read.
@@ -188,7 +188,7 @@ const pinIdentity = (message: StoredMessage): IdentityPin | undefined => {
 	return typeof chatId === 'string' && typeof id === 'string' ? { chatId, id } : undefined
 }
 
-const mediaCandidatesOfContent = (content: unknown): ViewOnceMedia[] => {
+const mediaCandidatesOfContent = (content: unknown, envelopeMarked = false): ViewOnceMedia[] => {
 	if (!isRecord(content)) {
 		return []
 	}
@@ -221,7 +221,15 @@ const mediaCandidatesOfContent = (content: unknown): ViewOnceMedia[] => {
 		}
 
 		const snapshot = snapshotMediaCredentials(media)
-		return kind === 'image' ? { kind, media, snapshot, marked } : { kind, media: media as unknown as VideoInput, snapshot, marked }
+		// HB-1004 addendum 297: the envelope mark is
+		// pinned with the candidate like the media mark
+		// (addendum 180) — selection read it once, and
+		// the marked verdict re-read it, so a flipping
+		// viewOnce getter selected a candidate as
+		// marked and then judged it unmarked.
+		return kind === 'image'
+			? { kind, media, snapshot, marked, envelopeMarked }
+			: { kind, media: media as unknown as VideoInput, snapshot, marked, envelopeMarked }
 	}
 	const candidates: ViewOnceMedia[] = []
 	const image = readSlot('image')
@@ -249,16 +257,35 @@ const mediaCandidatesOfContent = (content: unknown): ViewOnceMedia[] => {
  * still names the slot the message leads with.
  */
 const mediaOfContent = (content: unknown, envelopeMarked = false): ViewOnceMedia | undefined => {
-	const candidates = mediaCandidatesOfContent(content)
+	const candidates = mediaCandidatesOfContent(content, envelopeMarked)
 	// HB-1004 addendum 180: the mark and the credential verdict
 	// are the ones pinned with the candidate at construction —
 	// selection never re-reads the media record.
-	const marked = (candidate: ViewOnceMedia): boolean => envelopeMarked || candidate.marked
+	const marked = (candidate: ViewOnceMedia): boolean => candidate.envelopeMarked || candidate.marked
 	return (
 		candidates.find((candidate) => marked(candidate) && candidate.snapshot.usable) ??
 		candidates.find((candidate) => marked(candidate)) ??
 		candidates[0]
 	)
+}
+
+/**
+ * HB-1004 addendum 297: one selection read per message
+ * per operation — the envelope mark is read exactly
+ * once here and rides with the candidate, so selection,
+ * the marked verdict, and the final no-media verdict
+ * all judge the same pin.
+ */
+const mediaSelectionOf = (message: StoredMessage): { media: ViewOnceMedia | undefined; envelopeMarked: boolean } => {
+	const envelopeMarked = isEnvelopeMarkedViewOnce(message)
+	let content: unknown
+	try {
+		content = isRecord(message) ? message.content : undefined
+	} catch {
+		return { media: undefined, envelopeMarked }
+	}
+
+	return { media: mediaOfContent(content, envelopeMarked), envelopeMarked }
 }
 
 // HB-1004 addendum 166: the content read is guarded — the
@@ -267,16 +294,7 @@ const mediaOfContent = (content: unknown, envelopeMarked = false): ViewOnceMedia
 // escaped raw from the public download path. An unreadable
 // content names no media, and the caller's no-media verdict
 // follows.
-const mediaOf = (message: StoredMessage): ViewOnceMedia | undefined => {
-	let content: unknown
-	try {
-		content = isRecord(message) ? message.content : undefined
-	} catch {
-		return undefined
-	}
-
-	return mediaOfContent(content, isEnvelopeMarkedViewOnce(message))
-}
+const mediaOf = (message: StoredMessage): ViewOnceMedia | undefined => mediaSelectionOf(message).media
 
 /** True when the content names a media slot at all, even a malformed one. */
 const hasMediaSlotContent = (content: unknown): boolean => {
@@ -313,7 +331,16 @@ const VIEW_ONCE_VERSIONS: readonly ViewOnceVersion[] = ['v1', 'v2', 'v2ext']
  * any other defined value (false, null, 0, '') is a host-supplied
  * non-mark, not a view-once mark (HB-632).
  */
-const isEnvelopeMarkedViewOnce = (message: StoredMessage): boolean => {
+/**
+ * HB-1004 addendum 305: the envelope version pinned at
+ * one guarded read. The eviction verdict and the stored
+ * copy used to read the envelope separately, so a
+ * flipping viewOnce getter answered 'v2' to the verdict
+ * (usable — remember) and undefined to the copy, and
+ * the unmarked copy overwrote the good remembered one.
+ * One pin now feeds both judgements.
+ */
+const pinnedEnvelopeVersion = (message: StoredMessage): ViewOnceVersion | undefined => {
 	// HB-1004 addendum 159: a non-enumerable or prototype
 	// viewOnce accessor slips past the recent store's key
 	// enumeration, so this read can still meet a throwing
@@ -323,21 +350,23 @@ const isEnvelopeMarkedViewOnce = (message: StoredMessage): boolean => {
 	try {
 		viewOnce = message.viewOnce
 	} catch {
-		return false
+		return undefined
 	}
 
-	return VIEW_ONCE_VERSIONS.includes(viewOnce as ViewOnceVersion)
+	return VIEW_ONCE_VERSIONS.includes(viewOnce as ViewOnceVersion) ? (viewOnce as ViewOnceVersion) : undefined
 }
 
-const isMarkedViewOnce = (message: StoredMessage, found: ViewOnceMedia): boolean => {
-	if (isEnvelopeMarkedViewOnce(message)) {
-		return true
-	}
+const isEnvelopeMarkedViewOnce = (message: StoredMessage): boolean => pinnedEnvelopeVersion(message) !== undefined
 
+const isMarkedViewOnce = (_message: StoredMessage, found: ViewOnceMedia): boolean => {
 	// HB-1004 addendum 180: the media mark is the one pinned
 	// with the candidate (guarded at construction, HB-1004
 	// addendum 159) — never re-read here.
-	return found.marked
+	// HB-1004 addendum 297: the envelope mark is pinned
+	// the same way — this verdict used to re-read it, so
+	// a flipping getter flipped the verdict after
+	// selection had already relied on the first read.
+	return found.envelopeMarked || found.marked
 }
 
 export interface ViewOnceDownloaderOptions {
@@ -349,7 +378,50 @@ export interface ViewOnceDownloaderOptions {
 	 * through this port before the recent store is consulted.
 	 */
 	getMessage?: (key: { chatId: string; id: string }) => Promise<StoredMessage | undefined> | StoredMessage | undefined
+	/** Bound on each host-port await (getMessage, download) in ms; defaults to 120000 (HB-1043 addendum 11). */
+	portTimeoutMs?: number
 }
+
+/** HB-1043 addendum 11: default bound on one host-port await on the view-once surface, the MediaService timeout class. */
+const DEFAULT_PORT_TIMEOUT_MS = 120_000
+const MAX_PORT_TIMEOUT_MS = 2_147_483_647
+
+const sanitizePortTimeoutMs = (value: unknown): number => {
+	if (value === undefined) {
+		return DEFAULT_PORT_TIMEOUT_MS
+	}
+
+	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+		fail('view-once-invalid-options', 'ViewOnceDownloader portTimeoutMs must be a finite positive number of milliseconds')
+	}
+
+	return Math.max(1, Math.min(MAX_PORT_TIMEOUT_MS, Math.round(value as number)))
+}
+
+/**
+ * HB-729 addendum 24: a typo'd option key (`ttlMS` on
+ * the store, a misspelled downloader option) was
+ * silently dropped — keys outside the recorded set
+ * refuse at the boundary, the rejectUnknownThemeKeys
+ * discipline.
+ */
+const rejectUnknownViewOnceKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string, code: string): void => {
+	let keys: string[] = []
+	try {
+		keys = Object.keys(record)
+	} catch {
+		fail(code, `${what} could not be read (an accessor threw)`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			fail(code, `${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
+const VIEW_ONCE_DOWNLOADER_OPTION_KEYS: ReadonlySet<string> = new Set(['recentMessages', 'getMessage', 'portTimeoutMs'])
+const RECENT_STORE_OPTION_KEYS: ReadonlySet<string> = new Set(['capacity', 'ttlMs', 'now'])
 
 /**
  * Downloads view-once media through an injected media port. One
@@ -359,6 +431,21 @@ export class ViewOnceDownloader {
 	/** The recent-message store this downloader recovers credentials from (D-1709-A); owned by the instance. */
 	readonly recentMessages: RecentMessageStore
 	private readonly getMessage: ViewOnceDownloaderOptions['getMessage']
+	private readonly portTimeoutMs: number
+	/** HB-631 addendum 7: the dispose latch — dispose() used to leave the downloader (and its credential store) fully live. */
+	private disposed = false
+	/**
+	 * HB-631 addendum 18: the downloader generation,
+	 * mirrored with its store's — a download or resend
+	 * remember that began before a dispose -> start
+	 * cycle must not land credentials (or a result)
+	 * in the new lifecycle. The store pin refuses the
+	 * remember itself; this pin stops the downloader
+	 * paths that consult the store around it.
+	 */
+	private generation = 0
+	/** HB-1043 addendum 26: dispose waiters are registrations each await removes as it settles — the previous shared disposedSignal promise kept every await's .then reaction (and its reject closure) for the instance's whole life. */
+	private readonly disposedWaiters = new Set<() => void>()
 
 	constructor(
 		private readonly download: ViewOnceDownloadPort,
@@ -372,6 +459,8 @@ export class ViewOnceDownloader {
 			fail('view-once-invalid-options', 'ViewOnceDownloader options must be an object when supplied')
 		}
 
+		rejectUnknownViewOnceKeys(options as Record<string, unknown>, VIEW_ONCE_DOWNLOADER_OPTION_KEYS, 'ViewOnceDownloader options', 'view-once-invalid-options')
+
 		// HB-1004 addendum 21: snapshot each option exactly
 		// once — validating recentMessages and then re-reading
 		// it for the assignment let a getter answer an instance
@@ -379,12 +468,15 @@ export class ViewOnceDownloader {
 		// and the first download died with a raw TypeError.
 		let recentMessages: ViewOnceDownloaderOptions['recentMessages']
 		let getMessage: ViewOnceDownloaderOptions['getMessage']
+		let portTimeoutMs: ViewOnceDownloaderOptions['portTimeoutMs']
 		try {
 			recentMessages = options.recentMessages
 			getMessage = options.getMessage
+			portTimeoutMs = options.portTimeoutMs
 		} catch {
 			fail('view-once-invalid-options', 'ViewOnceDownloader options could not be read (an accessor threw)')
 		}
+		this.portTimeoutMs = sanitizePortTimeoutMs(portTimeoutMs)
 		// HB-1004 addendum 234: the instanceof probe itself
 		// throws on a revoked proxy — an unprobeable store
 		// takes the same structured refusal as a wrong one.
@@ -410,6 +502,96 @@ export class ViewOnceDownloader {
 	}
 
 	/**
+	 * HB-631 addendum 7: dispose latches the downloader
+	 * and its credential store — a disposed downloader
+	 * refuses further downloads and resend remembers
+	 * instead of refilling the store dispose emptied.
+	 * In-flight port awaits settle at once with the
+	 * disposed verdict.
+	 */
+	dispose(): void {
+		this.disposed = true
+		this.generation += 1
+		this.recentMessages.dispose()
+		const waiters = [...this.disposedWaiters]
+		this.disposedWaiters.clear()
+		for (const waiter of waiters) {
+			waiter()
+		}
+	}
+
+	/** Revive a disposed downloader (and its store) for explicit reuse. */
+	start(): void {
+		if (!this.disposed) {
+			return
+		}
+
+		this.disposed = false
+		this.generation += 1
+		this.recentMessages.start()
+	}
+
+	private assertNotDisposed(generation?: number): void {
+		if (this.disposed || (generation !== undefined && generation !== this.generation)) {
+			fail('view-once-disposed', 'this ViewOnceDownloader has been disposed')
+		}
+	}
+
+	/**
+	 * HB-1043 addendum 11: one host-port await under a
+	 * time bound, racing the dispose signal — a port
+	 * that never settles used to hang the caller
+	 * forever. The timer is owned here and cleared as
+	 * the port settles; a late settlement is consumed
+	 * by the race handlers, never orphaned.
+	 */
+	private async awaitPortBounded<T>(start: () => Promise<T> | T, what: string): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		let onDisposed: (() => void) | undefined
+		try {
+			return await new Promise<T>((resolve, reject) => {
+				timer = setTimeout(() => {
+					reject(
+						new KernelError('runtime/view-once-port-timeout', `${what} did not settle within ${this.portTimeoutMs} ms`, {
+							timeoutMs: this.portTimeoutMs
+						})
+					)
+				}, this.portTimeoutMs)
+				// HB-1043 addendum 26: a removable waiter
+				// registration, deleted in the finally
+				// below as this await settles — never a
+				// reaction parked on a shared signal.
+				onDisposed = () => {
+					reject(new KernelError('runtime/view-once-disposed', 'this ViewOnceDownloader has been disposed', {}))
+				}
+				if (this.disposed) {
+					onDisposed()
+					return
+				}
+
+				this.disposedWaiters.add(onDisposed)
+				let started: Promise<T>
+				try {
+					started = adoptThenable(start())
+				} catch (error) {
+					reject(error)
+					return
+				}
+
+				started.then(resolve, reject)
+			})
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+
+			if (onDisposed !== undefined) {
+				this.disposedWaiters.delete(onDisposed)
+			}
+		}
+	}
+
+	/**
 	 * Placeholder-resend recovery hook (D-1709-A addendum): a
 	 * message recovered from a placeholder resend is remembered
 	 * into the recent store, so a later download can recover its
@@ -419,6 +601,11 @@ export class ViewOnceDownloader {
 	 * Returns how many messages were remembered.
 	 */
 	onPlaceholderResend(recovered: StoredMessage | readonly StoredMessage[]): number {
+		this.assertNotDisposed()
+		// HB-631 addendum 18: pin the generation — a batch
+		// that began before a dispose -> start cycle
+		// remembers nothing into the new lifecycle.
+		const generation = this.generation
 		// HB-982 addendum 18: pin and snapshot the batch under a
 		// bound before remembering anything — iterating the
 		// caller's live array let a getter-backed batch feed the
@@ -488,6 +675,15 @@ export class ViewOnceDownloader {
 					}
 
 					list.push(candidate)
+				}
+
+				// HB-676 addendum 125: the walk must account
+				// for the pinned batch length — an iterator
+				// yielding fewer entries than the length
+				// promised remembered a subset silently and
+				// returned its count as the batch's verdict.
+				if (examinedRecovered !== (batchLength as number)) {
+					fail('view-once-invalid-input', 'onPlaceholderResend batch could not be read (an accessor threw)')
 				}
 			} catch (error) {
 				if (isKernelError(error)) {
@@ -574,10 +770,22 @@ export class ViewOnceDownloader {
 				// skipped per entry (rememberIfUseful reports it)
 				// instead of dereferencing into a raw TypeError that
 				// aborted the rest of the batch.
+				// HB-631 addendum 18: the batch stops at the
+				// lifecycle boundary — entries behind a
+				// reentrant dispose -> start cycle belong
+				// to the dead generation, not the new one.
+				this.assertNotDisposed(generation)
 				if (this.rememberIfUseful(candidate)) {
 					remembered += 1
 				}
-				} catch {
+				} catch (error) {
+					// HB-631 addendum 18: a lifecycle-boundary
+					// refusal is the batch's verdict, not one
+					// entry's skip.
+					if (generation !== this.generation || this.disposed) {
+						throw error
+					}
+
 					// HB-632 addendum 4: one recovered entry that
 					// cannot be read or remembered (a wire-recovered
 					// record without identity, say) used to abort
@@ -634,6 +842,11 @@ export class ViewOnceDownloader {
 	 * is tried instead.
 	 */
 	async downloadViewOnce(message: StoredMessage, quoted?: StoredMessage): Promise<ViewOnceDownloadResult> {
+		this.assertNotDisposed()
+		// HB-631 addendum 18: pin the generation — every
+		// remember and download below belongs to this
+		// lifecycle only.
+		const generation = this.generation
 		// HB-975 addendum 31: an array is not a stored message —
 		// the quoted guard already refused arrays while the
 		// direct message guard let a property-carrying array in.
@@ -703,6 +916,13 @@ export class ViewOnceDownloader {
 			refetchFailure = error
 		}
 
+		// HB-631 addendum 18: the entry remember reads host
+		// code (getters, the store clock) — a reentrant
+		// dispose -> start cycle there ends this download
+		// with the disposed verdict instead of resolving
+		// it in the new lifecycle.
+		this.assertNotDisposed(generation)
+
 		// Sufficiency gate (D-1715-A): a stored message that is a
 		// placeholder stub or carries media without usable
 		// credentials is not hydrated as if whole — it is re-fetched
@@ -729,8 +949,13 @@ export class ViewOnceDownloader {
 
 		const resolvedMessage = await resolveBranch(message, messagePin)
 
-		const direct = mediaOf(resolvedMessage)
+		// HB-1004 addendum 297: each branch's selection is
+		// read once and its envelope pin rides to the
+		// final verdict below.
+		const directSelection = mediaSelectionOf(resolvedMessage)
+		const direct = directSelection.media
 		if (direct !== undefined && isMarkedViewOnce(resolvedMessage, direct)) {
+			this.assertNotDisposed(generation)
 			return this.downloadMedia(resolvedMessage, direct, messagePin)
 		}
 
@@ -770,9 +995,11 @@ export class ViewOnceDownloader {
 			resolvedQuoted = await resolveBranch(quoted, quotedPin)
 		}
 
+		const quotedSelection = resolvedQuoted !== undefined ? mediaSelectionOf(resolvedQuoted) : undefined
 		if (resolvedQuoted !== undefined) {
-			const quotedMedia = mediaOf(resolvedQuoted)
+			const quotedMedia = quotedSelection?.media
 			if (quotedMedia !== undefined && isMarkedViewOnce(resolvedQuoted, quotedMedia)) {
+				this.assertNotDisposed(generation)
 				return this.downloadMedia(resolvedQuoted, quotedMedia, quotedPin)
 			}
 		}
@@ -793,6 +1020,7 @@ export class ViewOnceDownloader {
 			if (recent !== undefined && recent !== candidate) {
 				const recentMedia = mediaOf(recent)
 				if (recentMedia !== undefined && isMarkedViewOnce(recent, recentMedia)) {
+					this.assertNotDisposed(generation)
 					return this.downloadMedia(recent, recentMedia, pin)
 				}
 			}
@@ -822,12 +1050,11 @@ export class ViewOnceDownloader {
 		// "no media", not "not view-once". Only a message (and
 		// quoted message, when supplied) with media present and
 		// NOTHING marked earns not-view-once.
-		const marked =
-			isEnvelopeMarkedViewOnce(resolvedMessage) || (resolvedQuoted !== undefined && isEnvelopeMarkedViewOnce(resolvedQuoted))
+		const marked = directSelection.envelopeMarked || (quotedSelection?.envelopeMarked ?? false)
 		if (
 			!marked &&
 			(direct !== undefined ||
-				(resolvedQuoted !== undefined && mediaOf(resolvedQuoted) !== undefined) ||
+				quotedSelection?.media !== undefined ||
 				hasMediaSlot(resolvedMessage) ||
 				(resolvedQuoted !== undefined && hasMediaSlot(resolvedQuoted)))
 		) {
@@ -864,11 +1091,25 @@ export class ViewOnceDownloader {
 		// credentials sit on an unselected slot no longer
 		// evicts a remembered copy that can actually serve
 		// the download.
-		if (existing !== undefined && hasUsableMediaCredentials(existing) && !hasUsableMediaCredentials(message)) {
+		// HB-1004 addendum 305: the incoming verdict judges
+		// the pinned envelope (one read), and the pin rides
+		// into remember() so the stored copy carries the
+		// same mark the verdict relied on — the copy's own
+		// re-read of a flipping getter no longer decides
+		// what lands in the store.
+		const envelopePin = pinnedEnvelopeVersion(message)
+		let incomingUsable = false
+		try {
+			incomingUsable = hasUsableMediaCredentialsInContent(message.content, envelopePin !== undefined)
+		} catch {
+			incomingUsable = false
+		}
+
+		if (existing !== undefined && hasUsableMediaCredentials(existing) && !incomingUsable) {
 			return true
 		}
 
-		this.recentMessages.remember(message, identity)
+		this.recentMessages.remember(message, identity, envelopePin ?? null)
 		return true
 	}
 
@@ -884,7 +1125,21 @@ export class ViewOnceDownloader {
 			return undefined
 		}
 
-		return this.recentMessages.get(identity.chatId, identity.id)
+		// HB-909 addendum 6: a store clock failure during
+		// the recovery consult is "no remembered copy",
+		// not the download's verdict — the consult used
+		// to replace the credential verdict
+		// (view-once-key-missing) with the infrastructure
+		// one whenever the clock died mid-consult.
+		try {
+			return this.recentMessages.get(identity.chatId, identity.id)
+		} catch (error) {
+			if (isKernelError(error) && error.code === 'runtime/recent-store-clock-failed') {
+				return undefined
+			}
+
+			throw error
+		}
 	}
 
 	/**
@@ -915,7 +1170,10 @@ export class ViewOnceDownloader {
 		const requestId = identity.id
 		let refetched: StoredMessage | undefined
 		try {
-			refetched = await adoptThenable(this.getMessage({ chatId: requestChatId, id: requestId }))
+			refetched = await this.awaitPortBounded(
+				() => (this.getMessage as NonNullable<ViewOnceDownloaderOptions['getMessage']>)({ chatId: requestChatId, id: requestId }),
+				'the view-once re-fetch port'
+			)
 		} catch (error) {
 			// HB-823: a structured port failure keeps its own code;
 			// a raw rejection is wrapped — a port failure must not
@@ -1132,7 +1390,7 @@ export class ViewOnceDownloader {
 				return Promise.reject(error)
 			}
 		}
-		const data = await startDownload().then(undefined, (error: unknown): never => {
+		const data = await this.awaitPortBounded(startDownload, 'the view-once download port').then(undefined, (error: unknown): never => {
 			if (isKernelError(error)) {
 				throw error
 			}
@@ -1153,7 +1411,12 @@ export class ViewOnceDownloader {
 			fail('view-once-invalid-response', 'the download port returned no bytes')
 		}
 
-		const result: ViewOnceDownloadResult = { type: found.kind, data }
+		// HB-1004 addendum 289: the result carries its own
+		// copy — the port's buffer used to ride out
+		// verbatim, so a port reusing its buffer rewrote
+		// a result already handed back, and a view over
+		// a large buffer pinned the whole parent.
+		const result: ViewOnceDownloadResult = { type: found.kind, data: copyIntrinsicBytes(data) }
 		// HB-1018 addendum 62: a lone-surrogate caption is not
 		// a caption — it is omitted like an absent one instead
 		// of surfacing verbatim in the result.
@@ -1530,7 +1793,20 @@ const copyMessageData = (
 				fail('recent-store-invalid-message', 'the stored message could not be read (an accessor threw)')
 			}
 
-			copy[field] = copyMessageData(fieldValue, seen, depth + 1, budget)
+			// HB-507 addendum 4: defineProperty, not
+			// assignment — an own '__proto__' key (the
+			// shape JSON.parse produces from peer/store
+			// content) assigned with copy[field] = set
+			// the copy's prototype instead of landing
+			// as an own property, so the key silently
+			// vanished from the remembered message and
+			// from every copy get() handed back.
+			Object.defineProperty(copy, field, {
+				value: copyMessageData(fieldValue, seen, depth + 1, budget),
+				enumerable: true,
+				writable: true,
+				configurable: true
+			})
 		}
 
 		return copy
@@ -1570,11 +1846,27 @@ export class RecentMessageStore {
 	private readonly capacity: number
 	private readonly ttlMs: number
 	private readonly now: () => number
+	/** HB-631 addendum 7: the dispose latch — dispose() used to only clear, so the credential store refilled and served again. */
+	private disposed = false
+	/**
+	 * HB-631 addendum 18: the store generation. The
+	 * latch refuses a remember STARTED after dispose,
+	 * but a remember whose clock (or message getter)
+	 * reentrantly disposed and restarted the store
+	 * landed its entry in the new lifecycle —
+	 * credentials dispose meant to destroy resurrected
+	 * after start(). remember pins the generation and
+	 * re-checks it after every reentrant read, before
+	 * the entry is installed.
+	 */
+	private generation = 0
 
 	constructor(options: RecentMessageStoreOptions = {}) {
 		if (options === null || typeof options !== 'object' || isArrayValue(options)) {
 			fail('recent-store-invalid-options', 'RecentMessageStore options must be an object when supplied')
 		}
+
+		rejectUnknownViewOnceKeys(options as Record<string, unknown>, RECENT_STORE_OPTION_KEYS, 'RecentMessageStore options', 'recent-store-invalid-options')
 
 		// HB-1004 addendum 130: the option reads are guarded — a
 		// throwing capacity getter escaped raw from the
@@ -1648,8 +1940,16 @@ export class RecentMessageStore {
 		return value
 	}
 
-	/** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. */
-	remember(message: StoredMessage, pinnedIdentity?: IdentityPin): void {
+	/** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. `pinnedEnvelope` (HB-1004 addendum 305) is the caller's one-read envelope verdict — a version, or null for pinned-unmarked; when supplied, the stored copy carries that mark instead of whatever a second read of the envelope answers. */
+	remember(message: StoredMessage, pinnedIdentity?: IdentityPin, pinnedEnvelope?: ViewOnceVersion | null): void {
+		if (this.disposed) {
+			fail('recent-store-disposed', 'this RecentMessageStore has been disposed')
+		}
+
+		// HB-631 addendum 18: pin the generation before
+		// any host-code read (identity getters, the copy,
+		// the clock) can reenter dispose/start.
+		const generation = this.generation
 		// HB-1004 addenda 8 + 38: snapshot id/chatId/content
 		// exactly once, key the entry from the snapshot, and
 		// store a deep copy. Re-reading id/chatId for the key
@@ -1690,10 +1990,31 @@ export class RecentMessageStore {
 		copy.id = id as string
 		copy.chatId = chatId as string
 		copy.content = copyMessageData(content) as StoredMessage['content']
+		// HB-1004 addendum 305: the pinned envelope verdict
+		// overwrites the copy's own envelope read (see
+		// rememberIfUseful) — a version pin stamps it, a
+		// pinned-unmarked verdict removes a version the
+		// copy's second read invented.
+		if (pinnedEnvelope !== undefined) {
+			if (pinnedEnvelope === null) {
+				if (VIEW_ONCE_VERSIONS.includes(copy.viewOnce as ViewOnceVersion)) {
+					delete copy.viewOnce
+				}
+			} else {
+				copy.viewOnce = pinnedEnvelope
+			}
+		}
 		// HB-676 addendum 21: read the clock BEFORE deleting
 		// the old entry — a remember that fails on the clock
 		// must not destroy the good copy already held.
 		const storedAt = this.clockNow()
+		// HB-631 addendum 18: the reads above are host code
+		// — a clock or getter that disposed (and possibly
+		// restarted) the store mid-remember must not let
+		// this entry land in the new lifecycle.
+		if (this.disposed || generation !== this.generation) {
+			fail('recent-store-disposed', 'this RecentMessageStore has been disposed')
+		}
 		const key = RecentMessageStore.keyOf(chatId as string, id as string)
 		this.entries.delete(key)
 		this.entries.set(key, { message: copy, storedAt })
@@ -1711,7 +2032,7 @@ export class RecentMessageStore {
 		// a Symbol and coerced a number into another identity's
 		// key. remember() validates its boundary; get() now
 		// refuses wrong-typed lookups the same quiet way.
-		if (typeof chatId !== 'string' || typeof id !== 'string') {
+		if (typeof chatId !== 'string' || typeof id !== 'string' || this.disposed) {
 			return undefined
 		}
 
@@ -1721,7 +2042,13 @@ export class RecentMessageStore {
 			return undefined
 		}
 
-		if (this.clockNow() - entry.storedAt > this.ttlMs) {
+		// HB-974 addendum 49: a negative age (the entry
+		// was stamped ahead of the recovered clock) is
+		// stale, not fresh — it used to satisfy the TTL
+		// test until the stamp's own year arrived,
+		// retaining view-once credentials for decades.
+		const ageMs = this.clockNow() - entry.storedAt
+		if (ageMs < 0 || ageMs > this.ttlMs) {
 			this.entries.delete(key)
 			return undefined
 		}
@@ -1741,13 +2068,36 @@ export class RecentMessageStore {
 		this.entries.clear()
 	}
 
+	/**
+	 * HB-631 addendum 7: dispose empties AND latches —
+	 * the store holds view-once credentials, so a host
+	 * disposing it to destroy them (logout, session
+	 * teardown) must not find it refilled by the next
+	 * remember. clear() stays the plain emptying.
+	 */
 	dispose(): void {
+		this.disposed = true
+		this.generation += 1
 		this.clear()
+	}
+
+	/** Revive a disposed store for explicit reuse. */
+	start(): void {
+		// HB-631 addendum 18: only a revive moves the
+		// generation — a redundant start must not kill a
+		// remember legitimately in flight.
+		if (!this.disposed) {
+			return
+		}
+
+		this.disposed = false
+		this.generation += 1
 	}
 
 	private prune(now: number): void {
 		for (const [key, entry] of this.entries) {
-			if (now - entry.storedAt > this.ttlMs) {
+			const ageMs = now - entry.storedAt
+			if (ageMs < 0 || ageMs > this.ttlMs) {
 				this.entries.delete(key)
 			}
 		}
@@ -1845,7 +2195,14 @@ export const extractViewOnceFromRawMessage = (rawBytes: unknown, base: RawMessag
 		from:
 			typeof baseFrom === 'string' && baseFrom.length <= MAX_RAW_BASE_FROM_LENGTH && !CONTROL_OR_SPACE.test(baseFrom) ? baseFrom : '',
 		fromMe: baseFromMe === true,
-		timestamp: typeof baseTimestamp === 'number' && Number.isSafeInteger(baseTimestamp) && baseTimestamp >= 0 ? baseTimestamp : 0,
+		// HB-974 addendum 49: a base timestamp past the
+		// epoch-ms domain is unusable like a negative
+		// one — it used to ride into the recovered
+		// message at the 2100 ceiling.
+		timestamp:
+			typeof baseTimestamp === 'number' && Number.isSafeInteger(baseTimestamp) && baseTimestamp >= 0 && baseTimestamp <= MAX_EPOCH_MS
+				? baseTimestamp
+				: 0,
 		content: parsed.content,
 		...(parsed.viewOnce !== undefined ? { viewOnce: parsed.viewOnce } : {})
 	}

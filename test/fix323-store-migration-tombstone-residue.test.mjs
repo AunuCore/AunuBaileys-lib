@@ -19,6 +19,9 @@ import { applyMigration } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const ADDRESS = '628111.1'
+// Batch 3.0.25 (HB-627 add. 17): tombstone chainIds are
+// canonical public keys (0x05 || u, u = 9 here).
+const CHAIN_OLD = Buffer.from(Uint8Array.from([0x05, 9, ...new Array(31).fill(0)])).toString('base64')
 const enc = new TextEncoder()
 
 const rejectsWithCode = async (promise, code) => {
@@ -78,7 +81,7 @@ const migrationResult = async () => {
 
 test('HB-975 add.65: a tombstone residue for a migrated address refuses before any write', async () => {
 	const target = new InMemorySignalStore()
-	await target.saveSessionPruneTombstones(ADDRESS, [{ chainId: 'chain-old', evictedThrough: 42, wholeChain: false }])
+	await target.saveSessionPruneTombstones(ADDRESS, [{ chainId: CHAIN_OLD, evictedThrough: 42, wholeChain: false }])
 	const credsStore = new MemoryCredsStore()
 
 	const err = await applyMigration(await migrationResult(), { credsStore, signalStore: target }).then(
@@ -101,7 +104,7 @@ test('HB-975 add.65: a fresh target applies cleanly and the session lands', asyn
 
 test('HB-975 add.65: tombstones for other addresses and empty lists are no residue', async () => {
 	const other = new InMemorySignalStore()
-	await other.saveSessionPruneTombstones('628999.1', [{ chainId: 'chain-old', evictedThrough: 42, wholeChain: false }])
+	await other.saveSessionPruneTombstones('628999.1', [{ chainId: CHAIN_OLD, evictedThrough: 42, wholeChain: false }])
 	await applyMigration(await migrationResult(), { credsStore: new MemoryCredsStore(), signalStore: other })
 	assert.ok(await other.loadSession(ADDRESS), 'a foreign-address tombstone does not block the migrated address')
 

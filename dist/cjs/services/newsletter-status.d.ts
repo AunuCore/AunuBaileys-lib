@@ -49,10 +49,43 @@ export interface ChannelStatusPublishInput {
     id: string;
     /** Status content: any content value the tree message encoder supports. */
     content: ContentInput;
-    /** Stanza type attribute; the recorded example is 'text'. Defaults to 'text'. */
+    /** Stanza type attribute; the recorded example is 'text'. Defaults to 'text', or 'media' when a media id is carried (D-1704-C addendum 2). */
     type?: string;
+    /** D-1704-C addendum 2: uploaded-media id stamped as the stanza's media_id attribute. */
+    mediaId?: string;
+    /** D-1704-C addendum 2: media kind stamped as the <plaintext> mediatype attribute (the recorded image/video publish). */
+    mediaType?: string;
+    /** D-1704-C addendum 2: merge the recorded newsletter-status attribution into the content context (object-level; see buildChannelStatusAttribution). */
+    attribution?: boolean;
 }
-/** Build the recorded channel-status publish stanza (D-1704-C addendum 1). */
+/** D-1704-C addendum 2: the recorded status-attribution type for a newsletter status (statusAttributions type 9). */
+export declare const NEWSLETTER_STATUS_ATTRIBUTION_TYPE = 9;
+export interface ChannelStatusAttribution {
+    statusAttributions: {
+        type: number;
+    }[];
+    featureEligibilities: {
+        canBeReshared: boolean;
+    };
+}
+/**
+ * D-1704-C addendum 2: the recorded attribution object a
+ * channel-status publish carries — a statusAttributions entry of
+ * type NEWSLETTER_STATUS_ATTRIBUTION_TYPE (9) and a
+ * featureEligibilities.canBeReshared of true. The proto layer
+ * encodes it into the content's ContextInfo (statusAttributions
+ * field 65, featureEligibilities field 49 with canBeReshared
+ * field 4) when the publish content carries it.
+ */
+export declare const buildChannelStatusAttribution: () => ChannelStatusAttribution;
+/**
+ * Merge the recorded channel-status attribution into one content
+ * value's context (object level, D-1704-C addendum 2). A
+ * non-object content cannot carry a context and is refused
+ * structured instead of silently dropping the attribution.
+ */
+export declare const applyChannelStatusAttribution: (content: ContentInput) => ContentInput;
+/** Build the recorded channel-status publish stanza (D-1704-C addenda 1-2). */
 export declare const buildChannelStatusPublishNode: (input: ChannelStatusPublishInput) => BinaryNode;
 export interface ChannelStatusReceived {
     /** Message id: the stanza id, or its server_id when present. */
@@ -72,6 +105,26 @@ export interface ChannelStatusReceived {
  * message proto bytes. Anything else is a structured refusal.
  */
 export declare const parseChannelStatusNode: (node: unknown) => ChannelStatusReceived;
+export interface ChannelStatusListEntry {
+    id: string;
+    serverId?: string;
+    /** Stanza `t` (epoch seconds) as ms, when stated strictly. */
+    messageTimestamp?: number;
+    type?: string;
+    isSender: boolean;
+    mediaType?: string;
+}
+/** Build the recorded channel-status list iq (D-1704-C addendum 2). */
+export declare const buildChannelStatusListNode: (jid: string, count?: number) => BinaryNode;
+/**
+ * Parse a channel-status list reply (D-1704-C addendum 2): the
+ * <status> entries under the reply's <statuses> child (or the
+ * reply node itself when it is the statuses container). An entry
+ * without a clean id states no status and is skipped; `t` parses
+ * strictly like the receive parser's; is_sender 'true' is the
+ * only sender spelling.
+ */
+export declare const parseChannelStatusList: (node: unknown) => ChannelStatusListEntry[];
 /** Events of the channel-status receiver, declared on its own bus map. */
 export type ChannelStatusEventMap = {
     'newsletter.channel-status': {
@@ -136,8 +189,14 @@ export interface ChannelStatusPostInput {
     jid: string;
     /** Status content: any content value the tree message encoder supports. */
     content: ContentInput;
-    /** Stanza type attribute. Required for non-text content; text content defaults to 'text'. */
+    /** Stanza type attribute. Required for non-text content; text content defaults to 'text', a media publish to 'media'. */
     type?: string;
+    /** D-1704-C addendum 2: uploaded-media id for a media publish. */
+    mediaId?: string;
+    /** D-1704-C addendum 2: media kind for a media publish. */
+    mediaType?: string;
+    /** D-1704-C addendum 2: merge the recorded newsletter-status attribution into the content context. */
+    attribution?: boolean;
 }
 export interface ChannelStatusPostResult {
     id: string;
@@ -149,17 +208,29 @@ export declare class ChannelStatusService implements DomainService {
     private readonly fetchMetadata;
     private readonly bus?;
     readonly name = "channel-status";
+    private disposedFlag;
     constructor(port: SessionPort, fetchMetadata: (jid: string) => Promise<NewsletterMetadata>, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
+    private assertLive;
     /** Post one status to a channel the caller owns or administers. */
     postStatus(input: ChannelStatusPostInput): Promise<ChannelStatusPostResult>;
     /** Post a plain-text status to a channel the caller owns or administers. */
     postTextStatus(jid: string, text: string): Promise<ChannelStatusPostResult>;
+    /**
+     * D-1704-C addendum 2: read one channel's status list
+     * through the recorded list iq. The service is send-only
+     * by construction, so a port without a query slot is a
+     * structured invalid-port refusal here, never a raw
+     * TypeError on first use.
+     */
+    fetchStatuses(jid: string, count?: number): Promise<ChannelStatusListEntry[]>;
 }
 export interface NewsletterStatusAck {
     id?: string;
     serverId?: string;
+    /** D-1704-C addendum 2: the <status server_id> echo child the recorded ack layout carries, when stated. */
+    echoedServerId?: string;
 }
 /**
  * Parse a status ack node: the id / server_id attributes are read

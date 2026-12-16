@@ -111,6 +111,16 @@ export interface DownloadRequest {
     /** SHA-256 of the stored (encrypted) blob, as parsed from the message carrying this media. */
     fileEncSha256?: Uint8Array;
 }
+/**
+ * The SHA-256 of the encrypted blob a media key and type
+ * deterministically produce from these plaintext bytes
+ * (HB-957 addendum 4): the descriptor guards on the
+ * sticker surfaces verify a port's fileEncSha256 against
+ * it, so a descriptor naming another blob's encrypted
+ * hash is refused before its proto (or cache entry) is
+ * minted instead of failing every recipient's download.
+ */
+export declare const computeMediaEncSha256: (mediaKey: Uint8Array, mediaType: MediaType, plaintext: Uint8Array) => Uint8Array;
 export declare class MediaService implements DomainService {
     private readonly port;
     private readonly bus?;
@@ -126,9 +136,25 @@ export declare class MediaService implements DomainService {
     /** HB-698 addendum 34: the dispose latch and its generation — dispose used to only clear the cache, so a post-dispose call ran in full and re-filled it. The generation tells a stale in-flight operation (started before a dispose+restart) from a live one. */
     private disposed;
     private generation;
+    /**
+     * HB-698 addendum 46: the generation's transfer
+     * abort. dispose() used to leave in-flight media
+     * transfers running — the body was read to its end
+     * from a disposed service. Every fetch links its
+     * timeout controller to this signal, so dispose
+     * aborts the exchange (and its body read) at once;
+     * a revive start replaces it.
+     */
+    private transferAbort;
+    /** HB-1080: the in-flight media_conn refresh concurrent callers share, and the sequence guard on cache writes — an older refresh finishing late used to overwrite a fresher cache with stale auth/hosts. */
+    private refreshInFlight;
+    private refreshSequence;
+    private refreshWrittenSequence;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, options?: MediaServiceOptions);
     start(): void;
     dispose(): void;
+    /** The verdict an aborted transfer surfaces: the disposed reason dispose() stamped, else the timeout verdict. */
+    private abortVerdict;
     /** HB-698 addendum 34: refuse work from a disposed (or stale-generation) service with the structured disposed verdict, at entry and after every await that could have spanned a dispose. */
     private assertNotDisposed;
     /**
@@ -198,6 +224,7 @@ export declare class MediaService implements DomainService {
      */
     private clockNow;
     refreshMediaConn(force?: boolean): Promise<MediaConnInfo>;
+    private performRefresh;
     /**
      * The size limit one upload host advertised for itself, when it
      * advertised a usable one. Caller-supplied hosts carry no

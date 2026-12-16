@@ -6,6 +6,7 @@ import { type PairingEvent, type PairingState } from '../kernel/session/pairing.
 import { type BackoffOptions, type Transport } from '../kernel/transport/transport.js';
 import { type SignalProvider } from '../signal/index.js';
 import { type AppStateFetchResult } from '../services/appstate.js';
+import { type TcTokenEntry, type TcTokenStorePort } from '../services/chats.js';
 import type { FetchLatestVersion } from '../services/version-store.js';
 import { type ClientPayloadOptions } from './payload.js';
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
@@ -88,6 +89,20 @@ export type ClientEventMap = {
         tag: string;
         code: string;
     };
+    /**
+     * HB-1035 addendum 33: one app-state key-share intake
+     * settled — how many entries merged into the key store
+     * and how many were skipped as outside the credentials
+     * domain (unusable key material, an out-of-domain
+     * timestamp, an over-cap id). A share with zero usable
+     * entries still refuses structured after this event;
+     * a partial share lands its usable entries instead of
+     * failing whole and looping on redelivery.
+     */
+    'appstate-key-share': {
+        accepted: number;
+        skipped: number;
+    };
 };
 /**
  * HB-1035 addendum 14: one app-state sync key as the receive
@@ -128,6 +143,17 @@ export interface PairingChallenge {
  * The port domain services use once the session is open. Sending before
  * `registered` is a structured SessionError, never a silent drop.
  */
+/**
+ * HB-1035 addenda 35/36: one participating result the
+ * core fetched while answering a dirty mark, handed to
+ * SessionPort.onParticipatingSync subscribers before
+ * the matching clean departs. `result` is the iq
+ * result stanza the fetch returned.
+ */
+export interface ParticipatingSync {
+    kind: 'groups' | 'communities';
+    result: BinaryNode;
+}
 export interface SessionPort {
     /** Encode, encrypt and send one stanza. Throws SessionError unless the session is open. */
     sendNode(node: BinaryNode): void;
@@ -146,9 +172,16 @@ export interface SessionPort {
      * For ackable tags (message/notification/receipt) a handler may
      * return a promise: the core ack waits for it to settle (bounded),
      * and a promise resolving to ACK_DECLINED declines the ack so the
-     * server redelivers the stanza (HB-1035 addenda 2 + 8).
+     * server redelivers the stanza (HB-1035 addenda 2 + 8). A handler
+     * whose own pipeline is bounded but slower than the core's floor
+     * declares that bound as `settleBoundMs` (HB-1035 addendum 37):
+     * the ack then waits out the declared pipeline bound, so a
+     * decline the pipeline reaches inside its bound still withholds
+     * the ack instead of arriving after it.
      */
-    onNode(tag: string, handler: (node: BinaryNode) => unknown): () => void;
+    onNode(tag: string, handler: (node: BinaryNode) => unknown, options?: {
+        settleBoundMs?: number;
+    }): () => void;
     /** Current pairing state. */
     state(): PairingState;
     readonly signal: SignalProvider;
@@ -165,7 +198,9 @@ export interface SessionPort {
      * Optional on the port: a host port without it leaves the
      * share to the ordinary message commit.
      */
-    noteAppStateSyncKeyShare?(keys: readonly AppStateSyncKeyShareKey[]): Promise<void>;
+    noteAppStateSyncKeyShare?(keys: readonly AppStateSyncKeyShareKey[], origin?: {
+        fromSelf: boolean;
+    }): Promise<void>;
     /**
      * HB-1035 addendum 26: subscribe to app-state key
      * requests the core needs sent. A resync fetch whose
@@ -180,11 +215,48 @@ export interface SessionPort {
      */
     onAppStateKeyRequest?(handler: (keyIds: readonly Uint8Array[]) => void): () => void;
     /**
+     * HB-1035 addenda 35/36: subscribe to participating
+     * results the core fetched while answering a dirty
+     * mark. The core runs the fetch before its clean;
+     * the result is handed to subscribers (the groups /
+     * communities services ingest it into their caches)
+     * so the clean vouches for a sync the host actually
+     * received. Optional on the port: without a
+     * subscriber the result simply goes nowhere, as
+     * before this surface existed.
+     */
+    onParticipatingSync?(handler: (sync: ParticipatingSync) => void): () => void;
+    /**
      * HB-1035 addendum 14: a history-sync message committed —
      * one of the recorded app-state resync triggers. Optional
      * on the port, fire-and-forget.
      */
     noteHistorySyncCommitted?(): void;
+    /**
+     * HB-1069: the trusted-contact token attach node for one
+     * peer — a <tctoken t="..."> node carrying the stored
+     * token bytes, or undefined when no live token is stored
+     * (a non-regular peer included). Never throws. Optional
+     * on the port: a host port without it attaches nothing,
+     * exactly as before the tc-token surface existed.
+     */
+    buildTcTokenNode?(jid: string): Promise<BinaryNode | undefined>;
+    /**
+     * HB-1069: issue a fresh trusted-contact token for one
+     * peer when the rolling bucket says one is due (regular
+     * users only; concurrent calls for one peer share one
+     * issuance). Answers whether a token was issued and
+     * stored. Optional on the port, like buildTcTokenNode.
+     */
+    issueTcTokenIfNeeded?(jid: string): Promise<boolean>;
+    /**
+     * HB-1069: read one peer's stored trusted-contact token
+     * for a host consumer (the VoIP plugin contract). Never
+     * throws: a non-regular peer, an unreadable entry and an
+     * expired token all answer undefined. Optional on the
+     * port, like buildTcTokenNode.
+     */
+    readTcToken?(jid: string): Promise<TcTokenEntry | undefined>;
 }
 export interface ClientReconnectOptions {
     enabled?: boolean;
@@ -193,6 +265,19 @@ export interface ClientReconnectOptions {
 export interface ClientOptions {
     url: string;
     credsStore?: CredsStore;
+    /**
+     * HB-1069: the auth key/value store the trusted-contact
+     * token entries ride (the same get/set string surface an
+     * AuthState exposes as its store; entries land under the
+     * 'tctoken' namespace keys). With it, the client composes
+     * a TcTokenManager over the store — issuance through the
+     * session query, storage/issuance JID resolution through
+     * the identity map — and the session port answers the
+     * tc-token attach/issuance/read surface the send and
+     * presence paths consume. Without it the port surface
+     * answers undefined/false and sends behave as before.
+     */
+    tcTokenStore?: TcTokenStorePort;
     /** Seed credentials; when present they win over the store contents. Normalized through the single boundary. */
     initialCreds?: RawCredentials;
     /** Signal provider override. A host-supplied provider must be seeded from the same credentials the client loads (identity + registrationId), or its pre-key bundles will diverge from the identity the ClientHello advertises (HB-733); the DEFAULT provider is seeded from the loaded creds by the client itself. */
@@ -222,12 +307,12 @@ export interface ClientOptions {
     pairingMode?: 'scan' | 'code';
     /** Pairing-code pending timeout; sanitized into the recorded 30–180 s range (spec/catalog-fragments/p2-pairing.md). Default 120 s. */
     pairingCodeTimeoutMs?: number;
-    /** QR challenge lifetime per ref (HB-1026): the first ref lives 60 s and later refs 20 s by default; a pinned value applies to every ref. Sanitized to a positive finite value clamped to the 32-bit timer range. */
+    /** QR challenge lifetime per ref (HB-1026): the first ref lives 60 s and later refs 20 s by default; a pinned value applies to every ref. Sanitized to a positive finite value, floored at 1000 ms (HB-542 addendum 4) so a sub-second pin cannot burn the reissue budget before the first scan, and capped at 60000 ms (addendum 5) so a pinned lifetime never advertises a server ref past its own expiry. */
     qrTimeoutMs?: number;
     connectTimeoutMs?: number;
-    /** Bound on the credential-store reads on the connect path (creds load + pairing-window restore). A store that never settles must not wedge connect() forever (HB-685): the read races this timeout and fails with a structured 'session/creds-load-timeout'. Sanitized to a positive finite value; default 10000. */
+    /** Bound on the credential-store reads on the connect path (creds load + pairing-window restore). A store that never settles must not wedge connect() forever (HB-685): the read races this timeout and fails with a structured 'session/creds-load-timeout'. Sanitized to a positive finite value capped at 300000 ms (HB-542 addendum 6); default 10000. */
     credsLoadTimeoutMs?: number;
-    /** Bound on one tracked send's confirmed write (HB-891 addendum 1): a transport `sendTracked` promise that never settles otherwise parks the serialized tracked-send chain — and with it every later tracked send in every chat — until the transport closes. On expiry the send fails with 'session/send-timeout' and the session is poisoned exactly like a failed handoff (the frame was encrypted, so its Noise nonce is spent), letting the close path re-handshake and the chain move on. Sanitized to a positive finite value; default 30000. */
+    /** Bound on one tracked send's confirmed write (HB-891 addendum 1): a transport `sendTracked` promise that never settles otherwise parks the serialized tracked-send chain — and with it every later tracked send in every chat — until the transport closes. On expiry the send fails with 'session/send-timeout' and the session is poisoned exactly like a failed handoff (the frame was encrypted, so its Noise nonce is spent), letting the close path re-handshake and the chain move on. Sanitized to a positive finite value capped at 300000 ms (HB-542 addendum 6); default 30000. */
     sendTimeoutMs?: number;
     /** Keepalive interval: the client sends an iq ping (xmlns 'w:p') this often once the session is open, and closes the connection as lost when nothing arrives for the interval plus 5s (HB-1023); the same value is handed to the default transport factory for its WebSocket ping frames. Sanitized to a positive finite value; 0/non-finite select the default — there is no off switch, the server drops idle sessions without the ping. Default 25000. */
     keepAliveIntervalMs?: number;

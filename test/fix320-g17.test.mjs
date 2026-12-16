@@ -508,7 +508,11 @@ test('HB-878 add. 15: media download refuses non-default ports', async () => {
 // ---- HB-950 quiz descriptor ---------------------------------------------------
 
 test('HB-950 add. 4: forged quiz descriptors are refused at register', () => {
-	const tracker = new QuizPollTracker({})
+	// Batch 3.0.25 amendment (HB-829 add. 1, item 134): the
+	// tracker now refuses a manager without live
+	// getResults/getPoll slots at construction, so the
+	// register trials ride a minimal sound manager.
+	const tracker = new QuizPollTracker({ getResults: () => undefined, getPoll: () => undefined })
 	const good = buildQuizPoll({ name: 'Q', values: ['a', 'b'], correctAnswer: 'a' })
 	tracker.register('p0', good)
 	const forged = (patch) => ({ ...structuredClone(good), ...patch })

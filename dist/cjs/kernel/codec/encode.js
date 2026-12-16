@@ -95,6 +95,21 @@ const writePacked = (writer, value, kind) => {
         writer.byte((pack(value[value.length - 1]) << 4) | pack('\0'));
     }
 };
+// HB-1035 addendum 32: the server part of a JID pair is
+// written as its dictionary token (or raw string) directly —
+// never through writeString, whose server-address arm would
+// nest a second JID pair inside the first.
+const writeServerName = (writer, server) => {
+    const token = (0, tokens_js_1.lookupToken)(server);
+    if (token) {
+        if (token.dict !== undefined) {
+            writer.byte(tokens_js_1.TAG.DICTIONARY_0 + token.dict);
+        }
+        writer.byte(token.index);
+        return;
+    }
+    writeRawString(writer, server);
+};
 const writeString = (writer, value) => {
     if (value === undefined) {
         writer.byte(tokens_js_1.TAG.LIST_EMPTY);
@@ -102,6 +117,22 @@ const writeString = (writer, value) => {
     }
     if (value === '') {
         writeRawString(writer, value);
+        return;
+    }
+    // HB-1035 addendum 32: a bare server address encodes as
+    // a JID pair with an empty user (fa 00 03 for the main
+    // server) — the donor form diag. 11 proved the server
+    // accepts without regression (syncd resolved, offline
+    // batch delivered). This supersedes addendum 14's
+    // token-only reading; the ping hypothesis itself was
+    // refuted by addendum 38, the form lands as donor
+    // alignment. Both spellings ('s.whatsapp.net' and
+    // '@s.whatsapp.net') encode identically.
+    const serverAddress = (0, jid_js_1.parseServerAddress)(value) ?? (0, jid_js_1.parseServerAddress)(`@${value}`);
+    if (serverAddress) {
+        writer.byte(tokens_js_1.TAG.JID_PAIR);
+        writer.byte(tokens_js_1.TAG.LIST_EMPTY);
+        writeServerName(writer, serverAddress);
         return;
     }
     const token = (0, tokens_js_1.lookupToken)(value);
@@ -118,21 +149,6 @@ const writeString = (writer, value) => {
     }
     if (value.length <= tokens_js_1.TAG.PACKED_MAX && HEX_CHARS.test(value)) {
         writePacked(writer, value, 'hex');
-        return;
-    }
-    // HB-1035 addendum 14: a bare server address is the plain
-    // domain string on the wire — the dictionary token the
-    // recorded healthy encoder emits for server-bound iq `to`
-    // (byte-compared in the addendum-14 dive; addendum 4's
-    // JID-pair-with-empty-user reading was refuted by that
-    // comparison). The '@'-prefixed spelling is recognized
-    // here so a caller still writing it emits the same token
-    // form; the bare spelling already matched lookupToken
-    // above. parseJid keeps rejecting the empty user, so
-    // identity paths never see a server address as a peer.
-    const serverAddress = (0, jid_js_1.parseServerAddress)(value);
-    if (serverAddress) {
-        writeString(writer, serverAddress);
         return;
     }
     const jid = (0, jid_js_1.parseJid)(value);
@@ -164,7 +180,7 @@ const writeString = (writer, value) => {
             else {
                 writer.byte(tokens_js_1.TAG.LIST_EMPTY);
             }
-            writeString(writer, jid.server);
+            writeServerName(writer, jid.server);
             return;
         }
     }

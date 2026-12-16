@@ -232,7 +232,10 @@ test('HB-1004 add. 66: a shadowed byteLength getter does not pass exact-length v
 			return {
 				keyId: 1,
 				iteration: 0,
-				chainKey: new Uint8Array(32),
+				// Batch 3.0.25 amendment (HB-974 add. 57): an
+				// all-zero chainKey is now refused as malformed
+				// before the length guard this test exercises.
+				chainKey: new Uint8Array(32).fill(1),
 				signingPublicKey: shadowed,
 				skippedMessageKeys: []
 			}
@@ -254,7 +257,7 @@ test('HB-1004 add. 66: a shadowed byteLength getter does not pass exact-length v
 	const genuine = (await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()).publicKey
 	class GenuineStore extends InMemorySignalStore {
 		async loadSenderKeyState() {
-			return { keyId: 1, iteration: 0, chainKey: new Uint8Array(32), signingPublicKey: genuine, skippedMessageKeys: [] }
+			return { keyId: 1, iteration: 0, chainKey: new Uint8Array(32).fill(1), signingPublicKey: genuine, skippedMessageKeys: [] }
 		}
 	}
 	const control = new EngineSignalProvider(new GenuineStore())

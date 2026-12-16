@@ -158,7 +158,9 @@ test('HB-670: device-0 and bare peer pins migrate to the canonical name.device k
 			},
 			signature: { type: 'Buffer', data: [...genuineBundle.signedPreKey.signature] }
 		}
-		const key = { type: 'Buffer', data: [...prefixedPub(0xa0)] }
+		// HB-609 addendum 91: the save boundary refuses
+		// non-canonical curve points — pin a genuine key.
+		const key = { type: 'Buffer', data: [...genuineIdentity.publicKey] }
 		creds.signalIdentities = [
 			{ identifier: { name: '628333', deviceId: 0 }, identifierKey: key },
 			{ identifier: '628444', identityKey: key },

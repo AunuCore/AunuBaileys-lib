@@ -234,7 +234,7 @@ test('HB-1035 add. 1: message/notification/receipt are acked from the core, call
 			from: '12345@s.whatsapp.net'
 		})
 		assert.equal(byClass.notification.id, 'NOT1')
-		assert.equal(byClass.notification.to, 's.whatsapp.net', 'HB-1035 addendum 14: the ack echoes the token-decoded server address')
+		assert.equal(byClass.notification.to, '@s.whatsapp.net', 'HB-1035 addendum 32: the ack echoes the JID-pair-decoded server address')
 		assert.equal(byClass.notification.type, 'w:gp2')
 		assert.equal(byClass.receipt.id, 'REC1')
 		assert.equal(byClass.receipt.type, 'read')

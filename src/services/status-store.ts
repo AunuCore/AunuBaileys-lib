@@ -62,6 +62,13 @@ const isKernelError = (error: unknown): error is KernelError => {
 /** HB-982 addendum 44: longest status id/author accepted — 100.000-char identifiers were stored and extracted verbatim, and ride in every store key. */
 const MAX_STATUS_IDENTIFIER_LENGTH = 256
 
+/** The id/author domain every status surface shares: a non-empty string within the length cap, no whitespace, control or lone-surrogate characters. */
+const isStatusIdentifier = (value: unknown): value is string =>
+	typeof value === 'string' &&
+	value.length <= MAX_STATUS_IDENTIFIER_LENGTH &&
+	value.trim().length > 0 &&
+	!/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)
+
 // HB-1004 addendum 46: a cycle-safe deep copy of plain content
 // data (the same discipline the message store applies to its
 // records). The store must never alias the caller's entry or
@@ -138,8 +145,20 @@ const copyContentValue = (
 		return value
 	}
 
-	if (value === null || typeof value !== 'object') {
+	if (value === null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'undefined') {
 		return value
+	}
+
+	// HB-982 addendum 135: a non-plain value is refused, not
+	// copied by alias or flattened. A function rode verbatim
+	// into the stored entry (the store aliased the host's
+	// callable across its boundary), and a Date/Map/Set or
+	// class instance enumerated into an empty record — data
+	// lost in silence on save and read alike. Content is
+	// plain data: strings, numbers, booleans, null, arrays,
+	// byte fields and plain records only.
+	if (typeof value !== 'object') {
+		fail('status-invalid-entry', 'status content must be plain data')
 	}
 
 	const existing = seen.get(value)
@@ -158,14 +177,23 @@ const copyContentValue = (
 			fail('status-invalid-entry', 'status content could not be read (an accessor threw)')
 		}
 
-		if (arrayLength > MAX_CONTENT_NODES) {
+		// HB-676 addendum 126: the pinned length is judged
+		// as a count before the walk, and the walk is
+		// reconciled against it after. A non-number length
+		// slipped the bare `>` comparison, and an iterator
+		// yielding fewer entries than the length promised
+		// stored a silently shortened copy whose unjudged
+		// tail never met the content verdicts at all.
+		if (!Number.isSafeInteger(arrayLength) || arrayLength < 0 || arrayLength > MAX_CONTENT_NODES) {
 			fail('status-invalid-entry', 'status content holds more nodes than the copy breadth cap')
 		}
 
 		const copy: unknown[] = []
 		seen.set(value, copy)
+		let examined = 0
 		try {
 			for (const entry of value as unknown[]) {
+				examined += 1
 				copy.push(copyContentValue(entry, seen, depth + 1, budget))
 			}
 		} catch (error) {
@@ -176,7 +204,28 @@ const copyContentValue = (
 			fail('status-invalid-entry', 'status content could not be read (an accessor threw)')
 		}
 
+		if (examined !== arrayLength) {
+			fail('status-invalid-entry', 'status content could not be read (an accessor threw)')
+		}
+
 		return copy
+	}
+
+	// HB-982 addendum 135: only a plain record is copied as
+	// a record (see the non-plain refusal above). A Proxy
+	// over a plain record answers the plain prototype
+	// through its trap and copies under the guarded
+	// enumeration below; a revoked one cannot answer and
+	// takes the same refusal.
+	let prototype: unknown
+	try {
+		prototype = Object.getPrototypeOf(value)
+	} catch {
+		return fail('status-invalid-entry', 'status content must be plain data')
+	}
+
+	if (prototype !== Object.prototype && prototype !== null) {
+		fail('status-invalid-entry', 'status content must be plain data')
 	}
 
 	const copy: Record<string, unknown> = {}
@@ -225,19 +274,34 @@ const copyContentValue = (
 	return copy
 }
 
-// HB-1004 addendum 153: the key-count probe is total — a
-// throwing ownKeys trap reads as "not a content object"
-// instead of escaping raw past every caller's judgement.
-const isContentObject = (content: unknown): boolean => {
+// HB-855 addendum 2: the non-empty judgement runs over
+// the COPY, never over a separate enumeration of the
+// host's object. Judging Object.keys first and copying
+// second let a Proxy whose ownKeys answered ['text'] to
+// the judgement and [] to the copy store an entry whose
+// content is {} — the corrupt shape HB-855 exists to
+// refuse, reached through enumeration divergence. One
+// enumeration (the copy's) now decides: a copy with no
+// keys is not a content object. A copy refusal also reads
+// as "not a content object" here; the direct-entry path
+// below keeps the refusal's own verdict.
+const copyStatusContent = (content: unknown): Record<string, unknown> | undefined => {
 	if (typeof content !== 'object' || content === null || probeIsArray(content) !== false) {
-		return false
+		return undefined
 	}
 
+	let copied: unknown
 	try {
-		return Object.keys(content).length > 0
+		copied = copyContentValue(content)
 	} catch {
-		return false
+		return undefined
 	}
+
+	if (typeof copied !== 'object' || copied === null || Object.keys(copied).length === 0) {
+		return undefined
+	}
+
+	return copied as Record<string, unknown>
 }
 
 /** HB-974 addenda 7 + 23: epoch-millisecond ceiling (year 2100) for a status timestamp. */
@@ -328,7 +392,7 @@ export const extractStatusEntry = (message: StoredMessage): StatusEntry | undefi
 	// an id/author carrying one names no post either.
 	// HB-982 addendum 44: an overlong id/author names no post
 	// either.
-	if (typeof id !== 'string' || id.length > MAX_STATUS_IDENTIFIER_LENGTH || id.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id) || typeof from !== 'string' || from.length > MAX_STATUS_IDENTIFIER_LENGTH || from.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(from)) {
+	if (!isStatusIdentifier(id) || !isStatusIdentifier(from)) {
 		return undefined
 	}
 
@@ -348,19 +412,15 @@ export const extractStatusEntry = (message: StoredMessage): StatusEntry | undefi
 		return undefined
 	}
 
-	if (!isContentObject(content)) {
-		return undefined
-	}
-
 	// HB-818 addendum 1: a content copy refusal (nesting or
 	// node budget past the caps, a lone surrogate) is this
 	// message's "not a usable status post" verdict, not a
 	// throw — the extractor's total contract is what lets
 	// fetchStatuses skip one bad post and keep the batch.
-	let copiedContent: unknown
-	try {
-		copiedContent = copyContentValue(content)
-	} catch {
+	// HB-855 addendum 2: the judgement and the copy share
+	// one enumeration (see copyStatusContent).
+	const copiedContent = copyStatusContent(content)
+	if (copiedContent === undefined) {
 		return undefined
 	}
 
@@ -488,6 +548,27 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 		})
 	}
 
+	// HB-729 addendum 19: an unknown option key is a typo
+	// that silently dropped the bound it named — a
+	// `maxEntrie: 2` cap fell back to the default 1000
+	// while the host believed the store was capped at 2.
+	if (options !== undefined) {
+		let optionKeys: string[]
+		try {
+			optionKeys = Object.keys(options)
+		} catch {
+			throw new KernelError('runtime/status-invalid-options', 'makeStatusStore options could not be read', {})
+		}
+
+		for (const optionKey of optionKeys) {
+			if (optionKey !== 'maxEntries') {
+				throw new KernelError('runtime/status-invalid-options', `makeStatusStore options carry an unknown key "${sliceWellFormed(optionKey, 512)}"`, {
+					key: sliceWellFormed(optionKey, 512)
+				})
+			}
+		}
+	}
+
 	// HB-1004 addendum 131: a throwing maxEntries getter is the
 	// structured invalid-options verdict, never a raw escape.
 	let maxEntriesOption: number | undefined
@@ -559,8 +640,25 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 			}
 			// HB-1018 addendum 29: same C0/DEL refusal as the extractor.
 			// HB-982 addendum 44: same length cap as the extractor.
-			if (typeof id !== 'string' || id.length > MAX_STATUS_IDENTIFIER_LENGTH || id.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id) || typeof author !== 'string' || author.length > MAX_STATUS_IDENTIFIER_LENGTH || author.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(author)) {
+			if (!isStatusIdentifier(id) || !isStatusIdentifier(author)) {
 				fail('status-invalid-entry', 'a status entry needs a non-empty id and author')
+			}
+
+			// HB-729 addendum 19: an unknown key on a direct
+			// entry is a typo that silently dropped what it
+			// named (a `timestmp` filed the post at epoch 0).
+			// The direct-entry record's key set is closed.
+			let entryKeys: string[]
+			try {
+				entryKeys = Object.keys(direct)
+			} catch {
+				return fail('status-invalid-entry', 'a status entry could not be read (an accessor threw)')
+			}
+
+			for (const entryKey of entryKeys) {
+				if (entryKey !== 'id' && entryKey !== 'author' && entryKey !== 'timestamp' && entryKey !== 'content') {
+					fail('status-invalid-entry', `a status entry carries an unknown key "${sliceWellFormed(entryKey, 512)}"`)
+				}
 			}
 
 			// HB-855: on the direct-entry path the discriminator only
@@ -568,7 +666,16 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 			// validated, so an entry with content: undefined was stored
 			// verbatim, violating the StatusEntry interface. A direct
 			// entry must carry an actual content object.
-			if (!isContentObject(content)) {
+			// HB-855 addendum 2: the non-empty judgement runs
+			// over the copy (see copyStatusContent) — a copy
+			// refusal keeps its status-invalid-entry verdict,
+			// an empty copy takes the HB-855 verdict.
+			if (typeof content !== 'object' || content === null || probeIsArray(content) !== false) {
+				throw new KernelError('service/invalid-request', 'a status entry needs a content object', {})
+			}
+
+			const copiedDirectContent = copyContentValue(content)
+			if (typeof copiedDirectContent !== 'object' || copiedDirectContent === null || Object.keys(copiedDirectContent).length === 0) {
 				throw new KernelError('service/invalid-request', 'a status entry needs a content object', {})
 			}
 
@@ -576,7 +683,7 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 				id: id as string,
 				author: canonicalStatusAuthor(author as string),
 				timestamp: sanitizeStatusTimestamp(timestamp),
-				content: copyContentValue(content) as ContentInput
+				content: copiedDirectContent as ContentInput
 			}
 		} else {
 			const extracted = extractStatusEntry(input as StoredMessage)
@@ -594,9 +701,29 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 
 		entries.delete(keyOf(entry))
 		entries.set(keyOf(entry), entry)
+		// HB-725 addendum 8: the eviction victim is the
+		// entry with the smallest timestamp, ties breaking
+		// by save order (the Map's iteration order). The
+		// contract above promises the oldest entries are
+		// evicted, but the victim used to be whichever entry
+		// was saved least recently — a late backfill of an
+		// old status evicted the newest live one while the
+		// oldest was kept.
 		while (entries.size > maxEntries) {
-			const oldest = entries.keys().next().value as string
-			entries.delete(oldest)
+			let victimKey: string | undefined
+			let victimTimestamp = Number.POSITIVE_INFINITY
+			for (const [candidateKey, candidate] of entries) {
+				if (candidate.timestamp < victimTimestamp) {
+					victimTimestamp = candidate.timestamp
+					victimKey = candidateKey
+				}
+			}
+
+			if (victimKey === undefined) {
+				break
+			}
+
+			entries.delete(victimKey)
 		}
 
 		// HB-1004 addendum 46: hand back a copy — returning the
@@ -608,11 +735,23 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 	return {
 		saveStatus,
 		getStatuses: (author?: string): StatusEntry[] => {
+			// HB-975 addendum 69: a supplied author outside
+			// the save-side domain (a non-string, an empty
+			// or control-bearing string, a revoked value)
+			// used to answer an empty list — a wrong-typed
+			// lookup indistinguishable from an author with
+			// no status. The save paths already refuse the
+			// same values; the lookup now refuses them too.
+			// An absent author still lists every author.
+			if (author !== undefined && !isStatusIdentifier(author)) {
+				fail('status-invalid-entry', 'a status lookup author must be a non-empty identifier within the length cap')
+			}
+
 			const listed = [...entries.values()]
 				// HB-849 addendum 15: the lookup canonicalises
 				// like the save paths, so any spelling of the
 				// author finds the post.
-				.filter((entry) => author === undefined || entry.author === (typeof author === 'string' ? canonicalStatusAuthor(author) : author))
+				.filter((entry) => author === undefined || entry.author === canonicalStatusAuthor(author))
 				.sort((a, b) => b.timestamp - a.timestamp)
 			// HB-982 addendum 118: the listing carries the same
 			// aggregate byte budget fetchStatuses enforces
@@ -706,12 +845,43 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 			const savedKeys = new Set<string>()
 			let retainedBytes = 0
 			let examined = 0
+			// HB-982 addendum 136: the caps are judged BEFORE
+			// the next pull. The for..of pulled one entry
+			// past the cap and then broke — on a generator or
+			// stream iterable that entry was consumed and
+			// silently lost, and no later fetch could ever
+			// see it again. The manual walk pulls only while
+			// both budgets still have room.
+			const pullIterator = iterable[Symbol.iterator]()
+			// HB-676 addendum 147: a walk that leaves before
+			// the iterator reports done — the cap break, a
+			// malformed step, a throwing next() — must close
+			// the iterator so a host generator's finally
+			// cleanup runs; leaving without return() abandoned
+			// the generator mid-yield with its resources held
+			// until GC. The close is guarded and best-effort,
+			// like the auth-state walks' closeIterator: a
+			// throwing return() (or return getter) never
+			// replaces the walk's own verdict.
+			let walkExhausted = false
 			try {
-				for (const message of iterable) {
-					examined += 1
-					if (examined > MAX_FETCH_EXAMINED || savedKeys.size >= MAX_FETCH_BATCH) {
+				for (;;) {
+					if (examined >= MAX_FETCH_EXAMINED || savedKeys.size >= MAX_FETCH_BATCH) {
 						break
 					}
+
+					const step = pullIterator.next()
+					if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+						break
+					}
+
+					if (step.done === true) {
+						walkExhausted = true
+						break
+					}
+
+					const message = step.value as StoredMessage
+					examined += 1
 
 					// HB-818 addendum 1: a per-message save
 					// refusal skips that message — it is not
@@ -737,17 +907,24 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 						const bytes = measureContentBytes(entry.content) + key.length + 64
 						retained.set(key, { entry, bytes })
 						retainedBytes += bytes
-						// Entries the store evicted are a prefix
-						// of the retained order (both sides
-						// refresh recency on save), so prune
-						// from the front.
-						for (const [retainedKey, retainedValue] of retained) {
-							if (entries.has(retainedKey)) {
-								break
+						// HB-725 addendum 8: evicted entries are
+						// no longer a prefix of the retained
+						// order — the victim is the smallest
+						// timestamp, which can sit anywhere in
+						// save order, including the entry just
+						// saved. Prune by per-entry membership.
+						// The scan runs only while the store is
+						// at its bound, the only state in which
+						// this save can have evicted anything;
+						// below the bound the retained set is
+						// still a subset of the store.
+						if (entries.size >= maxEntries) {
+							for (const [retainedKey, retainedValue] of retained) {
+								if (!entries.has(retainedKey)) {
+									retained.delete(retainedKey)
+									retainedBytes -= retainedValue.bytes
+								}
 							}
-
-							retained.delete(retainedKey)
-							retainedBytes -= retainedValue.bytes
 						}
 
 						while (retainedBytes > MAX_STATUS_FETCH_RESULT_BYTES && retained.size > 1) {
@@ -759,6 +936,23 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 				}
 			} catch {
 				// A hostile next() ends the batch; what was saved stays.
+			} finally {
+				if (!walkExhausted) {
+					try {
+						const close: unknown = pullIterator.return
+						if (typeof close === 'function') {
+							const closed: unknown = (close as (this: Iterator<StoredMessage>) => unknown).call(pullIterator)
+							// A thenable answer is adopted so a
+							// rejecting async close cannot surface
+							// as an orphan rejection.
+							if (closed !== null && (typeof closed === 'object' || typeof closed === 'function') && typeof (closed as { then?: unknown }).then === 'function') {
+								void Promise.resolve(closed as PromiseLike<unknown>).catch(() => undefined)
+							}
+						}
+					} catch {
+						// Cleanup is best-effort; the walk's verdict stands.
+					}
+				}
 			}
 
 			return [...retained.values()].map((value) => value.entry)

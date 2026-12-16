@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { buildMessageProto } from '../dist/esm/services/message-proto.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { PhotoReactions } from '../dist/esm/services/photo-reactions.js'
 
 // HB-1037 addendum 2 fixture amendment: real VP8L containers
@@ -228,7 +229,9 @@ test('HB-974 add. 2 control: a fully populated valid descriptor encodes, sends a
 			uploads += 1
 			return {
 				...good(),
-				fileEncSha256: new Uint8Array(32).fill(1),
+				// Batch 3.0.25 amendment (item 76): the enc hash is
+				// the one this mediaKey produces over the bytes.
+				fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(2), 'sticker', webp),
 				mediaKey: new Uint8Array(32).fill(2),
 				fileLength: webp.length,
 				mediaKeyTimestamp: 1700000000,

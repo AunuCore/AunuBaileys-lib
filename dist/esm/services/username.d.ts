@@ -55,9 +55,11 @@ export declare class UsernameService implements DomainService {
     private readonly port;
     readonly name = "username";
     private readonly sidGenerator;
+    private disposedFlag;
     constructor(port: SessionPort, options?: UsernameServiceOptions);
     start(): void;
     dispose(): void;
+    private assertLive;
     /**
      * Look up the usernames of one or more users over USync. Lists
      * larger than the recorded 256-user query cap are sent as

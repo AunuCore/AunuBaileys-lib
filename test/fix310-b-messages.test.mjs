@@ -365,6 +365,11 @@ test('HB-549 add. 11: a group bundle keyed by the member\u2019s LID form is foun
 	port.identity.link(B_JID, B_LID)
 	signal.noSessionPeers.add(B_ID)
 	signal.noSessionPeers.add(`${B_ID}.0`)
+	// HB-549 addendum 17: the alternate-form slots are walked
+	// before bundle establishment — mark the LID slot
+	// sessionless too so this test still pins the bundle
+	// lookup it exists for.
+	signal.noSessionPeers.add(`${B_LID_ID}.0`)
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID], groupPeerBundles: { [B_LID_ID]: { registrationId: 7 } } })
 	assert.deepEqual(signal.bundlePeerIds, [`${B_ID}.0`], 'the alternate-keyed bundle was consumed for the canonical peer')
 	assert.ok(port.messagesTo(B_JID).length >= 1, 'the distribution left')

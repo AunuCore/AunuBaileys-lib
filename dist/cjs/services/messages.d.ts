@@ -60,8 +60,31 @@ export interface StoredMessage {
     botMsmsg?: boolean;
     /** Receive-side only (HB-1038): the stanza carried a bot msmsg payload beside its ciphertext whose decryption has not succeeded yet (secret transiently absent or rotated). The delivery receipt is withheld while this stands, and a redelivery retries the payload instead of being swallowed by dedup. Cleared when the payload decrypts and is announced. */
     botMsmsgPending?: boolean;
+    /** Receive-side only (HB-1038 addendum 8): failed bot-payload opens spent against the pending payload this record flags, so the retry cap survives a restart exactly like the flag itself. Absent reads as zero spent; cleared with the flag. */
+    botMsmsgPendingAttempts?: number;
     /** Receive-side only: this record is the durable commit point of a handled history-sync notification (HB-609 addendum 47) — the notification is not a chat message, so this marker record is what a post-restart redelivery is recognised by. */
     historySync?: boolean;
+    /**
+     * Receive-side only (HB-609 addendum 105): history-processor
+     * refusals spent on this chunk, recorded on a refusal marker
+     * record so the refusal cap survives a restart exactly like
+     * botMsmsgPendingAttempts. Below the cap the marker is not a
+     * commit — the redelivery re-offers the chunk to the
+     * processor; at the cap the chunk is dead-lettered and
+     * receipted closed. Absent on handled chunks (the handled
+     * marker overwrites the refusal marker).
+     */
+    historyRefusals?: number;
+    /**
+     * Receive-side only (HB-698 addendum 47): this committed
+     * record's announce (upsert/effects/hook) has not completed
+     * yet. The commit writes it; the announce clears it. A
+     * redelivery meeting it — above all after a process restart,
+     * where the in-memory owe and commit-failure records are
+     * gone — owes the announce from this durable marker instead
+     * of receipting the stanza away unannounced.
+     */
+    announcePending?: boolean;
     /** Receive-side only (HB-1035 addendum 14): this record is the durable commit point of an app-state key share whose keys the core persisted — the share is not a chat message, so this marker record is what a post-restart redelivery is recognised by. */
     appStateSyncKeyShare?: boolean;
     /**
@@ -120,10 +143,22 @@ export type MessagesEventMap = {
     'messages.upsert': {
         message: StoredMessage;
     };
+    /**
+     * One stanza could not be decrypted (or its plaintext
+     * could not be read). `hidden` marks the recorded
+     * hidden-failure shape (HB-1064): a stanza typed
+     * `reaction`, or an `<enc decrypt-fail="hide">` child —
+     * the sender asked that the failure stay invisible, so
+     * the host must not render a "message unavailable"
+     * stub for it. The failure accounting (strikes,
+     * escalation, retry receipt) is unchanged; only the
+     * surface distinguishes it.
+     */
     'messages.decrypt-failure': {
         chatId: string;
         id: string;
         code: string;
+        hidden?: true;
     };
     /**
      * Consecutive decrypt failures from one peer reached the escalation
@@ -180,6 +215,18 @@ export type MessagesEventMap = {
     'messages.receipt-failed': {
         chatId: string;
         id: string;
+        code: string;
+    };
+    /**
+     * A trusted-contact token issuance triggered by a 1:1 send
+     * failed (HB-1069). Issuance is fire-and-forget beside the
+     * send verdict — the send itself proceeded (with the
+     * previously stored token attached, when one existed) —
+     * so the failure surfaces here instead of being swallowed
+     * or, worse, charged to the send.
+     */
+    'messages.tc-token-issuance-failed': {
+        chatId: string;
         code: string;
     };
     /**
@@ -577,6 +624,9 @@ export declare class MessagesService implements DomainService {
     private readonly portNoteHistorySyncCommitted;
     /** HB-1035 addendum 26: the core's app-state key-request subscription, snapshotted like the other app-state ports. */
     private readonly portOnAppStateKeyRequest;
+    /** HB-1069: the optional tc-token ports (attach-node read + issuance trigger), snapshotted like the other optional ports. Absent on a port without a token store — 1:1 sends then attach nothing, as before. */
+    private readonly portBuildTcTokenNode;
+    private readonly portIssueTcTokenIfNeeded;
     private readonly portIdentity;
     private readonly busOn;
     private readonly busEmit;
@@ -654,6 +704,22 @@ export declare class MessagesService implements DomainService {
      * surfaced mark could retire.
      */
     private readonly ackFlushCounts;
+    private readonly ackCleanFramesEvicted;
+    /**
+     * Highest flush count a clean ack has already accepted
+     * per chat+id (HB-1043 addendum 28): an ack stanza
+     * carries no frame identity, so an error ack is stamped
+     * with the flush count current at arrival — when a
+     * resend's frame already drew its clean ack, a late
+     * error ack for the earlier frame was stamped with the
+     * newer frame and surfaced as a false rejection of a
+     * message the server accepted. A clean ack records the
+     * count it accepted; an error ack stamped at or below
+     * that count names a superseded frame and retires
+     * instead of surfacing. Same two-tier retention as the
+     * flush counts it is compared against.
+     */
+    private readonly ackCleanFrames;
     /**
      * Per-group holder-persist chains (HB-1044 addendum 6):
      * saves for one group run in snapshot order, so a slow
@@ -663,8 +729,21 @@ export declare class MessagesService implements DomainService {
      */
     private readonly holdersPersistChains;
     private readonly distributionAckTrackingEvicted;
-    /** Distribution frames in flight, keyed by structured member+id (HB-1043 addendum 2): a distribution frame commits no record, so without this table its error ack found nothing to surface against and the member stayed recorded as supplied. Addendum 5: a clean ack retires its entry, so the table holds only distributions still awaiting a verdict. */
+    /** Distribution frames in flight, keyed by structured member+id (HB-1043 addendum 2): a distribution frame commits no record, so without this table its error ack found nothing to surface against and the member stayed recorded as supplied. Addendum 5: a clean ack retires its entry, so the table holds only distributions still awaiting a verdict. Addendum 23: the tiers are sized for the worst-case in-flight distribution (see MAX_DISTRIBUTION_ACK_TRACKING), not the shared ack cap. */
     private readonly distributionAckTracking;
+    /**
+     * Distribution frames an error ack already judged
+     * (HB-1043 addendum 15), keyed like the tracking table:
+     * the ack can land while the distribution send is
+     * still in flight, before the caller writes the
+     * delivery record — the tombstone lets the send's
+     * resolve path tell "tracking retired by a clean ack"
+     * from "tracking consumed by an error ack", so the
+     * member is never recorded delivered under a chain
+     * the server refused. Consumed at the resolve path.
+     */
+    private readonly distributionAckRejectedEvicted;
+    private readonly distributionAckRejected;
     /** Content keys of commits whose bare-form mirror failed (HB-737 addendum 7), keyed by structured bare chat+id, so the duplicate-id guard stays able to judge a bare-form re-send the store cannot answer for. */
     private readonly mirrorFallbacks;
     /**
@@ -708,6 +787,11 @@ export declare class MessagesService implements DomainService {
      * `members` would make the next group send skip them, the
      * HB-541-main failure. A group send drops the field when it
      * re-supplies everyone (it rewrites the whole record).
+     * `holderAccounts` (HB-1044 addendum 14) is the departure
+     * baseline at account granularity, kept apart from the
+     * prunable per-device `members`: pruning device forms past
+     * the cap must not erase an account from the membership
+     * memory the shrink check consults.
      */
     private readonly distributionDelivered;
     /**
@@ -719,6 +803,8 @@ export declare class MessagesService implements DomainService {
      * instead of a fresh baseline. Bounded like the record map.
      */
     private readonly holdersHydrated;
+    /** In-flight holder loads by group (HB-1044 addendum 9): concurrent callers share one load instead of reading the pre-await hydration mark as "no baseline". Entries settle with their load. */
+    private readonly holdersHydrationInFlight;
     /**
      * Sender-key distributions currently in flight, counted per
      * group (HB-981, per-group since addendum 2): the
@@ -742,6 +828,25 @@ export declare class MessagesService implements DomainService {
     /** Whether a sender-key distribution for any of these address forms is in flight. */
     private groupDistributionInFlightFor;
     /**
+     * 1:1 fan-out encrypt phases currently in flight, counted
+     * per address form (HB-981 addendum 5): the abandon
+     * watchdog re-armed only for group distributions, so a
+     * fan-out encrypt that outlived the abandon horizon lost
+     * its chat lock mid-encrypt — the next send to the chat
+     * acquired the lock and its frame left first, reversing
+     * per-chat order. The fan-out's awaits are bounded like
+     * the distribution's (signalCall, the bundle fetch), so
+     * the phase settles; entries are deleted at zero and the
+     * map is bounded by the fan-outs actually running. The
+     * count carries its generation, like the distribution
+     * count above.
+     */
+    private readonly fanoutEncryptInFlight;
+    private noteFanoutEncryptStart;
+    private noteFanoutEncryptEnd;
+    /** Whether lock-holding work (a group distribution or a 1:1 fan-out encrypt) for any of these address forms is in flight. */
+    private lockWorkInFlightFor;
+    /**
      * Per-message retry-receipt stamp counts (HB-609 addendum
      * 69), keyed peer slot + message id: the `<retry count>`
      * stamp rises by one per receipt issued for the same
@@ -750,7 +855,13 @@ export declare class MessagesService implements DomainService {
      * load-phase family pinned at 1), so it never carried the
      * value 2 the answering peer's base-key guard snapshots on.
      * Bookkeeping only, bounded like its siblings.
+     * HB-609 addendum 87: two-tier retention like the
+     * sibling counters — a flood of a thousand newer series
+     * used to evict a live series' stamp and reset it to
+     * 1, delaying the answering peer's base-key snapshot
+     * point and weakening stale-session detection.
      */
+    private readonly retryReceiptStampsEvicted;
     private readonly retryReceiptStamps;
     /** Re-send counts for 1:1 retry receipts, keyed `${peerChat}:${messageId}`. */
     private readonly retryCountsEvicted;
@@ -786,6 +897,7 @@ export declare class MessagesService implements DomainService {
      * MAX_RETRY_RECEIPT_CHAINS for the overflow rule.
      */
     private readonly retryReceiptChains;
+    private readonly peerSessionResetsInFlight;
     /** Shared chain for peers arriving while the chain map is at budget (HB-885 addendum 1). */
     private overflowRetryChain;
     /**
@@ -794,7 +906,13 @@ export declare class MessagesService implements DomainService {
      * counter: the stored session's base key captured at
      * BASE_KEY_CHECK_RETRY, compared again at every higher count.
      * Bounded and short-lived — see the constants.
+     * HB-609 addendum 87: two-tier retention like the
+     * sibling counters — a flood of newer snapshots used
+     * to evict the stale-session evidence before the
+     * limit branch could spend it, so the stuck session
+     * was never reset.
      */
+    private readonly retryBaseKeySnapshotsEvicted;
     private readonly retryBaseKeySnapshots;
     /**
      * Dedup keys whose receipt actually left (HB-561): a committed
@@ -838,6 +956,26 @@ export declare class MessagesService implements DomainService {
      */
     private readonly botPendingSenders;
     /**
+     * Failed bot msmsg opens per pending payload (HB-1038
+     * addendum 8), keyed like botPendingSenders. Two-tier
+     * retention like the sibling counters — a flood of
+     * newer payloads must not evict a live payload's spent
+     * attempts and restart its cap. The durable record's
+     * botMsmsgPendingAttempts floors this count across a
+     * restart.
+     */
+    private readonly botMsmsgFailedAttemptsEvicted;
+    private readonly botMsmsgFailedAttempts;
+    /**
+     * History-processor refusals spent per chunk (HB-609
+     * addendum 105), keyed by the never-committed record
+     * key. Two-tier retention like the bot-pending counter
+     * above; the refusal marker record's historyRefusals
+     * floors this count across a restart.
+     */
+    private readonly historyRefusalsEvicted;
+    private readonly historyRefusals;
+    /**
      * Dedup keys whose announce already left (HB-698
      * addendum 33): the post-commit sites mark a key here
      * as its upsert (or bot announce) goes out, so an owed
@@ -873,6 +1011,16 @@ export declare class MessagesService implements DomainService {
      */
     private readonly macFailuresEvicted;
     private readonly macFailures;
+    /**
+     * Consecutive group load-phase failure counts per (chat,
+     * canonical peer) channel (HB-609 addendum 83): the
+     * persistence accounting for the sender-key load failures
+     * (absent or corrupt state) the plain validation surface
+     * never escalated. Keyed and tiered exactly like the MAC
+     * counts above, and reset by the same successful decrypt.
+     */
+    private readonly groupLoadFailuresEvicted;
+    private readonly groupLoadFailures;
     /**
      * Ids of messages that DECRYPTED but failed to parse (HB-609
      * addendum 4), keyed chat + canonical sender + id. A parse
@@ -975,6 +1123,8 @@ export declare class MessagesService implements DomainService {
      * are removed when the wait settles either way.
      */
     private readonly lockWaitRejects;
+    /** Settlers for in-flight bounded races (HB-1043 addenda 8/14): dispose() clears their timers, so each race registers a settler that answers its own timeout verdict instead of hanging past disposal. */
+    private readonly timeoutWaitSettlers;
     /**
      * One mention reconciler per service (FIX303-EXT item 23),
      * built from the port's identity map. No group-participant
@@ -1111,6 +1261,25 @@ export declare class MessagesService implements DomainService {
      * structured errors keep their own code.
      */
     private signalCall;
+    /**
+     * HB-1069: attach the peer's stored trusted-contact token
+     * to one outgoing 1:1 stanza and trigger issuance when
+     * one is due. The recorded donor pattern: issuance is
+     * fire-and-forget beside the send — it is triggered here,
+     * observed on 'messages.tc-token-issuance-failed' when it
+     * fails, and never charged to the send verdict; the
+     * attach reads the token already stored (a token issued
+     * by this trigger attaches from the next send on). The
+     * attach read itself is bounded like every other service
+     * await, and every failure of either facet degrades to
+     * "no token node" — a tokenless 1:1 stanza is the
+     * pre-HB-1069 shape, never a failed send. The node the
+     * port answers is validated at this boundary (the
+     * recorded <tctoken t="..."> shape, token bytes within
+     * the stored-token cap) and copied, so a malformed or
+     * later-mutated host node cannot ride the stanza.
+     */
+    private attachTcToken;
     private sendStanza;
     private sendStanzaPort;
     /**
@@ -1238,6 +1407,22 @@ export declare class MessagesService implements DomainService {
      */
     private validatedDeviceEntries;
     /**
+     * One host roster answer under the service time bound
+     * (HB-1057 addendum 6): the roster option is a host seam
+     * like the store and the tc-token read, and every other
+     * host await on the send path races the bound — the
+     * roster awaited raw, so a roster that never settles
+     * hung the send before its first encrypt: the caller
+     * got the lock-timeout race verdict while the operation
+     * itself never settled, with no verdict, dead letter or
+     * frame. The option's documented degradation (a failed
+     * or malformed answer falls back to the single-device
+     * send) now covers the hanging answer too: expiry
+     * answers undefined, exactly like a roster throw, and
+     * the callers' validation judges what remains.
+     */
+    private rosterAnswer;
+    /**
      * The device JIDs one account's sends fan out to
      * (HB-1057): the send's explicit list when supplied
      * (refused structurally when it names another account),
@@ -1293,6 +1478,8 @@ export declare class MessagesService implements DomainService {
      * permanent verdict.
      */
     private encryptForPeerDevice;
+    private resetPeerTracked;
+    private awaitPeerSessionResetsSettled;
     private resetCorruptPeer;
     private isSelfAddress;
     private ensureGroupDistribution;
@@ -1404,6 +1591,10 @@ export declare class MessagesService implements DomainService {
     private macFailureRunOf;
     /** Write the MAC run onto the canonical key, canonicalising the other forms away like the strike run. */
     private setMacFailureRun;
+    /** The channel's consecutive group load-phase failure count across every linked form (HB-609 addendum 83). */
+    private groupLoadFailureRunOf;
+    /** Write the group load-phase run onto the canonical key, canonicalising the other forms away like the MAC run. */
+    private setGroupLoadFailureRun;
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
      * addenda 1 + 4 + 5): the JID itself, the identity map's
@@ -1508,8 +1699,30 @@ export declare class MessagesService implements DomainService {
      * never orphaned.
      */
     private storeGetBounded;
+    /** The inbound lookup under the same bound (HB-1043 addendum 8): the duplicate-id guard and the read-receipt batch await it on the send path. */
+    private storeGetInboundBounded;
     /** Race one await against the service time bound; expiry rejects with the caller's structured verdict. */
     private withServiceTimeout;
+    /**
+     * One receive-path decrypt under the service time bound
+     * (HB-1043 addendum 13): a decrypt that never settles
+     * used to hang the stanza past the ack bound with no
+     * verdict. Expiry rejects as the liveness verdict
+     * (HB-609 addendum 5 facet 2) — the background
+     * operation may still consume the ratchet key, so the
+     * failure site records the never-committed id and
+     * declines the ack for the redelivery, exactly like a
+     * provider lock timeout.
+     */
+    private decryptBounded;
+    /**
+     * Race one await against an explicit bound (HB-1043
+     * addenda 8/14): expiry — or disposal, which clears the
+     * timer — rejects with the caller's structured verdict.
+     * The abandoned work stays subscribed through the race,
+     * so a late settlement is consumed, never orphaned.
+     */
+    private raceWithBound;
     /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
     private storeGetInbound;
     /** Commit one record, awaited (HB-676 addendum 28): a rejection propagates to the caller's commit-failure path. */
@@ -1641,11 +1854,64 @@ export declare class MessagesService implements DomainService {
      * the ack (HB-1035 addendum 25), because the withheld
      * receipt alone never provoked the next redelivery —
      * and false when no pending payload stands, so the
-     * ordinary dedup behaviour applies.
+     * ordinary dedup behaviour applies. 'exhausted' is
+     * the capped verdict (HB-1038 addendum 8): at the
+     * failed-open cap the witnesses clear, a dead letter
+     * records the payload, and the withheld receipt
+     * leaves here — the caller stops, like on 'landed',
+     * so no receipt leaves twice.
      */
+    /** Failed bot msmsg opens spent on one payload across both tiers (HB-1038 addendum 8). */
+    private botMsmsgFailedAttemptsOf;
+    private setBotMsmsgFailedAttempts;
+    private deleteBotMsmsgFailedAttempts;
+    /** History-processor refusals spent on one chunk across both tiers (HB-609 addendum 105). */
+    private historyRefusalCountOf;
+    private setHistoryRefusalCount;
+    private deleteHistoryRefusalCount;
     /** The sender-namespaced pending-bot key for one stanza (HB-1038 addendum 1). */
     private botPendingKeyOf;
     private retryPendingBotMsmsg;
+    /**
+     * HB-1034 addendum 4: one embedded message key from
+     * sender perspective to receiver perspective. The wire
+     * key names the conversation from its author's side —
+     * chat is the author's remoteJid (our own address for a
+     * 1:1 peer key, the group JID for a group key) and
+     * fromMe says the target is the author's own. Read
+     * verbatim against receiver-perspective bindings, a
+     * peer's honest delete of their own message
+     * ({chat: SELF, fromMe: true}) failed the chat binding
+     * and the fromMe gate, while a forged receiver-shaped
+     * key naming our message passed both. Normalisation:
+     * a chat naming us, or already bound to this stanza's
+     * chat in any form, becomes the commit chat (a chat
+     * naming anywhere else stays verbatim for the binding
+     * to refuse); fromMe flips — an author-owned target is
+     * not ours, and a target the author does not own is
+     * ours exactly when its named author (participant, or
+     * the wire chat when no participant rides) is our own
+     * address; an absent participant on an author-owned
+     * target names the stanza sender, the only author
+     * that shape can mean. The id is never touched.
+     */
+    private normalizeEmbeddedKey;
+    /**
+     * HB-1034 addendum 4: normalise every embedded key the
+     * parsed content carries — reaction/delete/pin keys,
+     * the pollVote pollKey, the edit targetMessageKey, the
+     * scheduledCallEdit key — plus quoted chats, whose
+     * wire remoteJid is sender-perspective the same way.
+     * The walk mirrors the send-side key collection
+     * (HB-914 addendum 6): bounded, each object once, never
+     * into byte payloads, so a key inside a forward or
+     * view-once inner normalises exactly like a top-level
+     * one. Runs before commit, so the stored record, the
+     * bindings and every downstream consumer (the poll
+     * service's vote binding included) read one receiver
+     * perspective.
+     */
+    private normalizeEmbeddedKeys;
     /** Whether a payload key's chat names this stanza's chat, in any linked/device form (HB-1034 addendum 1). */
     private payloadKeyChatBound;
     /**
@@ -1678,6 +1944,22 @@ export declare class MessagesService implements DomainService {
      * the key's participant must be the decrypted sender.
      */
     private deleteKeyBound;
+    /**
+     * HB-1034 addendum 4: the delete target's authorship
+     * against the store. Normalisation makes an honest
+     * peer delete and a receiver-shaped forgery naming OUR
+     * message indistinguishable by key shape alone — both
+     * read {chat: peer, fromMe: false} — so the record the
+     * id names is the distinguisher: a peer delete binds
+     * only when the stored target is the sender's own
+     * inbound message. No record at all leaves the key
+     * binding to decide (the peer may delete a message
+     * this store never held); a store failure skips the
+     * delete surface, exactly as the edit path skips its
+     * own on a throwing lookup. Our own stanza never
+     * needs the check.
+     */
+    private deleteTargetAuthorBound;
     /** Announce a decrypted bot msmsg payload as the 'messages.meta-ai' service event (D-1457-A). */
     private announceBotMsmsg;
     /**
@@ -1817,6 +2099,32 @@ export declare class MessagesService implements DomainService {
      */
     private noteMacValidationFailure;
     /**
+     * A group sender-key LOAD-phase failure (HB-609 addendum
+     * 83): surfaced like a validation failure, but counted
+     * for PERSISTENCE on its own per-channel run, mirroring
+     * the MAC accounting (addendum 79). The load-phase codes
+     * stay out of the strike counter — they say nothing
+     * about the sender's 1:1 session, and counting them
+     * there manufactured the false 1:1 resets addendum 7
+     * removed — but the plain validation surface also
+     * removed the escalation event, which is the host's
+     * group-recovery surface: a distribution that never
+     * landed (or a slot that stays corrupt) wedged the
+     * group channel forever behind per-message events. A
+     * persistent run therefore escalates — escalation only,
+     * never a reset: resetPeer preserves sender-key state
+     * by contract, so rebuilding the group chain is the
+     * host's step, exactly like a group strike run. Absent
+     * state escalates at every multiple of the threshold
+     * (a distribution still in flight is the transient
+     * case, and the watchdog-inversion decline keeps it
+     * out of this count); corrupt state is the
+     * deterministic family and escalates at the first
+     * failure. A successful decrypt breaks the run at the
+     * same site that breaks the MAC run.
+     */
+    private noteGroupLoadPhaseFailure;
+    /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
      * the recovery bundle FIRST, drop the stale session and identity
      * pin via resetPeer SECOND, and publish the retry receipt for the
@@ -1940,6 +2248,18 @@ export declare class MessagesService implements DomainService {
      * carried (id, chat, type, participant); a stanza without an id or
      * an addressable chat is not an event.
      */
+    /**
+     * HB-723 addendum 10: whether a receipt/mediaretry
+     * participant may be surfaced for this chat. On a 1:1
+     * user chat the only possible authors are the chat
+     * peer and ourselves — a third-party participant is a
+     * false attribution the stanza crafted, and it used
+     * to ride out verbatim on the strength of the digit
+     * shape alone. Group, broadcast and channel chats
+     * keep the digit binding: any member may be named
+     * there.
+     */
+    private receiptParticipantBound;
     private emitReceiptUpdate;
     /**
      * Surface a `mediaretry` receipt as 'messages.media-update'
@@ -1987,6 +2307,20 @@ export declare class MessagesService implements DomainService {
     /** Mark dedup keys announced (HB-698 addendum 33): their upsert (or bot announce) has left. */
     private markAnnounced;
     /**
+     * Clear the durable announcePending marker once an
+     * announce completes (HB-698 addendum 47): the commit
+     * writes the marker, so a process death between commit
+     * and announce leaves durable evidence the redelivery
+     * can owe the announce from — the in-memory owe and
+     * commit-failure records alone died with the process
+     * and the committed message was receipted away
+     * unannounced after a restart. Best-effort like the
+     * bot-pending flag: a failed clear leaves the marker
+     * standing, and the in-memory announcedKeys guard
+     * still prevents a duplicate announce in this process.
+     */
+    private clearAnnouncePending;
+    /**
      * Record an announce a post-commit dispose check is
      * about to skip (HB-698 addendum 33). A full announce
      * already marked announced is never re-owed; a
@@ -2005,6 +2339,7 @@ export declare class MessagesService implements DomainService {
      * attempted and still pending is left to
      * retryPendingBotMsmsg, which owns its receipt.
      */
+    private replayAnnounceEffects;
     private dischargeAnnounceOwed;
     /** Parse-failure record membership across both tiers (HB-609 addendum 9). */
     private parseFailedHas;
@@ -2026,8 +2361,20 @@ export declare class MessagesService implements DomainService {
     private macFailureCountOf;
     private setMacFailureCount;
     private deleteMacFailureCount;
+    /** Group load-phase persistence count across both tiers (HB-609 addendum 83). */
+    private groupLoadFailureCountOf;
+    private setGroupLoadFailureCount;
+    private deleteGroupLoadFailureCount;
     /** Retry re-send count across both tiers (HB-825). */
     private retryCountOf;
+    /** Retry-receipt stamp across both tiers (HB-609 addendum 87). */
+    private retryStampOf;
+    private setRetryStamp;
+    private deleteRetryStamp;
+    /** Base-key snapshot across both tiers (HB-609 addendum 87). */
+    private retryBaseKeySnapshotOf;
+    private setRetryBaseKeySnapshot;
+    private deleteRetryBaseKeySnapshot;
     private setRetryCount;
     private deleteRetryCount;
     /** Bundle-injection budget consumption across both tiers (HB-614 addendum 10). */
@@ -2094,6 +2441,7 @@ export declare class MessagesService implements DomainService {
      * the next group use retries the load.
      */
     private hydrateHoldersRecord;
+    private loadHoldersRecord;
     /**
      * Whether an alternate-form fallback slot may attempt a 1:1
      * decrypt (HB-1039 addendum 1): a pre-key message succeeding
@@ -2164,6 +2512,28 @@ export declare class MessagesService implements DomainService {
      * answered by injecting that bundle and re-sending under the
      * rebuilt session.
      */
+    /**
+     * Inject a retry receipt's bundle, recovering from an
+     * identity change (HB-614 addendum 20): a peer that
+     * reinstalled sends a complete bundle whose identity key
+     * the stored pin refuses ('signal/identity-changed') —
+     * the injection used to swallow that refusal and the
+     * re-send went out under the stale session only the old
+     * peer could read, burning the whole cap before the
+     * limit-branch reset. The engine names resetPeer as the
+     * recovery, so on positive evidence of an identity
+     * change — the bundle's registration id disagreeing with
+     * the stored session's, or the engine's identity-changed
+     * refusal itself — every session candidate is reset
+     * (the stale-registration reset's own candidate set,
+     * HB-1045) and the bundle is injected once more, before
+     * the caller's re-send. Any other injection failure
+     * keeps the historical verdict (no injection, the
+     * existing path runs); a failed reset is best-effort and
+     * the single re-injection simply meets the pin again.
+     * Answers whether the bundle landed.
+     */
+    private injectRetryBundle;
     private resetPeerOnStaleRegistration;
     /**
      * The base-key collision guard for 1:1 retry receipts
@@ -2183,7 +2553,8 @@ export declare class MessagesService implements DomainService {
     /**
      * Snapshot the stored session's base key at the check retry
      * (HB-905, `BASE_KEY_CHECK_RETRY = 2` — the donor's check
-     * point): the reset itself is deferred to the retry-limit
+     * point; addendum 5: at the first conclusive read at or
+     * past it): the reset itself is deferred to the retry-limit
      * branch, but the evidence must be captured while the loop
      * is still running — by the time the cap is spent the
      * session may already be gone and there is nothing left to
@@ -2200,10 +2571,11 @@ export declare class MessagesService implements DomainService {
      * rebuilt across the whole series — the session is reset so
      * the next message starts fresh; a changed base key, or no
      * snapshot at all, means the session did rebuild (or was
-     * never observed stuck) and nothing is reset. The snapshot
-     * is deleted either way — one reset per loop, never more.
-     * Best-effort: a reset that throws leaves the session as
-     * it was.
+     * never observed stuck) and nothing is reset. A conclusive
+     * read spends the snapshot — one reset per loop, never
+     * more — but an inconclusive one keeps it (HB-905
+     * addendum 4). Best-effort: a reset that throws leaves the
+     * session as it was.
      */
     private resetPeerOnStaleBaseKey;
     /**
@@ -2244,14 +2616,21 @@ export declare class MessagesService implements DomainService {
     private surfacedAckRejectionGet;
     private surfacedAckRejectionSet;
     private surfacedAckRejectionDelete;
+    /** Distribution error-ack tombstone across both tiers (HB-1043 addendum 15). */
+    private distributionAckRejectedHas;
+    private distributionAckRejectedSet;
+    private distributionAckRejectedDelete;
     /** Outbound flush count across both tiers (HB-1043 addendum 5). */
     private ackFlushCountGet;
     private ackFlushCountSet;
+    /** Clean-acked flush count across both tiers (HB-1043 addendum 28). */
+    private ackCleanFrameGet;
+    private ackCleanFrameSet;
     /** Distribution ack tracking across both tiers (HB-1043 addendum 5). */
     private distributionAckTrackingGet;
     private distributionAckTrackingSet;
     private distributionAckTrackingDelete;
-    /** Register one in-flight outbound commit's chat+id keys (HB-1043 addendum 5); the returned token owns the registration. */
+    /** Register one in-flight outbound commit's chat+id keys (HB-1043 addendum 5); the returned token owns the registration. Addendum 21: the token carries its generation — a token whose send wedged past disposal used to survive the restart and let a frame-0 ack park against a commit that no longer exists, surfacing a false rejection on the next healthy send. */
     private markAckCommitInFlight;
     private unmarkAckCommitInFlight;
     /**
@@ -2264,6 +2643,21 @@ export declare class MessagesService implements DomainService {
      * and only the server's verdict is new information.
      */
     private surfaceAckRejection;
+    /**
+     * Surface a flushed frame's rejection when no commit
+     * point will ever consume it (HB-1043 addendum 20): the
+     * commit already settled — failed after the send, or its
+     * record was evicted — so the record (and with it the
+     * content) is gone. The verdict still surfaces as event
+     * + dead letter; the dead letter carries the empty-text
+     * content floor recordDeadLetter itself uses for
+     * unreadable content, because the rejection — not a
+     * fabricated content — is the fact being recorded. The
+     * chat named is the lookup form whose flush count proves
+     * the frame, so the surfaced mark lands on the forms a
+     * repeated ack will consult.
+     */
+    private surfaceOrphanedAckRejection;
     /**
      * Consume parked ack rejections at the outbound commit
      * (HB-1043): an ack may have arrived while the commit was
@@ -2297,7 +2691,11 @@ export declare class MessagesService implements DomainService {
      * an in-flight commit parks before the lookup, a store
      * failure or a flushed frame with no findable record
      * parks at the lookup, and an ack naming an id this
-     * service never flushed parks nowhere.
+     * service never flushed parks nowhere. Addendum 20:
+     * the lookup parks only while a commit is in flight —
+     * a settled commit has no commit point left, so its
+     * flushed frame's rejection surfaces at the lookup
+     * instead of orphaning in the park.
      */
     private handleServerAck;
     private recordDeadLetter;

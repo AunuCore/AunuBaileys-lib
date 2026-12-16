@@ -439,11 +439,16 @@ test('HB-974 add. 25: app-state numeric fields refuse at the boundary without co
 test('HB-593 add. 3: the live version increment refuses past the uint32 ceiling', async () => {
 	const patcher = new AppStatePatcher(makePort(), { keys: () => testKeys() })
 	patcher.resyncCollection('regular_low', { version: 0xfffffffe, hash: new Uint8Array(128), indexValueMap: new Map() })
-	await patcher.applyPatch(patchSpec())
-	assert.equal(patcher.collectionState('regular_low').version, 0xffffffff)
+	// Batch 3.0.25 amendment (HB-593 add. 6, item 17): the
+	// refusal now starts at the adoption ceiling itself — a
+	// base AT 0xfffffffe is exhausted, because the patch it
+	// would build (0xffffffff) is a state no resync can
+	// adopt back. The version stands at the ceiling.
+	assert.equal(await codeOf(() => patcher.applyPatch(patchSpec())), 'service/invalid-request')
+	assert.equal(patcher.collectionState('regular_low').version, 0xfffffffe)
 	assert.equal(await codeOf(() => patcher.buildPatchNode(patchSpec())), 'service/invalid-request')
 	assert.equal(await codeOf(() => patcher.applyPatch(patchSpec())), 'service/invalid-request')
-	assert.equal(patcher.collectionState('regular_low').version, 0xffffffff)
+	assert.equal(patcher.collectionState('regular_low').version, 0xfffffffe)
 	// Control: the adoption ceiling still refuses 0xffffffff.
 	assert.equal(
 		await codeOf(() => patcher.resyncCollection('regular_high', { version: 0xffffffff, hash: new Uint8Array(128), indexValueMap: new Map() })),

@@ -65,8 +65,12 @@ test('HB-1015 add. 21: one over-cap namespace key does not wedge enumerations', 
 
 test('HB-1015 add. 21: the enumeration walk cap is paid once, never re-listed', async () => {
 	// The skip-over-cap listing must judge ONE backend answer:
-	// re-listing after a walk-cap refusal walked 50.001 elements
-	// twice (100.002 reads) and discarded the first verdict.
+	// re-listing after a walk-cap refusal walked the elements
+	// twice and discarded the first verdict. Since HB-1015
+	// addendum 36 the walk counts deduplicated accepted keys
+	// and is bounded by the trim walk (1.000.000), so the
+	// refusal now lands one read past that bound — still
+	// paid exactly once.
 	const counter = { reads: 0, listCalls: 0 }
 	const backend = {
 		get: async () => undefined,
@@ -78,7 +82,7 @@ test('HB-1015 add. 21: the enumeration walk cap is paid once, never re-listed', 
 				get(target, prop, receiver) {
 					if (prop === Symbol.iterator) {
 						return function* () {
-							for (let i = 0; i < 60_000; i += 1) {
+							for (let i = 0; i < 1_000_005; i += 1) {
 								counter.reads += 1
 								yield 'default:session:6281@s.whatsapp.net.0'
 							}
@@ -96,7 +100,7 @@ test('HB-1015 add. 21: the enumeration walk cap is paid once, never re-listed', 
 		(error) => error?.code === 'auth-state/corrupt-record'
 	)
 	assert.equal(counter.listCalls, 1)
-	assert.ok(counter.reads <= 50_001, `element reads ${counter.reads}`)
+	assert.ok(counter.reads <= 1_000_001, `element reads ${counter.reads}`)
 })
 
 test('HB-1015 add. 21 control: per-id loads keep working beside the over-cap key', async () => {

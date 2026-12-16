@@ -306,7 +306,10 @@ const steadyState = async (rig) => {
 
 // ---- HB-621: pkmsg redelivery ------------------------------------------------
 
-test('HB-621: redelivering a committed pkmsg 3x re-sends the receipt, counts no failure, resets nothing', async () => {
+// Batch 3.0.25 amendment (HB-561 add. 1): a redelivery of an
+// already-receipted id no longer re-sends the confirmed
+// receipt; the no-failure/no-reset guarantees are unchanged.
+test('HB-621: redelivering a committed pkmsg 3x counts no failure, resets nothing, re-sends no receipt', async () => {
 	const rig = await makeRig()
 	const { b, port, events, service } = rig
 	const m1 = await stanzaFromB(b, 'pesan satu', 'M1')
@@ -319,8 +322,8 @@ test('HB-621: redelivering a committed pkmsg 3x re-sends the receipt, counts no 
 		port.inject(m1)
 	}
 
-	await waitFor(() => port.deliveryReceiptsWithId('M1').length === 4, 'each redelivery re-sends the delivery receipt')
 	await settle()
+	assert.equal(port.deliveryReceiptsWithId('M1').length, 1, 'the confirmed receipt is not re-sent on redelivery')
 	assert.equal(events.decryptFailures.length, 0, 'a redelivery is not a decrypt failure')
 	assert.equal(events.escalations.length, 0)
 	assert.equal(rig.resets(), 0, 'the healthy session is never reset')
@@ -349,8 +352,8 @@ test('HB-627: redelivering a committed msg-type message 3x takes the dedup branc
 		port.inject(m1)
 	}
 
-	await waitFor(() => port.deliveryReceiptsWithId('M1').length === 4, 'each redelivery produces a receipt')
 	await settle()
+	assert.equal(port.deliveryReceiptsWithId('M1').length, 1, 'HB-561 add. 1: the confirmed receipt is not re-sent')
 	assert.equal(events.decryptFailures.length, 0, 'zero decrypt-failure events for legitimate redeliveries')
 	assert.equal(events.escalations.length, 0)
 	assert.equal(rig.resets(), 0, 'zero resets of the healthy session')
@@ -363,7 +366,7 @@ test('HB-627: redelivering a committed msg-type message 3x takes the dedup branc
 	service.dispose()
 })
 
-test('HB-627 (group): redelivering a committed group ciphertext re-sends the receipt with no failure events', async () => {
+test('HB-627 (group): redelivering a committed group ciphertext produces no failure events and no second receipt', async () => {
 	const rig = await makeRig()
 	const { a, b, port, events, service } = rig
 	const dist = await b.createGroupSession(GROUP)
@@ -383,8 +386,8 @@ test('HB-627 (group): redelivering a committed group ciphertext re-sends the rec
 		port.inject(g1)
 	}
 
-	await waitFor(() => port.deliveryReceiptsWithId('G1').length === 4, 'each group redelivery produces a receipt')
 	await settle()
+	assert.equal(port.deliveryReceiptsWithId('G1').length, 1, 'HB-561 add. 1: the confirmed receipt is not re-sent')
 	assert.equal(events.decryptFailures.length, 0, 'no decrypt-failure events for a committed group redelivery')
 	assert.equal(events.escalations.length, 0)
 	assert.equal(rig.resets(), 0)
@@ -418,7 +421,10 @@ const counterScenario = async (groupMode, nGroup, nCorrupt11) => {
 			port.inject(g1)
 		}
 
-		await waitFor(() => port.deliveryReceiptsWithId('G1').length === 1 + nGroup, 'group redeliveries receipted')
+		// HB-561 add. 1: redeliveries of the receipted id send
+		// no further receipt; settle lets them drain.
+		await settle()
+		assert.equal(port.deliveryReceiptsWithId('G1').length, 1, 'group redeliveries draw no second receipt')
 	} else {
 		// Corrupted (never committed) group ciphertexts: genuine
 		// group-channel failures that DO enter the counter — under

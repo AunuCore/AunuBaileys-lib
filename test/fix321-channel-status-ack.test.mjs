@@ -4,6 +4,11 @@
 // a duplicate event. A decoded status is now acked after its emit,
 // and a bounded dedupe on (channelJid, id) keeps redeliveries to
 // one event (still acked, so redelivery stops).
+// Amended batch 3.0.25 (HB-1051 addendum 2): the receiver
+// awaits the emit before acking, so emits/acks land a tick
+// after emitStatus — assertions flush first. Behaviour is
+// not loosened: same single emit, same acks, now ordered
+// after the emit settles.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -39,10 +44,15 @@ const makePort = () => {
 	}
 }
 
+const flush = async () => {
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => setImmediate(resolve))
+}
+
 const statusStanza = (id, from = CHANNEL) =>
 	node('status', { from, id, type: 'text', t: '1700000002' }, [node('plaintext', {}, buildMessageProto({ text: 'Status kanal' }))])
 
-test('HB-1051: a decoded channel status is emitted once and acked', () => {
+test('HB-1051: a decoded channel status is emitted once and acked', async () => {
 	const port = makePort()
 	const bus = new TypedBus()
 	const events = []
@@ -50,13 +60,14 @@ test('HB-1051: a decoded channel status is emitted once and acked', () => {
 	const receiver = new ChannelStatusReceiver(port, bus)
 	receiver.start()
 	port.emitStatus(statusStanza('ST-1'))
+	await flush()
 	assert.equal(events.length, 1)
 	assert.equal(port.sent.length, 1)
 	assert.deepEqual(port.sent[0], { tag: 'ack', attrs: { class: 'status', id: 'ST-1', to: CHANNEL, type: 'text' } })
 	receiver.dispose()
 })
 
-test('HB-1051: a redelivered status emits no duplicate but is acked again', () => {
+test('HB-1051: a redelivered status emits no duplicate but is acked again', async () => {
 	const port = makePort()
 	const bus = new TypedBus()
 	const events = []
@@ -64,10 +75,13 @@ test('HB-1051: a redelivered status emits no duplicate but is acked again', () =
 	const receiver = new ChannelStatusReceiver(port, bus)
 	receiver.start()
 	port.emitStatus(statusStanza('ST-1'))
+	await flush()
 	port.emitStatus(statusStanza('ST-1'))
+	await flush()
 	assert.equal(events.length, 1)
 	assert.equal(port.sent.length, 2)
 	port.emitStatus(statusStanza('ST-2'))
+	await flush()
 	assert.equal(events.length, 2)
 	assert.equal(port.sent.length, 3)
 	receiver.dispose()

@@ -114,7 +114,23 @@ class ByteReader {
 	}
 
 	utf8(length: number): string {
-		return new TextDecoder().decode(this.bytes(length))
+		// HB-1077: a non-fatal decode collapsed every invalid
+		// byte sequence to U+FFFD, so two distinct wire ids
+		// (0xff, 0xfe) decoded to the same string and collided
+		// in the dedup namespace the decoded id keys. Invalid
+		// UTF-8 is malformed wire, refused structured like
+		// every other malformed string form in this decoder.
+		try {
+			return new TextDecoder('utf-8', { fatal: true }).decode(this.bytes(length))
+		} catch (err) {
+			if (err instanceof CodecError) {
+				throw err
+			}
+
+			throw new CodecError('invalid-utf8', 'a binary string field carries bytes that are not valid UTF-8', {
+				length
+			})
+		}
 	}
 }
 
@@ -347,6 +363,18 @@ const readNode = (reader: ByteReader, depth: number, state: DecodeState): Binary
 	const attrCount = (listSize - 1) >> 1
 	for (let i = 0; i < attrCount; i++) {
 		const key = readString(reader, reader.byte(), 0, state)
+		// HB-1076: a repeated attribute key on one node was
+		// accepted last-wins, so a malformed frame carrying
+		// from=peer,from=attacker silently flipped the stanza
+		// identity the rest of the pipeline binds on. The
+		// encoder (a Record) can never produce a duplicate;
+		// the decoder refuses the ambiguity structured, the
+		// same discipline the proto and JSON layers apply.
+		// A single empty or '__proto__' key stays legal.
+		if (Object.prototype.hasOwnProperty.call(attrs, key)) {
+			throw new CodecError('duplicate-attr', `node carries attribute "${key}" more than once`, { key })
+		}
+
 		const value = readString(reader, reader.byte(), 0, state)
 		// defineProperty, not assignment: on a plain record, assigning
 		// the key '__proto__' is silently dropped by the prototype

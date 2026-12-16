@@ -32,6 +32,8 @@ export interface CatalogCollection {
 	id: string
 	name: string
 	products: CatalogProduct[]
+	/** HB-1072: the recorded Mex collections status facet (status_info), when the Mex read answered. */
+	status?: { status: string; canAppeal: boolean }
 }
 
 export interface ProductInput {
@@ -181,6 +183,308 @@ const parseProductList = (nodes: BinaryNode[]): CatalogProduct[] => {
 	}
 
 	return products
+}
+
+// ---- Mex catalog reads (HB-1072) --------------------------------------------------------------
+//
+// The recorded Mex catalog shapes: the product-catalog query
+// (query_id 29516483177936279, payload at
+// xwa_product_catalog_get_product_catalog) and the collections
+// query (query_id 29398139243143451, payload at
+// xwa_product_catalog_get_collections). Variables and response
+// fields are the recorded ones only — no query is invented here.
+// The Mex read is tried first and the recorded iq read remains
+// the fallback when the Mex surface does not answer.
+
+const CATALOG_MEX_QUERY_ID = '29516483177936279'
+const CATALOG_MEX_DATA_PATH = 'xwa_product_catalog_get_product_catalog'
+const CATALOG_COLLECTIONS_MEX_QUERY_ID = '29398139243143451'
+const CATALOG_COLLECTIONS_MEX_DATA_PATH = 'xwa_product_catalog_get_collections'
+
+/** HB-1072: Mex list entries one parse examines (the sibling examined-budget shape). */
+const MAX_MEX_CATALOG_EXAMINED = 4096
+
+/** HB-1072: longest Mex text field surfaced — a stated label, never a body. */
+const MAX_MEX_CATALOG_TEXT_LENGTH = 8192
+
+const isMexRecord = (value: unknown): value is Record<string, unknown> => {
+	try {
+		return typeof value === 'object' && value !== null && !Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const mexText = (record: Record<string, unknown>, key: string): string | undefined => {
+	let value: unknown
+	try {
+		value = record[key]
+	} catch {
+		return undefined
+	}
+
+	return typeof value === 'string' && value.length > 0 && value.length <= MAX_MEX_CATALOG_TEXT_LENGTH ? value : undefined
+}
+
+const mexPrice = (value: unknown): number | undefined => {
+	// HB-1072: an unusable Mex price is omitted, never
+	// fabricated as a free product (the HB-596 stance).
+	if (typeof value === 'number') {
+		return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined
+	}
+
+	if (typeof value === 'string' && /^[0-9]{1,15}$/.test(value)) {
+		return Number(value)
+	}
+
+	return undefined
+}
+
+const parseMexProduct = (value: unknown): CatalogProduct | undefined => {
+	if (!isMexRecord(value)) {
+		return undefined
+	}
+
+	const id = mexText(value, 'id')
+	if (id === undefined) {
+		return undefined
+	}
+
+	const imageUrls: string[] = []
+	let media: unknown
+	try {
+		media = value['media']
+	} catch {
+		media = undefined
+	}
+
+	if (isMexRecord(media)) {
+		let images: unknown
+		try {
+			images = media['images']
+		} catch {
+			images = undefined
+		}
+
+		if (Array.isArray(images)) {
+			const seenImageUrls = new Set<string>()
+			let examined = 0
+			for (const image of images) {
+				examined += 1
+				if (examined > MAX_PRODUCT_MEDIA_EXAMINED || imageUrls.length >= MAX_PRODUCT_IMAGE_URLS) {
+					break
+				}
+
+				if (!isMexRecord(image)) {
+					continue
+				}
+
+				const url = mexText(image, 'request_image_url') ?? mexText(image, 'original_image_url')
+				if (!isUsableProductImageUrl(url) || seenImageUrls.has(url)) {
+					continue
+				}
+
+				seenImageUrls.add(url)
+				imageUrls.push(url)
+			}
+		}
+	}
+
+	let isHiddenRaw: unknown
+	try {
+		isHiddenRaw = value['is_hidden']
+	} catch {
+		isHiddenRaw = undefined
+	}
+
+	const product: CatalogProduct = {
+		id,
+		isHidden: isHiddenRaw === true || isHiddenRaw === 'true',
+		imageUrls
+	}
+	const name = mexText(value, 'name')
+	if (name !== undefined) {
+		product.name = name
+	}
+
+	const description = mexText(value, 'description')
+	if (description !== undefined) {
+		product.description = description
+	}
+
+	const retailerId = mexText(value, 'retailer_id')
+	if (retailerId !== undefined) {
+		product.retailerId = retailerId
+	}
+
+	const url = mexText(value, 'url')
+	if (url !== undefined) {
+		product.url = url
+	}
+
+	const currency = mexText(value, 'currency')
+	if (currency !== undefined) {
+		product.currency = currency
+	}
+
+	let priceRaw: unknown
+	try {
+		priceRaw = value['price']
+	} catch {
+		priceRaw = undefined
+	}
+
+	const price = mexPrice(priceRaw)
+	if (price !== undefined) {
+		product.price = price
+	}
+
+	let statusInfo: unknown
+	try {
+		statusInfo = value['status_info']
+	} catch {
+		statusInfo = undefined
+	}
+
+	if (isMexRecord(statusInfo)) {
+		const reviewStatus = mexText(statusInfo, 'status')
+		if (reviewStatus !== undefined) {
+			product.reviewStatus = reviewStatus
+		}
+	}
+
+	return product
+}
+
+const parseMexProductList = (value: unknown): CatalogProduct[] => {
+	if (!Array.isArray(value)) {
+		throw new KernelError('service/invalid-response', 'mex catalog response carried no products list', {})
+	}
+
+	const products: CatalogProduct[] = []
+	let examined = 0
+	for (const entry of value) {
+		examined += 1
+		if (examined > MAX_MEX_CATALOG_EXAMINED) {
+			break
+		}
+
+		const product = parseMexProduct(entry)
+		if (product !== undefined) {
+			products.push(product)
+		}
+	}
+
+	return products
+}
+
+const parseMexCatalog = (payload: unknown): { products: CatalogProduct[]; nextPageCursor?: string } => {
+	if (!isMexRecord(payload)) {
+		throw new KernelError('service/invalid-response', 'mex catalog response carried no product_catalog payload', {})
+	}
+
+	let catalog: unknown
+	try {
+		catalog = payload['product_catalog']
+	} catch {
+		catalog = undefined
+	}
+
+	if (!isMexRecord(catalog)) {
+		throw new KernelError('service/invalid-response', 'mex catalog response carried no product_catalog payload', {})
+	}
+
+	let productsRaw: unknown
+	let paging: unknown
+	try {
+		productsRaw = catalog['products']
+		paging = catalog['paging']
+	} catch {
+		productsRaw = undefined
+		paging = undefined
+	}
+
+	const out: { products: CatalogProduct[]; nextPageCursor?: string } = { products: parseMexProductList(productsRaw) }
+	if (isMexRecord(paging)) {
+		const after = mexText(paging, 'after')
+		if (after !== undefined) {
+			out.nextPageCursor = after
+		}
+	}
+
+	return out
+}
+
+const parseMexCollections = (payload: unknown): { collections: CatalogCollection[] } => {
+	if (!isMexRecord(payload)) {
+		throw new KernelError('service/invalid-response', 'mex collections response carried no collections payload', {})
+	}
+
+	let collectionsRaw: unknown
+	try {
+		collectionsRaw = payload['collections']
+	} catch {
+		collectionsRaw = undefined
+	}
+
+	if (!Array.isArray(collectionsRaw)) {
+		throw new KernelError('service/invalid-response', 'mex collections response carried no collections list', {})
+	}
+
+	const collections: CatalogCollection[] = []
+	let examined = 0
+	for (const entry of collectionsRaw) {
+		examined += 1
+		if (examined > MAX_MEX_CATALOG_EXAMINED) {
+			break
+		}
+
+		if (!isMexRecord(entry)) {
+			continue
+		}
+
+		const id = mexText(entry, 'id')
+		if (id === undefined) {
+			continue
+		}
+
+		let productsRaw: unknown
+		try {
+			productsRaw = entry['products']
+		} catch {
+			productsRaw = undefined
+		}
+
+		const collection: CatalogCollection = {
+			id,
+			name: mexText(entry, 'name') ?? '',
+			products: Array.isArray(productsRaw) ? parseMexProductList(productsRaw) : []
+		}
+		let statusInfo: unknown
+		try {
+			statusInfo = entry['status_info']
+		} catch {
+			statusInfo = undefined
+		}
+
+		if (isMexRecord(statusInfo)) {
+			const status = mexText(statusInfo, 'status')
+			if (status !== undefined) {
+				let canAppealRaw: unknown
+				try {
+					canAppealRaw = statusInfo['can_appeal']
+				} catch {
+					canAppealRaw = undefined
+				}
+
+				collection.status = { status, canAppeal: canAppealRaw === true || canAppealRaw === 'true' }
+			}
+		}
+
+		collections.push(collection)
+	}
+
+	return { collections }
 }
 
 const toProductNode = (productId: string | undefined, input: ProductInput): BinaryNode => {
@@ -374,6 +678,11 @@ const toProductNode = (productId: string | undefined, input: ProductInput): Bina
 export class BusinessService implements DomainService {
 	readonly name = 'business'
 	private readonly iq: IqClient
+	// HB-631 addendum 11: the send-only services carried no
+	// dispose latch — a disposed service kept querying and
+	// emitting. The latch refuses every public surface after
+	// dispose; start() clears it (the chats shape).
+	private disposedFlag = false
 
 	constructor(
 		port: SessionPort,
@@ -382,10 +691,22 @@ export class BusinessService implements DomainService {
 		this.iq = new IqClient(port)
 	}
 
-	start(): void {}
-	dispose(): void {}
+	start(): void {
+		this.disposedFlag = false
+	}
+
+	dispose(): void {
+		this.disposedFlag = true
+	}
+
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the business service has been disposed', {})
+		}
+	}
 
 	async getCatalog(jid: string, limit?: number, cursor?: string): Promise<{ products: CatalogProduct[]; nextPageCursor?: string }> {
+		this.assertLive()
 		// HB-952: a non-string or empty jid was dropped by the
 		// encoder, so the catalog query departed with no target
 		// and resolved as if that target had answered. Refuse it
@@ -394,7 +715,37 @@ export class BusinessService implements DomainService {
 			throw new KernelError('service/invalid-request', 'getCatalog requires a non-empty string jid', {})
 		}
 
-		const params: BinaryNode[] = [textNode('limit', String(sanitizeLimit(limit, 10, 100))), textNode('width', '100'), textNode('height', '100')]
+		const size = sanitizeLimit(limit, 10, 100)
+		// HB-1072: the recorded Mex catalog read answers
+		// first (the recorded variables: allow_shop_source,
+		// 100x100 media, the page cursor as `after`); when
+		// the Mex surface does not answer, the recorded iq
+		// read below remains the fallback.
+		try {
+			const payload = await this.iq.queryMex<unknown>(
+				{
+					request: {
+						product_catalog: {
+							jid,
+							allow_shop_source: 'ALLOWSHOPSOURCE_TRUE',
+							width: '100',
+							height: '100',
+							limit: String(size),
+							...(cursor ? { after: cursor } : {})
+						}
+					}
+				},
+				CATALOG_MEX_QUERY_ID,
+				CATALOG_MEX_DATA_PATH
+			)
+			return parseMexCatalog(payload)
+		} catch {
+			// The Mex read did not answer — fall through to
+			// the iq read, whose own failure stays
+			// structured.
+		}
+
+		const params: BinaryNode[] = [textNode('limit', String(size)), textNode('width', '100'), textNode('height', '100')]
 		if (cursor) {
 			params.push(textNode('after', cursor))
 		}
@@ -435,6 +786,7 @@ export class BusinessService implements DomainService {
 		jid: string,
 		options?: { limit?: number; maxPages?: number }
 	): Promise<{ products: CatalogProduct[]; pagesFetched: number; truncated: boolean }> {
+		this.assertLive()
 		const maxPages = sanitizeLimit(options?.maxPages, DEFAULT_CATALOG_PAGES, MAX_CATALOG_PAGES)
 		const products: CatalogProduct[] = []
 		let cursor: string | undefined
@@ -460,12 +812,38 @@ export class BusinessService implements DomainService {
 	}
 
 	async getCollections(jid: string, limit?: number): Promise<{ collections: CatalogCollection[] }> {
+		this.assertLive()
 		// HB-952: same unguarded biz_jid as getCatalog above.
 		if (typeof jid !== 'string' || jid.length === 0) {
 			throw new KernelError('service/invalid-request', 'getCollections requires a non-empty string jid', {})
 		}
 
 		const size = sanitizeLimit(limit, 51, 200)
+		// HB-1072: the recorded Mex collections read answers
+		// first (collection_limit and item_limit both carry
+		// the page size, 100x100 media); the iq read below
+		// remains the fallback.
+		try {
+			const payload = await this.iq.queryMex<unknown>(
+				{
+					request: {
+						collections: {
+							biz_jid: jid,
+							collection_limit: String(size),
+							item_limit: String(size),
+							width: '100',
+							height: '100'
+						}
+					}
+				},
+				CATALOG_COLLECTIONS_MEX_QUERY_ID,
+				CATALOG_COLLECTIONS_MEX_DATA_PATH
+			)
+			return parseMexCollections(payload)
+		} catch {
+			// The Mex read did not answer — fall through to
+			// the iq read.
+		}
 		const result = await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'w:biz:catalog',
@@ -492,6 +870,7 @@ export class BusinessService implements DomainService {
 	}
 
 	async createProduct(product: ProductInput): Promise<CatalogProduct> {
+		this.assertLive()
 		// HB-1004 add. 37: one read of isHidden for the defaulting
 		// below; toProductNode snapshots the rest.
 		const isHidden = product?.isHidden
@@ -514,6 +893,7 @@ export class BusinessService implements DomainService {
 	}
 
 	async updateProduct(productId: string, product: ProductInput): Promise<CatalogProduct> {
+		this.assertLive()
 		const result = await this.iq.queryIq({
 			to: SERVER_JID,
 			xmlns: 'w:biz:catalog',
@@ -533,6 +913,7 @@ export class BusinessService implements DomainService {
 	}
 
 	async deleteProduct(productIds: string[]): Promise<{ deleted: number }> {
+		this.assertLive()
 		// HB-894: a non-array argument (a lone id string) reached
 		// the batch loop, whose .slice produced another string and
 		// whose .map then threw a raw TypeError — refuse the wrong
@@ -593,6 +974,7 @@ export class BusinessService implements DomainService {
 	}
 
 	async getOrderDetails(orderId: string, token?: string): Promise<OrderDetails> {
+		this.assertLive()
 		// HB-952: a non-string or empty orderId was dropped by the
 		// encoder, so the order query departed with no id and
 		// resolved as if that order had answered.
@@ -676,6 +1058,7 @@ export class BusinessService implements DomainService {
 	 * upload pipeline; the stanza is the recorded 'w:biz' delta shape.
 	 */
 	async updateCoverPhoto(jid: string, directPath: string): Promise<void> {
+		this.assertLive()
 		void jid
 		// HB-941: a non-string directPath was dropped by the
 		// encoder, so the cover-photo stanza departed without an
@@ -697,6 +1080,7 @@ export class BusinessService implements DomainService {
 	}
 
 	async removeCoverPhoto(jid: string, photoId: string): Promise<void> {
+		this.assertLive()
 		void jid
 		// HB-941: same hole as updateCoverPhoto — a non-string or
 		// empty photoId departed as a cover-photo stanza with no
@@ -714,6 +1098,10 @@ export class BusinessService implements DomainService {
 				content: [{ tag: 'cover_photo', attrs: { op: 'delete', id: photoId } }]
 			}
 		})
-		this.bus?.emit('settings.update', { coverPhoto: 'removed' })
+		// HB-631 addendum 11: an emit after an await re-checks
+		// the latch — a dispose during the query silences it.
+		if (!this.disposedFlag) {
+			this.bus?.emit('settings.update', { coverPhoto: 'removed' })
+		}
 	}
 }

@@ -26,5 +26,10 @@ test('item 29: a fileLength past the 1 GiB download ceiling is omitted', () => {
 test('item 29 controls: in-range lengths still ride, the ceiling itself stands', () => {
 	assert.equal(withLength(1234).media.fileLength, 1234)
 	assert.equal(withLength(GIB).media.fileLength, GIB)
-	assert.equal(withLength(0).media.fileLength, 0)
+	// Batch 3.0.25 amendment (item 115, HB-1042 addendum 21):
+	// the fileLength domain is now [1, ceiling] — a zero
+	// claim is out of domain and is not carried, so this
+	// fixture asserts the new contract instead of 0.
+	assert.equal(withLength(0).media.fileLength, undefined)
+	assert.equal(withLength(1).media.fileLength, 1)
 })

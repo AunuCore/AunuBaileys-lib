@@ -48,6 +48,7 @@ import { safeStringify, SessionError } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import type { Credentials } from '../kernel/session/creds.js'
 import { hasProvisionalPairingMarkers } from '../kernel/session/pairing-code.js'
+import { isLowOrderCurvePoint } from '../signal/signal-store.js'
 import type { AppVersionData, ClientPayloadData, DevicePropsData } from '../kernel/session/proto.js'
 import { BUNDLED_WA_VERSION } from './wa-version.js'
 
@@ -198,6 +199,55 @@ export interface RegistrationMaterial {
 	signedPreKey: { keyId: number; publicKey: Uint8Array; signature: Uint8Array }
 }
 
+// HB-729 addendum 23: a typo'd payload-option key (`webSubPlatfor`)
+// used to drop silently and the payload declared the default
+// profile instead of the host's pin. Unknown keys refuse up
+// front with this surface's structured verdict; the enumeration
+// itself is guarded against a throwing ownKeys trap.
+const PAYLOAD_OPTION_KEYS = new Set([
+	'passive',
+	'appVersion',
+	'platform',
+	'mcc',
+	'mnc',
+	'osVersion',
+	'manufacturer',
+	'device',
+	'osBuildNumber',
+	'phoneId',
+	'releaseChannel',
+	'localeLanguageIso6391',
+	'countryCode',
+	'webSubPlatform',
+	'connectType',
+	'connectReason',
+	'pushName',
+	'syncFullHistory',
+	'devicePropsOs',
+	'devicePropsPlatformType',
+	'requireFullSync'
+])
+const APP_VERSION_KEYS = new Set(['primary', 'secondary', 'tertiary', 'quaternary', 'quinary'])
+
+const rejectUnknownPayloadKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		throw new SessionError('bad-client-payload-options', `${what} could not be read (an accessor threw)`)
+	}
+
+	if (keys.length > 64) {
+		throw new SessionError('bad-client-payload-options', `${what} carries too many keys`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			throw new SessionError('bad-client-payload-options', `${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
 /** HB-1004 addendum 127: one payload-options field read, converting a throwing getter into the structured payload-options refusal. */
 const optRead = <T>(read: () => T): T => {
 	try {
@@ -217,6 +267,10 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 	}
 
 	const raw: ClientPayloadOptions = options ?? {}
+	if (options !== undefined) {
+		rejectUnknownPayloadKeys(raw as Record<string, unknown>, PAYLOAD_OPTION_KEYS, 'client payload options')
+	}
+
 	const appVersionRaw = optRead(() => raw.appVersion)
 	if (appVersionRaw !== undefined && (typeof appVersionRaw !== 'object' || appVersionRaw === null || isArrayValue(appVersionRaw))) {
 		throw new SessionError('bad-client-payload-options', 'appVersion must be an object with primary, secondary and tertiary parts')
@@ -224,6 +278,7 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 
 	let appVersion = appVersionRaw
 	if (appVersionRaw && typeof appVersionRaw === 'object') {
+		rejectUnknownPayloadKeys(appVersionRaw as unknown as Record<string, unknown>, APP_VERSION_KEYS, 'appVersion')
 		const primary = optRead(() => appVersionRaw.primary)
 		const secondary = optRead(() => appVersionRaw.secondary)
 		const tertiary = optRead(() => appVersionRaw.tertiary)
@@ -257,6 +312,111 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 	const devicePropsOs = optRead(() => raw.devicePropsOs)
 	const devicePropsPlatformType = optRead(() => raw.devicePropsPlatformType)
 	const requireFullSync = optRead(() => raw.requireFullSync)
+	// HB-982 addendum 143: the snapshot validates VALUES with
+	// the composer's own validators, not only the key set. A
+	// permanently invalid option (platform -1, a blank mcc, a
+	// non-boolean passive) used to snapshot cleanly at
+	// construction and fail only inside the handshake — after
+	// the transport connected — so permanent config burned
+	// pairing attempts into failed+cooldown on every
+	// reconnect. The snapshot is the construction boundary
+	// (createClient snapshots here), so the refusal lands
+	// before any connect attempt exists. composeClientPayload
+	// re-validates the same fields on its own snapshot; the
+	// verdicts are identical by construction.
+	if (appVersion !== undefined) {
+		requireVersionPart(appVersion.primary, 'primary')
+		requireVersionPart(appVersion.secondary, 'secondary')
+		requireVersionPart(appVersion.tertiary, 'tertiary')
+		if (appVersion.quaternary !== undefined) {
+			requireVersionPart(appVersion.quaternary, 'quaternary')
+		}
+
+		if (appVersion.quinary !== undefined) {
+			requireVersionPart(appVersion.quinary, 'quinary')
+		}
+	}
+
+	if (passive !== undefined && typeof passive !== 'boolean') {
+		throw new SessionError('bad-client-payload-options', `passive must be a boolean, got ${typeof passive}`)
+	}
+
+	if (syncFullHistory !== undefined && typeof syncFullHistory !== 'boolean') {
+		throw new SessionError('bad-client-payload-options', `syncFullHistory must be a boolean, got ${typeof syncFullHistory}`)
+	}
+
+	if (requireFullSync !== undefined && typeof requireFullSync !== 'boolean') {
+		throw new SessionError('bad-client-payload-options', `requireFullSync must be a boolean, got ${typeof requireFullSync}`)
+	}
+
+	if (platform !== undefined) {
+		requireNonNegativeInt(platform, 'platform')
+	}
+
+	if (releaseChannel !== undefined) {
+		requireNonNegativeInt(releaseChannel, 'releaseChannel')
+	}
+
+	if (webSubPlatform !== undefined) {
+		requireNonNegativeInt(webSubPlatform, 'webSubPlatform')
+	}
+
+	if (connectType !== undefined) {
+		requireNonNegativeInt(connectType, 'connectType')
+	}
+
+	if (connectReason !== undefined) {
+		requireNonNegativeInt(connectReason, 'connectReason')
+	}
+
+	if (devicePropsPlatformType !== undefined) {
+		requireNonNegativeInt(devicePropsPlatformType, 'devicePropsPlatformType')
+	}
+
+	if (mcc !== undefined) {
+		requireStringField(mcc, 'mcc')
+	}
+
+	if (mnc !== undefined) {
+		requireStringField(mnc, 'mnc')
+	}
+
+	if (osVersion !== undefined) {
+		requireStringField(osVersion, 'osVersion')
+	}
+
+	if (manufacturer !== undefined) {
+		requireStringField(manufacturer, 'manufacturer')
+	}
+
+	if (device !== undefined) {
+		requireStringField(device, 'device')
+	}
+
+	if (osBuildNumber !== undefined) {
+		requireStringField(osBuildNumber, 'osBuildNumber')
+	}
+
+	if (phoneId !== undefined) {
+		requireStringField(phoneId, 'phoneId')
+	}
+
+	if (localeLanguageIso6391 !== undefined) {
+		requireStringField(localeLanguageIso6391, 'localeLanguageIso6391')
+	}
+
+	if (countryCode !== undefined) {
+		requireStringField(countryCode, 'countryCode')
+	}
+
+	if (devicePropsOs !== undefined) {
+		requireStringField(devicePropsOs, 'devicePropsOs')
+	}
+
+	if (pushName !== undefined) {
+		requireStringField(pushName, 'pushName', MAX_PUSH_NAME_LENGTH)
+	}
+
 	return {
 		...(appVersion !== undefined ? { appVersion } : {}),
 		...(passive !== undefined ? { passive } : {}),
@@ -359,8 +519,8 @@ const typedArrayByteLength = Object.getOwnPropertyDescriptor(
 // HB-1004 addendum 187: the intrinsic getter throws a raw
 // TypeError on a Proxy-wrapped view — measure defensively so an
 // unmeasurable view takes the structured refusal below, and copy
-// through the intrinsic subarray, never the view's own member
-// (a throwing shadow escaped raw from the composer).
+// per index, never through the view's own members (a throwing
+// shadow escaped raw from the composer; addendum 302).
 const intrinsicByteLength = (bytes: Uint8Array): number => {
 	try {
 		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
@@ -368,10 +528,6 @@ const intrinsicByteLength = (bytes: Uint8Array): number => {
 		return -1
 	}
 }
-
-const typedArraySubarray = Uint8Array.prototype.subarray as (this: Uint8Array, begin?: number, end?: number) => Uint8Array
-
-const intrinsicSubarray = (bytes: Uint8Array, begin: number, end?: number): Uint8Array => typedArraySubarray.call(bytes, begin, end)
 
 const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly number[]): Uint8Array => {
 	// HB-1004 addendum 248: the instanceof gate itself is
@@ -386,7 +542,15 @@ const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly num
 	// caller's array handed over live let a post-compose mutation
 	// rewrite eIdent/eSkeyVal/eSkeySig before the handshake read
 	// them.
-	const copy = Buffer.from(intrinsicSubarray(value, 0, byteLength))
+	// HB-1004 addendum 302: the copy is per-index into an
+	// owned allocation — the intrinsic subarray builds its
+	// result through Symbol.species, and a fabricating
+	// species silently substituted foreign key bytes for
+	// the measured view (the creds copyBytes shape).
+	const copy = Buffer.alloc(byteLength)
+	for (let index = 0; index < byteLength; index += 1) {
+		copy[index] = value[index] as number
+	}
 
 	// HB-945 addendum 1: a 33-byte public key is the prefixed
 	// form only when byte 0 is the 0x05 type byte — any other
@@ -418,6 +582,16 @@ const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly num
 // Accept either provider form and always emit the prefixed form.
 const requirePrefixedPublicKey = (value: Uint8Array, label: string): Uint8Array => {
 	const key = requireKeyBytes(value, label, [32, 33])
+	// HB-945 addendum 2: shape is not point validity — an
+	// all-zero or small-order u-coordinate passed the length
+	// and prefix gates and composed into eIdent/eSkeyVal as
+	// an identity no peer can use, while the creds boundary
+	// refuses the same material. Judge the point on the
+	// intrinsic copy, with the tree's one low-order probe.
+	const rawPoint = key.length === 33 ? key.subarray(1) : key
+	if (isLowOrderCurvePoint(rawPoint)) {
+		throw new SessionError('bad-credentials', `${label} is an all-zero or low-order curve point, not a usable public key`)
+	}
 	if (key.length === 33) {
 		if (key[0] !== 0x05) {
 			throw new SessionError('bad-credentials', `${label} carries a 33-byte public key without the 0x05 type prefix`)
@@ -593,7 +767,11 @@ export const composeClientPayload = (
 
 	const meRaw = hostRead(() => creds.me)
 	let me: { id: string; name?: string } | undefined
-	if (meRaw !== undefined && meRaw !== null) {
+	// HB-975 addendum 70: only an absent me is absent — a
+	// present null/falsy me used to compose a registration
+	// payload where the creds boundary refuses the same
+	// input as bad-credentials.
+	if (meRaw !== undefined) {
 		if (typeof meRaw !== 'object' || isArrayValue(meRaw)) {
 			throw new SessionError('bad-credentials', 'credentials.me.id must be a string')
 		}
@@ -775,6 +953,14 @@ export const composeClientPayload = (
 		signature: signedPreKeyRaw.signature
 	}))
 	const registrationId = hostRead(() => creds.registrationId)
+	// HB-974 addendum 52: the registrationId takes the creds
+	// boundary's 14-bit domain here too — encodeBigEndian's
+	// byte-width check alone composed eRegid values (20000,
+	// 2^32-1) that normalizeCredentials refuses, so hand-built
+	// creds paired against an id no re-normalisation accepts.
+	if (!Number.isSafeInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
+		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`)
+	}
 	const identityKeyRaw = hostRead(() => creds.identityKey)
 	const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !isArrayValue(identityKeyRaw) ? identityKeyRaw.publicKey : undefined))
 	const versionString = `${appVersion.primary}.${appVersion.secondary}.${appVersion.tertiary}`

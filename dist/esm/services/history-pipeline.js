@@ -52,6 +52,8 @@ import { decodeHistorySync } from './history-proto.js';
 export const PROCESSABLE_HISTORY_TYPES = Object.freeze([0, 4, 3, 2, 6, 5, 1]);
 /** Default pause horizon for a RECENT sync: a chunk arriving later than this after the previous one reads as paused. */
 export const HISTORY_SYNC_PAUSED_TIMEOUT_MS = 120_000;
+/** Default bound on one history media download (HB-1043 addendum 25): the media service's own timeout class. */
+export const HISTORY_SYNC_DOWNLOAD_TIMEOUT_MS = 120_000;
 const SYNC_TYPE_INITIAL_BOOTSTRAP = 0;
 const SYNC_TYPE_RECENT = 3;
 const SYNC_TYPE_FULL = 2;
@@ -132,9 +134,24 @@ const hostRead = (read, code) => {
         return fail(code, 'history sync input could not be read (an accessor threw)');
     }
 };
-/** Address-form check: a LID address is the one whose domain is the lid domain; a PN address carries the classic user domain. */
-const isLidJid = (jid) => jid.endsWith('@lid');
-const isPnJid = (jid) => jid.endsWith('@s.whatsapp.net');
+/**
+ * HB-1018 addendum 101: an address form binds only as a
+ * capped digit segment in its own domain — the suffix
+ * alone let a swapped-domain pair, a non-JID string, a
+ * group address and a 200-digit ghost all surface as
+ * LID↔PN mappings (and as chat address fields) the host
+ * then trusted as identity facts. The cap counts
+ * significant digits (leading zeros strip first),
+ * mirroring the receive pipeline's segment discipline;
+ * a device suffix rides along.
+ */
+const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+const isBoundUserJid = (jid, domain) => {
+    const match = new RegExp(`^(\\d+)(?::\\d+)?@${domain}$`).exec(jid);
+    return match !== null && isCappedDigitSegment(match[1]);
+};
+const isLidJid = (jid) => isBoundUserJid(jid, 'lid');
+const isPnJid = (jid) => isBoundUserJid(jid, 's\\.whatsapp\\.net');
 const sanitizeCount = (value, max) => {
     if (value === undefined || !Number.isFinite(value) || value < 0) {
         return undefined;
@@ -222,16 +239,20 @@ const toHistoryChat = (conversation) => {
     if (conversation.ephemeralExpiration !== undefined) {
         chat.ephemeralExpiration = conversation.ephemeralExpiration;
     }
-    if (conversation.pnJid !== undefined) {
+    // HB-1018 addendum 101: chat address fields surface
+    // only inside their own domain binding — a group
+    // address in pnJid or a non-JID accountLid used to
+    // ride verbatim into the host's chat record.
+    if (conversation.pnJid !== undefined && isPnJid(conversation.pnJid)) {
         chat.pnJid = conversation.pnJid;
     }
-    if (conversation.lidJid !== undefined) {
+    if (conversation.lidJid !== undefined && isLidJid(conversation.lidJid)) {
         chat.lidJid = conversation.lidJid;
     }
     if (conversation.username !== undefined && !hasLoneSurrogate(conversation.username)) {
         chat.username = conversation.username;
     }
-    if (conversation.accountLid !== undefined) {
+    if (conversation.accountLid !== undefined && isLidJid(conversation.accountLid)) {
         chat.accountLid = conversation.accountLid;
     }
     // Only the LAST message of the conversation rides on the chat
@@ -326,15 +347,27 @@ export const processHistoryDocument = (document) => {
         result.progress = progress;
     }
     const mappingKeys = new Set();
+    // HB-1018 addendum 101: mappings are one-to-one
+    // identity facts — a LID already bound to one PN (or
+    // a PN to one LID) refuses a conflicting second
+    // binding instead of emitting both for the host to
+    // pick between. First binding wins.
+    const pnByLid = new Map();
+    const lidByPn = new Map();
     const addMapping = (lid, pn) => {
-        if (lid.length === 0 || pn.length === 0) {
+        if (!isLidJid(lid) || !isPnJid(pn)) {
             return;
         }
         const key = `${lid}\n${pn}`;
         if (mappingKeys.has(key)) {
             return;
         }
+        if ((pnByLid.has(lid) && pnByLid.get(lid) !== pn) || (lidByPn.has(pn) && lidByPn.get(pn) !== lid)) {
+            return;
+        }
         mappingKeys.add(key);
+        pnByLid.set(lid, pn);
+        lidByPn.set(pn, lid);
         result.lidPnMappings.push({ lid, pn });
     };
     for (const mapping of snapshotList(() => document.phoneNumberToLidMappings)) {
@@ -486,6 +519,9 @@ export class HistorySyncService {
     downloader;
     shouldSyncHistoryMessage;
     pausedTimeoutMs;
+    downloadTimeoutMs;
+    /** HB-1043 addendum 25: in-flight download waits dispose() settles at once; each wait removes its own entry as it settles, so nothing accumulates on the instance (addendum 26). */
+    disposedWaiters = new Set();
     /** True until the first chunk this instance processes (see the isLatest boundary note in the file header). */
     processedAnyChunk = false;
     bootstrapCompleted = false;
@@ -519,6 +555,7 @@ export class HistorySyncService {
             fail('invalid-request', 'HistorySyncService shouldSyncHistoryMessage must be a function when supplied');
         }
         const pausedTimeoutMs = hostRead(() => options.pausedTimeoutMs, 'invalid-request');
+        const downloadTimeoutMs = hostRead(() => options.downloadTimeoutMs, 'invalid-request');
         this.busEmit = busEmit.bind(bus);
         this.downloader =
             downloader === undefined
@@ -531,6 +568,10 @@ export class HistorySyncService {
             pausedTimeoutMs !== undefined && Number.isFinite(pausedTimeoutMs) && pausedTimeoutMs > 0
                 ? Math.min(Math.round(pausedTimeoutMs), MAX_TIMER_MS)
                 : HISTORY_SYNC_PAUSED_TIMEOUT_MS;
+        this.downloadTimeoutMs =
+            downloadTimeoutMs !== undefined && Number.isFinite(downloadTimeoutMs) && downloadTimeoutMs > 0
+                ? Math.min(Math.round(downloadTimeoutMs), MAX_TIMER_MS)
+                : HISTORY_SYNC_DOWNLOAD_TIMEOUT_MS;
     }
     /** Emit one history event through the bound snapshot, isolated (HB-1004 addendum 268). */
     emitHistory(event, payload) {
@@ -554,10 +595,15 @@ export class HistorySyncService {
         // would re-report the next chunk as the latest.
         this.disposed = false;
     }
-    /** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. */
+    /** Clear the owned pause timer and latch the service shut: a disposed service processes and emits nothing. In-flight downloads settle at once (HB-1043 addendum 25) instead of parking their handleNotification callers past the dispose. */
     dispose() {
         this.disposed = true;
         this.clearRecentTimer();
+        const waiters = [...this.disposedWaiters];
+        this.disposedWaiters.clear();
+        for (const waiter of waiters) {
+            waiter();
+        }
     }
     /**
      * Route one parsed history-sync notification. Returns true when
@@ -600,6 +646,13 @@ export class HistorySyncService {
             return false;
         }
         const chunkBytes = await this.fetchChunkBytes(notification);
+        if (chunkBytes === undefined) {
+            // HB-1043 addendum 25: dispose settled the
+            // in-flight download — the notification is
+            // refused like the post-download disposed
+            // check below refuses it.
+            return false;
+        }
         // HB-987: dispose() during the download must stop the
         // pipeline here — the disposed check at the head of this
         // method ran before the await, so a chunk whose download
@@ -660,7 +713,7 @@ export class HistorySyncService {
         this.trackStatus(effectiveSyncType, progress);
         return true;
     }
-    /** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. */
+    /** Obtain the inflated HistorySync bytes for one notification: inline payload first, media download otherwise. Undefined only when dispose settled an in-flight download (HB-1043 addendum 25). */
     async fetchChunkBytes(notification) {
         const inline = hostRead(() => notification.initialHistBootstrapInlinePayload, 'invalid-history-sync');
         if (inline !== undefined) {
@@ -719,14 +772,64 @@ export class HistorySyncService {
         // live seam that throws). Structured failures from
         // the media service pass through as themselves.
         let plaintext;
+        // HB-1043 addendum 25: the download await is
+        // bounded and dispose-settled (the addendum 11
+        // discipline this pipeline missed) — a downloader
+        // that never settles used to park
+        // handleNotification forever, and dispose()
+        // settled nothing. The timer is owned here and
+        // cleared as the download settles; the dispose
+        // waiter removes itself on settle, so no
+        // registration outlives its wait (addendum 26).
+        // A late download settlement is consumed by the
+        // race handlers, never orphaned.
+        let timer;
+        let onDisposed;
         try {
-            plaintext = await adoptThenable(downloader.downloadMedia(request));
+            const outcome = await new Promise((resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new KernelError('service/history-sync-download-timeout', `the history media download did not settle within ${this.downloadTimeoutMs} ms`, { timeoutMs: this.downloadTimeoutMs }));
+                }, this.downloadTimeoutMs);
+                onDisposed = () => {
+                    resolve({ disposed: true });
+                };
+                if (this.disposed) {
+                    resolve({ disposed: true });
+                    return;
+                }
+                this.disposedWaiters.add(onDisposed);
+                let started;
+                try {
+                    started = adoptThenable(downloader.downloadMedia(request));
+                }
+                catch (error) {
+                    reject(error);
+                    return;
+                }
+                started.then((value) => {
+                    resolve({ disposed: false, value });
+                }, (error) => {
+                    reject(error);
+                });
+            });
+            if (outcome.disposed) {
+                return undefined;
+            }
+            plaintext = outcome.value;
         }
         catch (error) {
             if (isKernelErrorValue(error)) {
                 throw error;
             }
             return fail('history-sync-download-failed', 'the history media download failed');
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+            if (onDisposed !== undefined) {
+                this.disposedWaiters.delete(onDisposed);
+            }
         }
         if (!isBytesValue(plaintext) || intrinsicByteLength(plaintext) <= 0) {
             fail('invalid-history-sync', 'the history download returned no bytes');

@@ -279,7 +279,11 @@ test('HB-609 add. 10: a commit-failed id stays recognised after 1000 newer commi
 	await waitFor(() => events.decryptFailures.filter((event) => event.id === 'C-0').length === 3, 'the redeliveries were answered', FLOOD_ATTEMPTS)
 	assert.equal(events.escalations.length, 0, 'redeliveries of a commit-failed id never escalate — the record survived eviction in the second tier')
 	assert.deepEqual(signal.resetPeerIds, [], 'no session reset was triggered')
-	assert.equal(port.retryReceipts().length, 0, 'no retry receipt was sent for the commit-failed id')
+	// Batch 3.0.25 amendment (HB-609 add. 96): recognition now
+	// also draws the recovery receipt on decrypt-failed
+	// redeliveries; the no-escalation guarantee above is the
+	// recognition proof that survives eviction.
+	assert.equal(port.retryReceipts().length, 3, 'each recognised redelivery drew its recovery receipt')
 	service.dispose()
 })
 
@@ -306,7 +310,8 @@ test('HB-609 add. 10: a commit-failed id is recognised on redelivery without any
 	await waitFor(() => events.decryptFailures.filter((event) => event.id === 'C-KEEP').length === 3, 'the redeliveries were answered')
 	assert.equal(events.escalations.length, 0)
 	assert.deepEqual(signal.resetPeerIds, [])
-	assert.equal(port.retryReceipts().length, 0)
+	// Batch 3.0.25 amendment (HB-609 add. 96): recovery receipts.
+	assert.equal(port.retryReceipts().length, 3)
 	service.dispose()
 })
 

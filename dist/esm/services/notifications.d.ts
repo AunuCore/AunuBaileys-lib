@@ -50,6 +50,17 @@ export declare class NotificationsService implements DomainService {
      * clears it only on a fresh commit.
      */
     private stopped;
+    /**
+     * HB-631 addendum 17: the parse generation. The
+     * stopped latch silences a stanza's remaining emits
+     * after a reentrant dispose (addendum 6), but a
+     * reentrant dispose -> start clears the latch, so
+     * the stanza's remaining children published into
+     * the new lifecycle as fresh facts. handle() pins
+     * the generation; dispose and start move it; every
+     * parse emit/callback checks its pin.
+     */
+    private generation;
     private readonly options;
     /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted

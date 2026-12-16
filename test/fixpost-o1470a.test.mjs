@@ -283,8 +283,11 @@ test('O-1470-A(a) control: a successful decrypt keeps the locked decrypt -> comm
 	service.start()
 
 	port.inject(incomingFrom(B_JID, 'OK-1'))
-	await waitFor(() => upserts.length === 1, 'upsert event')
-	assert.deepEqual(order, ['commit', 'receipt'], 'the locked order is unchanged on the success path')
+	await waitFor(() => upserts.length === 1 && order.length === 3, 'upsert event and marker clear')
+	// Batch 3.0.25 amendment (HB-698 add. 47): the second
+	// commit clears the durable announcePending marker after
+	// the announce; the receipt still follows the first commit.
+	assert.deepEqual(order, ['commit', 'receipt', 'commit'], 'the locked order is unchanged on the success path')
 	assert.equal(port.receipts().length, 1)
 	assert.equal(port.receipts()[0].attrs.type, undefined, 'the success receipt is a plain delivery receipt, not a retry request')
 	assert.equal(port.retryReceipts().length, 0)

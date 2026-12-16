@@ -113,6 +113,27 @@ const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 	return value as Record<string, unknown>
 }
 
+// HB-729 addendum 22: an unrecognised schedule-input key
+// is refused, not dropped — a misspelt sendAt/id/iv key
+// used to schedule under defaults in silence. Runs on
+// the caller's original record (the registry snapshots
+// known fields only, so the gate must precede it).
+const rejectUnknownScheduleKeys = (record: Record<string, unknown>): void => {
+	const known = new Set(['chatId', 'content', 'sendAtSeconds', 'nowSeconds', 'id', 'iv'])
+	let keys: string[] = []
+	try {
+		keys = Object.keys(record)
+	} catch {
+		fail('invalid-input', 'schedule input could not be read')
+	}
+
+	for (const key of keys as string[]) {
+		if (!known.has(key)) {
+			fail('invalid-input', `schedule input received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
 const reqString = (value: unknown, what: string): string => {
 	if (typeof value !== 'string' || value.length === 0) {
 		fail('invalid-input', `${what} must be a non-empty string`, { what })
@@ -184,6 +205,10 @@ const canonicalScheduledChatId = (chatId: string): string => {
 	return `${user}@${parsed.server}`
 }
 
+/** The capped digit segment every send gate binds (HB-1031 addendum 3): at most 32 significant digits, leading zeros stripped first. */
+const isCappedDigitSegment = (segment: string): boolean =>
+	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
+
 export type ScheduledTargetKind = 'chat' | 'newsletter'
 
 export interface ScheduleWindow {
@@ -201,9 +226,20 @@ export const scheduledTargetKindOf = (chatId: unknown): ScheduledTargetKind => {
 	// classified as a user and scheduled to a ghost peer.
 	// The user part takes the digit shape its domain
 	// carries everywhere else in the tree.
+	// HB-1031 addendum 3: the digit shape takes the
+	// significant-segment cap every send gate applies
+	// (HB-858 addendum 14: one target, one verdict, at
+	// every gate) — a 40-digit user or group scheduled
+	// cleanly here while the send path refused the same
+	// target.
 	const parsed = parseJid(id)
-	const digitUser = parsed !== undefined && /^\d+$/.test(parsed.user)
-	const digitGroup = parsed !== undefined && /^\d+(-\d+)?$/.test(parsed.user)
+	const digitUser = parsed !== undefined && isCappedDigitSegment(parsed.user)
+	const digitGroup =
+		parsed !== undefined &&
+		(() => {
+			const segments = parsed.user.split('-')
+			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+		})()
 	if (kind === 'newsletter' && digitUser) {
 		return 'newsletter'
 	}
@@ -468,6 +504,7 @@ const fNum = (fields: ProtoField[], field: number): number | undefined => {
  */
 export const encodeScheduledMessage = (input: ScheduleMessageInput, revealKey: unknown): ScheduledEnvelope => {
 	const record = reqRecord(input, 'schedule input')
+	rejectUnknownScheduleKeys(record)
 	// HB-1004 addenda 28 + 11: snapshot every field exactly
 	// once, and deep-snapshot the content — the registry key,
 	// the envelope chatId, the media cap and the encoded bytes
@@ -736,6 +773,7 @@ export class ScheduledMessageRegistry {
 	/** Validate, encode and register one scheduled message under the reveal key. */
 	add(input: ScheduleMessageInput, revealKey: unknown): ScheduledEntry {
 		const record = reqRecord(input, 'schedule input')
+		rejectUnknownScheduleKeys(record)
 		// Snapshot the input once (HB-1004 addendum 28): the
 		// registry key below and the envelope encode must read
 		// the same chatId/content, not two getter answers.

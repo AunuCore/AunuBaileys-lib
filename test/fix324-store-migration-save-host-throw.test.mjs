@@ -103,15 +103,18 @@ test('HB-676 add.106: a revoked throw from a save becomes apply-failed, not a ra
 	await rejectsApplyFailed(applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore }), 'signed-pre-key', true)
 })
 
-test('HB-676 add.106: a KernelError from the store passes through unchanged', async () => {
+test('HB-676 add.133: a KernelError from the store wraps with slot/partial context, keeping its code as the cause', async () => {
 	const result = await genuineResult()
 	const signalStore = new InMemorySignalStore()
 	signalStore.savePreKey = async () => {
 		throw new KernelError('signal/invalid-record', 'store verdict')
 	}
 	await assert.rejects(applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore }), (err) => {
-		assert.equal(err.code, 'signal/invalid-record')
-		assert.equal(err.message, 'store verdict')
+		assert.equal(err.code, 'migration/apply-failed')
+		assert.equal(err.context?.slot, 'pre-key')
+		assert.equal(err.context?.partial, true, 'creds landed before the failure')
+		assert.equal(err.context?.causeCode, 'signal/invalid-record', 'the store verdict survives as the cause')
+		assert.match(err.message, /store verdict/)
 		return true
 	})
 })

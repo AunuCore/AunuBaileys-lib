@@ -35,7 +35,7 @@ const chunk = (cc, data) => {
 	return out
 }
 const vp8lWebP = () => {
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, 7 | (7 << 14), true)
 	const body = chunk('VP8L', data)

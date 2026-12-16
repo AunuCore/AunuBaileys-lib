@@ -70,6 +70,15 @@ export declare class WsTransport implements Transport {
     constructor(options: WsTransportOptions);
     get state(): TransportState;
     connect(): Promise<void>;
+    /**
+     * HB-982 addendum 131: refuse a send that would push the
+     * socket's queued backlog past the cap. The refusal
+     * terminates the socket into the failure-close path (the
+     * HB-891 addendum 4 treatment): a peer that stopped
+     * reading is a broken session, and queueing more only
+     * grows memory while every tracked send hangs.
+     */
+    private assertSendBufferRoom;
     send(data: Uint8Array): void;
     sendTracked(data: Uint8Array): Promise<void>;
     close(): Promise<void>;

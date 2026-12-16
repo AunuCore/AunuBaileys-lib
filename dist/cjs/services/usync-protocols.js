@@ -112,7 +112,22 @@ const buildFeatureQueryElement = (features = exports.USYNC_FEATURES) => ({
     content: features.map((feature) => ({ tag: feature, attrs: {} }))
 });
 exports.buildFeatureQueryElement = buildFeatureQueryElement;
-/** Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape). */
+/** HB-982 addendum 128: feature children one parse examines (the sibling examined-budget shape). */
+const MAX_FEATURE_EXAMINED = 8192;
+/** HB-982 addendum 128: longest feature value / error text surfaced — a stated token, never a body. */
+const MAX_FEATURE_TEXT_LENGTH = 256;
+const RECORDED_FEATURE_TAGS = new Set(exports.USYNC_FEATURES);
+/**
+ * Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape).
+ * HB-982 addendum 128: the walk ran over the raw content array
+ * with no examined budget and no binding to the recorded feature
+ * set — 20.000 arbitrary tags surfaced as features and a revoked
+ * content proxy threw raw out of a parser contracted to
+ * service/invalid-response. The walk runs through the guarded
+ * child iterator under a budget, only recorded feature tags
+ * surface (first copy wins), and values and error text take the
+ * length cap.
+ */
 const parseFeatureUser = (user) => {
     if (!user) {
         throw new errors_js_1.KernelError('service/invalid-response', 'usync feature response carried no user node', {});
@@ -127,16 +142,25 @@ const parseFeatureUser = (user) => {
         const errorText = (0, iq_js_1.textOf)(errorNode);
         return {
             features: {},
-            ...(errorCode !== undefined ? { errorCode } : {}),
-            ...(errorText !== undefined ? { errorText } : {})
+            ...(errorCode !== undefined && errorCode.length <= MAX_FEATURE_TEXT_LENGTH ? { errorCode } : {}),
+            ...(errorText !== undefined && errorText.length <= MAX_FEATURE_TEXT_LENGTH ? { errorText } : {})
         };
     }
     const features = {};
-    for (const child of Array.isArray(featureNode.content) ? featureNode.content : []) {
-        if (child === null || typeof child !== 'object') {
+    let examined = 0;
+    for (const { tag, node: child } of (0, iq_js_1.iterateChildren)(featureNode)) {
+        examined += 1;
+        if (examined > MAX_FEATURE_EXAMINED) {
+            break;
+        }
+        if (!RECORDED_FEATURE_TAGS.has(tag) || features[tag] !== undefined) {
             continue;
         }
-        features[child.tag] = (0, iq_js_1.attrOf)(child, 'value') ?? (0, iq_js_1.textOf)(child) ?? '';
+        const value = (0, iq_js_1.attrOf)(child, 'value') ?? (0, iq_js_1.textOf)(child) ?? '';
+        if (value.length > MAX_FEATURE_TEXT_LENGTH) {
+            continue;
+        }
+        features[tag] = value;
     }
     return { features };
 };

@@ -18,11 +18,25 @@ const iq_js_1 = require("./iq.js");
 class MexTransportService {
     name = 'mex-transport';
     iq;
+    // HB-631 addendum 11: the send-only services carried no
+    // dispose latch — a disposed service kept querying. The
+    // latch refuses the public surface after dispose;
+    // start() clears it (the chats shape).
+    disposedFlag = false;
     constructor(port) {
         this.iq = new iq_js_1.IqClient(port);
     }
-    start() { }
-    dispose() { }
+    start() {
+        this.disposedFlag = false;
+    }
+    dispose() {
+        this.disposedFlag = true;
+    }
+    assertLive() {
+        if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the mex transport service has been disposed', {});
+        }
+    }
     /**
      * Run one Mex query through the recorded transport shape and return
      * the payload at data[dataPath]. GraphQL errors, a non-JSON body and
@@ -30,6 +44,7 @@ class MexTransportService {
      * never fabricated results.
      */
     async executeMexQuery(variables, queryId, dataPath) {
+        this.assertLive();
         if (!variables || typeof variables !== 'object' || Array.isArray(variables)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'executeMexQuery requires a variables object', {});
         }

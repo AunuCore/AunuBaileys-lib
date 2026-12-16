@@ -90,6 +90,28 @@ const hostReadPoll = (read, message) => {
         throw new KernelError('messages/invalid-poll', message);
     }
 };
+// HB-1004 addendum 287: instanceof on a revoked thrown
+// value throws afresh inside the catch that exists to
+// produce the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof KernelError;
+    }
+    catch {
+        return false;
+    }
+};
+const hostReadVote = (read, message) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
+        throw new KernelError('messages/invalid-vote', message);
+    }
+};
 /**
  * HB-982 addendum 77: bounded option snapshot — validation,
  * dedupe-free storage and the 64-option cap all happen during
@@ -114,7 +136,7 @@ const snapshotPollOptions = (options, boundary) => {
         }
     }
     catch (error) {
-        if (error instanceof KernelError) {
+        if (isKernelErrorValue(error)) {
             throw error;
         }
         throw new KernelError('messages/invalid-poll', `${boundary} options could not be read (an accessor threw)`);
@@ -292,6 +314,25 @@ export class PollManager {
         // is not an options record.
         if (!isRecord(opts)) {
             throw new KernelError('messages/invalid-poll', 'createPoll options must be an object when supplied');
+        }
+        // HB-729 addendum 22: an unrecognised option key is
+        // refused, not dropped — a misspelt secret/creator
+        // key used to create the poll under a fresh secret
+        // or no creator in silence.
+        {
+            const known = new Set(['selectableCount', 'messageSecret', 'creatorJid', 'groupMembers', 'groupPeerBundles']);
+            let keys = [];
+            try {
+                keys = Object.keys(opts);
+            }
+            catch {
+                throw new KernelError('messages/invalid-poll', 'createPoll options could not be read (an accessor threw)');
+            }
+            for (const key of keys) {
+                if (!known.has(key)) {
+                    throw new KernelError('messages/invalid-poll', `createPoll options received an unrecognised key: ${key}`, { key });
+                }
+            }
         }
         // HB-1018 addendum 36: a blank or control-bearing
         // name/option names no poll, and identifiers refuse
@@ -493,18 +534,28 @@ export class PollManager {
      * the voter's selection and surface in the results' unknown bucket.
      */
     ingestDecodedVote(input) {
-        if (!input || typeof input.pollId !== 'string' || typeof input.voter !== 'string' || !isArrayValue(input.selectedHashes)) {
+        // HB-1004 addendum 287: the input fields are
+        // snapshotted once under a guard — a throwing
+        // getter or iterator used to escape raw, and a
+        // duplicate flood walked unbounded before the
+        // distinct cap could bite (the encryptVote
+        // discipline, at the ingest site).
+        const unreadable = 'ingestDecodedVote input could not be read (an accessor threw)';
+        const pollId = hostReadVote(() => input?.pollId, unreadable);
+        const voter = hostReadVote(() => input?.voter, unreadable);
+        const selectedHashes = hostReadVote(() => input?.selectedHashes, unreadable);
+        if (typeof pollId !== 'string' || typeof voter !== 'string' || !isArrayValue(selectedHashes)) {
             throw new KernelError('messages/invalid-vote', 'ingestDecodedVote requires pollId, voter and a selectedHashes array');
         }
         // HB-950 addendum 3: the voter is a user address, not
         // any string — a ghost voter entered the aggregation
         // (and, on the wire path, the signing identity).
-        if (!isDigitUserAddress(input.voter)) {
+        if (!isDigitUserAddress(voter)) {
             throw new KernelError('messages/invalid-vote', 'ingestDecodedVote requires the voter to be a user address with a digit user part');
         }
-        const poll = this.polls.get(input.pollId);
+        const poll = this.polls.get(pollId);
         if (poll === undefined) {
-            throw new KernelError('messages/poll-not-found', `no poll is recorded under id "${input.pollId}"`, { pollId: input.pollId });
+            throw new KernelError('messages/poll-not-found', `no poll is recorded under id "${pollId}"`, { pollId });
         }
         // HB-950 addendum 2: a selection is a SET of option
         // hashes — the wire path stored duplicates verbatim and
@@ -514,24 +565,41 @@ export class PollManager {
         // bound the distinct count: a selection can name the
         // poll's options plus a bounded tail of unknown hashes
         // from a mismatched option list, never an unbounded set.
+        // HB-1004 addendum 287: the distinct cap bites during
+        // the walk and a separate examined budget bounds a
+        // duplicate flood; a throwing element getter is the
+        // structured refusal.
         const selection = [];
         const seenHashes = new Set();
         const selectionCap = Math.max(poll.options.length, 256);
-        for (const hash of input.selectedHashes) {
-            if (typeof hash !== 'string') {
-                throw new KernelError('messages/invalid-vote', 'every selected hash must be a string');
-            }
-            const normalized = hash.toLowerCase();
-            if (seenHashes.has(normalized)) {
-                continue;
-            }
-            seenHashes.add(normalized);
-            selection.push(normalized);
-            if (selection.length > selectionCap) {
-                throw new KernelError('messages/invalid-vote', 'a vote selects more distinct hashes than a poll selection may carry');
+        let examinedHashes = 0;
+        try {
+            for (const hash of selectedHashes) {
+                examinedHashes += 1;
+                if (examinedHashes > MAX_VOTE_HASHES_EXAMINED) {
+                    throw new KernelError('messages/invalid-vote', `ingestDecodedVote examines at most ${MAX_VOTE_HASHES_EXAMINED} selected hashes`);
+                }
+                if (typeof hash !== 'string') {
+                    throw new KernelError('messages/invalid-vote', 'every selected hash must be a string');
+                }
+                const normalized = hash.toLowerCase();
+                if (seenHashes.has(normalized)) {
+                    continue;
+                }
+                if (selection.length >= selectionCap) {
+                    throw new KernelError('messages/invalid-vote', 'a vote selects more distinct hashes than a poll selection may carry');
+                }
+                seenHashes.add(normalized);
+                selection.push(normalized);
             }
         }
-        if (poll.votes.get(input.voter) === undefined && !poll.voters.includes(input.voter)) {
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
+            }
+            throw new KernelError('messages/invalid-vote', 'ingestDecodedVote selectedHashes could not be read (an accessor threw)');
+        }
+        if (poll.votes.get(voter) === undefined && !poll.voters.includes(voter)) {
             // The voter list is the aggregation walk's authority, so it
             // must stay within the same bound as the votes map: a new
             // voter past the cap evicts the oldest voter (and their
@@ -542,9 +610,9 @@ export class PollManager {
                     poll.votes.delete(evicted);
                 }
             }
-            poll.voters.push(input.voter);
+            poll.voters.push(voter);
         }
-        poll.votes.set(input.voter, selection);
+        poll.votes.set(voter, selection);
     }
     /**
      * Ergonomic counterpart of ingestDecodedVote: the caller names the
@@ -560,9 +628,17 @@ export class PollManager {
         if (!input || typeof input !== 'object') {
             throw new KernelError('messages/invalid-vote', 'ingestVoteByOptions requires pollId, voter and a selectedOptions array');
         }
-        const poll = this.pollOf(input.pollId);
-        const selectedHashes = this.hashesForOptions(poll, input.selectedOptions);
-        this.ingestDecodedVote({ pollId: poll.id, voter: input.voter, selectedHashes });
+        // HB-1004 addendum 287: fields snapshotted once —
+        // a getter flip between the poll lookup and the
+        // ingest used to file the vote under a voter the
+        // lookup never judged.
+        const unreadable = 'ingestVoteByOptions input could not be read (an accessor threw)';
+        const pollId = hostReadVote(() => input.pollId, unreadable);
+        const voter = hostReadVote(() => input.voter, unreadable);
+        const selectedOptions = hostReadVote(() => input.selectedOptions, unreadable);
+        const poll = this.pollOf(pollId);
+        const selectedHashes = this.hashesForOptions(poll, selectedOptions);
+        this.ingestDecodedVote({ pollId: poll.id, voter, selectedHashes });
     }
     getResults(pollId) {
         const poll = this.polls.get(pollId);
@@ -744,7 +820,7 @@ export class PollManager {
             }
         }
         catch (error) {
-            if (error instanceof KernelError) {
+            if (isKernelErrorValue(error)) {
                 throw error;
             }
             throw new KernelError('messages/invalid-vote', 'encryptVote selectedHashes could not be read (an accessor threw)');
@@ -830,22 +906,39 @@ export class PollManager {
         if (!isArrayValue(selectedOptions)) {
             throw new KernelError('messages/invalid-vote', 'selectedOptions must be an array of option names');
         }
+        // HB-1004 addendum 287: the examined budget and the
+        // accessor guard join this walk too — a duplicate
+        // flood or a throwing element getter used to walk
+        // unbounded or escape raw.
         const hashes = [];
-        for (const option of selectedOptions) {
-            if (typeof option !== 'string' || option.length === 0) {
-                throw new KernelError('messages/invalid-vote', 'every selected option must be a non-empty option name');
+        let examined = 0;
+        try {
+            for (const option of selectedOptions) {
+                examined += 1;
+                if (examined > MAX_VOTE_HASHES_EXAMINED) {
+                    throw new KernelError('messages/invalid-vote', `selectedOptions examines at most ${MAX_VOTE_HASHES_EXAMINED} option names`);
+                }
+                if (typeof option !== 'string' || option.length === 0) {
+                    throw new KernelError('messages/invalid-vote', 'every selected option must be a non-empty option name');
+                }
+                const index = poll.options.indexOf(option);
+                if (index < 0) {
+                    throw new KernelError('messages/invalid-vote', `poll "${poll.id}" has no option named "${option}"`, {
+                        pollId: poll.id,
+                        option: option
+                    });
+                }
+                const hash = poll.optionHashes[index];
+                if (!hashes.includes(hash)) {
+                    hashes.push(hash);
+                }
             }
-            const index = poll.options.indexOf(option);
-            if (index < 0) {
-                throw new KernelError('messages/invalid-vote', `poll "${poll.id}" has no option named "${option}"`, {
-                    pollId: poll.id,
-                    option: option
-                });
+        }
+        catch (error) {
+            if (isKernelErrorValue(error)) {
+                throw error;
             }
-            const hash = poll.optionHashes[index];
-            if (!hashes.includes(hash)) {
-                hashes.push(hash);
-            }
+            throw new KernelError('messages/invalid-vote', 'selectedOptions could not be read (an accessor threw)');
         }
         return hashes;
     }

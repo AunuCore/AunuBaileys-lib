@@ -195,6 +195,13 @@ const makeClient = (rig, extra = {}) => {
 		url: 'ws://rig.invalid',
 		certRootPublicKey: rig.rootPair.publicKey,
 		certRootSerial: 0,
+		// Batch 3.0.25 amendment: pin the wire version so the
+		// handshake never waits on the live version fetch —
+		// these tests exercise reconnect/pairing timing, and
+		// the fetch's network latency (seconds on a proxied
+		// link) is not part of what they assert. Auto-catch
+		// has its own dedicated tests.
+		payloadOptions: { appVersion: { primary: 2, secondary: 3000, tertiary: 1056665813 } },
 		transportFactory: () => {
 			holder.transport = new FakeTransport(rig)
 			return holder.transport
@@ -342,7 +349,7 @@ test('payload composer without me composes a registration payload with the wire 
 	const raw = registeredRaw()
 	delete raw.me
 	const creds = normalizeCredentials(raw)
-	const payload = composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: new Uint8Array(32), signature: new Uint8Array(64) } })
+	const payload = composeClientPayload(creds, {}, { signedPreKey: { keyId: 1, publicKey: generateX25519KeyPair().publicKey, signature: new Uint8Array(64) } })
 	assert.equal(payload.username, undefined)
 	// HB-715 + auto-catch: the userAgent is always composed — platform
 	// and the bundled floor version are wire defaults now, not inventions
@@ -625,6 +632,7 @@ test('fix: pairing attempt budget is enforced — connect failures stop at faile
 		url: 'ws://rig.invalid',
 		certRootPublicKey: rig.rootPair.publicKey,
 		certRootSerial: 0,
+		payloadOptions: { appVersion: { primary: 2, secondary: 3000, tertiary: 1056665813 } },
 		initialCreds: registeredRaw(),
 		reconnect: { enabled: true, backoff: { baseMs: 5, factor: 1, maxMs: 10 } },
 		transportFactory: () => {

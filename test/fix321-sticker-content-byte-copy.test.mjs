@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 
 import { buildSoundSticker } from '../dist/esm/services/sound-sticker.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { buildSticker } from '../dist/esm/services/sticker.js'
 
 const sha = (bytes) => new Uint8Array(createHash('sha256').update(bytes).digest())
@@ -111,13 +112,21 @@ const AUDIO = (() => {
 	return new Uint8Array(pages.flatMap((entry) => [...entry]))
 })()
 
-const upload = async (bytes) => ({
-	url: 'https://mmg.whatsapp.net/m/abc',
-	directPath: '/m/abc',
-	fileSha256: sha(bytes),
-	fileEncSha256: new Uint8Array(ENC32),
-	mediaKey: new Uint8Array(KEY32)
-})
+// Batch 3.0.25 amendment (item 76): the upload answers
+// the enc hash its mediaKey produces over the bytes it
+// received, recorded per media type for the assertions.
+const uploadedEnc = {}
+const upload = async (bytes, mediaType) => {
+	const enc = computeMediaEncSha256(new Uint8Array(KEY32), mediaType ?? 'sticker', bytes)
+	uploadedEnc[mediaType ?? 'sticker'] = enc
+	return {
+		url: 'https://mmg.whatsapp.net/m/abc',
+		directPath: '/m/abc',
+		fileSha256: sha(bytes),
+		fileEncSha256: new Uint8Array(enc),
+		mediaKey: new Uint8Array(KEY32)
+	}
+}
 
 // ---- trials ------------------------------------------------------------------
 
@@ -131,7 +140,7 @@ test('item 82: mutating the returned sticker bytes does not rewrite buildSticker
 	built.sticker.fileEncSha256[0] ^= 0xff
 	built.sticker.mediaKey[0] ^= 0xff
 	assert.deepEqual(built.content.sticker.fileSha256, sha(WEBP))
-	assert.deepEqual(built.content.sticker.fileEncSha256, ENC32)
+	assert.deepEqual(built.content.sticker.fileEncSha256, uploadedEnc.sticker)
 	assert.deepEqual(built.content.sticker.mediaKey, KEY32)
 
 	// And the reverse direction: mutating content leaves the returned sticker alone.
@@ -155,6 +164,6 @@ test('item 82: mutating the returned sound-sticker bytes does not rewrite its co
 	assert.deepEqual(stickerAudio.sticker.fileSha256, stickerSha)
 	assert.deepEqual(stickerAudio.sticker.mediaKey, KEY32)
 	assert.deepEqual(stickerAudio.audio.fileSha256, audioSha)
-	assert.deepEqual(stickerAudio.audio.fileEncSha256, ENC32)
+	assert.deepEqual(stickerAudio.audio.fileEncSha256, uploadedEnc.ptt ?? uploadedEnc.audio)
 	assert.deepEqual(stickerAudio.audio.mediaKey, KEY32)
 })

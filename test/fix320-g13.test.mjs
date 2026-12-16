@@ -19,6 +19,7 @@ import { PairingMachine } from '../dist/esm/kernel/session/pairing.js'
 import { isValidPairingRef } from '../dist/esm/kernel/session/pairing-code.js'
 import { convertLegacyAuthState } from '../dist/esm/migration/index.js'
 import { buildOutgoing } from '../dist/esm/services/content.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { GroupsService } from '../dist/esm/services/groups.js'
 import { MediaService } from '../dist/esm/services/media.js'
 import { inspectMediaDownload } from '../dist/esm/services/media-inspect.js'
@@ -52,7 +53,7 @@ const codeOf = (fn) => {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60))
 
 const minimalWebp = () => {
-	const vp8l = new Uint8Array(5)
+	const vp8l = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	vp8l[0] = 0x2f
 	new DataView(vp8l.buffer).setUint32(1, 511 | (511 << 14), true)
 	const chunk = new Uint8Array(8 + vp8l.length + (vp8l.length % 2))
@@ -146,10 +147,12 @@ const oggAudio = () => {
 	return out
 }
 
-const goodUpload = (bytes) => ({
+// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+const goodUpload = (bytes, mediaType = 'sticker') => ({
 	url: 'https://mmg.whatsapp.net/v/x',
 	fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-	fileEncSha256: new Uint8Array(32).fill(8),
+	fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(9), mediaType, bytes),
 	mediaKey: new Uint8Array(32).fill(9),
 	mediaKeyTimestamp: 1700000000
 })
@@ -234,7 +237,7 @@ test('HB-974 add. 5: sticker/sound descriptor guards take the encoder 32-byte an
 	// Controls: complete descriptors build on both surfaces.
 	const built = await buildSticker(async (bytes) => goodUpload(bytes), webp)
 	assert.ok(built.protoBytes.length > 0)
-	const builtSound = await buildSoundSticker(async (bytes) => goodUpload(bytes), webp, audio)
+	const builtSound = await buildSoundSticker(async (bytes, mediaType) => goodUpload(bytes, mediaType), webp, audio)
 	assert.ok(builtSound.protoBytes.length > 0)
 })
 
@@ -245,9 +248,9 @@ test('HB-974 add. 6: sticker/sound options take the encoder domains before any u
 	const audio = oggAudio()
 
 	let uploads = 0
-	const countingUpload = async (bytes) => {
+	const countingUpload = async (bytes, mediaType) => {
 		uploads += 1
-		return goodUpload(bytes)
+		return goodUpload(bytes, mediaType)
 	}
 	await assert.rejects(() => buildSticker(countingUpload, webp, { mentions: [''] }), hasCode('service/invalid-request'))
 	assert.equal(uploads, 0, 'empty sticker mention refused before upload')
@@ -281,9 +284,9 @@ test('HB-974 add. 12: fractional sound-sticker seconds/maxSeconds are refused, n
 	const webp = minimalWebp()
 	const audio = oggAudio()
 	let uploads = 0
-	const countingUpload = async (bytes) => {
+	const countingUpload = async (bytes, mediaType) => {
 		uploads += 1
-		return goodUpload(bytes)
+		return goodUpload(bytes, mediaType)
 	}
 	await assert.rejects(() => buildSoundSticker(countingUpload, webp, audio, { seconds: 1.9 }), hasCode('service/invalid-request'))
 	await assert.rejects(

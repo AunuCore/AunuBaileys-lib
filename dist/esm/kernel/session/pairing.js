@@ -234,6 +234,24 @@ export class PairingMachine {
         this.pruneWindow();
         return this._attempts;
     }
+    /**
+     * HB-721 addendum 6: charge one attempt against the
+     * window WITHOUT a state transition — a pairing-code
+     * request failure is a spent pairing attempt (spec
+     * Bagian 10 budget) while the transport session stays
+     * open and the machine stays in its awaiting state for
+     * the host's next request. Returns true when this
+     * charge spends the budget; the caller then drives the
+     * machine to `failed` through the ordinary edges.
+     */
+    chargeAttempt() {
+        this.pruneWindow();
+        if (this._attempts === 0) {
+            this._windowStartedAt = this.now();
+        }
+        this._attempts += 1;
+        return this._attempts >= this.maxAttempts;
+    }
     /** QR challenges re-issued so far within the current attempt (spec Bagian 10 cap: MAX_QR_CHALLENGE_REISSUES). */
     get qrReissues() {
         return this._qrReissues;
@@ -299,7 +317,13 @@ export class PairingMachine {
         // a future start: the spent budget still applies, but only
         // for one real window measured from the restore.
         this._attempts = attempts;
-        this._windowStartedAt = windowStartedAt > 0 ? windowStartedAt : attempts > 0 ? this.now() : undefined;
+        // HB-907 addendum 2: the mirror orphan shape — a zero
+        // count beside a positive start — restored verbatim and
+        // snapshot back a window both stores refuse (a start is
+        // only meaningful alongside a positive count), breaking
+        // the restore→snapshot→save round-trip. A zero count
+        // means no window, whatever start rode along.
+        this._windowStartedAt = attempts > 0 ? (windowStartedAt > 0 ? windowStartedAt : this.now()) : undefined;
         this.pruneWindow();
         if (this._attempts >= this.maxAttempts && this._state === 'idle') {
             this._state = 'failed';
@@ -357,6 +381,18 @@ export class PairingMachine {
      * reset or the attempt window shifting (HB-721 addendum 5).
      */
     dispatch(event, options) {
+        // HB-1004 addendum 279: read `chargeAttempt` once, up
+        // front, behind a guard — a throwing getter or a revoked
+        // options Proxy used to escape raw (no `code`) from the
+        // charge check below, ahead of any state change. An
+        // unreadable options record is a structured refusal.
+        let chargeAttempt = true;
+        try {
+            chargeAttempt = options?.chargeAttempt !== false;
+        }
+        catch {
+            throw new SessionError('bad-dispatch-options', 'pairing dispatch options could not be read (an accessor threw)');
+        }
         this.pruneWindow();
         const transition = PAIRING_TRANSITIONS.find((t) => t.from === this._state && t.event === event);
         if (!transition) {
@@ -437,7 +473,7 @@ export class PairingMachine {
         // caller passes chargeAttempt:false for that one
         // transport-lost, so the restart cycle reconnects
         // without spending the pairing budget.
-        if (options?.chargeAttempt !== false &&
+        if (chargeAttempt &&
             (event === 'attempt-failed' ||
                 (event === 'transport-lost' &&
                     (transition.from === 'awaiting-scan' ||

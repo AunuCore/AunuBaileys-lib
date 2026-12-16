@@ -21,6 +21,7 @@ import { KernelError } from '../dist/esm/kernel/errors.js'
 import { normalizeCredentials } from '../dist/esm/kernel/session/creds.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 import { ChatsService } from '../dist/esm/services/chats.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { CommunitiesService, parseCommunityNode } from '../dist/esm/services/communities.js'
 import { ContactsService } from '../dist/esm/services/contacts.js'
 import { GroupsService, parseGroupNode } from '../dist/esm/services/groups.js'
@@ -319,7 +320,9 @@ test('HB-795 add. 12: a duplicated batch channel is acted on once, duplicated me
 
 const webp = () => {
 	const bits = 9 | (9 << 14)
-	const chunk = new Uint8Array([0x56, 0x50, 0x38, 0x4c, 5, 0, 0, 0, 0x2f, bits & 0xff, (bits >> 8) & 0xff, (bits >> 16) & 0xff, (bits >> 24) & 0xff, 0])
+	// Batch 3.0.25 amendment (item 210): VP8L data carries a
+	// byte past the 5-byte header (size 6, no pad byte).
+	const chunk = new Uint8Array([0x56, 0x50, 0x38, 0x4c, 6, 0, 0, 0, 0x2f, bits & 0xff, (bits >> 8) & 0xff, (bits >> 16) & 0xff, (bits >> 24) & 0xff, 0])
 	const out = new Uint8Array(12 + chunk.length)
 	out.set([0x52, 0x49, 0x46, 0x46], 0)
 	const size = out.length - 8
@@ -639,7 +642,8 @@ test('HB-795 add. 20: a photo descriptor naming one mention twice sends it once'
 		mimetype: 'image/webp',
 		directPath: '/v/x',
 		fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()),
-		fileEncSha256: new Uint8Array(32).fill(2),
+		// Batch 3.0.25 amendment (item 76): real enc hash.
+		fileEncSha256: computeMediaEncSha256(new Uint8Array(32).fill(3), 'sticker', bytes),
 		mediaKey: new Uint8Array(32).fill(3),
 		...extra
 	})

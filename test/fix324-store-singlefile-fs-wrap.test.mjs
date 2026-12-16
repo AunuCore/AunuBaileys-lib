@@ -70,7 +70,10 @@ test('HB-676 add.113: corrupt JSON keeps the corrupt-file verdict; healthy round
 })
 
 test('HB-1008 add.2: a multibyte payload past the byte cap refuses at write and the file stays loadable', async () => {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fix324-store-'))
+	// Batch 3.0.25 amendment: the ~126 MiB payload (plus the
+	// store's tmp-write twin) exceeds a small tmpfs /tmp;
+	// stage it under the workspace instead.
+	const dir = await fs.mkdtemp(path.join(process.cwd(), '.tmp-fix324-store-'))
 	try {
 		const file = path.join(dir, 'auth.json')
 		const store = new SingleFileKeyValueStore(file)

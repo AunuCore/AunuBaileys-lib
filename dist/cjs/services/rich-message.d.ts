@@ -1,6 +1,10 @@
 import { type ContentInput, type MessageKeyInput } from './message-proto.js';
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 export declare const MAX_RICH_PRIMITIVES = 64;
+/** HB-982 addendum 138: exported so the builder enforces the same table bounds at add time the compiler enforces at build time. */
+export declare const MAX_TABLE_ROWS = 256;
+export declare const MAX_TABLE_CELLS = 64;
+export declare const MAX_SUGGESTIONS = 32;
 /** Protocol message type for a message edit, from the same protocol type enum whose other values are recorded in message-proto.ts. */
 export declare const RICH_EDIT_PROTOCOL_TYPE = 14;
 export interface RichCitation {

@@ -276,6 +276,19 @@ export class TypedBus<Events extends Record<string, unknown>> {
 	}
 
 	private reportError(error: unknown, event: keyof Events): void {
+		// HB-631 addendum 8: dispose() is terminal for the
+		// synchronous path too — a handler that disposes the
+		// bus and then throws used to reach the error hook
+		// through emit's catch, the exact post-teardown
+		// delivery the async path above drops. The gate sits
+		// at the head so every synchronous report route
+		// (catch, and any future caller) honours it, and the
+		// failure count follows the async rule: a failure
+		// settling after teardown is dropped, never counted.
+		if (this.disposed) {
+			return
+		}
+
 		if (this.onListenerError) {
 			try {
 				const result: unknown = this.onListenerError(error, event)
@@ -293,7 +306,12 @@ export class TypedBus<Events extends Record<string, unknown>> {
 					})
 				}
 			} catch {
-				this.listenerErrorCount += 1
+				// HB-631 addendum 8: the count follows the
+				// async rule — a hook that disposed the bus
+				// before throwing settled after teardown.
+				if (!this.disposed) {
+					this.listenerErrorCount += 1
+				}
 			}
 		} else {
 			this.listenerErrorCount += 1

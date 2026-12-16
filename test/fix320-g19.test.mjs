@@ -239,20 +239,18 @@ test('HB-1004 addendum 150 fix320-proxy-signal-residue: Proxy views and iterator
 
 	const sender = new EngineSignalProvider(new InMemorySignalStore())
 	const { distributionMessage } = await sender.createGroupSession('123@g.us')
+	// HB-695 add. 12 supersedes the corrupt verdict here: a
+	// shape-corrupt retired slot heals — the distribution
+	// proceeds on the in-memory list and the slot is owed an
+	// overwrite, instead of wedging the chain forever.
 	const s9 = new InMemorySignalStore()
 	s9.loadRetiredSenderKeyIds = async () => throwArray()
 	const p9 = new EngineSignalProvider(s9)
-	await assert.rejects(
-		p9.processGroupDistribution('123@g.us', 'alice', distributionMessage),
-		(err) => codeOf(err) === 'signal/corrupt-sender-key-state'
-	)
+	await p9.processGroupDistribution('123@g.us', 'alice', distributionMessage)
 	const s9b = new InMemorySignalStore()
 	s9b.loadRetiredSenderKeyIds = async () => ['x']
 	const p9b = new EngineSignalProvider(s9b)
-	await assert.rejects(
-		p9b.processGroupDistribution('123@g.us', 'alice', distributionMessage),
-		(err) => codeOf(err) === 'signal/corrupt-sender-key-state'
-	)
+	await p9b.processGroupDistribution('123@g.us', 'alice', distributionMessage)
 
 	const s10 = new InMemorySignalStore()
 	await assert.rejects(s10.saveRetiredSenderKeyIds('peer:g:a.1', throwArray()), (err) => codeOf(err) === 'signal/invalid-record')

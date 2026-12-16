@@ -17,7 +17,12 @@ import {
 	assertSerializedSessionConsistent,
 	assertSignedPreKeySignatureConsistent,
 	intrinsicByteLength,
+	isCanonicalCurvePoint,
 	isLowOrderCurvePoint,
+	legacyEvictedRanges,
+	MAX_EVICTED_RANGES,
+	mergeEvictedRanges,
+	type EvictedIterationRange,
 	type SenderKeyState,
 	type SessionPruneTombstone,
 	type SignalStore,
@@ -281,6 +286,14 @@ const reqPublicKey = (value: unknown, what: string): Uint8Array => {
 		throw new SignalError('invalid-record', `${what} must not be the all-zero curve point`, { what })
 	}
 
+	// HB-609 addendum 91: a non-canonical spelling (u >= p) is
+	// the same point to the engine but a different byte string
+	// to the pin and every compare — the provider refuses it
+	// at load, so the save boundary refuses it first.
+	if (!isCanonicalCurvePoint(bytes.subarray(1, 33))) {
+		throw new SignalError('invalid-record', `${what} must be the canonical encoding of its curve point`, { what })
+	}
+
 	// HB-609 addendum 75: neither is any other small-order point.
 	if (isLowOrderCurvePoint(bytes.subarray(1, 33))) {
 		throw new SignalError('invalid-record', `${what} must not be a small-order curve point`, { what })
@@ -325,10 +338,75 @@ const copySignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecord => {
 	}
 }
 
+// HB-729 addendum 29: the save-side closed key set — an
+// unknown key on a record handed to a save was silently
+// dropped by the copy rebuild while the save resolved.
+const assertSaveRecordKeys = (record: object, allowed: ReadonlySet<string>, what: string): void => {
+	for (const recordKey of hostRead(() => Object.keys(record))) {
+		if (!allowed.has(recordKey)) {
+			throw new SignalError('invalid-record', `${what} carries an unknown key "${recordKey}"`)
+		}
+	}
+}
+
+const SENDER_KEY_STATE_SAVE_KEYS: ReadonlySet<string> = new Set([
+	'keyId',
+	'iteration',
+	'chainKey',
+	'signingPublicKey',
+	'skippedMessageKeys',
+	'skippedEvictedThrough',
+	'skippedEvictedRanges',
+	'signingPrivateKey',
+	'distributionMessage'
+])
+const EVICTED_RANGE_SAVE_KEYS: ReadonlySet<string> = new Set(['from', 'through'])
+
+/** HB-627 addenda 19/20: validate and copy one evicted-ranges list at a save boundary. */
+const copyEvictedRanges = (raw: unknown, what: string, maxThrough: number): EvictedIterationRange[] => {
+	if (!isArrayValue(raw)) {
+		throw new SignalError('invalid-record', `${what} must be an array of evicted ranges`)
+	}
+
+	const copied: EvictedIterationRange[] = []
+	let previousThrough = -1
+	try {
+		for (const entry of raw as unknown[]) {
+			if (copied.length >= MAX_EVICTED_RANGES) {
+				throw new SignalError('invalid-record', `${what} exceed the written range cap`)
+			}
+
+			if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
+				throw new SignalError('invalid-record', `${what} entries must be objects`)
+			}
+
+			assertSaveRecordKeys(entry, EVICTED_RANGE_SAVE_KEYS, `${what} entry`)
+			const from = reqId(hostRead(() => (entry as { from?: unknown }).from), `${what} range start`, 0, maxThrough)
+			const through = reqId(hostRead(() => (entry as { through?: unknown }).through), `${what} range end`, 0, maxThrough)
+			if (from > through || from <= previousThrough) {
+				throw new SignalError('invalid-record', `${what} are not sorted evicted ranges`)
+			}
+
+			previousThrough = through
+			copied.push({ from, through })
+		}
+	} catch (error) {
+		if (isSignalError(error)) throw error
+		throw new SignalError('invalid-record', `${what} could not be read (an accessor threw)`)
+	}
+
+	return copied
+}
+const SKIPPED_ENTRY_SAVE_KEYS: ReadonlySet<string> = new Set(['iteration', 'messageKey'])
+const HOLDERS_SAVE_KEYS: ReadonlySet<string> = new Set(['keyId', 'holders', 'previousHolders', 'holderAccounts'])
+const TOMBSTONE_SAVE_KEYS: ReadonlySet<string> = new Set(['chainId', 'evictedThrough', 'wholeChain', 'evictedRanges'])
+
 const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	if (!state || typeof state !== 'object' || isArrayValue(state)) {
 		throw new SignalError('invalid-record', 'a sender-key state must be an object')
 	}
+
+	assertSaveRecordKeys(state, SENDER_KEY_STATE_SAVE_KEYS, 'a sender-key state')
 
 	// HB-1004 addenda 19/39: every field is read exactly once into
 	// a local and validated from that local. Checking
@@ -344,6 +422,7 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	const signingPrivateKey: unknown = hostRead(() => state.signingPrivateKey)
 	const distributionMessage: unknown = hostRead(() => state.distributionMessage)
 	const skippedEvictedThrough: unknown = hostRead(() => state.skippedEvictedThrough)
+	const skippedEvictedRangesRaw: unknown = hostRead(() => state.skippedEvictedRanges)
 	const skippedRaw: unknown = hostRead(() => state.skippedMessageKeys)
 	if (!isArrayValue(skippedRaw)) {
 		throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array')
@@ -396,6 +475,8 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 				if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
 					throw new SignalError('invalid-record', 'a skipped message key entry must be an object')
 				}
+
+				assertSaveRecordKeys(entry, SKIPPED_ENTRY_SAVE_KEYS, 'a skipped message key entry')
 				const entryIteration: unknown = hostRead(() => (entry as { iteration?: unknown }).iteration)
 				const entryMessageKey: unknown = hostRead(() => (entry as { messageKey?: unknown }).messageKey)
 				const validIteration = reqId(entryIteration, 'skipped message-key iteration', 0, 0x7fffffff)
@@ -413,6 +494,10 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	}
 	if (skippedEvictedThrough !== undefined) {
 		out.skippedEvictedThrough = reqId(skippedEvictedThrough, 'sender-key skipped eviction watermark', 0, 0x7fffffff)
+	}
+
+	if (skippedEvictedRangesRaw !== undefined) {
+		out.skippedEvictedRanges = copyEvictedRanges(skippedEvictedRangesRaw, 'sender-key skipped eviction ranges', 0x7fffffff)
 	}
 
 	if (signingPrivateKey !== undefined) {
@@ -658,6 +743,25 @@ export class InMemorySignalStore implements SignalStore {
 			throw new ConfigError('invalid-options', 'InMemorySignalStore options must be an object', {
 				received: options === null ? 'null' : typeof options
 			})
+		}
+
+		// HB-729 addendum 19: an unknown option key is a
+		// typo that silently dropped what it named — an
+		// `onEvic` hook never fired while the host
+		// believed evictions were surfaced.
+		let optionKeys: string[]
+		try {
+			optionKeys = Object.keys(options)
+		} catch {
+			throw new ConfigError('invalid-options', 'InMemorySignalStore options could not be read')
+		}
+
+		for (const optionKey of optionKeys) {
+			if (optionKey !== 'onEvict') {
+				throw new ConfigError('invalid-options', `InMemorySignalStore options carry an unknown key "${optionKey}"`, {
+					key: optionKey
+				})
+			}
 		}
 
 		// HB-1004 addendum 15: read the hook exactly once — the
@@ -1224,7 +1328,8 @@ export class InMemorySignalStore implements SignalStore {
 		return {
 			keyId: holders.keyId,
 			holders: [...holders.holders],
-			...(holders.previousHolders !== undefined ? { previousHolders: [...holders.previousHolders] } : {})
+			...(holders.previousHolders !== undefined ? { previousHolders: [...holders.previousHolders] } : {}),
+			...(holders.holderAccounts !== undefined ? { holderAccounts: [...holders.holderAccounts] } : {})
 		}
 	}
 
@@ -1233,11 +1338,14 @@ export class InMemorySignalStore implements SignalStore {
 		if (holders === null || typeof holders !== 'object' || isArrayValue(holders)) {
 			throw new SignalError('invalid-record', 'group sender-key holders must be an object')
 		}
+
+		assertSaveRecordKeys(holders, HOLDERS_SAVE_KEYS, 'group sender-key holders')
 		// One-read snapshot (HB-1004 addendum 43): the validated
 		// copy below is built from these exact field values.
 		const keyIdRaw: unknown = hostRead(() => holders.keyId)
 		const holdersRaw: unknown = hostRead(() => holders.holders)
 		const previousRaw: unknown = hostRead(() => holders.previousHolders)
+		const accountsRaw: unknown = hostRead(() => holders.holderAccounts)
 		const keyId = reqId(keyIdRaw, 'group sender-key holders keyId', 0, 0xffffffff)
 		// Dedupe during the walk and cap the UNIQUE holders (the
 		// HB-982 addendum 38 discipline), with a separate examined
@@ -1292,6 +1400,9 @@ export class InMemorySignalStore implements SignalStore {
 			holders: validateList(holdersRaw, 'group sender-key holders'),
 			...(previousRaw !== undefined
 				? { previousHolders: validateList(previousRaw, 'group sender-key previous holders') }
+				: {}),
+			...(accountsRaw !== undefined
+				? { holderAccounts: validateList(accountsRaw, 'group sender-key holder accounts') }
 				: {})
 		}
 		this.noteEvictions(
@@ -1311,7 +1422,12 @@ export class InMemorySignalStore implements SignalStore {
 		// session's mirror survives the address cap.
 		this.sessionPruneTombstones.delete(validAddress)
 		this.sessionPruneTombstones.set(validAddress, tombstones)
-		return tombstones.map((tombstone) => ({ ...tombstone }))
+		return tombstones.map((tombstone) => ({
+			...tombstone,
+			...(tombstone.evictedRanges !== undefined
+				? { evictedRanges: tombstone.evictedRanges.map((range) => ({ ...range })) }
+				: {})
+		}))
 	}
 
 	async saveSessionPruneTombstones(address: string, tombstones: SessionPruneTombstone[]): Promise<void> {
@@ -1337,9 +1453,11 @@ export class InMemorySignalStore implements SignalStore {
 					throw new SignalError('invalid-record', 'a session prune tombstone must be an object')
 				}
 
+				assertSaveRecordKeys(entry, TOMBSTONE_SAVE_KEYS, 'a session prune tombstone')
 				const chainId: unknown = hostRead(() => (entry as { chainId?: unknown }).chainId)
 				const evictedThrough: unknown = hostRead(() => (entry as { evictedThrough?: unknown }).evictedThrough)
 				const wholeChain: unknown = hostRead(() => (entry as { wholeChain?: unknown }).wholeChain)
+				const evictedRangesRaw: unknown = hostRead(() => (entry as { evictedRanges?: unknown }).evictedRanges)
 				if (
 					typeof chainId !== 'string' ||
 					chainId.length === 0 ||
@@ -1350,7 +1468,34 @@ export class InMemorySignalStore implements SignalStore {
 					throw new SignalError('invalid-record', 'a session prune tombstone is malformed')
 				}
 
+				// HB-627 addendum 17: the chainId IS a receiving
+				// chain's ratchet public key, looked up by its
+				// canonical base64 spelling. A surplus-padding or
+				// otherwise non-canonical spelling decoded to a
+				// real key yet named a slot no lookup can reach —
+				// the entry ate one of the 64 tombstone slots and
+				// never classified anything. Require the canonical
+				// spelling of a 33-byte prefixed public key.
+				const chainKeyBytes = Buffer.from(chainId, 'base64')
+				if (
+					chainKeyBytes.toString('base64') !== chainId ||
+					chainKeyBytes.length !== 33 ||
+					chainKeyBytes[0] !== 0x05 ||
+					!isCanonicalCurvePoint(new Uint8Array(chainKeyBytes.subarray(1, 33))) ||
+					isLowOrderCurvePoint(new Uint8Array(chainKeyBytes.subarray(1, 33)))
+				) {
+					throw new SignalError('invalid-record', 'a session prune tombstone chainId is not the canonical base64 encoding of a public key')
+				}
+
 				const validCounter = reqId(evictedThrough, 'session prune tombstone counter', 0, 0xffffffff)
+				const validRanges =
+					evictedRangesRaw === undefined
+						? undefined
+						: copyEvictedRanges(evictedRangesRaw, 'session prune tombstone evicted ranges', 0xffffffff)
+				if (validRanges !== undefined && validRanges.some((range) => range.through > validCounter)) {
+					throw new SignalError('invalid-record', 'a session prune tombstone evicted range runs past its eviction watermark')
+				}
+
 				// HB-627 addendum 12: a duplicate chainId merges
 				// (max watermark, OR whole-chain) exactly like
 				// the provider's own merge — first-wins dedupe
@@ -1359,10 +1504,21 @@ export class InMemorySignalStore implements SignalStore {
 				const existingIndex = indexByChainId.get(chainId)
 				if (existingIndex !== undefined) {
 					const existing = copied[existingIndex] as SessionPruneTombstone
+					// HB-627 addendum 20: ranges union with
+					// the merge (a legacy side stands for
+					// its scalar span).
+					const mergedRanges =
+						existing.evictedRanges === undefined && validRanges === undefined
+							? undefined
+							: mergeEvictedRanges([
+									...(existing.evictedRanges ?? legacyEvictedRanges(existing.evictedThrough)),
+									...(validRanges ?? legacyEvictedRanges(validCounter))
+								])
 					copied[existingIndex] = {
 						chainId,
 						evictedThrough: Math.max(existing.evictedThrough, validCounter),
-						wholeChain: existing.wholeChain || wholeChain
+						wholeChain: existing.wholeChain || wholeChain,
+						...(mergedRanges !== undefined ? { evictedRanges: mergedRanges } : {})
 					}
 					continue
 				}
@@ -1375,7 +1531,12 @@ export class InMemorySignalStore implements SignalStore {
 				}
 
 				indexByChainId.set(chainId, copied.length)
-				copied.push({ chainId, evictedThrough: validCounter, wholeChain })
+				copied.push({
+					chainId,
+					evictedThrough: validCounter,
+					wholeChain,
+					...(validRanges !== undefined ? { evictedRanges: validRanges } : {})
+				})
 			}
 		} catch (err) {
 			if (isSignalError(err)) throw err

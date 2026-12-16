@@ -23,6 +23,40 @@ export declare const MAX_FRAMES_PER_PUMP = 10000;
  * than fabricate a stanza.
  */
 export declare const VOIP_DEFERRED_WIRE_SURFACES: readonly string[];
+/** HB-1071: the recorded audio codec name of the donor stack. */
+export declare const VOIP_AUDIO_CODEC = "opus";
+/** HB-1071: the recorded video codec name of the donor stack. */
+export declare const VOIP_VIDEO_CODEC = "h.264";
+/** HB-1071: the recorded codec pair, by media kind. Negotiation beyond the names stays deferred. */
+export declare const VOIP_CODECS: Readonly<{
+    audio: string;
+    video: string;
+}>;
+export interface VoipOfferInput {
+    /** The peer (user) or group the call is addressed to. */
+    to: string;
+    /** The own identity addressing the stanza (the call creator). */
+    from: string;
+    callId: string;
+    video?: boolean;
+    /** Group address for a group offer; defaults to `to` when `to` is a group. */
+    groupJid?: string;
+}
+/** Build the recorded outbound offer stanza (HB-1071). */
+export declare const buildVoipOfferNode: (input: VoipOfferInput) => BinaryNode;
+export interface VoipTransitionInput {
+    /** The peer the stanza is addressed to (the call creator for an accept). */
+    to: string;
+    /** The own identity addressing the stanza. */
+    from: string;
+    callId: string;
+    /** The call's creator; defaults to `to` (the peer created the call being answered/ended). */
+    callCreator?: string;
+}
+/** Build the recorded outbound accept stanza (HB-1071). */
+export declare const buildVoipAcceptNode: (input: VoipTransitionInput) => BinaryNode;
+/** Build the recorded outbound terminate stanza (HB-1071). */
+export declare const buildVoipTerminateNode: (input: VoipTransitionInput) => BinaryNode;
 export interface CallTransition {
     /** The peer that sent the <call> stanza. */
     from: string;
@@ -107,6 +141,10 @@ export interface TrackedCall {
     video: boolean;
     isGroup?: boolean;
     groupJid?: string;
+    /** HB-1071: the call was placed (or joined) locally, not received. */
+    outbound?: boolean;
+    /** HB-1071: the call-link token a joined call arrived through. */
+    linkToken?: string;
     /** Local clock time the call was first seen. */
     startedAt: number;
     /** Local clock time the call was accepted, when it was. */
@@ -164,13 +202,18 @@ export interface VoipSignalingOptions {
  * every applied transition is announced on the optional bus as a
  * normalised 'call.state' event. The recorded reject stanza is
  * sent through CallsService unchanged. Outbound offer/accept/
- * terminate are DEFERRED (no recorded wire shape) and throw
- * structurally.
+ * terminate (HB-1071) send the recorded transition stanzas
+ * through the port query, fold the result into the registry,
+ * and start/stop the injected media engine when one is present;
+ * a call link joins through the engine port only (no join
+ * stanza is recorded, so none is invented).
  */
 export declare class VoipSignalingService implements DomainService {
-    private readonly port;
     readonly name = "voip-signaling";
     private readonly calls;
+    private readonly portOnNode;
+    private readonly portQuery;
+    private readonly portCreds;
     private readonly engine;
     private readonly relay;
     private readonly onTransition;
@@ -183,9 +226,20 @@ export declare class VoipSignalingService implements DomainService {
     private readonly feeders;
     private sequence;
     private unsubscribe;
+    private subscribed;
+    private subscriptionGeneration;
+    private outboundSequence;
     constructor(port: SessionPort, options?: VoipSignalingOptions);
     start(): void;
     dispose(): void;
+    /** The session's own canonical user address from one guarded creds snapshot. */
+    private ownIdentity;
+    /** Send one outbound call stanza through the port query and validate the iq reply (HB-1071). */
+    private sendCallNode;
+    /** Start the injected engine for a call, when one is present; a failure is structured (HB-1071). */
+    private startEngineIfPresent;
+    /** Stop the injected engine for a call, when one is present; a failure is structured (HB-1071). */
+    private stopEngineIfPresent;
     /** The injected clock's value, sanitised at the point of use: a non-finite reading falls back to the wall clock. */
     private now;
     private handleCallNode;
@@ -215,14 +269,40 @@ export declare class VoipSignalingService implements DomainService {
     buildRejectNode(fromJid: string, callId: string): BinaryNode;
     /** Send the recorded reject stanza and validate the reply exactly as CallsService does. */
     rejectCall(fromJid: string, callId: string): Promise<void>;
-    /** DEFERRED: the outbound offer stanza shape is not recorded in this tree. */
-    offerCall(_peerJid: string, _options?: {
+    /**
+     * HB-1071: place an outbound call — send the recorded
+     * offer stanza, track the ringing call, arm the
+     * no-answer window, and start the injected engine when
+     * one is present. Resolves the tracked snapshot.
+     */
+    offerCall(peerJid: string, options?: {
         video?: boolean;
-    }): Promise<never>;
-    /** DEFERRED: the outbound accept stanza shape is not recorded in this tree. */
-    acceptCall(_callId: string): Promise<never>;
-    /** DEFERRED: the outbound terminate stanza shape is not recorded in this tree. */
-    terminateCall(_callId: string): Promise<never>;
+        callId?: string;
+        groupJid?: string;
+    }): Promise<TrackedCall>;
+    /**
+     * HB-1071: accept a tracked ringing call — send the
+     * recorded accept stanza, answer the registry entry,
+     * and start the injected engine when one is present.
+     */
+    acceptCall(callId: string): Promise<TrackedCall>;
+    /**
+     * HB-1071: terminate a tracked call — send the recorded
+     * terminate stanza, close the registry entry as ended,
+     * and stop the injected engine when one is present. A
+     * call already in a terminal phase resolves its
+     * snapshot without a second stanza.
+     */
+    terminateCall(callId: string): Promise<TrackedCall>;
+    /**
+     * HB-1071: join a call through its link. The link is
+     * parsed by the recorded call-link shape; no join
+     * stanza is recorded, so the join starts the injected
+     * media engine and tracks the joined call — without an
+     * engine there is nothing to join with, a structured
+     * refusal.
+     */
+    joinCallLink(url: string): Promise<TrackedCall>;
     /**
      * Start the injected media engine for a tracked call. Without an
      * injected engine this is a structured failure — no engine
@@ -264,5 +344,15 @@ export interface CallServicesOptions {
  * disposed stack holds no subscription and no timer. Nothing is
  * wired unless the host calls this.
  */
+/** HB-1071: the call manager surface — the signaling service under its manager name. */
+export type CallManager = VoipSignalingService;
+/**
+ * HB-1071: create the call manager for one session port —
+ * the factory form of VoipSignalingService (offer / accept /
+ * terminate / reject / joinCallLink over the recorded stanzas,
+ * with the injected engine/relay ports). The caller owns
+ * start/dispose, like every service in this tree.
+ */
+export declare const createCallManager: (port: SessionPort, options?: VoipSignalingOptions) => CallManager;
 export declare const registerCallServices: (host: ServiceHost, port: SessionPort, options?: CallServicesOptions) => CallServices;
 //# sourceMappingURL=voip.d.ts.map

@@ -56,11 +56,12 @@ const isBytes = (value) => {
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 export const MAX_RICH_PRIMITIVES = 64;
 const MAX_RICH_TEXT_LENGTH = 65536;
-const MAX_TABLE_ROWS = 256;
-const MAX_TABLE_CELLS = 64;
+/** HB-982 addendum 138: exported so the builder enforces the same table bounds at add time the compiler enforces at build time. */
+export const MAX_TABLE_ROWS = 256;
+export const MAX_TABLE_CELLS = 64;
 const MAX_HSCROLL_ITEMS = 64;
 const MAX_SOURCES = 32;
-const MAX_SUGGESTIONS = 32;
+export const MAX_SUGGESTIONS = 32;
 const MAX_CITATIONS = 64;
 const MAX_ENTITIES = 64;
 /** Protocol message type for a message edit, from the same protocol type enum whose other values are recorded in message-proto.ts. */

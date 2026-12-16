@@ -70,14 +70,14 @@
     {
       "keyId": "O0JJUFde",
       "keyIdBytes": "O0JJUFde",
-      "keyData": "WmFob3Z9hIuSmaCnrrW8w8rR2N/m7fT7AgkQFx4lLDM6QUhPVl1ka3J5gIeOlZyjqrG4v8bN1Nvi6fD3/gUMEw=="
+      "keyData": "WmFob3Z9hIuSmaCnrrW8w8rR2N/m7fT7AgkQFx4lLDM="
     }
   ],
   "appStateSyncVersions": [
     {
       "collection": "regular_low",
       "version": 7,
-      "serialized": "{\"version\":7,\"hash\":{\"note\":\"fixture\"}}"
+      "serialized": "{\"version\":7,\"hash\":\"AQQHCg0QExYZHB8iJSgrLjE0Nzo9QENGSUxPUlVYW15hZGdqbXBzdnl8f4KFiIuOkZSXmp2go6aprK+ytbi7vsHEx8rN0NPW2dzf4uXo6+7x9Pf6/QADBgkMDxIVGBseISQnKi0wMzY5PD9CRUhLTlFUV1pdYGNmaWxvcnV4e34=\",\"indexValueMap\":{\"AgcMERYbICUqLzQ5PkNITVJXXGFma3B1en+EiY6TmJ0=\":\"AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=\"}}"
     }
   ],
   "lidMappings": [

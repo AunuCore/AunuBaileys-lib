@@ -156,7 +156,11 @@ test('HB-801 addendum 4: a malformed Ogg/Opus stream shape is not complete and s
 	const crcBad = new Uint8Array(good)
 	crcBad[crcBad.length - 2] ^= 0xff
 	assert.equal(parseOggOpusPackets(crcBad).complete, false, 'a flipped audio byte breaks the page CRC')
-	assert.equal(repacketizeOggOpusToCode3(crcBad), crcBad, 'the CRC-broken stream is returned untouched')
+	// HB-801 add. 12: untouched bytes, but never the caller's
+	// own buffer — identity would alias the input.
+	const crcOut = repacketizeOggOpusToCode3(crcBad)
+	assert.deepEqual(crcOut, crcBad, 'the CRC-broken stream is returned untouched')
+	assert.notEqual(crcOut, crcBad, 'the untouched return is a copy, not the caller buffer')
 
 	for (const [label, opts] of [
 		['seqGap', { seqGap: true }],
@@ -170,7 +174,10 @@ test('HB-801 addendum 4: a malformed Ogg/Opus stream shape is not complete and s
 	]) {
 		const stream = oggStream(opts)
 		assert.equal(parseOggOpusPackets(stream).complete, false, `${label} is not a complete stream`)
-		assert.equal(repacketizeOggOpusToCode3(stream), stream, `${label} stays untouched`)
+		// HB-801 add. 12: untouched bytes as a copy.
+		const out = repacketizeOggOpusToCode3(stream)
+		assert.deepEqual(out, stream, `${label} stays untouched`)
+		assert.notEqual(out, stream, `${label} returns a copy`)
 	}
 
 	assert.equal(parseOggOpusPackets(oggStream({ truncHead: true })).preSkip, 0, 'a truncated OpusHead reports no pre-skip')
@@ -620,20 +627,24 @@ test('HB-877 addendum 13: a resume 416 returns the held bytes for downstream jud
 	)
 	assert.equal(firstFetches, 1)
 
-	// Held bytes are judged downstream, not claimed whole:
-	// wrong bytes held through a 416 meet the hash verdict,
-	// and a short held prefix meets it too.
+	// Held bytes are judged downstream, not claimed whole.
+	// HB-877 add. 19 supersedes the terminal judgement here:
+	// no total was ever proven, so completeness is unproven
+	// and a hash failure on the held bytes is the host's
+	// possible truncation, not a blob verdict — it fails
+	// over (download-failed) instead of condemning the blob.
+	// A genuinely corrupt blob still fails on every host.
 	const wrong = new Uint8Array(40).fill(9)
 	const wrongSvc = mkMedia(async (url, init) => (init.headers?.Range ? httpErrorResp(416) : streamResp([wrong], { failAfter: true })))
 	await assert.rejects(
 		() => wrongSvc.downloadMedia(plainReq(blob, 'https://mmg.whatsapp.net/v/b1')),
-		hasCode('service/media-hash-mismatch')
+		hasCode('service/download-failed')
 	)
 	const shortSvc = mkMedia(async (url, init) =>
 		init.headers?.Range ? httpErrorResp(416) : streamResp([blob.subarray(0, 20)], { failAfter: true })
 	)
 	await assert.rejects(
 		() => shortSvc.downloadMedia(plainReq(blob, 'https://mmg.whatsapp.net/v/b1')),
-		hasCode('service/media-hash-mismatch')
+		hasCode('service/download-failed')
 	)
 })

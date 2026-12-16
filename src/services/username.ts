@@ -214,6 +214,11 @@ export interface UsernameServiceOptions {
 export class UsernameService implements DomainService {
 	readonly name = 'username'
 	private readonly sidGenerator: (() => string) | undefined
+	// HB-631 addendum 11: the send-only services carried no
+	// dispose latch — a disposed service kept querying. The
+	// latch refuses every public surface after dispose;
+	// start() clears it (the chats shape).
+	private disposedFlag = false
 
 	constructor(
 		private readonly port: SessionPort,
@@ -239,8 +244,19 @@ export class UsernameService implements DomainService {
 		this.sidGenerator = sidGenerator
 	}
 
-	start(): void {}
-	dispose(): void {}
+	start(): void {
+		this.disposedFlag = false
+	}
+
+	dispose(): void {
+		this.disposedFlag = true
+	}
+
+	private assertLive(): void {
+		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the username service has been disposed', {})
+		}
+	}
 
 	/**
 	 * Look up the usernames of one or more users over USync. Lists
@@ -249,6 +265,7 @@ export class UsernameService implements DomainService {
 	 * silently left unchecked.
 	 */
 	async queryUsernames(jids: string[]): Promise<UsernameLookupResult[]> {
+		this.assertLive()
 		const users = reqJids(jids)
 		const results = await this.queryUsernamesRaw(users)
 
@@ -302,6 +319,7 @@ export class UsernameService implements DomainService {
 
 	/** Look up one user's username; undefined when the reply carried no entry for it. */
 	async queryUsername(jid: string): Promise<UsernameLookupResult | undefined> {
+		this.assertLive()
 		const target = reqJid(jid, 'username query jid')
 		// The RAW reply entries, not the accounted list (HB-591
 		// addendum 4): the old `?? results[0]` fallback returned a
@@ -320,6 +338,7 @@ export class UsernameService implements DomainService {
 	 * first, so callers get format feedback today.
 	 */
 	async setUsername(username: string): Promise<never> {
+		this.assertLive()
 		validateUsernameFormat(username)
 		throw new KernelError(
 			'username/deferred-wire-shape',

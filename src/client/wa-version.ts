@@ -314,8 +314,14 @@ const PIN_VERSION_LINE_PATTERN = /const version = \[(\d+),\s*(\d+),\s*(\d+)\]/g
  * can match. A small state machine suffices: the source is a
  * plain defaults module, and anything it misjudges only ever
  * masks more text, never invents a pin.
+ *
+ * HB-1012 addendum 8: the sw.js revision scan reuses this
+ * machine with preserveRevisionKey — the revision's key is
+ * itself a string literal, so that one literal (a double-quoted
+ * client_revision standing in code position) survives the mask
+ * while comments and every other literal blank out.
  */
-const maskNonCode = (body: string): string => {
+const maskNonCode = (body: string, preserveRevisionKey = false): string => {
 	const out: string[] = []
 	const mask = (char: string): void => {
 		out.push(char === '\n' ? '\n' : ' ')
@@ -450,6 +456,36 @@ const maskNonCode = (body: string): string => {
 		}
 
 		if (char === "'" || char === '"' || char === '`') {
+			// HB-1012 addendum 8: the sw.js revision scan
+			// preserves the one string literal that IS the
+			// revision key — a double-quoted literal whose
+			// whole content is client_revision, standing in
+			// code position (an object key in the service
+			// worker, escaped-quote JSON fragments included:
+			// the backslash before it is a code character
+			// here and rides through). Every other literal
+			// masks whole, so a revision quoted inside a
+			// string example can never win the scan.
+			if (preserveRevisionKey && char === '"') {
+				// The plain literal and its escaped-quote JSON
+				// form (\"client_revision\") both stand in code
+				// position here — the backslash before the
+				// opening quote was a code character and
+				// already rode through, and the escaped form's
+				// closing backslash-quote is part of the key
+				// token, not a new string opener.
+				const plainKey = body.startsWith('"client_revision"', index)
+				const escapedKey = !plainKey && body.startsWith('"client_revision\\"', index)
+				if (plainKey || escapedKey) {
+					out.push(escapedKey ? '"client_revision\\"' : '"client_revision"')
+					index += (escapedKey ? '"client_revision\\"'.length : '"client_revision"'.length) - 1
+					prevSignificant = '"'
+					prevWord = ''
+					word = ''
+					continue
+				}
+			}
+
 			mask(char)
 			mode = char === "'" ? 'single' : char === '"' ? 'double' : 'template'
 			escaped = false
@@ -528,6 +564,28 @@ const isSaneVersion = (value: unknown): value is number[] =>
 	value.length <= 8 &&
 	value.every((part) => typeof part === 'number' && isSaneVersionComponent(part))
 
+const VERSION_FETCH_OPTION_KEYS = new Set(['fetchImpl', 'timeoutMs'])
+const VERSION_RESOLVER_OPTION_KEYS = new Set(['fetchLatest', 'storage'])
+
+const rejectUnknownVersionKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		throw new SessionError('bad-version-options', `${what} could not be read (an accessor threw)`)
+	}
+
+	if (keys.length > 64) {
+		throw new SessionError('bad-version-options', `${what} carry too many keys`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			throw new SessionError('bad-version-options', `${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
 const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl: WaVersionFetchImpl; timeoutMs: number } => {
 	// HB-975 addendum 29: only an omitted options value defaults —
 	// a present null/array/non-object silently fetched with the
@@ -537,6 +595,14 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
 	}
 
 	const opts: FetchLatestWaVersionOptions = options ?? {}
+	// HB-729 addendum 23: a typo'd option key (`timeoutMS`)
+	// used to drop silently and the fetch ran on the default
+	// timeout. Unknown keys refuse up front; the enumeration
+	// is guarded against a throwing ownKeys trap.
+	if (options !== undefined) {
+		rejectUnknownVersionKeys(opts as Record<string, unknown>, VERSION_FETCH_OPTION_KEYS, 'version fetch options')
+	}
+
 	// HB-1004 addendum 127: a throwing options getter is the
 	// structured bad-version-options verdict, never raw.
 	let fetchImplOption: WaVersionFetchImpl | undefined
@@ -603,8 +669,16 @@ export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptio
 		// to shadow a valid revision behind an unsafe digit
 		// run or a stale small one, and a zero revision was
 		// reported as the latest below the bundled floor.
+		// HB-1012 addendum 8: the scan runs over the masked
+		// source, like the pin scan below — a revision inside
+		// a comment or a string example used to win this max
+		// scan over the code revision and the monotonic
+		// resolver then locked that never-issued version in
+		// for the life of the process. The mask preserves
+		// the key literal itself in code position, so only a
+		// revision written as code can match.
 		let best: number | undefined
-		for (const match of body.matchAll(WA_WEB_REVISION_PATTERN)) {
+		for (const match of maskNonCode(body, true).matchAll(WA_WEB_REVISION_PATTERN)) {
 			const revision = Number(match[1])
 			// HB-1012 addendum 3: a revision past uint32 is
 			// not a usable candidate — the payload builder
@@ -769,6 +843,10 @@ export const createConnectVersionResolver = (options: ConnectVersionResolverOpti
 	}
 
 	const opts: ConnectVersionResolverOptions = options ?? {}
+	if (options !== undefined) {
+		rejectUnknownVersionKeys(opts as Record<string, unknown>, VERSION_RESOLVER_OPTION_KEYS, 'connect version resolver options')
+	}
+
 	// HB-1004 addendum 187: the option reads were unguarded — a
 	// throwing storage/fetchLatest getter escaped raw instead
 	// of this boundary's structured bad-version-options verdict.
@@ -804,14 +882,16 @@ export const createConnectVersionResolver = (options: ConnectVersionResolverOpti
 	// sane is remembered.
 	let standing: number[] = [...BUNDLED_WA_VERSION]
 	const rememberedFloor = async (): Promise<number[]> => {
+		// HB-1000 addendum 8: the floor read goes through the
+		// store's remembered() — the bounded settlePort path —
+		// never a bare storage.read(). The raw read hung
+		// resolve() forever behind a storage that never
+		// settles, past the store's own port bound; a timed-out
+		// read now degrades to the standing floor.
 		try {
-			const text = await storage.read()
-			if (typeof text === 'string') {
-				const parsed: unknown = JSON.parse(text)
-				const version = (parsed as { version?: unknown } | null)?.version
-				if (isSaneVersion(version) && compareVersions(version, standing) > 0) {
-					standing = [...version]
-				}
+			const version = await store.remembered()
+			if (isSaneVersion(version) && compareVersions(version, standing) > 0) {
+				standing = [...version]
 			}
 		} catch {
 			// An unreadable memory degrades to the standing floor.

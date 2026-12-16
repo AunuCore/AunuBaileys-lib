@@ -27,6 +27,18 @@ export declare class ContactsService implements DomainService {
     private readonly iq;
     private readonly patcher;
     /**
+     * HB-631 addendum 6: the disposed latch — dispose()
+     * was a no-op, so every query, patch and emit still
+     * departed from a disposed service, and the patcher
+     * this service owns was never disposed, so its queued
+     * patches sent after teardown. Only an owned patcher
+     * is disposed here; a host-injected patcher stays
+     * the host's lifecycle (the chats shape).
+     */
+    private disposedFlag;
+    private readonly ownsPatcher;
+    private assertLive;
+    /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted
      * and bound at construction (the addendum 187 shape) —
      * every emit site read `this.bus?.emit` live, so an
@@ -34,6 +46,15 @@ export declare class ContactsService implements DomainService {
      * raw after the query had already landed.
      */
     private readonly busEmit;
+    /**
+     * HB-1069: the tc-token attach slot, snapshotted like
+     * the bus emit — the profile-picture query carries the
+     * stored trusted-contact token for regular users
+     * (never for our own picture: the recorded behaviour
+     * is that the server never answers a self query
+     * carrying one).
+     */
+    private readonly portBuildTcTokenNode;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
     start(): void;
     dispose(): void;
@@ -77,6 +98,15 @@ export declare class ContactsService implements DomainService {
     deleteSidelistEntry(jid: string): Promise<void>;
     /** D-1741-D: USync `feature` protocol — a contact device's feature flags. */
     fetchDeviceFeatures(jid: string): Promise<FeatureInfo>;
+    /** HB-1069: our own picture never carries a tc-token. */
+    private isSelfPictureTarget;
+    /**
+     * HB-1069: read and judge the stored tc-token node for
+     * one picture target. Any failure or off-shape answer
+     * degrades to no token — the picture query itself is
+     * never refused over a token read.
+     */
+    private tcTokenNodeFor;
     profilePictureUrl(jid: string, type?: 'preview' | 'image'): Promise<string | undefined>;
     fetchBlocklist(): Promise<string[]>;
     updateBlockStatus(jid: string, action: 'block' | 'unblock'): Promise<void>;

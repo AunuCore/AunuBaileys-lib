@@ -118,7 +118,9 @@ test('item 85: a truncated family-1 mapping table is not a complete stream', () 
 	const truncated = streamWithHead(opusHead({ channels: 2, family: 1, streams: 1, coupled: 1, mapping: [] }).subarray(0, 19))
 	assert.equal(parseOggOpusPackets(truncated).complete, false)
 	assert.equal(oggOpusDurationSamples(truncated), undefined)
-	assert.equal(repacketizeOggOpusToCode3(truncated), truncated, 'the regrouper leaves the illegal header untouched')
+	// HB-801 addendum 12: untouched paths return a copy.
+	assert.deepEqual(repacketizeOggOpusToCode3(truncated), truncated, 'the regrouper leaves the illegal header untouched')
+	assert.notEqual(repacketizeOggOpusToCode3(truncated), truncated)
 
 	// One mapping byte short for 2 channels.
 	const short = streamWithHead(opusHead({ channels: 2, family: 1, streams: 1, coupled: 1, mapping: [0] }))

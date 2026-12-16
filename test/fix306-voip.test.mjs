@@ -535,12 +535,17 @@ test('voip306: scheduled call builders reject shapes the schema does not name', 
 
 // ---- Deferred surfaces stay deferred ------------------------------------------------------------
 
-test('voip306: outbound offer/accept/terminate remain structured DEFERRED after the parity build', async () => {
+test('voip306: outbound offer/accept/terminate send the recorded stanzas after HB-1071', async () => {
 	const port = new FakePort()
+	port.responder = () => ({ tag: 'iq', attrs: { type: 'result' } })
 	const service = new VoipSignalingService(port)
-	await assert.rejects(() => service.offerCall(PEER), isCode('voip/deferred-wire-shape'))
-	await assert.rejects(() => service.acceptCall('c1'), isCode('voip/deferred-wire-shape'))
-	await assert.rejects(() => service.terminateCall('c1'), isCode('voip/deferred-wire-shape'))
-	assert.equal(port.queries.length, 0)
-	assert.equal(port.sent.length, 0)
+	const offered = await service.offerCall(PEER, { callId: 'c1' })
+	assert.equal(offered.phase, 'ringing')
+	assert.equal(port.queries.length, 1)
+	assert.equal(port.queries[0].content[0].tag, 'offer')
+	const ended = await service.terminateCall('c1')
+	assert.equal(ended.phase, 'ended')
+	assert.equal(port.queries[1].content[0].tag, 'terminate')
+	await assert.rejects(() => service.acceptCall('nope'), isCode('voip/invalid-input'))
+	service.dispose()
 })

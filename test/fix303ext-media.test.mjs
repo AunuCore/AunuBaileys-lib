@@ -110,6 +110,14 @@ const blobResponse = (blob) => ({
 	arrayBuffer: async () => blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength)
 })
 
+// HB-877 addendum 19: a body that proves its completeness
+// (content-length) earns the terminal integrity verdict;
+// without a proven total the same corruption fails over.
+const provenBlobResponse = (blob) => ({
+	...blobResponse(blob),
+	headers: { get: (name) => (name === 'content-length' ? String(blob.length) : null) }
+})
+
 const httpErrorResponse = (status) => ({
 	ok: false,
 	status,
@@ -286,7 +294,7 @@ test('HB-724: plaintext media downloads through the directPath failover path wit
 test('HB-724: a plaintext blob whose sha256 mismatches the advertised hash is refused', async () => {
 	const port = new FakePort(() => mediaConnResult(['h1.example.test']))
 	const tampered = new TextEncoder().encode('tampered plaintext, definitely not the advertised bytes')
-	const media = new MediaService(port, undefined, { fetch: async () => blobResponse(tampered) })
+	const media = new MediaService(port, undefined, { fetch: async () => provenBlobResponse(tampered) })
 	const hash = sha256(plaintext)
 
 	await assert.rejects(
@@ -351,7 +359,7 @@ test('F2: group-history media decrypts with keys derived from the group-history 
 	const mediaKey = new Uint8Array(32).fill(11)
 	const blob = encryptWithInfo(plaintext, mediaKey, 'WhatsApp Group History Keys')
 	const port = new FakePort(() => mediaConnResult(['h1.example.test']))
-	const media = new MediaService(port, undefined, { fetch: async () => blobResponse(blob) })
+	const media = new MediaService(port, undefined, { fetch: async () => provenBlobResponse(blob) })
 
 	// Pre-fix 'group-history' had no HKDF entry, so downloadMedia
 	// rejected the type outright with service/invalid-request.
@@ -363,7 +371,7 @@ test('F2: a group-history blob encrypted under a different info string fails its
 	const mediaKey = new Uint8Array(32).fill(11)
 	const blob = encryptWithInfo(plaintext, mediaKey, 'WhatsApp Document Keys')
 	const port = new FakePort(() => mediaConnResult(['h1.example.test']))
-	const media = new MediaService(port, undefined, { fetch: async () => blobResponse(blob) })
+	const media = new MediaService(port, undefined, { fetch: async () => provenBlobResponse(blob) })
 
 	await assert.rejects(
 		media.downloadMedia({ directPath: '/mms/document/bundle', mediaKey, mediaType: 'group-history' }),

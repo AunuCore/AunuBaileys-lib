@@ -41,4 +41,44 @@ export interface MediaDownloadInspection {
  */
 export declare const getMediaType: (input: unknown) => MediaType | undefined;
 export declare const inspectMediaDownload: (input: unknown) => MediaDownloadInspection;
+export interface ComputedVideoMetadata {
+    /** Whole seconds for stamping (the exact duration rounded up, never understated). */
+    seconds: number;
+    /** Exact duration in seconds from the container's timescale. */
+    durationSeconds: number;
+    width: number;
+    height: number;
+}
+export interface ComputedMediaMetadata {
+    /** Whole seconds for stamping, when a duration computed. */
+    seconds?: number;
+    /** Exact duration in seconds, when a duration computed. */
+    durationSeconds?: number;
+    width?: number;
+    height?: number;
+}
+/**
+ * The duration of an audio buffer in seconds, computed
+ * in-library (HB-1073): MP3 by frame walk, AMR-NB/WB
+ * by frame sizes, MP4/M4A by mvhd, Ogg/Opus by its
+ * granule-agreed sample count. Undefined when the
+ * bytes carry no computable duration, or when the
+ * duration's whole-second stamp leaves the encoder's
+ * uint32 domain (HB-1073 addendum 1).
+ */
+export declare const computeAudioDurationSeconds: (input: unknown) => number | undefined;
+/**
+ * MP4 video metadata computed in-library (HB-1073):
+ * the mvhd duration and the video track's tkhd
+ * dimensions — the facts a video builder stamps as
+ * seconds/width/height. Undefined when the bytes
+ * carry no usable moov or no dimensioned track.
+ */
+export declare const computeVideoMetadata: (input: unknown) => ComputedVideoMetadata | undefined;
+/**
+ * Whatever media metadata the bytes prove (HB-1073):
+ * duration for audio shapes, duration + dimensions
+ * for MP4 video. Empty when nothing computes.
+ */
+export declare const computeMediaMetadata: (input: unknown) => ComputedMediaMetadata;
 //# sourceMappingURL=media-inspect.d.ts.map

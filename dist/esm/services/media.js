@@ -542,7 +542,14 @@ const dedupHostnames = (conn) => {
  * URL is built from (SCAN-X2).
  */
 const advertisedLimitIn = (hosts, hostname) => {
-    const advertised = hosts?.find((entry) => plainHostnameOrUndefined(entry.hostname) === hostname)?.maxContentLengthBytes;
+    // HB-796 addendum 2: the lookup follows the folded
+    // name — a limit advertised by the placeholder host
+    // binds the default host it folds to, on both the
+    // upload and download paths.
+    const advertised = hosts?.find((entry) => {
+        const parsed = plainHostnameOrUndefined(entry.hostname);
+        return (parsed === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : parsed) === hostname;
+    })?.maxContentLengthBytes;
     return advertised !== undefined && Number.isInteger(advertised) && advertised > 0 ? advertised : undefined;
 };
 /**
@@ -558,6 +565,24 @@ const isDownloadFailoverError = (error) => {
     }
     return error.code === 'service/download-failed' || error.code === 'service/media-timeout';
 };
+const MAX_HOST_FAILURE_SUMMARIES = 8;
+const summarizeHostFailure = (host, error) => {
+    if (isKernelError(error)) {
+        const status = error.context?.status;
+        return {
+            host,
+            code: error.code,
+            ...(typeof status === 'number' && Number.isSafeInteger(status) ? { status } : {})
+        };
+    }
+    return { host, code: 'service/fetch-failed' };
+};
+const recordHostFailure = (failures, host, error) => {
+    if (failures.length < MAX_HOST_FAILURE_SUMMARIES) {
+        failures.push(summarizeHostFailure(host, error));
+    }
+};
+const withHostFailures = (error, failures) => failures.length === 0 ? error : new KernelError(error.code, error.message, { ...error.context, failures });
 /**
  * The limit an oversize verdict was charged against, when the
  * error carries it (HB-876 addendum 2): fetchDownloadBytes
@@ -594,7 +619,7 @@ const parseContentRange = (range) => {
     if (typeof range !== 'string') {
         return undefined;
     }
-    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range.trim());
+    const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(range.trim());
     if (!match) {
         return undefined;
     }
@@ -605,10 +630,19 @@ const parseContentRange = (range) => {
     // safe integers in range order describe a range.
     const start = Number(match[1]);
     const end = Number(match[2]);
-    const total = Number(match[3]);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
         return undefined;
     }
+    // HB-877 addendum 16: `bytes a-b/*` is the RFC 9110
+    // shape for a total the server does not know — the
+    // segment stands on its own start/end exactly like
+    // the out-of-domain total below, completeness is
+    // the hash's to judge, and the download resumes
+    // past the segment until the host answers 416.
+    if (match[3] === '*') {
+        return { start, end, total: end + 1, fabricatedTotal: true, starTotal: true };
+    }
+    const total = Number(match[3]);
     if (!Number.isSafeInteger(total)) {
         // HB-877 addendum 12: an out-of-domain total (400
         // digits, past 2^53) is no usable total, but the
@@ -701,6 +735,62 @@ const encryptMedia = (plaintext, keys) => {
     const mac = computeMac(keys.macKey, keys.iv, ciphertext);
     return new Uint8Array(Buffer.concat([ciphertext, mac]));
 };
+/**
+ * The SHA-256 of the encrypted blob a media key and type
+ * deterministically produce from these plaintext bytes
+ * (HB-957 addendum 4): the descriptor guards on the
+ * sticker surfaces verify a port's fileEncSha256 against
+ * it, so a descriptor naming another blob's encrypted
+ * hash is refused before its proto (or cache entry) is
+ * minted instead of failing every recipient's download.
+ */
+export const computeMediaEncSha256 = (mediaKey, mediaType, plaintext) => {
+    // HB-957 addendum 5: the exported helper takes the same
+    // input gate its upload/download siblings enforce — a
+    // prototype-inherited media type hashed under a garbage
+    // info string, a short or string key minted a hash for a
+    // blob no download could ever open, a string plaintext
+    // hashed its utf8 bytes silently, and null escaped as a
+    // raw TypeError with no code.
+    if (!isBytes(mediaKey) || trueByteLength(mediaKey) !== 32) {
+        throw new KernelError('service/invalid-request', 'computeMediaEncSha256 requires a 32-byte media key', {});
+    }
+    if (typeof mediaType !== 'string' || !Object.prototype.hasOwnProperty.call(HKDF_INFO, mediaType)) {
+        throw new KernelError('service/invalid-request', `computeMediaEncSha256 has no recorded keys for media type "${safeStringify(mediaType)}"`, {
+            mediaType: safeStringify(mediaType)
+        });
+    }
+    if (!isBytes(plaintext) || trueByteLength(plaintext) <= 0) {
+        throw new KernelError('service/invalid-request', 'computeMediaEncSha256 requires non-empty plaintext bytes', {});
+    }
+    return new Uint8Array(createHash('sha256').update(encryptMedia(new Uint8Array(plaintext), deriveMediaKeys(new Uint8Array(mediaKey), mediaType))).digest());
+};
+/**
+ * HB-729 addendum 18: a typo'd option key on the media
+ * surfaces was silently dropped — a `maxDownloadByte`
+ * cap never reached the HB-747 validator and the
+ * download failed open at the 256 MiB default, a
+ * `newletter` upload took the regular path. Keys outside
+ * the recorded set refuse at the boundary, the
+ * rejectUnknownThemeKeys discipline.
+ */
+const rejectUnknownMediaKeys = (record, known, what) => {
+    let keys;
+    try {
+        keys = Object.keys(record);
+    }
+    catch {
+        throw new KernelError('service/invalid-request', `${what} could not be read`, {});
+    }
+    for (const key of keys) {
+        if (!known.has(key)) {
+            throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key });
+        }
+    }
+};
+const MEDIA_SERVICE_OPTION_KEYS = new Set(['fetch', 'now', 'maxDownloadBytes', 'maxUploadBytes', 'timeoutMs', 'customUploadHosts']);
+const UPLOAD_MEDIA_OPTION_KEYS = new Set(['mediaType', 'mediaKey', 'newsletter']);
+const DOWNLOAD_REQUEST_KEYS = new Set(['url', 'directPath', 'mediaKey', 'mediaType', 'mediaHost', 'fileSha256', 'fileEncSha256']);
 const decryptMedia = (blob, keys) => {
     // HB-1004 addendum 93: slice by the intrinsic length — a
     // shadowed claim mis-sliced the MAC boundary.
@@ -822,6 +912,20 @@ export class MediaService {
     /** HB-698 addendum 34: the dispose latch and its generation — dispose used to only clear the cache, so a post-dispose call ran in full and re-filled it. The generation tells a stale in-flight operation (started before a dispose+restart) from a live one. */
     disposed = false;
     generation = 0;
+    /**
+     * HB-698 addendum 46: the generation's transfer
+     * abort. dispose() used to leave in-flight media
+     * transfers running — the body was read to its end
+     * from a disposed service. Every fetch links its
+     * timeout controller to this signal, so dispose
+     * aborts the exchange (and its body read) at once;
+     * a revive start replaces it.
+     */
+    transferAbort = new AbortController();
+    /** HB-1080: the in-flight media_conn refresh concurrent callers share, and the sequence guard on cache writes — an older refresh finishing late used to overwrite a fresher cache with stale auth/hosts. */
+    refreshInFlight;
+    refreshSequence = 0;
+    refreshWrittenSequence = 0;
     constructor(port, bus, options = {}) {
         this.port = port;
         this.bus = bus;
@@ -872,6 +976,7 @@ export class MediaService {
         if (options === null || typeof options !== 'object' || isArrayValue(options)) {
             throw new KernelError('service/invalid-request', 'MediaService options must be an object when supplied', {});
         }
+        rejectUnknownMediaKeys(options, MEDIA_SERVICE_OPTION_KEYS, 'MediaService options');
         // HB-1004 addendum 17: snapshot every option exactly once,
         // then validate and store the snapshot. Validating
         // options.fetch and then re-reading it for the assignment
@@ -956,16 +1061,37 @@ export class MediaService {
         this.customUploadHosts = sanitizeCustomUploadHosts(customUploadHostsOption);
     }
     start() {
-        // HB-698 addendum 34: a restart revives the service
-        // under a fresh generation, like the sibling services'
-        // start() latch resets.
+        // HB-698 addendum 40: start is idempotent on a live
+        // service — a redundant start used to bump the
+        // generation unconditionally and kill in-flight
+        // operations with a disposed verdict from a service
+        // that was never disposed. The generation rises
+        // only on a revive after dispose (addendum 34).
+        if (!this.disposed) {
+            return;
+        }
         this.disposed = false;
         this.generation += 1;
+        // HB-698 addendum 46: the revived lifecycle gets a
+        // fresh transfer abort — the disposed one's signal
+        // stays aborted for the transfers it killed.
+        this.transferAbort = new AbortController();
     }
     dispose() {
         this.disposed = true;
         this.generation += 1;
         this.cachedConn = undefined;
+        this.refreshInFlight = undefined;
+        // HB-698 addendum 46: abort every in-flight
+        // transfer now, with the disposed verdict as the
+        // abort reason so the transfer surfaces it
+        // instead of the timeout verdict.
+        this.transferAbort.abort(new KernelError('service/disposed', 'the media service has been disposed', {}));
+    }
+    /** The verdict an aborted transfer surfaces: the disposed reason dispose() stamped, else the timeout verdict. */
+    abortVerdict(signal) {
+        const reason = signal.reason;
+        return isKernelError(reason) && reason.code === 'service/disposed' ? reason : mediaTimeoutError(this.timeoutMs);
     }
     /** HB-698 addendum 34: refuse work from a disposed (or stale-generation) service with the structured disposed verdict, at entry and after every await that could have spanned a dispose. */
     assertNotDisposed(generation) {
@@ -989,8 +1115,23 @@ export class MediaService {
         const timer = setTimeout(() => {
             controller.abort();
         }, this.timeoutMs);
+        // HB-698 addendum 46: link the timeout controller
+        // to the generation's transfer abort — dispose
+        // aborts this exchange (headers and body alike)
+        // with the disposed reason riding the signal.
+        const generationSignal = this.transferAbort.signal;
+        const onGenerationAbort = () => {
+            controller.abort(generationSignal.reason);
+        };
+        if (generationSignal.aborted) {
+            onGenerationAbort();
+        }
+        else {
+            generationSignal.addEventListener('abort', onGenerationAbort, { once: true });
+        }
         const finish = () => {
             clearTimeout(timer);
+            generationSignal.removeEventListener('abort', onGenerationAbort);
         };
         // The fetch promise itself is raced against the abort, not
         // merely signalled: a fetch implementation that ignores its
@@ -1001,7 +1142,7 @@ export class MediaService {
         // by the race — never an orphaned rejection.
         const raceFetch = (target, requestInit) => new Promise((resolve, reject) => {
             const onAbort = () => {
-                reject(mediaTimeoutError(this.timeoutMs));
+                reject(this.abortVerdict(controller.signal));
             };
             if (controller.signal.aborted) {
                 onAbort();
@@ -1020,7 +1161,22 @@ export class MediaService {
             // abort keeps its timeout translation.
             let fetched;
             try {
-                fetched = adoptThenable(this.fetchFn(target, { ...requestInit, signal: controller.signal }));
+                // HB-1004 addendum 304: the fetch port
+                // receives its own copy of the body on
+                // every hop. The upload loop hands the
+                // same hash-bound encrypted array to
+                // each failover attempt (and a 307/308
+                // replay re-sends it), so a port that
+                // wrote into its body argument
+                // corrupted every later attempt — the
+                // next host stored a blob its own
+                // fileEncSha256 refuted while the
+                // upload still resolved as a success.
+                fetched = adoptThenable(this.fetchFn(target, {
+                    ...requestInit,
+                    ...(requestInit.body !== undefined ? { body: new Uint8Array(requestInit.body) } : {}),
+                    signal: controller.signal
+                }));
             }
             catch (error) {
                 controller.signal.removeEventListener('abort', onAbort);
@@ -1109,7 +1265,7 @@ export class MediaService {
         catch (error) {
             finish();
             if (controller.signal.aborted || (isErrorValue(error) && error.name === 'AbortError')) {
-                throw mediaTimeoutError(this.timeoutMs);
+                throw this.abortVerdict(controller.signal);
             }
             throw error;
         }
@@ -1122,7 +1278,15 @@ export class MediaService {
      * hosts is the same trust the initial fetch already had).
      */
     isMediaRedirectHost(hostname) {
-        return isAllowedMediaHost(hostname) || dedupHostnames(this.cachedConn).includes(hostname.toLowerCase());
+        // HB-878 addendum 25: a custom upload host is a host
+        // this service already fetches uploads from — its
+        // redirect to itself (or between two configured
+        // custom hosts) carries the same trust as the
+        // initial fetch, yet it was refused and the upload
+        // fell through to the media_conn hosts.
+        return (isAllowedMediaHost(hostname) ||
+            dedupHostnames(this.cachedConn).includes(hostname.toLowerCase()) ||
+            this.customUploadHosts.includes(hostname.toLowerCase()));
     }
     /**
      * The next request a redirect response asks for, or undefined
@@ -1348,11 +1512,14 @@ export class MediaService {
     // reject before the caller's shape guard could judge it.
     async bodyWithTimeout(signal, operation) {
         if (signal.aborted) {
-            throw mediaTimeoutError(this.timeoutMs);
+            throw this.abortVerdict(signal);
         }
         const boxed = await new Promise((resolve, reject) => {
             const onAbort = () => {
-                reject(mediaTimeoutError(this.timeoutMs));
+                // HB-698 addendum 46: a dispose abort stops
+                // the body read here and surfaces the
+                // disposed verdict, not the timeout one.
+                reject(this.abortVerdict(signal));
             };
             signal.addEventListener('abort', onAbort, { once: true });
             // HB-676 addendum 19: adopt the return value with
@@ -1381,7 +1548,7 @@ export class MediaService {
                 resolve(value);
             }, (error) => {
                 signal.removeEventListener('abort', onAbort);
-                reject(signal.aborted ? mediaTimeoutError(this.timeoutMs) : error);
+                reject(signal.aborted ? this.abortVerdict(signal) : error);
             });
         });
         return boxed;
@@ -1400,7 +1567,14 @@ export class MediaService {
             if (hostnames.length >= MAX_MEDIA_HOSTS) {
                 return;
             }
-            const hostname = plainHostnameOrUndefined(raw);
+            const parsed = plainHostnameOrUndefined(raw);
+            // HB-796 addendum 2: the placeholder host folds
+            // to the default host here, as dedupHostnames
+            // folds it for downloads — a placeholder-only
+            // media_conn used to fail every upload attempt
+            // against the unresolvable placeholder while
+            // downloads on the same connection succeeded.
+            const hostname = parsed === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : parsed;
             if (hostname !== undefined && !seen.has(hostname)) {
                 seen.add(hostname);
                 hostnames.push(hostname);
@@ -1462,12 +1636,54 @@ export class MediaService {
         if (!force && this.cachedConn && cacheAgeMs >= 0 && cacheAgeMs < this.cachedConn.ttlSeconds * 1000) {
             return snapshotMediaConn(this.cachedConn);
         }
-        const result = await this.iq.queryIq({
-            to: SERVER_JID,
-            xmlns: 'w:m',
-            type: 'set',
-            child: { tag: 'media_conn', attrs: {} }
-        });
+        // HB-1080: concurrent refreshes coalesce onto one
+        // in-flight query — two refreshes used to issue two
+        // media_conn IQs and the one finishing LAST won the
+        // cache, so a refresh requested earlier (stale
+        // snapshot) overwrote the fresher auth/hosts a
+        // later-requested refresh had landed. Joiners share
+        // the query; the sequence guard below keeps any
+        // older result from writing over a newer one.
+        const inFlight = this.refreshInFlight;
+        if (inFlight !== undefined && inFlight.generation === generation) {
+            return snapshotMediaConn(await inFlight.promise);
+        }
+        const sequence = ++this.refreshSequence;
+        const promise = this.performRefresh(generation, sequence);
+        this.refreshInFlight = { generation, sequence, promise };
+        try {
+            return snapshotMediaConn(await promise);
+        }
+        finally {
+            if (this.refreshInFlight?.sequence === sequence) {
+                this.refreshInFlight = undefined;
+            }
+        }
+    }
+    async performRefresh(generation, sequence) {
+        // HB-676 addendum 134: the iq port's async rejection
+        // is wrapped like its synchronous throw — a raw
+        // rejection used to escape refreshMediaConn (and
+        // uploadMedia's no-cache path) with no code. A
+        // structured failure keeps its own code.
+        let result;
+        try {
+            result = await this.iq.queryIq({
+                to: SERVER_JID,
+                xmlns: 'w:m',
+                type: 'set',
+                child: { tag: 'media_conn', attrs: {} }
+            });
+        }
+        catch (error) {
+            if (isKernelError(error)) {
+                throw error;
+            }
+            const reason = safeErrorMessage(error);
+            throw new KernelError('iq/query-failed', reason ? `media_conn query failed: ${reason}` : 'media_conn query failed', {
+                reason
+            });
+        }
         // HB-698 addendum 34: a dispose landing during the
         // query stops the refresh here — the cache dispose
         // cleared must not be re-filled by a dead generation.
@@ -1570,9 +1786,24 @@ export class MediaService {
             ttlSeconds: sanitizeInt(attrOf(connNode, 'ttl'), 3600, 60, 86_400),
             fetchedAt: this.clockNow()
         };
+        // HB-698 addendum 45: the tail re-checks the
+        // generation before the cache write — the clock
+        // read above (fetchedAt) is host code, and a
+        // dispose -> start cycle reentered from it left
+        // this dead generation's refresh writing its
+        // auth/hosts into the new lifecycle's cache. The
+        // post-query check above cannot see a cycle that
+        // begins after it.
+        this.assertNotDisposed(generation);
         // HB-1004 addendum 50: the cache holds its own snapshot —
         // the returned info is the caller's to mutate.
-        this.cachedConn = snapshotMediaConn(info);
+        // HB-1080: only the highest-sequence refresh writes
+        // the cache — an older refresh landing late must
+        // not regress it to stale auth/hosts.
+        if (sequence > this.refreshWrittenSequence) {
+            this.refreshWrittenSequence = sequence;
+            this.cachedConn = snapshotMediaConn(info);
+        }
         return info;
     }
     /**
@@ -1605,6 +1836,7 @@ export class MediaService {
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {});
         }
+        rejectUnknownMediaKeys(options, UPLOAD_MEDIA_OPTION_KEYS, 'uploadMedia options');
         // Own-key lookup only, matching the download path's HKDF_INFO
         // guard: a plain record lookup would resolve prototype-inherited
         // names ('toString', 'constructor', '__proto__', ...) to truthy
@@ -1693,6 +1925,7 @@ export class MediaService {
         let attempts = 0;
         let lastError;
         let lastHost = '';
+        const failures = [];
         let attempted = false;
         let skippedForLimit = false;
         // HB-683 addendum 2: the all-skipped force-refresh below
@@ -1948,6 +2181,7 @@ export class MediaService {
                     throw error;
                 }
                 lastError = error;
+                recordHostFailure(failures, host, error);
                 // No refresh once the attempt budget is spent: no further
                 // attempt would consume the fresh connection.
                 if (attempts < MAX_UPLOAD_ATTEMPTS) {
@@ -1993,9 +2227,9 @@ export class MediaService {
             throw new KernelError('service/media-too-large', `media upload of ${encBytes.byteLength} bytes exceeds the advertised limit of every upload host`, { size: encBytes.byteLength });
         }
         if (isKernelError(lastError) && lastError.code === 'service/media-timeout') {
-            throw lastError;
+            throw withHostFailures(lastError, failures);
         }
-        throw new KernelError('service/upload-failed', `media upload failed on every host (last tried: ${lastHost})`, { host: lastHost });
+        throw new KernelError('service/upload-failed', `media upload failed on every host (last tried: ${lastHost})`, { host: lastHost, failures });
     }
     async downloadMedia(callerRequest) {
         // HB-698 addendum 34: a post-dispose download refuses
@@ -2006,6 +2240,7 @@ export class MediaService {
         if (!callerRequest || typeof callerRequest !== 'object' || isArrayValue(callerRequest)) {
             throw new KernelError('service/invalid-request', 'downloadMedia requires a download request', {});
         }
+        rejectUnknownMediaKeys(callerRequest, DOWNLOAD_REQUEST_KEYS, 'downloadMedia request');
         // HB-1004 addenda 1 + 17: snapshot the request exactly
         // once — every field read a single time, byte fields
         // copied — and validate and use only the snapshot.
@@ -2016,7 +2251,14 @@ export class MediaService {
         // blob's digest accepted the substitution, and a
         // directPath flipping to '@evil…' after validation
         // steered the fetch past the host allowlist.
-        const copyBytes = (value) => (isBytes(value) ? new Uint8Array(value) : value);
+        // HB-982 addendum 124: the intrinsic length is
+        // judged BEFORE any copy — a 128 MiB fileSha256
+        // used to be copied whole ahead of its 32-byte
+        // verdict. Only a measurable 32-byte field (the
+        // one shape the validation below accepts) is
+        // copied; anything else rides uncopied into that
+        // validation, which refuses it by length.
+        const copyBytes = (value) => isBytes(value) && trueByteLength(value) === 32 ? new Uint8Array(value) : value;
         // HB-1004 addendum 124: the snapshot reads are guarded — a
         // throwing request getter escaped raw instead of the
         // structured invalid-request verdict.
@@ -2070,7 +2312,14 @@ export class MediaService {
             });
         }
         let downloaded;
-        if (!request.directPath) {
+        // HB-609 addendum 86: an unusable directPath does
+        // not shadow a usable url beside it — the pair
+        // routes as the url-only single attempt below
+        // (resolveDownloadUrl drops the broken locator),
+        // instead of refusing a download whose second
+        // locator is sound.
+        const directPathUsable = request.directPath !== undefined && isValidMediaDirectPath(request.directPath);
+        if (!directPathUsable) {
             // A caller-supplied url names one exact location: it stays a
             // single attempt (documented boundary, run-1461 O1).
             downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request), generation);
@@ -2223,10 +2472,15 @@ export class MediaService {
             // truncation the host's own claim described —
             // that is the host's misreport, and it fails
             // over like one instead of condemning the blob.
+            // Addendum 20: a resumed assembly rides the
+            // same flag — its segments may not belong to
+            // one blob, so its integrity failure is the
+            // host's inconsistency and the next host's
+            // whole download gets its chance.
             if (untrustedTotal &&
                 isKernelError(error) &&
                 (error.code === 'service/media-hash-mismatch' || error.code === 'service/media-mac-mismatch')) {
-                throw new KernelError('service/download-failed', 'media download body failed integrity under an unusable advertised total', {});
+                throw new KernelError('service/download-failed', 'media download body failed integrity under an unproven assembly', {});
             }
             if (isKernelError(error)) {
                 throw error;
@@ -2272,6 +2526,18 @@ export class MediaService {
         // fetchDownload, where an integrity failure under
         // it is the host's misreport, not the blob's.
         let untrustedTotal = false;
+        // HB-877 addendum 20: an assembly built from more
+        // than one segment can mix bytes of two different
+        // blobs — a 206 segment whose total and range look
+        // right may still carry another blob's bytes, and
+        // the assembled MAC/hash failure then condemns a
+        // blob another host holds whole. A resumed
+        // assembly's integrity failure is the serving
+        // host's inconsistency, so it rides the same
+        // untrusted flag to fetchDownload and fails over
+        // to a whole download from the next host; a
+        // single-segment body keeps the terminal verdict.
+        let resumedAssembly = false;
         for (let attempt = 1; attempt <= MAX_DOWNLOAD_RESUME_ATTEMPTS; attempt += 1) {
             // HB-698 addendum 34: no resume attempt leaves from
             // a disposed service.
@@ -2378,8 +2644,16 @@ export class MediaService {
                                 total: knownTotal
                             });
                         }
+                        // HB-877 addendum 19: a 416 answering a
+                        // resume whose total was never reported
+                        // proves nothing about completeness —
+                        // the held bytes may be a prefix the
+                        // host truncated. The untrusted flag
+                        // rides along so a hash failure here
+                        // fails over instead of landing as the
+                        // terminal blob verdict.
                         discardBody(response);
-                        return { bytes: accumulated, untrustedTotal };
+                        return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || knownTotal === undefined };
                     }
                     // HB-1010: the error body is never read; the
                     // catch below cancels it (bodyReadStarted is
@@ -2401,6 +2675,27 @@ export class MediaService {
                 // segment-length validation after the body is read
                 // (HB-877 addendum 6).
                 let segmentRange;
+                // HB-877 addendum 17: a 200 carrying a
+                // Content-Range is a host misreport, not a
+                // whole body — the header is only lawful on
+                // 206/416 (RFC 9110 §14.4). A range starting
+                // past byte zero names a segment the 200
+                // claims is the whole blob; the total half
+                // of the judgement runs once the body is
+                // read, below. Either way the verdict is
+                // the failover-able download-failed, never
+                // the terminal MAC verdict the segment
+                // assembly used to earn.
+                let wholeRange;
+                if (!ranged) {
+                    wholeRange = parseContentRange(rangeHeader);
+                    if (wholeRange !== undefined && wholeRange.start > 0) {
+                        throw new KernelError('service/download-failed', 'media download reply carried a segment content-range on a whole-body status', {
+                            start: wholeRange.start,
+                            total: wholeRange.total
+                        });
+                    }
+                }
                 if (ranged) {
                     // HB-877: the segment is appended at exactly the
                     // offset already held, so the reply's
@@ -2572,6 +2867,29 @@ export class MediaService {
                             ...(knownTotal !== undefined ? { total: knownTotal } : {})
                         });
                     }
+                    // HB-877 addendum 18: a restart replaces the
+                    // held bytes only when its prefix agrees
+                    // with them — a restart serving a different
+                    // blob proves its own misreport through
+                    // the prefix, and the verdict is the
+                    // failover-able download-failed, not the
+                    // terminal MAC verdict. The stream-error
+                    // partial is judged the same way over the
+                    // prefix it did deliver.
+                    if (!ranged && offset > 0 && segment.length > 0) {
+                        const compared = Math.min(offset, segment.length);
+                        for (let i = 0; i < compared; i++) {
+                            if (segment[i] !== accumulated[i]) {
+                                throw new KernelError('service/download-failed', 'media download restart body contradicts the bytes already held', {
+                                    held: offset,
+                                    received: segment.length
+                                });
+                            }
+                        }
+                    }
+                    if (ranged && offset > 0 && segment.length > 0) {
+                        resumedAssembly = true;
+                    }
                     accumulated = ranged || offset === 0 ? concatBytes(accumulated, segment) : segment;
                     // HB-877 addendum 9: a stream that fails AFTER
                     // delivering the final byte (a reset right at
@@ -2582,12 +2900,43 @@ export class MediaService {
                     // The held bytes are judged by the MAC/hash
                     // checks downstream exactly like a clean read.
                     if (knownTotal !== undefined && accumulated.length === knownTotal) {
-                        return { bytes: accumulated, untrustedTotal };
+                        return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly };
                     }
                     if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
                         throw new KernelError('service/download-failed', 'media download body failed', {});
                     }
                     continue;
+                }
+                // HB-877 addendum 17 (total half): the 200's
+                // own range claim must agree with the body
+                // that arrived — a total (or segment span)
+                // the body does not satisfy means the reply
+                // was a segment wearing a whole-body
+                // status.
+                if (wholeRange !== undefined &&
+                    (wholeRange.total !== segment.length || wholeRange.end - wholeRange.start + 1 !== segment.length)) {
+                    throw new KernelError('service/download-failed', 'media download reply content-range contradicts its body length', {
+                        total: wholeRange.total,
+                        received: segment.length
+                    });
+                }
+                // HB-877 addendum 18: the restart prefix
+                // judgement on the clean read — the held
+                // bytes are compared before they are
+                // replaced.
+                if (!ranged && offset > 0) {
+                    const compared = Math.min(offset, segment.length);
+                    for (let i = 0; i < compared; i++) {
+                        if (segment[i] !== accumulated[i]) {
+                            throw new KernelError('service/download-failed', 'media download restart body contradicts the bytes already held', {
+                                held: offset,
+                                received: segment.length
+                            });
+                        }
+                    }
+                }
+                if (ranged && offset > 0 && segment.length > 0) {
+                    resumedAssembly = true;
                 }
                 accumulated = ranged ? concatBytes(accumulated, segment) : segment;
                 // HB-877 addendum 6: the segment that arrived must
@@ -2633,6 +2982,23 @@ export class MediaService {
                     }
                     continue;
                 }
+                // HB-877 addendum 16: under a `*` total the
+                // host itself does not know the blob's
+                // length, so no total proves the segment
+                // closed it — resume past it: a further
+                // 206 appends, a 416 returns the held
+                // bytes for the hash to judge (the 416
+                // path above). Only a spent resume budget
+                // hands the held bytes over unproven,
+                // still under the untrusted flag. An
+                // out-of-domain numeric total keeps the
+                // addendum 12/14 discipline instead: the
+                // segment stands and the hash judges,
+                // with a hash failure failing over under
+                // the untrusted flag.
+                if (segmentRange?.starTotal === true && completionTotal === undefined && attempt < MAX_DOWNLOAD_RESUME_ATTEMPTS) {
+                    continue;
+                }
                 if (!ranged && offset > 0 && completionTotal === undefined && segment.length < offset) {
                     // HB-877 addendum 8: no attempt ever reported
                     // a total, so no total check above can judge
@@ -2651,7 +3017,16 @@ export class MediaService {
                     }
                     continue;
                 }
-                return { bytes: accumulated, untrustedTotal };
+                // HB-877 addendum 19: completeness is proven
+                // only by a total the host actually reported
+                // (the completion total, or a non-fabricated
+                // whole-body range the body satisfied). A
+                // clean-EOF body no total ever vouched for
+                // may be a truncation, so its hash failure
+                // fails over under the untrusted flag
+                // instead of condemning the blob.
+                const completenessProven = completionTotal !== undefined || (wholeRange !== undefined && wholeRange.fabricatedTotal !== true);
+                return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || !completenessProven };
             }
             catch (error) {
                 if (!bodyReadStarted) {
@@ -2709,6 +3084,7 @@ export class MediaService {
         let attempts = 0;
         let lastError;
         let lastHost = '';
+        const failures = [];
         for (;;) {
             if (attempts >= MAX_DOWNLOAD_ATTEMPTS) {
                 break;
@@ -2759,6 +3135,7 @@ export class MediaService {
                     throw error;
                 }
                 lastError = error;
+                recordHostFailure(failures, host, error);
                 if (attempts < MAX_DOWNLOAD_ATTEMPTS) {
                     try {
                         const authBeforeRefresh = conn?.auth;
@@ -2783,9 +3160,9 @@ export class MediaService {
             }
         }
         if (isKernelError(lastError) && (lastError.code === 'service/media-timeout' || lastError.code === 'service/media-too-large')) {
-            throw lastError;
+            throw withHostFailures(lastError, failures);
         }
-        throw new KernelError('service/download-failed', `media download failed on every host (last tried: ${lastHost})`, { host: lastHost });
+        throw new KernelError('service/download-failed', `media download failed on every host (last tried: ${lastHost})`, { host: lastHost, failures });
     }
     /**
      * Resolve the fetch URL for a download request. Both inputs are
@@ -2806,27 +3183,36 @@ export class MediaService {
                 });
             }
             if (!isValidMediaDirectPath(request.directPath)) {
-                throw new KernelError('service/invalid-request', 'directPath must be an absolute path without parent segments', {});
-            }
-            let host;
-            if (request.mediaHost !== undefined) {
-                const parsedHost = parseMediaHost(request.mediaHost);
-                host = isAllowedMediaHost(parsedHost) ? parsedHost : DEFAULT_MEDIA_HOST;
+                // HB-609 addendum 86: a broken directPath is
+                // dropped when a url rides beside it — the
+                // url branch below judges (and may still
+                // refuse) that locator on its own merits.
+                // Without a url the refusal stands.
+                if (!request.url) {
+                    throw new KernelError('service/invalid-request', 'directPath must be an absolute path without parent segments', {});
+                }
             }
             else {
-                host = plainHostnameOrUndefined(this.cachedConn?.hosts[0]?.hostname) ?? DEFAULT_MEDIA_HOST;
+                let host;
+                if (request.mediaHost !== undefined) {
+                    const parsedHost = parseMediaHost(request.mediaHost);
+                    host = isAllowedMediaHost(parsedHost) ? parsedHost : DEFAULT_MEDIA_HOST;
+                }
+                else {
+                    host = plainHostnameOrUndefined(this.cachedConn?.hosts[0]?.hostname) ?? DEFAULT_MEDIA_HOST;
+                }
+                // HB-796: the placeholder host is a well-formed
+                // *.whatsapp.net name, so it passes the allowlist — but
+                // it never resolves, and this branch is a single attempt,
+                // so fetching it verbatim failed the download outright.
+                // The url branch folds the placeholder to the default
+                // host (D-1698-A); this branch folds it the same way,
+                // whichever source named it.
+                if (host === PLACEHOLDER_MEDIA_HOST) {
+                    host = DEFAULT_MEDIA_HOST;
+                }
+                return `https://${host}${request.directPath}`;
             }
-            // HB-796: the placeholder host is a well-formed
-            // *.whatsapp.net name, so it passes the allowlist — but
-            // it never resolves, and this branch is a single attempt,
-            // so fetching it verbatim failed the download outright.
-            // The url branch folds the placeholder to the default
-            // host (D-1698-A); this branch folds it the same way,
-            // whichever source named it.
-            if (host === PLACEHOLDER_MEDIA_HOST) {
-                host = DEFAULT_MEDIA_HOST;
-            }
-            return `https://${host}${request.directPath}`;
         }
         if (request.url) {
             // HB-1018 addendum 25: new URL strips tabs/newlines and
@@ -3074,7 +3460,15 @@ export class MediaService {
                     if (reads % 1024 === 0 && (signal.aborted || Date.now() - readStartedAt >= this.timeoutMs)) {
                         throw mediaTimeoutError(this.timeoutMs);
                     }
-                    if (value) {
+                    // HB-676 addendum 135: every presented chunk
+                    // is judged, falsy or not — gating on
+                    // truthiness skipped false/''/0 chunks
+                    // silently while a truthy string took the
+                    // non-binary verdict, so the same malformed
+                    // shape was judged by its truthiness. Only
+                    // an absent value (done:false with no
+                    // chunk) is skipped.
+                    if (value !== undefined) {
                         // HB-676 addendum 48: a stream chunk is byte
                         // material or it is a malformed body — a
                         // string chunk used to be copied as zero

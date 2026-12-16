@@ -31,12 +31,20 @@ const intrinsicByteLength = (bytes) => {
         return -1;
     }
 };
-// HB-1004 addenda 187/191: copy through the intrinsic subarray,
-// never the view's own member — a throwing own-property shadow
-// on a genuine view passed the intrinsic length gates and then
-// escaped raw from refToBuffer and the companion-hello builder.
-const typedArraySubarray = Uint8Array.prototype.subarray;
-const intrinsicSubarray = (bytes, begin, end) => typedArraySubarray.call(bytes, begin, end);
+// HB-1004 addendum 302: the intrinsic subarray still builds
+// its result through Symbol.species — a subclass whose
+// species fabricates another buffer silently substituted
+// foreign bytes for the measured ref/ephemeral view.
+// Allocate and copy per index instead (the creds copyBytes
+// shape): no species is ever consulted.
+const copyBytesOwned = (bytes) => {
+    const length = intrinsicByteLength(bytes);
+    const out = Buffer.alloc(length);
+    for (let index = 0; index < length; index += 1) {
+        out[index] = bytes[index];
+    }
+    return out;
+};
 // HB-1004 addendum 219: shape probes must survive a revoked
 // Proxy — `Array.isArray` and `instanceof` run the proxy's
 // getPrototypeOf trap, which throws a raw TypeError once the
@@ -291,7 +299,7 @@ const refToBuffer = (ref) => {
         // rejected a legitimate ref as over-cap.
         return undefined;
     }
-    const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : Buffer.from(intrinsicSubarray(ref, 0, intrinsicByteLength(ref)));
+    const bytes = typeof ref === 'string' ? Buffer.from(ref, 'utf8') : copyBytesOwned(ref);
     return bytes.length > 0 && bytes.length <= MAX_PAIRING_REF_BYTES ? bytes : undefined;
 };
 /** Byte-exact ref comparison; different lengths or shapes never compare equal. */
@@ -371,7 +379,7 @@ const buildPairingCompanionHelloNode = (input) => {
                     { tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
                     { tag: 'phone', attrs: {}, content: phone },
                     { tag: 'pairing_code', attrs: {}, content: code },
-                    { tag: 'ephemeral', attrs: {}, content: Buffer.from(intrinsicSubarray(ephemeralPublicKey, 0, intrinsicByteLength(ephemeralPublicKey))) }
+                    { tag: 'ephemeral', attrs: {}, content: copyBytesOwned(ephemeralPublicKey) }
                 ]
             }
         ]
@@ -798,8 +806,14 @@ class PairingCodeManager {
     requestInFlight = false;
     /** Set by cancelPairingCode() while a request is still in flight (HB-677): the pending state does not exist yet at that point, so there is nothing to roll back yet — the flag is what the in-flight request checks before it may create the pending state. Cleared at the next request's entry. */
     requestCancelled = false;
+    /** HB-721 addendum 7: the rollback a pairing reset kicked off — tracked so the next request (and dispose) waits for the reset attempt's snapshot restore instead of racing it. */
+    resetRollback;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     inFlightRequest;
+    /** HB-721 addendum 6: epoch ms until which a classified 429 cooldown refuses new requests locally, before any query leaves. */
+    rateLimitCooldownUntil = 0;
+    /** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm rateLimitCooldownUntil. While set, the gate refuses locally (fail closed). */
+    rateLimitCooldownPendingMs;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     closed = false;
     /**
@@ -823,6 +837,28 @@ class PairingCodeManager {
     constructor(options) {
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.SessionError('bad-pairing-code-options', 'PairingCodeManager requires an options object with a port and a creds host');
+        }
+        // HB-729 addendum 23: a typo'd option key (`timeoutMS`)
+        // used to drop silently and the manager ran on defaults
+        // the host never chose. Unknown keys refuse up front;
+        // the enumeration is guarded against a throwing trap.
+        {
+            let keys;
+            try {
+                keys = Object.keys(options);
+            }
+            catch {
+                throw new errors_js_1.SessionError('bad-pairing-code-options', 'PairingCodeManager options could not be read (an accessor threw)');
+            }
+            const known = new Set(['port', 'host', 'timeoutMs', 'saveTimeoutMs', 'now', 'setTimer', 'clearTimer']);
+            if (keys.length > 64) {
+                throw new errors_js_1.SessionError('bad-pairing-code-options', 'PairingCodeManager options carry too many keys');
+            }
+            for (const key of keys) {
+                if (!known.has(key)) {
+                    throw new errors_js_1.SessionError('bad-pairing-code-options', `PairingCodeManager options received an unrecognised key: ${key}`, { key });
+                }
+            }
         }
         // HB-1004 add. 35/42: read every option and method once, then
         // validate and store bound snapshots. A saveTimeoutMs getter
@@ -1018,17 +1054,160 @@ class PairingCodeManager {
         if (this.requestInFlight) {
             throw new errors_js_1.SessionError('pairing-in-progress', 'a pairing-code request is already in flight for this client', { reason: 'in-flight' });
         }
+        // HB-628 addendum 1: the in-flight registration
+        // lands BEFORE the resetRollback wait below — it
+        // used to sit after that await, so a cancel/dispose
+        // arriving inside the wait found no in-flight
+        // request to flag, the request then staged and
+        // created a pending pairing after dispose()
+        // returned, and the pending hung past teardown.
         this.requestInFlight = true;
         this.requestCancelled = false;
+        try {
+            return await this.requestPairingCodeGated(phoneInput, customCode);
+        }
+        finally {
+            this.requestInFlight = false;
+        }
+    }
+    async requestPairingCodeGated(phoneInput, customCode) {
+        // HB-721 addendum 7: a pairing reset's rollback must
+        // land before a new attempt stages anything — the
+        // reset attempt's snapshot restore racing the new
+        // request's provisional staging is exactly the
+        // overwrite the reset exists to prevent.
+        if (this.resetRollback !== undefined) {
+            await this.resetRollback;
+        }
+        // HB-628 addendum 1: a cancel/dispose that landed
+        // during the rollback wait refuses here, before
+        // anything stages — no pending state is born for a
+        // request the host already cancelled.
+        if (this.closed) {
+            throw new errors_js_1.SessionError('client-closed', 'the pairing-code manager has been disposed', { reason: 'disposed' });
+        }
+        if (this.requestCancelled) {
+            throw new errors_js_1.SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight');
+        }
+        // HB-721 addendum 6: a classified 429 arms a local
+        // cooldown from its retryAfterMs — requests inside it
+        // refuse structured before any query leaves, instead
+        // of a host loop hammering a server that already said
+        // when to come back.
+        // HB-721 addendum 8: the gate fails closed — a clock
+        // that cannot answer inside an armed cooldown used to
+        // wave the request through to the server (which then
+        // failed at generatedAt anyway), so a host loop
+        // hammered a rate-limited server with no local gate.
+        if (this.rateLimitCooldownPendingMs !== undefined) {
+            const pendingMs = this.rateLimitCooldownPendingMs;
+            try {
+                const nowMs = this.nowOrThrow();
+                this.rateLimitCooldownUntil = nowMs + pendingMs;
+                this.rateLimitCooldownPendingMs = undefined;
+            }
+            catch {
+                // Still unarmed on the clock; the refusal below
+                // stands either way.
+            }
+            throw new PairingRateLimitError(pendingMs);
+        }
+        if (this.rateLimitCooldownUntil > 0) {
+            let nowMs;
+            try {
+                nowMs = this.nowOrThrow();
+            }
+            catch {
+                throw new PairingRateLimitError(undefined);
+            }
+            if (nowMs < this.rateLimitCooldownUntil) {
+                throw new PairingRateLimitError(this.rateLimitCooldownUntil - nowMs);
+            }
+            this.rateLimitCooldownUntil = 0;
+        }
         const request = this.performRequestPairingCode(phoneInput, customCode);
         this.inFlightRequest = request;
         try {
             return await request;
         }
         finally {
-            this.requestInFlight = false;
             if (this.inFlightRequest === request) {
                 this.inFlightRequest = undefined;
+            }
+        }
+    }
+    // HB-721 addendum 6: arm the local 429 cooldown from a
+    // classified rate-limit verdict (its retryAfterMs already
+    // clamped by the error class). HB-721 addendum 8: a
+    // clock that cannot answer no longer leaves the
+    // cooldown unarmed — the retryAfterMs is held pending
+    // and arms at the first answering clock read, with the
+    // gate refusing locally until then.
+    noteRateLimit(classified) {
+        if (!(classified instanceof PairingRateLimitError) || classified.retryAfterMs === undefined) {
+            return;
+        }
+        try {
+            this.rateLimitCooldownUntil = this.nowOrThrow() + classified.retryAfterMs;
+            this.rateLimitCooldownPendingMs = undefined;
+        }
+        catch {
+            this.rateLimitCooldownPendingMs = classified.retryAfterMs;
+        }
+    }
+    /**
+     * HB-1043 addendum 9: the companion-hello query races the
+     * manager's own timeout — timeoutMs used to be forwarded
+     * to the port and trusted, so a port ignoring it hung the
+     * request (and dispose, which awaits it) forever and the
+     * snapshot rollback never ran. The timer is the manager's
+     * injected one, cleared on settle; a timeout rejects
+     * structured and the caller's rollback proceeds.
+     */
+    async queryBounded(node) {
+        const query = (0, thenable_js_1.adoptThenable)(this.port.query(node, this.timeoutMs));
+        // The bound timer arms only for a query still pending
+        // after the microtask drain a settling query needs:
+        // a fast answer never spends a timer call (the
+        // manager's timer sequence around the saves and the
+        // ref-expiry arm stays exactly as recorded), while a
+        // wedged query still meets its bound.
+        let settled = false;
+        void query.then(() => {
+            settled = true;
+        }, () => {
+            settled = true;
+        });
+        for (let tick = 0; tick < 8 && !settled; tick += 1) {
+            await Promise.resolve();
+        }
+        if (settled) {
+            return query;
+        }
+        let timer;
+        let rejectTimeout = () => { };
+        const timeout = new Promise((_resolve, reject) => {
+            rejectTimeout = reject;
+        });
+        try {
+            timer = this.setTimer(() => {
+                rejectTimeout(new errors_js_1.SessionError('pairing-query-timeout', `the pairing companion-hello query did not settle within ${this.timeoutMs} ms`, {
+                    timeoutMs: this.timeoutMs
+                }));
+            }, this.timeoutMs);
+        }
+        catch {
+            throw new errors_js_1.SessionError('pairing-timer-failed', 'the injected pairing timer threw before the query bound could be armed', { operation: 'setTimer' });
+        }
+        try {
+            return await Promise.race([query, timeout]);
+        }
+        finally {
+            try {
+                this.clearTimer(timer);
+            }
+            catch {
+                // A throwing clearTimer must not replace the verdict.
             }
         }
     }
@@ -1078,7 +1257,7 @@ class PairingCodeManager {
         try {
             // HB-676 addendum 61: adopt the port result so a
             // then() returning a rejected promise cannot orphan.
-            response = await (0, thenable_js_1.adoptThenable)(this.port.query((0, exports.buildPairingCompanionHelloNode)({ phone, code, ephemeralPublicKey: provisionalSnapshot.pairingEphemeralKeyPair?.publicKey ?? ephemeral.publicKey }), this.timeoutMs));
+            response = await this.queryBounded((0, exports.buildPairingCompanionHelloNode)({ phone, code, ephemeralPublicKey: provisionalSnapshot.pairingEphemeralKeyPair?.publicKey ?? ephemeral.publicKey }));
         }
         catch (err) {
             await this.rollbackUnlessRegistered(snapshot, code);
@@ -1086,6 +1265,7 @@ class PairingCodeManager {
             // classifier as a returned error node (D-1484-A).
             const classified = (0, exports.classifyNodeError)(err);
             if (classified) {
+                this.noteRateLimit(classified);
                 throw classified;
             }
             // HB-676 addendum 109: the port query was the one
@@ -1122,6 +1302,7 @@ class PairingCodeManager {
             // Rate-limited or otherwise refused: provisional credentials
             // are rolled back and the error surfaces as-is — this layer
             // never auto-retries a pairing-code request.
+            this.noteRateLimit(classified);
             await this.rollbackUnlessRegistered(snapshot, code);
             throw classified;
         }
@@ -1258,6 +1439,41 @@ class PairingCodeManager {
         await this.rollbackUnlessRegistered(pending.snapshot, pending.code);
         return true;
     }
+    /**
+     * HB-721 addendum 7: the pairing machine was reset — the
+     * pending code of the reset attempt ends here, with its
+     * rollback, instead of surviving into the next attempt
+     * (its expiry timer rolling the old snapshot over the
+     * new attempt, its pending record refusing the new
+     * request as a conflict). The detach is synchronous —
+     * no pending state outlives the reset — and the rollback
+     * is tracked for the next request and dispose to await.
+     * An in-flight request is flagged cancelled, the
+     * cancelPairingCode shape: it rolls back and refuses
+     * when the server answers.
+     */
+    resetPendingPairing() {
+        if (this.requestInFlight) {
+            this.requestCancelled = true;
+            return;
+        }
+        const pending = this.pending;
+        if (!pending) {
+            return;
+        }
+        this.clearPending(pending);
+        const rollback = this.rollbackUnlessRegistered(pending.snapshot, pending.code).catch(() => {
+            // The rollback absorbs its own host failures
+            // (HB-676 addendum 137); this catch only keeps a
+            // tracked promise from ever rejecting unobserved.
+        });
+        this.resetRollback = rollback;
+        void rollback.then(() => {
+            if (this.resetRollback === rollback) {
+                this.resetRollback = undefined;
+            }
+        });
+    }
     /** Pairing completed through the normal completion path: the pending state ends without rollback. */
     markPairingCompleted() {
         if (this.pending) {
@@ -1276,7 +1492,19 @@ class PairingCodeManager {
      */
     async dispose() {
         this.closed = true;
-        await this.cancelPairingCode();
+        // HB-676 addendum 137: the drain below must run even
+        // if the cancellation's rollback fails — dispose
+        // rejecting here left in-flight saves to land after
+        // it returned, over a successor's credentials.
+        try {
+            await this.cancelPairingCode();
+        }
+        catch {
+            // The drain below owns what happens next.
+        }
+        if (this.resetRollback !== undefined) {
+            await this.resetRollback;
+        }
         const inFlight = this.inFlightRequest;
         if (inFlight) {
             await inFlight.catch(() => {
@@ -1500,7 +1728,17 @@ class PairingCodeManager {
         catch {
             registeredAfter = false;
         }
-        if (registeredAfter || this.registrationIntervened(pending.code)) {
+        let intervenedAfter = false;
+        try {
+            intervenedAfter = this.registrationIntervened(pending.code);
+        }
+        catch {
+            // HB-676 addendum 137: a throwing re-check proves
+            // no late registration — the rollback already
+            // landed and stands.
+            intervenedAfter = false;
+        }
+        if (registeredAfter || intervenedAfter) {
             await this.repairStoreWithLiveCreds();
         }
     }
@@ -1560,7 +1798,13 @@ class PairingCodeManager {
         // moment the save is issued, not the write's landing.
         // HB-676 addendum 61: adopt the host save result so a
         // then() returning a rejected promise cannot orphan.
-        const underlying = this.saveChain.then(() => (0, thenable_js_1.adoptThenable)(this.host.saveCreds(snapshot)));
+        // HB-948 addendum 8: the host receives a copy — the
+        // canonical snapshot above is the object the late-save
+        // repair compares against live credentials, and a
+        // store retaining and mutating its argument rewrote
+        // that comparison into false equality, skipping the
+        // repair and diverging the store permanently.
+        const underlying = this.saveChain.then(() => (0, thenable_js_1.adoptThenable)(this.host.saveCreds((0, creds_js_1.snapshotCredentials)(snapshot))));
         // HB-949 add. 1: bound each chain link by the save budget,
         // mirroring runPairingWindowWrite — one never-settling save
         // used to park every later save (rollback and provisional
@@ -1799,20 +2043,73 @@ class PairingCodeManager {
      * P3): its timeout failure is swallowed exactly like any other
      * persistence failure.
      */
+    /**
+     * HB-1050 addendum 4: the snapshot a rollback restores.
+     * The pre-request snapshot predates any advSecretKey
+     * the QR channel minted and persisted while the code
+     * was pending — restoring it verbatim stripped the mint
+     * out from under an already-issued (possibly scanned)
+     * QR, whose device-identity verification then failed
+     * against the live set forever. The adv secret is
+     * identity material, not provisional pairing state: a
+     * live mint the snapshot lacks rides the restore. A
+     * live set that cannot be read or whose adv the creds
+     * boundary refuses falls back to the plain snapshot.
+     */
+    rollbackSnapshot(snapshot) {
+        const restored = (0, creds_js_1.snapshotCredentials)(snapshot);
+        if (restored.advSecretKey !== undefined) {
+            return restored;
+        }
+        let liveAdv;
+        try {
+            const live = this.hostGetCreds();
+            liveAdv = live?.advSecretKey;
+        }
+        catch {
+            return restored;
+        }
+        if (liveAdv === undefined) {
+            return restored;
+        }
+        try {
+            return (0, creds_js_1.snapshotCredentials)({ ...restored, advSecretKey: liveAdv });
+        }
+        catch {
+            return restored;
+        }
+    }
     async rollbackTo(snapshot) {
-        // HB-676 addendum 103: the restore write runs through
-        // callHostSync — a throwing host surfaces the
-        // structured verdict instead of a raw throw out of
-        // the rollback itself.
-        this.hostSetCreds(snapshot ? (0, creds_js_1.snapshotCredentials)(snapshot) : undefined);
-        if (snapshot) {
+        const restored = snapshot ? this.rollbackSnapshot(snapshot) : undefined;
+        // HB-676 addendum 137: the restore write used to throw
+        // structured out of rollbackTo — dispose rejected
+        // before draining in-flight saves, and expiry (pending
+        // already cleared) stranded the provisional set with
+        // no timer. A setCreds failure is absorbed like a
+        // persist failure: the restore is retried once, and
+        // the snapshot is still persisted below so the store
+        // converges even when the host refuses the in-memory
+        // write.
+        try {
+            this.hostSetCreds(restored ? (0, creds_js_1.snapshotCredentials)(restored) : undefined);
+        }
+        catch {
             try {
-                await this.saveCredsBounded((0, creds_js_1.snapshotCredentials)(snapshot));
+                this.hostSetCreds(restored ? (0, creds_js_1.snapshotCredentials)(restored) : undefined);
+            }
+            catch {
+                // The persist below still lands the restored
+                // set in the store.
+            }
+        }
+        if (restored) {
+            try {
+                await this.saveCredsBounded((0, creds_js_1.snapshotCredentials)(restored));
                 // HB-1050 addendum 2: the restored set is
                 // persisted — announce it so no earlier
                 // creds event keeps naming the replaced set.
                 try {
-                    this.host.onCredsRestored?.((0, creds_js_1.snapshotCredentials)(snapshot));
+                    this.host.onCredsRestored?.((0, creds_js_1.snapshotCredentials)(restored));
                 }
                 catch {
                     // The announcement is observational; the

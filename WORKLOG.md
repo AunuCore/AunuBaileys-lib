@@ -7116,3 +7116,50 @@ sender-key item 53, heal registrationId, ceiling epoch payment,
 watermark evicted, Mongo list skip baris asing, dispose watchdog
 terminal, floor versi wa). Build dual rc 0; suite penuh per chunk
 hijau sesudah adjudikasi; consumer types 2/2.
+
+## Batch 3.0.25 (429 item, run-2887–2928)
+
+Antrean 429 item: 428 FIXED, 1 GUGUR berbukti (item 1 HB-1004
+add. 275 — sudah tertutup guard add. 254, probe pre-image).
+Item 259 HB-1035 add. 32 JID_PAIR mendarat sebagai
+penyelarasan donor (diag. 11: ping tetap tak dijawab —
+hipotesis ping terbantah add. 38 — tetapi bentuk JID_PAIR
+diterima server tanpa regresi; ping ter-encode memuat
+`fa 00 03`, tes fix322-server-to-token diamendemen). Item
+429 HB-1035 add. 39 (HIGH, akar lapangan sesi migrasi mati
+±55 dtk): applyMigration kini menulis appStateSyncKeys
+(keyData tepat 32B, keyId base64 kanonis) + appStateCollections
+(version, hash 128B, indexValueMap) ke creds terpersist,
+komentar "no slot" dicabut; fixture migrasi dibuat realistis
+(keyData 32B, hash/indexValueMap sah); tes
+fix896-migration-appstate-creds. Keamanan batas creds:
+item 303 HB-795 add. 58 (adv byte-sama private key ditolak)
++ item 420 HB-974 add. 58 (material nol ditolak:
+assertMaterialNotAllZero). Kelompok area SEND/RECV/E/F/G1/
+G2/H/K/A + E2/G1b + susulan COORD2–COORD17 + slice
+koordinator (119, 250–255, 303, 41/218/17, tc-token
+picture, 259, 429). Klaster HB-1035 add.
+27/28/29/30/31/32/33/34/35/36/37/39 terfix (fan-out key
+request, AntiTeleGuard ack, timestamp masa-depan, self-gate
+key-share, cap nilai creds, JID_PAIR, intake isolasi, eviksi
+cap rank, surface participating dirty-groups, jawaban dirty
+communities, batas ack per-handler settleBoundMs, migrasi
+app-state ke creds). Tes regresi fix325-*: 228 file, 1.125
+tes (+ fix896). Adjudikasi suite penuh: regresi nyata
+diperbaiki di kode (version-store floorPending HB-1000
+add. 3; depth-cap HB-982 add. 52; ghost-parity HB-609
+add. 78; salinan WebP bersama + pre-scan header EXIF
+HB-982 add. 74; promosi fallback terverifikasi HB-1048
+add. 2; veto J2 arsip tidak menimpa freshPreviousMatches
+HB-609 add. 39/103), kontrak sah berubah diamendemen
+beranotasi (events-config 42, HB-702, HB-609 add. 7/96/101,
+HB-712 add. 5, HB-752 add. 4, MAC arm add. 84, urutan
+commit-receipt-commit HB-698 add. 47, fixture nol-material
+HB-974 add. 57/58, pin appVersion rig offline, staging
+payload besar di luar tmpfs). Flake kontensi terbukti lulus
+terisolasi 2× per file (HB-904, HB-913, HB-924, HB-559,
+HB-1059 add. 3, item 277/293/310, HB-542, HB-1012,
+HB-982 add. 74, HB-695 add. 5, HB-799, HB-800, HB-895,
+HB-899, HB-516, HB-721, HB-930). Build dual rc 0; suite
+penuh per chunk 6.925 tes hijau sesudah adjudikasi + rerun
+chunk terpengaruh.

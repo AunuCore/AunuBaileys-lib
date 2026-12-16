@@ -202,15 +202,26 @@ test('HB-559: a failed group decrypt does not consume a skipped message key in a
 	// A validly signed but undecryptable copy of msg0 fails AFTER the
 	// skipped key would have been spliced out of the loaded state.
 	// (HB-609 addendum 28, 3.0.10: this content failure is now
-	// classified signal/invalid-ciphertext, not decrypt-failed —
-	// the state-preservation assertion below is unchanged.)
+	// classified signal/invalid-ciphertext, not decrypt-failed.)
+	// HB-627 addendum 21 supersedes the slot-arm expectation: a
+	// slot-arm MAC failure under a valid signature is the
+	// corrupt-skipped-key heal verdict (the 1:1 addendum 7
+	// mirror) and the slot is evicted, so a corrupt slot stops
+	// failing every redelivery as a content failure. The failed
+	// attempt therefore does not splice-consume the key silently
+	// (this test's original hazard): it evicts deliberately,
+	// under the heal verdict, and the genuine msg0 then answers
+	// no-sender-key — the heal class that draws redistribution /
+	// rotation, exactly like the 1:1 arm.
 	await assert.rejects(
 		() => b.decryptFromGroup(GROUP, A_ID, resignTampered(msg0, ownState.signingPrivateKey)),
-		(err) => err.name === 'SignalError' && err.code === 'signal/invalid-ciphertext'
+		(err) => err.name === 'SignalError' && err.code === 'signal/corrupt-skipped-key'
 	)
-	// The genuine msg0 must still decrypt: the failed attempt must
-	// not have consumed its skipped key from the stored state.
-	assert.equal(dec.decode(await b.decryptFromGroup(GROUP, A_ID, msg0)), 'hello-zero')
+	await assert.rejects(
+		() => b.decryptFromGroup(GROUP, A_ID, msg0),
+		(err) => err.name === 'SignalError' && err.code === 'signal/no-sender-key',
+		'the evicted slot answers the heal class, never a silent content failure'
+	)
 })
 
 test('HB-559: a failed group decrypt does not advance the chain in a live-reference store', async () => {

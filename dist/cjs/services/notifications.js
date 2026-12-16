@@ -318,20 +318,24 @@ const participantIdentitiesOf = (entry) => {
         return undefined;
     }
     const primaryUser = primary.split('@')[0];
-    const primaryIsLid = primary.endsWith('@lid');
+    // HB-849 addendum 30: the primary's class comes from
+    // classifyAddress, not the '@lid' suffix — a hosted-LID
+    // primary read as PN dropped its legitimate PN pairing
+    // (the person emitted twice) and accepted a foreign LID
+    // pairing as its own.
+    const primaryIsLid = (0, identity_js_1.classifyAddress)(primary) === 'user-lid';
     const phoneRaw = (0, iq_js_1.attrOf)(entry, 'phone_number');
     let phoneCandidate = canonicalUserAddressOf(phoneRaw, ['user-pn']);
     if (phoneCandidate === undefined && phoneRaw !== undefined && !phoneRaw.includes('@')) {
-        // A bare phone_number is the same identity source
-        // participantIdOf accepts: formatting is stripped to
-        // digits under its length/control guard, and only the
-        // canonical capped spelling qualifies.
-        if (phoneRaw.length <= iq_js_1.MAX_IDENTIFIER_LENGTH && !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(phoneRaw)) {
-            const digits = phoneRaw.replace(/\D/g, '');
-            if (/^(?:0|[1-9][0-9]{0,31})$/.test(digits)) {
-                phoneCandidate = `${digits}@s.whatsapp.net`;
-            }
-        }
+        // HB-849 addendum 25: a bare phone_number is the
+        // same identity source participantIdOf accepts —
+        // judged by the shared phone-format alphabet
+        // (barePhonePnAddressOf, addendum 20), not by
+        // mining every digit out of the text. The local
+        // digit mine fabricated a PN from 'abc628111def'
+        // and the cross-form dedupe then suppressed the
+        // legitimate 628111 entry behind it.
+        phoneCandidate = (0, iq_js_1.barePhonePnAddressOf)(phoneRaw);
     }
     const phoneNumber = phoneCandidate !== undefined && !primaryIsLid && phoneCandidate.split('@')[0] !== primaryUser ? undefined : phoneCandidate;
     const lidCandidate = canonicalUserAddressOf((0, iq_js_1.attrOf)(entry, 'lid'), ['user-lid']);
@@ -455,6 +459,17 @@ class NotificationsService {
      * clears it only on a fresh commit.
      */
     stopped = true;
+    /**
+     * HB-631 addendum 17: the parse generation. The
+     * stopped latch silences a stanza's remaining emits
+     * after a reentrant dispose (addendum 6), but a
+     * reentrant dispose -> start clears the latch, so
+     * the stanza's remaining children published into
+     * the new lifecycle as fresh facts. handle() pins
+     * the generation; dispose and start move it; every
+     * parse emit/callback checks its pin.
+     */
+    generation = 0;
     options;
     /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted
@@ -541,6 +556,25 @@ class NotificationsService {
         // child of the stanza while still acking it — and a caller
         // mutating the options object after construction reached
         // the same hole with a callback that was valid at the gate.
+        // HB-729 addendum 21: an unrecognised option key
+        // (a typo'd 'onAppStateDiry') was dropped while
+        // the recognised callbacks registered and the
+        // service started — the host's dirty callback
+        // never fired and app-state resync never
+        // triggered from this path, with no signal.
+        // Refuse keys outside the recorded set up front.
+        let optionKeys;
+        try {
+            optionKeys = Object.keys(options);
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'NotificationsService options could not be read', {});
+        }
+        for (const key of optionKeys) {
+            if (key !== 'onAppStateDirty' && key !== 'onDevicesUpdate' && key !== 'onPreKeyCountLow' && key !== 'onDisappearingMode') {
+                throw new errors_js_1.KernelError('service/invalid-request', `NotificationsService options received an unrecognised key: ${key}`, { key });
+            }
+        }
         const snapshot = {};
         for (const field of ['onAppStateDirty', 'onDevicesUpdate', 'onPreKeyCountLow', 'onDisappearingMode']) {
             // HB-1004 addendum 123: a throwing callback getter is
@@ -579,8 +613,17 @@ class NotificationsService {
      * or throw out of the parse path (the invokeCallback
      * isolation, applied to the bus side).
      */
-    emitEvent(event, payload) {
-        if (this.busEmit === undefined) {
+    emitEvent(event, payload, generation) {
+        // HB-631 addendum 6: a listener disposing the
+        // service reentrantly on the first emit of a
+        // stanza must silence the stanza's remaining
+        // emits — the stopped latch is checked per emit,
+        // not only at the subscription gate.
+        // HB-631 addendum 17: the generation pin extends
+        // that silence across a reentrant restart — the
+        // latch is clear again in the new lifecycle, but
+        // this stanza was received by the old one.
+        if (this.stopped || generation !== this.generation || this.busEmit === undefined) {
             return;
         }
         try {
@@ -590,18 +633,27 @@ class NotificationsService {
             // A throwing host bus loses this event only.
         }
     }
-    invokeCallback(callback, ...args) {
-        if (callback === undefined) {
+    invokeCallback(callback, generation, ...args) {
+        // HB-631 addendum 6: a stopped service invokes no
+        // host callback — a reentrant dispose on an
+        // earlier emit of the same stanza silences the
+        // callbacks behind it too.
+        // HB-631 addendum 17: the generation pin silences
+        // them across a reentrant restart as well.
+        if (this.stopped || generation !== this.generation || callback === undefined) {
             return;
         }
         try {
             const result = callback(...args);
-            if (result && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
-                // HB-676 addendum 56: settleThenable also settles
-                // whatever the callback's then() returns;
-                // Promise.resolve assimilation discarded it.
-                (0, thenable_js_1.settleThenable)(result);
-            }
+            // HB-676 addendum 128: settle the result
+            // directly — the thenability pre-read here
+            // consumed a flipping then getter's first
+            // answer, so settleThenable's own single read
+            // saw a non-function and the callback's async
+            // failure vanished silently. settleThenable
+            // guards the read itself and no-ops on a
+            // non-thenable.
+            (0, thenable_js_1.settleThenable)(result);
         }
         catch {
             // A host callback failure never costs the stanza its core ack
@@ -625,6 +677,12 @@ class NotificationsService {
         // HB-1004 addendum 211: subscribe through the
         // bound slot, wrapped — a host onNode throwing
         // synchronously escaped start() raw.
+        // HB-631 addendum 17: this subscription speaks
+        // for one generation — a dead handle left
+        // registered at the port stays inert after a
+        // restart moves the generation past it.
+        this.generation += 1;
+        const handlerGeneration = this.generation;
         let off;
         try {
             off = this.portOnNode('notification', (node) => {
@@ -632,7 +690,7 @@ class NotificationsService {
                 // refused at start or already disposed stays
                 // inert even when its dead handle left it
                 // registered at the port.
-                if (this.stopped || this.offs.length === 0) {
+                if (this.stopped || this.offs.length === 0 || handlerGeneration !== this.generation) {
                     return;
                 }
                 void this.handle(node).catch(() => {
@@ -666,6 +724,10 @@ class NotificationsService {
         // that cannot run must not leave a disposed service
         // emitting.
         this.stopped = true;
+        // HB-631 addendum 17: move the parse generation so
+        // a stanza mid-parse stops at this boundary even
+        // if a start() follows reentrantly.
+        this.generation += 1;
         // HB-899 addendum 4: do not splice-consume the handles up
         // front — an off() that throws synchronously (or a
         // non-function handle) used to lose its entry, so a retry
@@ -704,6 +766,9 @@ class NotificationsService {
         }
     }
     async handle(node) {
+        // HB-631 addendum 17: pin the generation this
+        // stanza is parsed under.
+        const generation = this.generation;
         const from = (0, iq_js_1.attrOf)(node, 'from');
         const id = (0, iq_js_1.attrOf)(node, 'id');
         try {
@@ -716,7 +781,7 @@ class NotificationsService {
             // a stanza with no sender. The ack itself is the client
             // core's (HB-1035 addendum 1); see the file header.
             if (isNonBlankId(from) && isNonBlankId(id)) {
-                this.parse(node, from);
+                this.parse(node, from, generation);
             }
         }
         catch {
@@ -725,7 +790,7 @@ class NotificationsService {
             // or cost the stanza the core ack that follows the handlers.
         }
     }
-    parse(node, from) {
+    parse(node, from, generation) {
         // HB-657 addendum 2: no authority branch may fire for a
         // bare-domain sender with an empty userpart.
         if (!(0, iq_js_1.isServerJid)(from) && !hasUserpart(from)) {
@@ -744,7 +809,7 @@ class NotificationsService {
                 // sender keeps its own form; only its create
                 // branch names a group, from the embedded
                 // node).
-                this.parseGroupNotification(node, canonicalGroupAddressOf(from) ?? from);
+                this.parseGroupNotification(node, canonicalGroupAddressOf(from) ?? from, generation);
             }
         }
         else if (type === 'w:chat') {
@@ -758,7 +823,7 @@ class NotificationsService {
             // exist.
             const chatId = canonicalChatAddressOf(from);
             if (chatId !== undefined) {
-                this.emitEvent('chats.update', { chats: [{ id: chatId }] });
+                this.emitEvent('chats.update', { chats: [{ id: chatId }] }, generation);
             }
         }
         else if (type === 'account_sync') {
@@ -771,12 +836,12 @@ class NotificationsService {
             // itself. Any other sender is acked but never turned
             // into events or host callbacks.
             if ((0, iq_js_1.isServerJid)(from)) {
-                this.parseAccountSync(node);
+                this.parseAccountSync(node, generation);
             }
         }
         else if (type === 'server_sync') {
             if ((0, iq_js_1.isServerJid)(from)) {
-                this.parseServerSync(node);
+                this.parseServerSync(node, generation);
             }
         }
         else if (type === 'picture') {
@@ -786,7 +851,7 @@ class NotificationsService {
             // sender surface as a contact/group fact.
             const pictureFrom = canonicalPictureSenderOf(from);
             if (pictureFrom !== undefined) {
-                this.parsePicture(node, pictureFrom);
+                this.parsePicture(node, pictureFrom, generation);
             }
         }
         else if (type === 'newsletter') {
@@ -794,25 +859,31 @@ class NotificationsService {
             // is authoritative for channel facts.
             const channelId = canonicalNewsletterAddressOf(from);
             if (channelId !== undefined) {
-                this.parseNewsletterNotification(node, channelId);
+                this.parseNewsletterNotification(node, channelId, generation);
             }
         }
         else if (type === 'mex') {
             if ((0, iq_js_1.isServerJid)(from)) {
-                this.parseMexNotification(node);
+                this.parseMexNotification(node, generation);
             }
         }
         else if (type === 'devices') {
-            if (from.endsWith('@s.whatsapp.net') || from.endsWith('@lid')) {
-                this.parseDevicesNotification(node, from);
+            // HB-657 addendum 10: the router gate was
+            // suffix-only, so a hosted (@hosted /
+            // @hosted.lid) peer's device change never reached
+            // the parser that accepts those forms. The gate
+            // judges the sender's address class.
+            const senderKind = (0, identity_js_1.classifyAddress)(from);
+            if (senderKind === 'user-pn' || senderKind === 'user-lid') {
+                this.parseDevicesNotification(node, from, generation);
             }
         }
         else if (type === 'encrypt') {
-            this.parseEncryptNotification(node, from);
+            this.parseEncryptNotification(node, from, generation);
         }
         // Unknown types carry no event; the core ack still applies.
     }
-    parseGroupNotification(node, from) {
+    parseGroupNotification(node, from, generation) {
         // HB-926: the stanza's participant attribute names the ACTOR
         // (the admin who added/removed/changed something, or who
         // approved/rejected a join request). It used to be read only
@@ -938,7 +1009,7 @@ class NotificationsService {
                 // a change with nobody in it (same guard as HB-682).
                 participantBudget -= participants.length;
                 if (participants.length > 0) {
-                    this.emitEvent('group-participants.update', { id: from, participants, action: childTag, ...actorFields });
+                    this.emitEvent('group-participants.update', { id: from, participants, action: childTag, ...actorFields }, generation);
                 }
             }
             else if (childTag === 'modify') {
@@ -969,7 +1040,7 @@ class NotificationsService {
                 // participant-action branch above.
                 participantBudget -= participants.length;
                 if (participants.length > 0) {
-                    this.emitEvent('group-participants.update', { id: from, participants, action: 'modify', ...actorFields });
+                    this.emitEvent('group-participants.update', { id: from, participants, action: 'modify', ...actorFields }, generation);
                 }
             }
             else if (childTag === 'create') {
@@ -1021,7 +1092,7 @@ class NotificationsService {
                         if (!statementOnce(JSON.stringify(['create', chatId]))) {
                             break;
                         }
-                        this.emitEvent('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] });
+                        this.emitEvent('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] }, generation);
                         this.emitEvent('chats.upsert', {
                             chats: [
                                 {
@@ -1030,7 +1101,7 @@ class NotificationsService {
                                     ...(chatCreation !== undefined ? { conversationTimestamp: chatCreation } : {})
                                 }
                             ]
-                        });
+                        }, generation);
                         break;
                     }
                     catch {
@@ -1042,7 +1113,7 @@ class NotificationsService {
             else if (childTag === 'subject') {
                 const subject = (0, iq_js_1.attrOf)(child, 'subject');
                 if (isNonBlankText(subject) && statementOnce(JSON.stringify(['subject', subject]))) {
-                    this.emitEvent('groups.update', { groups: [{ id: from, subject, ...actorFields }] });
+                    this.emitEvent('groups.update', { groups: [{ id: from, subject, ...actorFields }] }, generation);
                 }
             }
             else if (childTag === 'description') {
@@ -1106,7 +1177,7 @@ class NotificationsService {
                                 ...actorFields
                             }
                         ]
-                    });
+                    }, generation);
                 }
                 else if (description !== undefined && statementOnce(JSON.stringify(['description', isNonBlankId(descriptionId) ? descriptionId : '', description]))) {
                     this.emitEvent('groups.update', {
@@ -1118,7 +1189,7 @@ class NotificationsService {
                                 ...actorFields
                             }
                         ]
-                    });
+                    }, generation);
                 }
             }
             else if (childTag === 'request' ||
@@ -1155,7 +1226,7 @@ class NotificationsService {
                         participant,
                         action: childTag,
                         ...actorFields
-                    });
+                    }, generation);
                 }
             }
             else if (childTag === 'invite') {
@@ -1181,20 +1252,26 @@ class NotificationsService {
                 catch {
                     codeUnreadable = true;
                 }
-                if (!codeUnreadable && (rawCode === undefined || isNonBlankId(rawCode)) && statementOnce(JSON.stringify(['invite', isNonBlankId(rawCode) ? rawCode : '']))) {
+                // HB-939 addendum 1: a present code outside
+                // the recorded invite charset ('a/b?x')
+                // states no code a host may compose a URL
+                // from — present-but-malformed skips the
+                // emit, like the addendum 5 shapes above.
+                const usableCode = isNonBlankId(rawCode) && /^[A-Za-z0-9_-]+$/.test(rawCode) ? rawCode : undefined;
+                if (!codeUnreadable && (rawCode === undefined || usableCode !== undefined) && statementOnce(JSON.stringify(['invite', usableCode ?? '']))) {
                     this.emitEvent('groups.update', {
-                        groups: [{ id: from, inviteCode: isNonBlankId(rawCode) ? rawCode : null, ...actorFields }]
-                    });
+                        groups: [{ id: from, inviteCode: usableCode ?? null, ...actorFields }]
+                    }, generation);
                 }
             }
             else if (childTag === 'announcement' || childTag === 'not_announcement') {
                 if (statementOnce(childTag)) {
-                    this.emitEvent('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] });
+                    this.emitEvent('groups.update', { groups: [{ id: from, announce: childTag === 'announcement', ...actorFields }] }, generation);
                 }
             }
             else if (childTag === 'locked' || childTag === 'unlocked') {
                 if (statementOnce(childTag)) {
-                    this.emitEvent('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] });
+                    this.emitEvent('groups.update', { groups: [{ id: from, restrict: childTag === 'locked', ...actorFields }] }, generation);
                 }
             }
             else if (childTag === 'ephemeral') {
@@ -1211,13 +1288,13 @@ class NotificationsService {
                     // not a stated duration — the cache merge refuses
                     // it, so emitting it made event and cache disagree.
                     if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && statementOnce(JSON.stringify(['ephemeral', duration]))) {
-                        this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] });
+                        this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: duration, ...actorFields }] }, generation);
                     }
                 }
             }
             else if (childTag === 'not_ephemeral') {
                 if (statementOnce('not_ephemeral')) {
-                    this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] });
+                    this.emitEvent('groups.update', { groups: [{ id: from, ephemeralDuration: 0, ...actorFields }] }, generation);
                 }
             }
             else if (childTag === 'member_add_mode') {
@@ -1231,7 +1308,7 @@ class NotificationsService {
                 if ((mode === 'all_member_add' || mode === 'admin_add') && statementOnce(JSON.stringify(['member_add_mode', mode]))) {
                     this.emitEvent('groups.update', {
                         groups: [{ id: from, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin', ...actorFields }]
-                    });
+                    }, generation);
                 }
             }
             else if (childTag === 'membership_approval_mode') {
@@ -1259,7 +1336,7 @@ class NotificationsService {
                     }
                 }
                 if ((state === 'on' || state === 'off') && statementOnce(JSON.stringify(['joinApprovalMode', state]))) {
-                    this.emitEvent('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] });
+                    this.emitEvent('groups.update', { groups: [{ id: from, joinApprovalMode: state === 'on', ...actorFields }] }, generation);
                 }
             }
             else if (childTag === 'member_tag') {
@@ -1287,13 +1364,13 @@ class NotificationsService {
                     this.emitEvent('group.member-tag.update', {
                         id: from,
                         participant
-                    });
+                    }, generation);
                 }
             }
             // Any other child is ignored; the stanza is still acked.
         }
     }
-    parseAccountSync(node) {
+    parseAccountSync(node, generation) {
         // HB-982 addendum 10: blocklist items share one total budget
         // across the stanza's children, like group participants.
         let itemBudget = MAX_TOTAL_PARTICIPANTS;
@@ -1303,6 +1380,10 @@ class NotificationsService {
         // within the stanza — first copy wins.
         const seenDirty = new Set();
         const seenBlocklistDeltas = new Set();
+        // HB-795 addendum 53: the disappearing-mode statement
+        // also dedupes within the stanza — the same stated
+        // duration and time twice is one statement.
+        const seenDisappearing = new Set();
         // HB-982 addendum 111: one examined budget for the
         // stanza — the outer scan and the blocklist item
         // scans spend it together.
@@ -1336,7 +1417,7 @@ class NotificationsService {
                     }
                     childrenHandled += 1;
                     seenDirty.add(name);
-                    this.invokeCallback(this.options.onAppStateDirty, name);
+                    this.invokeCallback(this.options.onAppStateDirty, generation, name);
                 }
             }
             else if (childTag === 'disappearing_mode') {
@@ -1370,8 +1451,18 @@ class NotificationsService {
                 // branch — a duration past the server maximum is
                 // not a stated default, so nothing is announced.
                 if (duration !== undefined && duration <= MAX_EPHEMERAL_DURATION_SECONDS && t !== undefined && t <= MAX_EPOCH_SECONDS) {
-                    this.emitEvent('creds.update', { changed: ['defaultDisappearingMode'] });
-                    this.invokeCallback(this.options.onDisappearingMode, duration, t);
+                    // HB-795 addendum 53: the same stated
+                    // (duration, t) twice in one stanza
+                    // announced twice — the statement
+                    // dedupes within the stanza, first
+                    // copy wins.
+                    const disappearingKey = `${duration}\u0000${t}`;
+                    if (seenDisappearing.has(disappearingKey)) {
+                        continue;
+                    }
+                    seenDisappearing.add(disappearingKey);
+                    this.emitEvent('creds.update', { changed: ['defaultDisappearingMode'] }, generation);
+                    this.invokeCallback(this.options.onDisappearingMode, generation, duration, t);
                 }
             }
             else if (childTag === 'blocklist') {
@@ -1436,13 +1527,13 @@ class NotificationsService {
                     this.emitEvent('blocklist.update', {
                         blocklist: [canonicalJid],
                         action
-                    });
+                    }, generation);
                 }
             }
         }
     }
     /** HB-667/HB-713: the server asks for one app-state collection to be refetched — the same dirty route account_sync uses. */
-    parseServerSync(node) {
+    parseServerSync(node, generation) {
         // HB-795 add. 26: the same collection named twice in
         // one stanza fired the dirty callback twice.
         // HB-982 addendum 80: the child cap counted raw
@@ -1466,12 +1557,12 @@ class NotificationsService {
             const name = (0, iq_js_1.attrOf)(collection, 'name');
             if (isNonBlankId(name) && APP_STATE_COLLECTION_SET.has(name) && !seenDirty.has(name)) {
                 seenDirty.add(name);
-                this.invokeCallback(this.options.onAppStateDirty, name);
+                this.invokeCallback(this.options.onAppStateDirty, generation, name);
             }
         }
     }
     /** HB-666/HB-713: a contact photo or group icon was set or deleted. */
-    parsePicture(node, from) {
+    parsePicture(node, from, generation) {
         // HB-609 addendum 63: the first <set> used to
         // decide — an id-less first set shadowed the
         // picture id behind it, so the group picture
@@ -1511,7 +1602,7 @@ class NotificationsService {
         if (lastAction === undefined) {
             return;
         }
-        this.emitEvent('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] });
+        this.emitEvent('contacts.update', { contacts: [{ id: from, imgUrl: lastAction === 'set' ? 'changed' : 'removed' }] }, generation);
         if (from.endsWith('@g.us')) {
             // HB-672 add. 5: a picture delete (or a set carrying no
             // id) has no group field to report — emitting a bare
@@ -1519,16 +1610,29 @@ class NotificationsService {
             // it and still bumps the metadata cache sequence. The
             // contacts.update above already carries the removal.
             if (pictureId !== undefined) {
-                this.emitEvent('groups.update', { groups: [{ id: from, pictureId }] });
+                this.emitEvent('groups.update', { groups: [{ id: from, pictureId }] }, generation);
             }
         }
     }
     /** HB-672/HB-713: channel activity pushed by the server, mapped onto the registered newsletter events. */
-    parseNewsletterNotification(node, from) {
+    parseNewsletterNotification(node, from, generation) {
         // HB-982 addendum 111: one examined budget for the
         // stanza — the outer scan, the reaction/settings
         // scans, and the field reads spend it together.
         const budget = { remaining: MAX_ENTRY_EXAMINE };
+        // HB-795 addendum 53: duplicate newsletter children in
+        // one stanza emitted their statement twice — the
+        // group branch dedupes per statement, this branch
+        // did not. Each distinct stated fact emits once,
+        // first copy wins.
+        const seenNewsletterStatements = new Set();
+        const statementOnce = (key) => {
+            if (seenNewsletterStatements.has(key)) {
+                return false;
+            }
+            seenNewsletterStatements.add(key);
+            return true;
+        };
         let childrenHandled = 0;
         for (const { tag: childTag, node: child } of (0, iq_js_1.iterateChildren)(node)) {
             if (!spendExamined(budget)) {
@@ -1573,11 +1677,14 @@ class NotificationsService {
                 if (!messageId && !code) {
                     continue;
                 }
+                if (!statementOnce(JSON.stringify(['reaction', messageId ?? '', code ?? '']))) {
+                    continue;
+                }
                 this.emitEvent('newsletter.reaction', {
                     jid: from,
                     ...(messageId ? { messageId } : {}),
                     ...(code ? { reaction: code } : {})
-                });
+                }, generation);
             }
             else if (childTag === 'view') {
                 // HB-874: a garbage view count collapsed to a
@@ -1586,10 +1693,13 @@ class NotificationsService {
                 // is not a real non-negative number.
                 const countText = (0, iq_js_1.textOf)(child);
                 const count = countText !== undefined ? strictNonNegativeInt(countText) : undefined;
+                if (!statementOnce(JSON.stringify(['view', count ?? '']))) {
+                    continue;
+                }
                 this.emitEvent('newsletter.view', {
                     jid: from,
                     ...(count !== undefined ? { count } : {})
-                });
+                }, generation);
             }
             else if (childTag === 'participant') {
                 // HB-672 add. 1: carry WHO changed (the child's jid),
@@ -1624,7 +1734,17 @@ class NotificationsService {
                 // no user, no role, and no author — emitting { jid }
                 // alone reports a participant change that did not
                 // happen (same guard as the reaction branch above).
-                if (!action && !user && !role && !author) {
+                // HB-672 addendum 9: the author alone is not a
+                // subject — it rides nearly every newsletter
+                // stanza as the actor, so a bare <participant/>
+                // plus the stanza actor emitted a change naming
+                // neither who changed nor what happened. The emit
+                // requires a subject field (action, user, or
+                // role); the author still rides as attribution.
+                if (!action && !user && !role) {
+                    continue;
+                }
+                if (!statementOnce(JSON.stringify(['participant', action ?? '', user ?? '', role ?? '', author ?? '']))) {
                     continue;
                 }
                 this.emitEvent('newsletter-participants.update', {
@@ -1633,7 +1753,7 @@ class NotificationsService {
                     ...(user ? { user } : {}),
                     ...(role ? { new_role: role } : {}),
                     ...(author ? { author } : {})
-                });
+                }, generation);
             }
             else if (childTag === 'update') {
                 // HB-609 addendum 63: the first <settings>
@@ -1674,8 +1794,9 @@ class NotificationsService {
                 // no fields is not a settings change — emitting an
                 // empty settings object would report a change that
                 // never happened.
-                if (Object.keys(settings).length > 0) {
-                    this.emitEvent('newsletter-settings.update', { jid: from, settings });
+                if (Object.keys(settings).length > 0 &&
+                    statementOnce(JSON.stringify(['settings', settings['name'] ?? '', settings['description'] ?? '']))) {
+                    this.emitEvent('newsletter-settings.update', { jid: from, settings }, generation);
                 }
             }
             // A <message> child carries proto-encoded channel content:
@@ -1685,7 +1806,7 @@ class NotificationsService {
         }
     }
     /** HB-713: a Mex push; only the message-capping operation has a registered event in this layer. */
-    parseMexNotification(node) {
+    parseMexNotification(node, generation) {
         // HB-609 addendum 58: the first <update> child used
         // to decide — an unrelated or unparseable first
         // update shadowed the capping update behind it.
@@ -1714,13 +1835,13 @@ class NotificationsService {
             if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
                 break;
             }
-            if (this.emitMexCappingUpdate(update)) {
+            if (this.emitMexCappingUpdate(update, generation)) {
                 return;
             }
         }
     }
     /** One capping update attempt; true when it emitted. */
-    emitMexCappingUpdate(update) {
+    emitMexCappingUpdate(update, generation) {
         const raw = (0, iq_js_1.textOf)(update);
         if (!raw) {
             return false;
@@ -1753,21 +1874,30 @@ class NotificationsService {
         // HB-856: a quota present as a number or string that does
         // not parse to a finite non-negative value must not
         // collapse into a fabricated cap of 0 — the update is
-        // skipped entirely. An absent (or non-numeric-typed) quota
-        // keeps the recorded empty-update emit.
+        // skipped entirely. An absent quota keeps the recorded
+        // empty-update emit.
+        // HB-856 addendum 1: a quota present with any other type
+        // (boolean, object, array, null) fell through to the
+        // empty emit and returned true, shadowing a valid
+        // capping update behind it in the same stanza. A
+        // present-but-wrong-typed quota is an unusable update,
+        // like an unparseable number/string one.
+        if (quota !== undefined && typeof quota !== 'number' && typeof quota !== 'string') {
+            return false;
+        }
         if (typeof quota === 'number' || typeof quota === 'string') {
             const cap = strictNonNegativeInt(quota);
             if (cap === undefined) {
                 return false;
             }
-            this.emitEvent('message-capping.update', { cap });
+            this.emitEvent('message-capping.update', { cap }, generation);
             return true;
         }
-        this.emitEvent('message-capping.update', {});
+        this.emitEvent('message-capping.update', {}, generation);
         return true;
     }
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
-    parseDevicesNotification(node, from) {
+    parseDevicesNotification(node, from, generation) {
         // HB-657 addendum 3: a device entry belongs to the
         // notification's sender — its user part must be the
         // sender's. A foreign device (another peer's, a group's,
@@ -1851,16 +1981,16 @@ class NotificationsService {
                 }
             }
             if (devices.length > 0 && callbackUser !== undefined) {
-                this.invokeCallback(this.options.onDevicesUpdate, { user: callbackUser, action: changeTag, devices });
+                this.invokeCallback(this.options.onDevicesUpdate, generation, { user: callbackUser, action: changeTag, devices });
                 return;
             }
         }
     }
     /** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */
-    parseEncryptNotification(node, from) {
+    parseEncryptNotification(node, from, generation) {
         const count = (0, exports.lowPreKeyCountFromNotification)(node, from);
         if (count !== undefined) {
-            this.invokeCallback(this.options.onPreKeyCountLow, count);
+            this.invokeCallback(this.options.onPreKeyCountLow, generation, count);
         }
     }
 }

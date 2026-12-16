@@ -33,6 +33,16 @@ export interface FeatureInfo {
     errorCode?: string;
     errorText?: string;
 }
-/** Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape). */
+/**
+ * Parse one <user>'s <feature> answer into the recorded { feature: value } map (or the error shape).
+ * HB-982 addendum 128: the walk ran over the raw content array
+ * with no examined budget and no binding to the recorded feature
+ * set — 20.000 arbitrary tags surfaced as features and a revoked
+ * content proxy threw raw out of a parser contracted to
+ * service/invalid-response. The walk runs through the guarded
+ * child iterator under a budget, only recorded feature tags
+ * surface (first copy wins), and values and error text take the
+ * length cap.
+ */
 export declare const parseFeatureUser: (user: BinaryNode | undefined) => FeatureInfo;
 //# sourceMappingURL=usync-protocols.d.ts.map

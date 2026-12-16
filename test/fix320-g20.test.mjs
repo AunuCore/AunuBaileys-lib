@@ -353,10 +353,14 @@ test('HB-795 addendum 29: presence emits canonical ids', async () => {
 		attrs: { from: '123@g.us', participant: '628111:5@s.whatsapp.net' },
 		content: [{ tag: 'composing', attrs: {} }]
 	})
+	// Batch 3.0.25 amendment (HB-752 add. 4): the group
+	// chatstate emits the group as id; the canonical
+	// participant id lives in the presences map.
 	assert.deepEqual(
 		bus.events.map((event) => event[1].id),
-		['628111@s.whatsapp.net', '628222@s.whatsapp.net', '628111@s.whatsapp.net']
+		['628111@s.whatsapp.net', '628222@s.whatsapp.net', '123@g.us']
 	)
+	assert.deepEqual(Object.keys(bus.events[2][1].presences), ['628111@s.whatsapp.net'], 'the participant id is canonicalised in presences')
 })
 
 // ---------- HB-1018 addendum 79: lone-surrogate residue ----------

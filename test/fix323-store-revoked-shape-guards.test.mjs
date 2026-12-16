@@ -118,7 +118,12 @@ test('HB-1004 add.214: revoked backend answers and throws refuse structured', as
 		delete: async () => undefined,
 		list: () => revokingAnswer([], 2)
 	}
-	await rejectsWithCode(makeAuthStateFromStore(listingRevokingLate).signalStore.preKeyIds(), 'auth-state/corrupt-record')
+	// Batch 3.0.25 amendment (HB-1004 add. 264): the backend
+	// wrap now assimilates the answer inside its own guard,
+	// so even the late revoke lands inside the wrap and
+	// answers backend-failed — the revoked answer never
+	// reaches a caller shape probe as a record at all.
+	await rejectsWithCode(makeAuthStateFromStore(listingRevokingLate).signalStore.preKeyIds(), 'auth-state/backend-failed')
 
 	// A fully revoked answer cannot even cross the promise
 	// boundary as a value (assimilation reads its `then`), so
@@ -149,8 +154,11 @@ test('HB-1004 add.214: revoked backend answers and throws refuse structured', as
 	await rejectsWithCode(sqlRevoking.get('k'), 'auth-state/backend-failed')
 
 	const sqlRevokingLate = new SqlKeyValueStore({ execute: async () => undefined, query: () => revokingAnswer([], 2) }, 'sqlite')
-	await rejectsWithCode(sqlRevokingLate.get('k'), 'auth-state/corrupt-record')
-	await rejectsWithCode(sqlRevokingLate.list(''), 'auth-state/corrupt-record')
+	// Batch 3.0.25 amendment (HB-1004 add. 264): same
+	// assimilation wrap as the listing case above — the
+	// late revoke is caught inside the wrap.
+	await rejectsWithCode(sqlRevokingLate.get('k'), 'auth-state/backend-failed')
+	await rejectsWithCode(sqlRevokingLate.list(''), 'auth-state/backend-failed')
 })
 
 test('HB-1004 add.214: revoked inputs refuse structured at the memory store', async () => {

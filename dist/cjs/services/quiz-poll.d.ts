@@ -42,6 +42,8 @@ export type QuizGrade = 'correct' | 'incorrect' | 'no-vote' | 'ungraded';
 export declare class QuizPollTracker {
     private readonly polls;
     private readonly descriptors;
+    private readonly pollsGetResults;
+    private readonly pollsGetPoll;
     constructor(polls: PollManager);
     /** Bind a descriptor to a poll id (the id returned when the poll was created). */
     register(pollId: string, descriptor: QuizPollDescriptor): void;

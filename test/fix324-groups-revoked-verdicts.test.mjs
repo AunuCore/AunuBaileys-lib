@@ -189,7 +189,7 @@ test('item 31: an async unsubscribe rejection is settled, never unhandled', asyn
 	}
 })
 
-test('items 28-32 control: a healthy receiver lifecycle still emits and acks', () => {
+test('items 28-32 control: a healthy receiver lifecycle still emits and acks', async () => {
 	const port = makePort()
 	const bus = new TypedBus()
 	const events = []
@@ -198,8 +198,15 @@ test('items 28-32 control: a healthy receiver lifecycle still emits and acks', (
 	receiver.start()
 	port.emitStatus(statusStanza('ST-1'))
 	assert.equal(events.length, 1)
+	// Batch 3.0.25 amendment (HB-1051 add. 2, item 132):
+	// the ack now departs only after the async emit
+	// settles, so the ack assertion waits for the flush.
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => setImmediate(resolve))
 	assert.equal(port.sent.length, 1)
 	receiver.dispose()
 	port.emitStatus(statusStanza('ST-2'))
+	await new Promise((resolve) => setImmediate(resolve))
 	assert.equal(events.length, 1)
+	assert.equal(port.sent.length, 1, 'no ack departs after dispose')
 })

@@ -252,6 +252,20 @@ const APP_STATE_KEY_DATA_BYTES = 32
 const MAX_APP_STATE_FINGERPRINT_BYTES = 1024
 export const MAX_APP_STATE_COLLECTIONS = 16
 const MAX_APP_STATE_INDEX_ENTRIES = 16_384
+// HB-1035 addendum 31: the per-collection caps carry no
+// aggregate budget — 16 collections at the 16.384-entry
+// cap encode to roughly 9.3 MB of JSON per six full
+// collections, past the adapter's 8 MiB stored-value cap,
+// so creds the memory store round-tripped whole were
+// refused by every production backend. The total index
+// entries across collections are capped so the worst-case
+// encoding stays under that value cap: one entry encodes
+// to 94 JSON characters (two 44-char base64 MACs plus
+// punctuation), and the rest of the creds record (two
+// 1 MiB byte fields in base64, the sync keys, identity
+// material) stays under 2.9 MB — 56.000 entries ≈ 5.3 MB
+// leaves the whole record inside 8 MiB.
+const MAX_APP_STATE_INDEX_ENTRIES_TOTAL = 56_000
 const MAX_APP_STATE_COLLECTION_VERSION = 0xff_ff_ff_fe
 const APP_STATE_HASH_BYTES = 128
 const APP_STATE_MAC_BYTES = 32
@@ -278,6 +292,20 @@ export const MAX_EPOCH_SECONDS = 4_102_444_800
 const isEpochSeconds = (value: unknown): value is number =>
 	typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_SECONDS
 
+// HB-974 addendum 47: a far-future account-sync mark is
+// corrupt, not fresh — the pairing-window rule (HB-907
+// addendum 1) applied to the sync mark. A mark stamped in
+// 2100 passed the year-2100 ceiling, after which the sync
+// handler persisted only marks NEWER than the stored one:
+// no real mark ever landed again and every dirty clean
+// vouched the future mark forever. A mark ahead of the
+// local clock by more than the pairing-window skew is
+// dropped at this boundary (treated as absent, the
+// HB-860 recovery shape), so the next real mark persists
+// and the clean stops vouching a future that never came.
+const isFarFutureEpochSeconds = (value: number): boolean =>
+	value > Math.floor(Date.now() / 1000) + PAIRING_WINDOW_MAX_FUTURE_SKEW_MS / 1000
+
 /**
  * HB-1035 addendum 14: judge one canonical-base64 record field.
  * The stored form is the canonical encoding (padded, no
@@ -298,6 +326,27 @@ const requireCanonicalBase64 = (value: unknown, label: string, minBytes: number,
 	}
 
 	return value
+}
+
+// HB-974 addendum 58: all-zero key material is a public
+// constant, not a secret — an app-state keyData of 32 zero
+// bytes derives its five working keys from a value anyone
+// can compute, a zero adv secret is a known pairing secret,
+// and a zero X25519 private key clamps to a public scalar
+// whose shared secrets a passive observer derives. Length
+// and pair consistency alone let all three cross this
+// boundary and persist; zero material is refused as the
+// corruption it is. Compared by index over the intrinsic
+// view, like sameKeyBytes below.
+const assertMaterialNotAllZero = (bytes: Uint8Array, label: string): void => {
+	const length = intrinsicByteLength(bytes)
+	for (let index = 0; index < length; index += 1) {
+		if (bytes[index] !== 0) {
+			return
+		}
+	}
+
+	throw new SessionError('bad-credentials', `credentials.${label} must not be all-zero key material`)
 }
 
 /** HB-1035 addendum 14: validate and copy the app-state sync key records. */
@@ -326,8 +375,21 @@ const normalizeAppStateSyncKeys = (raw: unknown): AppStateSyncKeyRecord[] => {
 			throw new SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}] must be a key record`)
 		}
 
+		// HB-729 addendum 19 / HB-1015 addendum 29: the key
+		// record's key set is closed, like the collection
+		// record's above.
+		for (const recordKey of hostRead(() => Object.keys(entry))) {
+			if (recordKey !== 'keyId' && recordKey !== 'keyData' && recordKey !== 'fingerprint' && recordKey !== 'timestamp') {
+				throw new SessionError('bad-credentials', `credentials.appStateSyncKeys[${index}] carries an unknown key`)
+			}
+		}
+
 		const keyId = requireCanonicalBase64(hostRead(() => (entry as AppStateSyncKeyRecord).keyId), `appStateSyncKeys[${index}].keyId`, 1, MAX_APP_STATE_KEY_ID_BYTES)
 		const keyData = requireCanonicalBase64(hostRead(() => (entry as AppStateSyncKeyRecord).keyData), `appStateSyncKeys[${index}].keyData`, APP_STATE_KEY_DATA_BYTES, APP_STATE_KEY_DATA_BYTES)
+		// HB-974 addendum 58: canonical length is not
+		// secrecy — a zero keyData derives public working
+		// keys (see assertMaterialNotAllZero).
+		assertMaterialNotAllZero(Buffer.from(keyData, 'base64'), `appStateSyncKeys[${index}].keyData`)
 		const fingerprintRaw = hostRead(() => (entry as AppStateSyncKeyRecord).fingerprint)
 		const timestampRaw = hostRead(() => (entry as AppStateSyncKeyRecord).timestamp)
 		if (seenKeyIds.has(keyId)) {
@@ -366,6 +428,7 @@ const normalizeAppStateCollections = (raw: unknown): Record<string, AppStateColl
 	}
 
 	const entries: Array<[string, AppStateCollectionRecord]> = []
+	let totalIndexEntries = 0
 	for (const name of names) {
 		if (!APP_STATE_COLLECTION_NAME.test(name)) {
 			throw new SessionError('bad-credentials', 'credentials.appStateCollections keys must be collection names')
@@ -376,9 +439,31 @@ const normalizeAppStateCollections = (raw: unknown): Record<string, AppStateColl
 			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name} must be a collection record`)
 		}
 
+		// HB-729 addendum 19 / HB-1015 addendum 29: the
+		// collection record's key set is closed — a typo'd
+		// or foreign key was dropped in silence while the
+		// record read as a different (older) state.
+		for (const recordKey of hostRead(() => Object.keys(value))) {
+			if (recordKey !== 'version' && recordKey !== 'hash' && recordKey !== 'indexValueMap') {
+				throw new SessionError('bad-credentials', `credentials.appStateCollections.${name} carries an unknown key`)
+			}
+		}
+
 		const version = hostRead(() => (value as AppStateCollectionRecord).version)
 		if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0 || version > MAX_APP_STATE_COLLECTION_VERSION) {
 			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name}.version must be an integer within the sync version domain`)
+		}
+
+		// HB-593 addendum 6: a base at the adoption ceiling
+		// can never build a patch — computePatch refuses a
+		// base at the ceiling because the patch it would
+		// build sits past the version domain our own reader
+		// accepts. Adopting the ceiling base wedged the
+		// collection; heal by dropping the entry so the
+		// next sync resyncs the collection from the server
+		// instead of persisting an unpatchable base.
+		if (version === MAX_APP_STATE_COLLECTION_VERSION) {
+			continue
 		}
 
 		const hash = requireCanonicalBase64(hostRead(() => (value as AppStateCollectionRecord).hash), `appStateCollections.${name}.hash`, APP_STATE_HASH_BYTES, APP_STATE_HASH_BYTES)
@@ -390,6 +475,14 @@ const normalizeAppStateCollections = (raw: unknown): Record<string, AppStateColl
 		const mapKeys = hostRead(() => Object.keys(mapRaw))
 		if (mapKeys.length > MAX_APP_STATE_INDEX_ENTRIES) {
 			throw new SessionError('bad-credentials', `credentials.appStateCollections.${name}.indexValueMap exceeds the entry cap`)
+		}
+
+		// HB-1035 addendum 31: the aggregate budget binds
+		// across collections (see
+		// MAX_APP_STATE_INDEX_ENTRIES_TOTAL).
+		totalIndexEntries += mapKeys.length
+		if (totalIndexEntries > MAX_APP_STATE_INDEX_ENTRIES_TOTAL) {
+			throw new SessionError('bad-credentials', 'credentials.appStateCollections exceeds the aggregate index-entry budget')
 		}
 
 		const mapEntries: Array<[string, string]> = []
@@ -515,6 +608,15 @@ const normalizePair = (pair: RawKeyPair, label: string): KeyPairBytes => {
 		throw new SessionError('bad-credentials', `credentials are missing the ${label} key pair`)
 	}
 
+	// HB-729 addendum 19: the pair record's key set is
+	// closed — a foreign key beside public/private was
+	// dropped in silence.
+	for (const pairKey of hostRead(() => Object.keys(pair))) {
+		if (pairKey !== 'public' && pairKey !== 'private') {
+			throw new SessionError('bad-credentials', `credentials.${label} carries an unknown key`)
+		}
+	}
+
 	// HB-1004 add. 18: read each field once; a getter changing
 	// between a validation read and a use read must not substitute
 	// unvalidated material for the value that was checked.
@@ -524,6 +626,10 @@ const normalizePair = (pair: RawKeyPair, label: string): KeyPairBytes => {
 		publicKey: normalizeKeyMaterial(publicMaterial, 32, `${label}.public`),
 		privateKey: normalizeKeyMaterial(privateMaterial, 32, `${label}.private`)
 	}
+	// HB-974 addendum 58: a consistent pair can still be a
+	// public one — the zero private key derives its own
+	// matching public key, so consistency alone accepts it.
+	assertMaterialNotAllZero(normalized.privateKey, `${label}.private`)
 	assertPairConsistent(normalized, label)
 	return normalized
 }
@@ -571,6 +677,39 @@ const samePublicKey = (a: KeyPairBytes, b: KeyPairBytes): boolean => {
 	return true
 }
 
+// HB-795 addendum 58: the adv secret is published — the
+// pairing QR carries it base64 as its fourth segment, and
+// the qr event hands that payload to every host listener.
+// An adv secret byte-equal to a private key therefore
+// publishes the private key itself. Compared by index
+// over the intrinsic view, like samePublicKey above.
+const sameKeyBytes = (a: Uint8Array, b: Uint8Array): boolean => {
+	const length = intrinsicByteLength(a)
+	if (length !== intrinsicByteLength(b)) {
+		return false
+	}
+
+	for (let index = 0; index < length; index += 1) {
+		if (a[index] !== b[index]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+const assertAdvSecretNotPrivateKey = (advSecretKey: Uint8Array | undefined, pairs: Array<KeyPairBytes | undefined>): void => {
+	if (advSecretKey === undefined) {
+		return
+	}
+
+	for (const pair of pairs) {
+		if (pair !== undefined && sameKeyBytes(advSecretKey, pair.privateKey)) {
+			throw new SessionError('bad-credentials', 'credentials.advSecretKey must differ from every private key')
+		}
+	}
+}
+
 /**
  * THE normalization boundary. Converts host-supplied raw credentials into
  * validated Credentials, or throws a descriptive SessionError naming the
@@ -580,6 +719,35 @@ const samePublicKey = (a: KeyPairBytes, b: KeyPairBytes): boolean => {
 export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	if (!raw || typeof raw !== 'object' || isArrayValue(raw)) {
 		throw new SessionError('bad-credentials', 'credentials are missing or not an object')
+	}
+
+	// HB-729 addendum 19: an unknown credential key is a
+	// typo that silently dropped what it named — a `mee`
+	// saved as an unregistered identity, an `advSecretKy`
+	// vanished, a `pairingCod` promoted a placeholder me
+	// to a registration. The record's key set is closed
+	// at this one normalization boundary.
+	const RAW_CREDENTIAL_KEYS = new Set([
+		'identityKey',
+		'noiseKey',
+		'registrationId',
+		'me',
+		'advSecretKey',
+		'accountDetails',
+		'pairingCode',
+		'pairingEphemeralKeyPair',
+		'pairingCodeRef',
+		'pairingCodeGeneratedAt',
+		'lastAccountSyncTimestamp',
+		'lastPropHash',
+		'appStateSyncKeys',
+		'appStateCollections',
+		'companionEncStatic'
+	])
+	for (const rawKey of hostRead(() => Object.keys(raw))) {
+		if (!RAW_CREDENTIAL_KEYS.has(rawKey)) {
+			throw new SessionError('bad-credentials', `credentials carry an unknown key "${sliceWellFormed(rawKey, 512)}"`)
+		}
 	}
 
 	// HB-1004 add. 18: snapshot every field exactly once into a
@@ -627,6 +795,15 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 			throw new SessionError('bad-credentials', 'credentials.me.id must be a user JID with a digit user part')
 		}
 
+		// HB-729 addendum 19: the me record's key set is
+		// closed too — a `me.nme` typo dropped the name in
+		// silence.
+		for (const meKey of hostRead(() => Object.keys(meRaw))) {
+			if (meKey !== 'id' && meKey !== 'name') {
+				throw new SessionError('bad-credentials', 'credentials.me carries an unknown key')
+			}
+		}
+
 		const meId = hostRead(() => meRaw.id)
 		const meName = hostRead(() => meRaw.name)
 		// HB-1018 addendum 4: whitespace is not an identity.
@@ -652,6 +829,9 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 
 	if (advSecretKeyRaw !== undefined) {
 		creds.advSecretKey = normalizeKeyMaterial(advSecretKeyRaw, 32, 'advSecretKey')
+		// HB-974 addendum 58: a zero adv secret is a public
+		// pairing secret (see assertMaterialNotAllZero).
+		assertMaterialNotAllZero(creds.advSecretKey, 'advSecretKey')
 	}
 
 	if (accountDetailsRaw !== undefined) {
@@ -696,6 +876,12 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 		creds.pairingEphemeralKeyPair = pairingEphemeralKeyPair
 	}
 
+	// HB-795 addendum 58: the adv secret rides the pairing
+	// QR in base64 — byte-equality with any private key
+	// (identity, noise, pairing ephemeral) would publish
+	// that key to anyone who sees the QR.
+	assertAdvSecretNotPrivateKey(creds.advSecretKey, [identityKey, noiseKey, creds.pairingEphemeralKeyPair])
+
 	if (pairingCodeRefRaw !== undefined) {
 		if (
 			!isByteArray(pairingCodeRefRaw) ||
@@ -721,7 +907,11 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be an epoch-second safe integer within the year-2100 ceiling')
 		}
 
-		creds.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
+		// HB-974 addendum 47: heal a far-future mark by
+		// dropping it (see isFarFutureEpochSeconds).
+		if (!isFarFutureEpochSeconds(lastAccountSyncTimestampRaw)) {
+			creds.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
+		}
 	}
 
 	if (lastPropHashRaw !== undefined) {
@@ -760,6 +950,17 @@ const requirePairShape = (pair: KeyPairBytes, label: string): KeyPairBytes => {
 	// normalizePair's — a throwing key getter escaped raw
 	// from snapshotCredentials instead of the structured
 	// bad-credentials refusal.
+	// HB-729 addendum 28: the snapshot pair record takes the
+	// closed key set normalizePair applies — a foreign key
+	// beside publicKey/privateKey was dropped in silence.
+	if (pair && typeof pair === 'object' && !isArrayValue(pair)) {
+		for (const pairKey of hostRead(() => Object.keys(pair))) {
+			if (pairKey !== 'publicKey' && pairKey !== 'privateKey') {
+				throw new SessionError('bad-credentials', `credentials.${label} carries an unknown key`)
+			}
+		}
+	}
+
 	const publicKey = hostRead(() => (pair && typeof pair === 'object' && !isArrayValue(pair) ? pair.publicKey : undefined))
 	const privateKey = hostRead(() => (pair && typeof pair === 'object' && !isArrayValue(pair) ? pair.privateKey : undefined))
 	// HB-975 add. 4: length is part of the shape — a 1-byte key
@@ -785,6 +986,11 @@ const requirePairShape = (pair: KeyPairBytes, label: string): KeyPairBytes => {
 	// copy — the snapshot then carried a pair no assert had
 	// ever judged, and re-snapshotting it refused.
 	const pairCopy = { publicKey: copyBytes(publicKey), privateKey: copyBytes(privateKey) }
+	// HB-974 addendum 58: the snapshot boundary refuses the
+	// zero private key normalizePair refuses — a rollback
+	// snapshot must not carry material the normalization
+	// boundary rejects (the addendum 30 shape).
+	assertMaterialNotAllZero(pairCopy.privateKey, `${label}.private`)
 	assertPairConsistent(pairCopy, label)
 	return pairCopy
 }
@@ -797,6 +1003,35 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	// silently re-encode it as UTF-8 key material.
 	if (!creds || typeof creds !== 'object' || isArrayValue(creds)) {
 		throw new SessionError('bad-credentials', 'cannot snapshot missing or non-object credentials')
+	}
+
+	// HB-729 addendum 28: the snapshot record takes the
+	// closed top-level key set normalizeCredentials applies
+	// — a typo'd `mee`/`advSecretKy` snapshotted cleanly
+	// with the field it named silently gone, and the
+	// snapshot (rollback source + save path) persisted the
+	// amputated set without a refusal.
+	const SNAPSHOT_CREDENTIAL_KEYS = new Set([
+		'identityKey',
+		'noiseKey',
+		'registrationId',
+		'me',
+		'advSecretKey',
+		'accountDetails',
+		'pairingCode',
+		'pairingEphemeralKeyPair',
+		'pairingCodeRef',
+		'pairingCodeGeneratedAt',
+		'lastAccountSyncTimestamp',
+		'lastPropHash',
+		'appStateSyncKeys',
+		'appStateCollections',
+		'companionEncStatic'
+	])
+	for (const credsKey of hostRead(() => Object.keys(creds))) {
+		if (!SNAPSHOT_CREDENTIAL_KEYS.has(credsKey)) {
+			throw new SessionError('bad-credentials', `credentials carry an unknown key "${sliceWellFormed(credsKey, 512)}"`)
+		}
 	}
 
 	// HB-1004 add. 18/27: snapshot every field exactly once, then
@@ -867,6 +1102,14 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 			throw new SessionError('bad-credentials', 'credentials.me.id must be a non-empty string')
 		}
 
+		// HB-729 addendum 19: the snapshot boundary takes
+		// the same closed me key set as normalizeCredentials.
+		for (const meKey of hostRead(() => Object.keys(meRaw))) {
+			if (meKey !== 'id' && meKey !== 'name') {
+				throw new SessionError('bad-credentials', 'credentials.me carries an unknown key')
+			}
+		}
+
 		const meId = hostRead(() => meRaw.id)
 		const meName = hostRead(() => meRaw.name)
 		// HB-1018 addendum 4: whitespace is not an identity.
@@ -892,6 +1135,9 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 
 	if (advSecretKeyRaw) {
 		copy.advSecretKey = copyBytes(advSecretKeyRaw)
+		// HB-974 addendum 58: the snapshot boundary refuses
+		// the zero adv secret normalize refuses.
+		assertMaterialNotAllZero(copy.advSecretKey, 'advSecretKey')
 	}
 
 	if (accountDetailsRaw) {
@@ -921,6 +1167,13 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 		}
 	}
 
+	// HB-795 addendum 58: the snapshot boundary refuses
+	// the same adv/private equality normalize refuses —
+	// a rollback snapshot must not carry material the
+	// normalization boundary rejects (the addendum 30
+	// shape).
+	assertAdvSecretNotPrivateKey(copy.advSecretKey, [identityPair, noisePair, copy.pairingEphemeralKeyPair])
+
 	if (pairingCodeRefRaw !== undefined) {
 		if (
 			!isByteArray(pairingCodeRefRaw) ||
@@ -946,7 +1199,12 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be an epoch-second safe integer within the year-2100 ceiling')
 		}
 
-		copy.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
+		// HB-974 addendum 47: the snapshot boundary heals a
+		// far-future mark the same way (see
+		// isFarFutureEpochSeconds).
+		if (!isFarFutureEpochSeconds(lastAccountSyncTimestampRaw)) {
+			copy.lastAccountSyncTimestamp = lastAccountSyncTimestampRaw
+		}
 	}
 
 	if (lastPropHashRaw !== undefined) {
@@ -1012,11 +1270,21 @@ const sameAppStateSyncKeys = (a: AppStateSyncKeyRecord[] | undefined, b: AppStat
 		return a === b
 	}
 
-	if (!isArrayValue(a) || !isArrayValue(b) || a.length !== b.length) {
+	if (!isArrayValue(a) || !isArrayValue(b)) {
 		return false
 	}
 
-	for (let index = 0; index < a.length; index += 1) {
+	// HB-924 addendum 4: pin both lengths once — reading
+	// a.length again in the loop condition let a Proxy
+	// length flip (2 → 1) forge equality over records
+	// whose second key differed, skipping the late-save
+	// repair the comparison gates.
+	const aLength = a.length
+	if (aLength !== b.length) {
+		return false
+	}
+
+	for (let index = 0; index < aLength; index += 1) {
 		const left = a[index]
 		const right = b[index]
 		if (
@@ -1217,6 +1485,17 @@ const assertPairingWindowShape = (window: PairingAttemptWindow): PairingAttemptW
 	// getter persist a window this same store then refused to load.
 	// HB-1004 addendum 125: a throwing window getter is the
 	// bad-pairing-window verdict, never a raw escape.
+	// HB-729 addendum 29: the closed key set binds the
+	// window too — an unknown key was silently dropped by
+	// the snapshot rebuild while the save resolved.
+	if (window && typeof window === 'object' && !isArrayValue(window)) {
+		for (const windowKey of hostRead(() => Object.keys(window))) {
+			if (windowKey !== 'attempts' && windowKey !== 'windowStartedAt') {
+				throw new SessionError('bad-pairing-window', `a pairing attempt window carries an unknown key "${sliceWellFormed(windowKey, 512)}"`)
+			}
+		}
+	}
+
 	let attempts: unknown
 	let windowStartedAt: unknown
 	try {
@@ -1302,6 +1581,38 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 	}
 
 	async save(creds: Credentials): Promise<void> {
+		// HB-729 addendum 19: an unknown key on the
+		// credentials object is refused before the raw view
+		// below rebuilds the record from known fields — a
+		// typo'd optional field (`mee`, `advSecretKy`) used
+		// to vanish in that rebuild while the save resolved
+		// as if the identity had landed whole. Pair records
+		// take the same closed key set.
+		if (creds && typeof creds === 'object' && !isArrayValue(creds)) {
+			const CREDENTIAL_KEYS = new Set([
+				'identityKey',
+				'noiseKey',
+				'registrationId',
+				'me',
+				'advSecretKey',
+				'accountDetails',
+				'pairingCode',
+				'pairingEphemeralKeyPair',
+				'pairingCodeRef',
+				'pairingCodeGeneratedAt',
+				'lastAccountSyncTimestamp',
+				'lastPropHash',
+				'appStateSyncKeys',
+				'appStateCollections',
+				'companionEncStatic'
+			])
+			for (const credsKey of hostRead(() => Object.keys(creds))) {
+				if (!CREDENTIAL_KEYS.has(credsKey)) {
+					throw new SessionError('bad-credentials', `credentials carry an unknown key "${sliceWellFormed(credsKey, 512)}"`)
+				}
+			}
+		}
+
 		// HB-1004 add. 22/39: read each pair and field exactly once
 		// into locals. The previous shape guarded one read of
 		// identityKey/noiseKey/pairingEphemeralKeyPair and dereferenced
@@ -1322,6 +1633,16 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 			isArrayValue(noiseKey)
 		) {
 			throw new SessionError('bad-credentials', 'cannot save credentials without identityKey and noiseKey pairs')
+		}
+
+		// HB-729 addendum 19: the pair records' key sets
+		// are closed, like the record's above.
+		for (const pairValue of [identityKey, noiseKey]) {
+			for (const pairKey of hostRead(() => Object.keys(pairValue))) {
+				if (pairKey !== 'publicKey' && pairKey !== 'privateKey') {
+					throw new SessionError('bad-credentials', 'a credentials key pair carries an unknown key')
+				}
+			}
 		}
 
 		const identityPublic = hostRead(() => identityKey.publicKey)
@@ -1404,5 +1725,11 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 
 	async clear(): Promise<void> {
 		this.stored = undefined
+		// HB-732 addendum 5: the pairing budget is per
+		// creds identity — clearing the credentials clears
+		// the window with them, or the next identity
+		// paired on this store inherits a spent budget and
+		// its machine starts in `failed`.
+		this.pairingWindow = undefined
 	}
 }

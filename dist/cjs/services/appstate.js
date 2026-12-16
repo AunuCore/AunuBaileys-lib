@@ -33,8 +33,10 @@
 // verification debt; the MAC chain (index/value/snapshot/patch) follows
 // the recorded construction facts exactly.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.boolAction = exports.AppStatePatcher = exports.deriveAppStateKeyMaterial = exports.APP_STATE_COLLECTIONS = exports.SYNC_ACTION_FIELD = void 0;
+exports.broadcastListEventFromAction = exports.broadcastListRemoveSpec = exports.broadcastListSetSpec = exports.validateBroadcastListRecord = exports.validateBroadcastListId = exports.MAX_BROADCAST_LIST_PARTICIPANTS = exports.BUSINESS_BROADCAST_LIST_API_VERSION = exports.BUSINESS_BROADCAST_LIST_COLLECTION = exports.BUSINESS_BROADCAST_LIST_SCHEMA = exports.boolAction = exports.AppStatePatcher = exports.deriveAppStateKeyMaterial = exports.APP_STATE_COLLECTIONS = exports.SYNC_ACTION_FIELD = void 0;
 const node_crypto_1 = require("node:crypto");
+const identity_js_1 = require("../identity/identity.js");
+const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
@@ -157,6 +159,16 @@ const deriveAppStateKeyMaterial = (keyId, keyData) => {
     };
 };
 exports.deriveAppStateKeyMaterial = deriveAppStateKeyMaterial;
+const APP_STATE_PATCH_SPEC_KEYS = new Set([
+    'collection',
+    'index',
+    'apiVersion',
+    'operation',
+    'actionField',
+    'actionInner',
+    'timestampMs',
+    'deviceIndex'
+]);
 const HASH_WIDTH = 128;
 const MAX_COLLECTIONS = 16;
 /** HB-982 addendum 80: ceiling on live index entries per collection — adoption past it refuses, and a SET that would grow the map past it refuses instead of evicting silently (invariant A). */
@@ -334,7 +346,15 @@ const parseSyncActionData = (plaintext, collection, operation) => {
         throw syncFailed(collection, 'sync action index is not a clean index array');
     }
     const valueFields = readSyncFields(valueBytes, collection, 'sync action value');
-    const timestampMs = fieldVarintNum(valueFields, 1) ?? 0;
+    // HB-974 addendum 48: the action timestamp takes the
+    // epoch domain — an absent, zero, or past-ceiling value
+    // is not a usable action time and fails the sync
+    // instead of surfacing as a year-1970 or year-2100+
+    // action the host would order history by.
+    const timestampMs = fieldVarintNum(valueFields, 1);
+    if (timestampMs === undefined || timestampMs < 1 || timestampMs > MAX_EPOCH_MS) {
+        throw syncFailed(collection, 'sync action timestamp is outside the epoch domain');
+    }
     let actionField = 0;
     let actionInner = new Uint8Array(0);
     for (const entry of valueFields) {
@@ -773,14 +793,37 @@ class AppStatePatcher {
      * (addendum 26) instead of failing the whole fetch.
      */
     async fetchCollections(names) {
+        // HB-1004 addendum 286: the name list takes a shape
+        // gate before any iteration — a non-array or a
+        // hostile iterator used to escape raw or drain
+        // unbounded before the count cap could refuse. The
+        // examined budget bounds the walk; an iterator
+        // failure is the structured refusal, not a raw
+        // host error.
+        if (!isArrayValue(names)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'a resync fetch needs a list of collection names', {});
+        }
         const wanted = [];
-        for (const name of names) {
-            if (!(0, iq_js_1.isCleanIdentifier)(name)) {
-                throw new errors_js_1.KernelError('service/invalid-request', 'a resync fetch needs clean collection names', {});
+        let examined = 0;
+        try {
+            for (const name of names) {
+                examined += 1;
+                if (examined > MAX_COLLECTIONS * 16) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'a resync fetch examined too many collection names', {});
+                }
+                if (!(0, iq_js_1.isCleanIdentifier)(name)) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'a resync fetch needs clean collection names', {});
+                }
+                if (!wanted.includes(name)) {
+                    wanted.push(name);
+                }
             }
-            if (!wanted.includes(name)) {
-                wanted.push(name);
+        }
+        catch (error) {
+            if (isKernelError(error)) {
+                throw error;
             }
+            throw new errors_js_1.KernelError('service/invalid-request', 'a resync fetch name list could not be read', {});
         }
         if (wanted.length === 0 || wanted.length > MAX_COLLECTIONS) {
             throw new errors_js_1.KernelError('service/invalid-request', `a resync fetch names 1..${MAX_COLLECTIONS} collections`, {});
@@ -854,24 +897,54 @@ class AppStatePatcher {
                 });
             }
             const syncNode = (0, iq_js_1.childOf)(reply, 'sync');
-            const collectionNodes = syncNode ? (0, iq_js_1.childrenNamed)(syncNode, 'collection', MAX_COLLECTIONS) : [];
+            // HB-609 addendum 85: duplicate collection entries
+            // keep every candidate — the first entry used to
+            // shadow a usable later one, so an empty or
+            // MAC-broken duplicate spent the collection's
+            // turn. Payload-bearing candidates are tried in
+            // order; empty and error candidates do not spend
+            // the turn while a payload candidate remains.
+            const collectionNodes = syncNode ? (0, iq_js_1.childrenNamed)(syncNode, 'collection', MAX_COLLECTIONS * 4) : [];
             const byName = new Map();
             for (const entry of collectionNodes) {
                 const name = (0, iq_js_1.attrOf)(entry, 'name');
-                if (name !== undefined && !byName.has(name)) {
-                    byName.set(name, entry);
+                if (name !== undefined) {
+                    const list = byName.get(name);
+                    if (list) {
+                        list.push(entry);
+                    }
+                    else {
+                        byName.set(name, [entry]);
+                    }
                 }
             }
             for (const name of roundNames) {
-                const entry = byName.get(name);
+                const candidates = byName.get(name);
                 const result = results.get(name);
-                if (entry === undefined) {
+                if (candidates === undefined || candidates.length === 0) {
                     pending.delete(name);
                     failed.push(name);
                     continue;
                 }
+                const payloadCandidates = candidates.filter((candidate) => (0, iq_js_1.childOf)(candidate, 'snapshot') !== undefined || (0, iq_js_1.childOf)(candidate, 'patches') !== undefined);
+                const tryList = payloadCandidates.length > 0 ? payloadCandidates : [candidates[0]];
+                let entry = tryList[tryList.length - 1];
+                let outcome;
+                let lastError;
+                for (const candidate of tryList) {
+                    entry = candidate;
+                    try {
+                        outcome = this.applyFetchedCollection(name, candidate);
+                        break;
+                    }
+                    catch (error) {
+                        lastError = error;
+                    }
+                }
                 try {
-                    const outcome = this.applyFetchedCollection(name, entry);
+                    if (outcome === undefined) {
+                        throw lastError;
+                    }
                     result.version = outcome.version;
                     result.snapshotApplied = result.snapshotApplied || outcome.snapshotApplied;
                     result.patchesApplied += outcome.patchesApplied;
@@ -966,11 +1039,32 @@ class AppStatePatcher {
     missingKeyIdsOf(entry) {
         const missing = [];
         const seen = new Set();
+        // HB-982 addendum 129: the scan is budgeted. The
+        // holdsKey verdict is cached per keyId (a held key
+        // named by a thousand records resolves once), the
+        // examined-record budget bounds the walk, and the
+        // scan stops once sixteen distinct missing ids are
+        // known — the caller reports at most sixteen.
+        const verdicts = new Map();
+        let examined = 0;
+        const stopScan = new Error('missing-key scan budget spent');
         const note = (keyId) => {
+            examined += 1;
+            if (examined > 8192) {
+                throw stopScan;
+            }
             const mark = Buffer.from(keyId).toString('base64');
-            if (!seen.has(mark) && !this.holdsKey(keyId)) {
+            let held = verdicts.get(mark);
+            if (held === undefined) {
+                held = this.holdsKey(keyId);
+                verdicts.set(mark, held);
+            }
+            if (!held && !seen.has(mark)) {
                 seen.add(mark);
                 missing.push(new Uint8Array(keyId));
+                if (missing.length >= 16) {
+                    throw stopScan;
+                }
             }
         };
         try {
@@ -1023,9 +1117,27 @@ class AppStatePatcher {
                 throw syncFailed(collection, 'the snapshot payload is not bytes');
             }
             const folded = this.foldSnapshot(collection, snapshotBytes);
-            working = folded.state;
-            snapshotApplied = true;
-            actions.push(...folded.actions);
+            // HB-593 addendum 7: adoption is monotonic. A
+            // snapshot older than live state refuses instead
+            // of regressing the collection, and a snapshot
+            // at the live version whose hash differs is a
+            // fork, not a refresh. An identical snapshot is
+            // a no-op: its actions do not resurface, and
+            // its patches still fold onto live state.
+            const live = this.stateFor(collection);
+            if (folded.state.version < live.version) {
+                throw syncFailed(collection, 'the snapshot is older than the live collection state');
+            }
+            if (folded.state.version === live.version) {
+                if (!macEquals(folded.state.hash, live.hash)) {
+                    throw syncFailed(collection, 'the snapshot forks the live collection state at the same version');
+                }
+            }
+            else {
+                working = folded.state;
+                snapshotApplied = true;
+                actions.push(...folded.actions);
+            }
         }
         if (patchesNode !== undefined) {
             const patchNodes = (0, iq_js_1.childrenNamed)(patchesNode, 'patch', MAX_PATCHES_PER_FETCH + 1);
@@ -1210,6 +1322,21 @@ class AppStatePatcher {
         // element getter) takes the structured invalid-request
         // refusal instead of escaping the snapshot raw.
         try {
+            // HB-729 addendum 21: a typo'd spec key (timestmpMs,
+            // devceIndex) used to vanish here — the snapshot
+            // copies only the known fields, so the patch went
+            // out without the device stamp or with a defaulted
+            // timestamp and no signal. Refuse unknown keys up
+            // front with the spec's own structured verdict.
+            const specKeys = Object.keys(spec);
+            for (const key of specKeys.slice(0, 64)) {
+                if (!APP_STATE_PATCH_SPEC_KEYS.has(key)) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'a patch spec carried an unknown key', { key });
+                }
+            }
+            if (specKeys.length > 64) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'a patch spec carried too many keys', {});
+            }
             const index = spec.index;
             const actionInner = spec.actionInner;
             const timestampMs = spec.timestampMs;
@@ -1358,8 +1485,13 @@ class AppStatePatcher {
         // the next patch built version 2^32, whose MAC
         // folds the low word 0 while the varint and attr
         // carry the full value. Refuse before encoding;
-        // the collection needs a resync.
-        if (base.version >= 0xffffffff) {
+        // the collection needs a resync. Addendum 6: the
+        // refusal starts one step earlier — a base AT the
+        // adoption ceiling (0xfffffffe) builds a patch
+        // whose version the adoption side itself refuses,
+        // so patching from the ceiling only manufactures a
+        // state no resync can adopt back.
+        if (base.version >= 0xfffffffe) {
             throw new errors_js_1.KernelError('service/invalid-request', 'app-state collection version is exhausted; resync the collection before patching again', {
                 collection: spec.collection
             });
@@ -1595,14 +1727,26 @@ class AppStatePatcher {
             live.indexValueMap = indexValueMap;
             return;
         }
+        // HB-631 addendum 10: the landed check is symmetric.
+        // A REMOVE has landed when live state at or past
+        // the accepted version no longer carries the index;
+        // a SET has landed when a newer live version
+        // already folds past it, or the accepted version
+        // itself carries this patch's exact value MAC. The
+        // SET-only, MAC-exact check used to report a false
+        // divergence for both reflected shapes.
         const landedValueMac = live?.indexValueMap.get(fold.indexKey);
-        if (live !== undefined &&
-            live.version >= nextState.version &&
-            fold.operation === 'SET' &&
-            landedValueMac !== undefined &&
-            landedValueMac.length === fold.valueMac.length &&
-            (0, node_crypto_1.timingSafeEqual)(landedValueMac, fold.valueMac)) {
-            return;
+        if (live !== undefined && live.version >= nextState.version) {
+            if (fold.operation === 'REMOVE' && landedValueMac === undefined) {
+                return;
+            }
+            if (fold.operation === 'SET' &&
+                (live.version > nextState.version ||
+                    (landedValueMac !== undefined &&
+                        landedValueMac.length === fold.valueMac.length &&
+                        (0, node_crypto_1.timingSafeEqual)(landedValueMac, fold.valueMac)))) {
+                return;
+            }
         }
         throw new errors_js_1.KernelError('service/app-state-diverged', `the server accepted the patch for collection ${spec.collection} but the local state diverged during the send (base version ${base.version}, live version ${live?.version ?? 'none'}); resync the collection before patching again`, {
             collection: spec.collection,
@@ -1630,4 +1774,176 @@ const boolAction = (value) => {
     return new proto_js_1.ProtoWriter().boolField(1, value).finish();
 };
 exports.boolAction = boolAction;
+// ---- HB-1062: business broadcast-list app-state schema ---------------------
+/**
+ * HB-1062 recorded schema facts: the broadcast-list schema
+ * is `business_broadcast_list`, it lives in the `regular`
+ * collection at apiVersion 1, and its mutations are SET
+ * and REMOVE (the patch hash is the patcher's ordinary LT
+ * fold — no schema-specific hash construction is
+ * recorded). The SyncActionValue field number and the
+ * inner action layout are NOT recorded in the ledger, so
+ * the spec builders below take the recorded action bytes
+ * from the caller instead of inventing a field number:
+ * this layer allocates the collection, the version, the
+ * index head (the schema name, the index convention every
+ * recorded schema in this tree follows), the operation,
+ * and the record/event derivation around them.
+ */
+exports.BUSINESS_BROADCAST_LIST_SCHEMA = 'business_broadcast_list';
+exports.BUSINESS_BROADCAST_LIST_COLLECTION = 'regular';
+exports.BUSINESS_BROADCAST_LIST_API_VERSION = 1;
+/** Local v3 bound on the participants one broadcast-list record names. */
+exports.MAX_BROADCAST_LIST_PARTICIPANTS = 1024;
+const BROADCAST_LIST_ID_MALFORMED = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const isBroadcastListDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+const broadcastListFail = (message, context) => {
+    throw new errors_js_1.KernelError('service/broadcast-list-invalid', message, context);
+};
+/** Validate one broadcast-list id: the digit user part of a broadcast address, or the address itself. */
+const validateBroadcastListId = (input) => {
+    if (typeof input !== 'string' || input.length === 0 || input.length > 512 || BROADCAST_LIST_ID_MALFORMED.test(input)) {
+        return broadcastListFail('a broadcast-list id must be a digit list id or its broadcast address');
+    }
+    if ((0, identity_js_1.classifyAddress)(input) === 'broadcast') {
+        const parsed = (0, jid_js_1.parseJid)(input);
+        if (parsed !== undefined && isBroadcastListDigitSegment(parsed.user)) {
+            return parsed.user.replace(/^0+(?=\d)/, '');
+        }
+        return broadcastListFail('a broadcast-list id must be a digit list id or its broadcast address');
+    }
+    if (isBroadcastListDigitSegment(input)) {
+        return input.replace(/^0+(?=\d)/, '');
+    }
+    return broadcastListFail('a broadcast-list id must be a digit list id or its broadcast address');
+};
+exports.validateBroadcastListId = validateBroadcastListId;
+/** Validate one broadcast-list record for a SET mutation or an upsert event. */
+const validateBroadcastListRecord = (input) => {
+    if (!input || typeof input !== 'object' || isArrayValue(input)) {
+        return broadcastListFail('a broadcast-list record must be an object');
+    }
+    const record = input;
+    let id;
+    let name;
+    let participants;
+    try {
+        id = record['id'];
+        name = record['name'];
+        participants = record['participants'];
+    }
+    catch {
+        return broadcastListFail('a broadcast-list record could not be read (an accessor threw)');
+    }
+    const listId = (0, exports.validateBroadcastListId)(id);
+    if (name !== undefined && (typeof name !== 'string' || name.length === 0 || name.length > 256 || BROADCAST_LIST_ID_MALFORMED.test(name))) {
+        return broadcastListFail('a broadcast-list name must be a non-empty string within the cap when present');
+    }
+    if (!isArrayValue(participants) || participants.length === 0 || participants.length > exports.MAX_BROADCAST_LIST_PARTICIPANTS) {
+        return broadcastListFail(`a broadcast-list record needs 1..${exports.MAX_BROADCAST_LIST_PARTICIPANTS} participants`);
+    }
+    const members = [];
+    const seen = new Set();
+    for (let index = 0; index < participants.length; index += 1) {
+        let entry;
+        try {
+            entry = participants[index];
+        }
+        catch {
+            return broadcastListFail('a broadcast-list record could not be read (an accessor threw)');
+        }
+        const kind = typeof entry === 'string' ? (0, identity_js_1.classifyAddress)(entry) : undefined;
+        const parsed = typeof entry === 'string' ? (0, jid_js_1.parseJid)(entry) : undefined;
+        if (typeof entry !== 'string' || (kind !== 'user-pn' && kind !== 'user-lid') || parsed === undefined || !isBroadcastListDigitSegment(parsed.user)) {
+            return broadcastListFail('every broadcast-list participant must be a user address', { index });
+        }
+        const canonical = `${parsed.user.replace(/^0+(?=\d)/, '')}@${parsed.server}`;
+        if (!seen.has(canonical)) {
+            seen.add(canonical);
+            members.push(canonical);
+        }
+    }
+    const validated = { id: listId, participants: members };
+    if (name !== undefined) {
+        validated.name = name;
+    }
+    return validated;
+};
+exports.validateBroadcastListRecord = validateBroadcastListRecord;
+const validateBroadcastListAction = (input) => {
+    if (!input || typeof input !== 'object' || isArrayValue(input)) {
+        return broadcastListFail('a broadcast-list mutation needs its recorded action (field and inner bytes)');
+    }
+    const record = input;
+    let actionField;
+    let actionInner;
+    try {
+        actionField = record['actionField'];
+        actionInner = record['actionInner'];
+    }
+    catch {
+        return broadcastListFail('a broadcast-list recorded action could not be read (an accessor threw)');
+    }
+    if (typeof actionField !== 'number' || !Number.isSafeInteger(actionField) || actionField < 1 || actionField > MAX_ACTION_FIELD) {
+        return broadcastListFail('a broadcast-list recorded action field must be a protobuf field number');
+    }
+    if (!isByteArray(actionInner) || (0, safe_render_js_1.intrinsicByteLength)(actionInner) <= 0 || (0, safe_render_js_1.intrinsicByteLength)(actionInner) > MAX_ACTION_INNER_BYTES) {
+        return broadcastListFail('a broadcast-list recorded action needs non-empty inner bytes within the action cap');
+    }
+    return { actionField: actionField, actionInner: (0, safe_render_js_1.copyIntrinsicBytes)(actionInner) };
+};
+/** The SET patch spec for one broadcast-list record (HB-1062). */
+const broadcastListSetSpec = (recordInput, actionInput) => {
+    const record = (0, exports.validateBroadcastListRecord)(recordInput);
+    const action = validateBroadcastListAction(actionInput);
+    return {
+        collection: exports.BUSINESS_BROADCAST_LIST_COLLECTION,
+        index: [exports.BUSINESS_BROADCAST_LIST_SCHEMA, record.id],
+        apiVersion: exports.BUSINESS_BROADCAST_LIST_API_VERSION,
+        operation: 'SET',
+        actionField: action.actionField,
+        actionInner: action.actionInner
+    };
+};
+exports.broadcastListSetSpec = broadcastListSetSpec;
+/** The REMOVE patch spec for one broadcast-list id (HB-1062). */
+const broadcastListRemoveSpec = (idInput, actionInput) => {
+    const id = (0, exports.validateBroadcastListId)(idInput);
+    const action = validateBroadcastListAction(actionInput);
+    return {
+        collection: exports.BUSINESS_BROADCAST_LIST_COLLECTION,
+        index: [exports.BUSINESS_BROADCAST_LIST_SCHEMA, id],
+        apiVersion: exports.BUSINESS_BROADCAST_LIST_API_VERSION,
+        operation: 'REMOVE',
+        actionField: action.actionField,
+        actionInner: action.actionInner
+    };
+};
+exports.broadcastListRemoveSpec = broadcastListRemoveSpec;
+/**
+ * Derive the 'broadcast-lists.upsert' / 'broadcast-lists.delete'
+ * event an applied app-state action represents (HB-1062),
+ * or undefined when the action is not a broadcast-list
+ * mutation. The list id rides the index; the record body
+ * is host-derived from the action's recorded inner bytes,
+ * exactly as other applied actions surface.
+ */
+const broadcastListEventFromAction = (action) => {
+    if (!action || typeof action !== 'object' || action.collection !== exports.BUSINESS_BROADCAST_LIST_COLLECTION) {
+        return undefined;
+    }
+    const index = action.index;
+    if (!isArrayValue(index) || index[0] !== exports.BUSINESS_BROADCAST_LIST_SCHEMA || typeof index[1] !== 'string') {
+        return undefined;
+    }
+    let id;
+    try {
+        id = (0, exports.validateBroadcastListId)(index[1]);
+    }
+    catch {
+        return undefined;
+    }
+    return action.operation === 'REMOVE' ? { event: 'broadcast-lists.delete', id } : { event: 'broadcast-lists.upsert', id };
+};
+exports.broadcastListEventFromAction = broadcastListEventFromAction;
 //# sourceMappingURL=appstate.js.map

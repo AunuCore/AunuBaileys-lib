@@ -1,5 +1,6 @@
 import { type DownloadRequest } from './media.js';
 import type { StoredMessage } from './messages.js';
+import type { ViewOnceVersion } from './message-proto.js';
 /** Download port: the caller wires MediaService.downloadMedia. */
 export type ViewOnceDownloadPort = (request: DownloadRequest) => Promise<Uint8Array>;
 export interface ViewOnceDownloadResult {
@@ -30,6 +31,8 @@ export interface ViewOnceDownloaderOptions {
         chatId: string;
         id: string;
     }) => Promise<StoredMessage | undefined> | StoredMessage | undefined;
+    /** Bound on each host-port await (getMessage, download) in ms; defaults to 120000 (HB-1043 addendum 11). */
+    portTimeoutMs?: number;
 }
 /**
  * Downloads view-once media through an injected media port. One
@@ -40,7 +43,43 @@ export declare class ViewOnceDownloader {
     /** The recent-message store this downloader recovers credentials from (D-1709-A); owned by the instance. */
     readonly recentMessages: RecentMessageStore;
     private readonly getMessage;
+    private readonly portTimeoutMs;
+    /** HB-631 addendum 7: the dispose latch — dispose() used to leave the downloader (and its credential store) fully live. */
+    private disposed;
+    /**
+     * HB-631 addendum 18: the downloader generation,
+     * mirrored with its store's — a download or resend
+     * remember that began before a dispose -> start
+     * cycle must not land credentials (or a result)
+     * in the new lifecycle. The store pin refuses the
+     * remember itself; this pin stops the downloader
+     * paths that consult the store around it.
+     */
+    private generation;
+    /** HB-1043 addendum 26: dispose waiters are registrations each await removes as it settles — the previous shared disposedSignal promise kept every await's .then reaction (and its reject closure) for the instance's whole life. */
+    private readonly disposedWaiters;
     constructor(download: ViewOnceDownloadPort, options?: ViewOnceDownloaderOptions);
+    /**
+     * HB-631 addendum 7: dispose latches the downloader
+     * and its credential store — a disposed downloader
+     * refuses further downloads and resend remembers
+     * instead of refilling the store dispose emptied.
+     * In-flight port awaits settle at once with the
+     * disposed verdict.
+     */
+    dispose(): void;
+    /** Revive a disposed downloader (and its store) for explicit reuse. */
+    start(): void;
+    private assertNotDisposed;
+    /**
+     * HB-1043 addendum 11: one host-port await under a
+     * time bound, racing the dispose signal — a port
+     * that never settles used to hang the caller
+     * forever. The timer is owned here and cleared as
+     * the port settles; a late settlement is consumed
+     * by the race handlers, never orphaned.
+     */
+    private awaitPortBounded;
     /**
      * Placeholder-resend recovery hook (D-1709-A addendum): a
      * message recovered from a placeholder resend is remembered
@@ -118,6 +157,20 @@ export declare class RecentMessageStore {
     private readonly capacity;
     private readonly ttlMs;
     private readonly now;
+    /** HB-631 addendum 7: the dispose latch — dispose() used to only clear, so the credential store refilled and served again. */
+    private disposed;
+    /**
+     * HB-631 addendum 18: the store generation. The
+     * latch refuses a remember STARTED after dispose,
+     * but a remember whose clock (or message getter)
+     * reentrantly disposed and restarted the store
+     * landed its entry in the new lifecycle —
+     * credentials dispose meant to destroy resurrected
+     * after start(). remember pins the generation and
+     * re-checks it after every reentrant read, before
+     * the entry is installed.
+     */
+    private generation;
     constructor(options?: RecentMessageStoreOptions);
     /**
      * The injected clock, hardened (HB-676 addendum 8): the
@@ -126,13 +179,22 @@ export declare class RecentMessageStore {
      * site, never as the raw host throw.
      */
     private clockNow;
-    /** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. */
-    remember(message: StoredMessage, pinnedIdentity?: IdentityPin): void;
+    /** Remember a stored message, refreshing its recency. The message shape is validated at this boundary. `pinnedEnvelope` (HB-1004 addendum 305) is the caller's one-read envelope verdict — a version, or null for pinned-unmarked; when supplied, the stored copy carries that mark instead of whatever a second read of the envelope answers. */
+    remember(message: StoredMessage, pinnedIdentity?: IdentityPin, pinnedEnvelope?: ViewOnceVersion | null): void;
     /** The remembered copy of a message, or undefined when absent or past its TTL. A hit refreshes recency. */
     get(chatId: string, id: string): StoredMessage | undefined;
     get size(): number;
     clear(): void;
+    /**
+     * HB-631 addendum 7: dispose empties AND latches —
+     * the store holds view-once credentials, so a host
+     * disposing it to destroy them (logout, session
+     * teardown) must not find it refilled by the next
+     * remember. clear() stays the plain emptying.
+     */
     dispose(): void;
+    /** Revive a disposed store for explicit reuse. */
+    start(): void;
     private prune;
     private static keyOf;
 }

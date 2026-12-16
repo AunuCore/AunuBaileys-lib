@@ -262,16 +262,29 @@ test('HB-712 add.2: a one-time flake on the snapshot load is retried — the res
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, m4.kind, m4.body)), 'm4')
 })
 
-test('HB-712 add.2: a snapshot load that keeps failing surfaces signal/store-failed on the host seam, plaintext still wins', async () => {
+// Batch 3.0.25 amendment (HB-712 add. 5): a snapshot capture
+// that keeps failing is fail-closed — the decrypt refuses
+// with signal/store-failed BEFORE the engine touches the
+// session (the add. 2 "plaintext still wins" shape let the
+// archive decrypt ratchet the durable open session with no
+// restore safety net). The session stays untouched, so the
+// redelivery decrypts once the store answers again.
+test('HB-712 add.2/add.5: a snapshot load that keeps failing refuses signal/store-failed, session untouched', async () => {
 	const storeB = new SessionFlakeStore()
 	const failures = []
-	const { b, m1Stale } = await staleScenario(storeB, { onStoreFailure: (err) => failures.push(err) })
+	const { a, b, m1Stale, m3 } = await staleScenario(storeB, { onStoreFailure: (err) => failures.push(err) })
 	storeB.loadFailuresLeft = 2
-	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, m1Stale.kind, m1Stale.body)), 'stale-s1')
-	assert.ok(
-		failures.some((err) => err.code === 'signal/store-failed'),
-		`expected a signal/store-failed surface, got ${failures.map((err) => err.code).join(', ') || 'none'}`
+	await assert.rejects(
+		() => b.decryptFromPeer(A_ID, m1Stale.kind, m1Stale.body),
+		(err) => err.code === 'signal/store-failed'
 	)
+	// The flake budget is spent: the same redelivery now
+	// decrypts, and the live chain still works — nothing was
+	// ratcheted by the refused attempt.
+	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, m1Stale.kind, m1Stale.body)), 'stale-s1')
+	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, m3.kind, m3.body)), 'm3')
+	const m4 = await a.encryptForPeer(B_ID, enc.encode('m4'))
+	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, m4.kind, m4.body)), 'm4')
 })
 
 test('HB-712 add.2: a corrupt snapshot surfaces signal/store-failed on the host seam instead of being swallowed (JSON.parse facet)', async () => {

@@ -109,8 +109,10 @@ const MAX_OPUS_FRAME_BYTES = 1275;
  * padding length and (for VBR) frame lengths present and
  * fitting, no zero-length frame, and a packet duration
  * within the 120 ms Opus packet bound. A code-0 packet is
- * one frame whose data is the rest of the packet (a bare
- * TOC is the recorded silence shape). HB-1041 addendum 8:
+ * one frame whose data is the rest of the packet; a bare
+ * TOC carries a zero-byte frame no decoder can open, so
+ * it proves no duration (HB-1041 addendum 9, the
+ * repacketize verdict of HB-801 addendum 7). HB-1041 addendum 8:
  * every frame, however its length is derived, must also fit
  * the 1275-byte frame bound — an over-long frame used to
  * probe as a duration no decoder could play.
@@ -123,7 +125,7 @@ const opusPacketSamples = (packet) => {
     const code = toc & 0x03;
     const frameSamples = opusFrameSamples48k(toc >> 3);
     if (code === 0) {
-        return packet.length - 1 <= MAX_OPUS_FRAME_BYTES ? frameSamples : undefined;
+        return packet.length - 1 >= 1 && packet.length - 1 <= MAX_OPUS_FRAME_BYTES ? frameSamples : undefined;
     }
     if (code === 1) {
         const payload = packet.length - 1;
@@ -203,7 +205,11 @@ const opusSelfDelimitingPacket = (packet, start) => {
     const frameSamples = opusFrameSamples48k(toc >> 3);
     if (code === 0) {
         const decoded = decodeOpusFrameLength(packet, start + 1);
-        if (decoded === undefined || decoded.length > MAX_OPUS_FRAME_BYTES) {
+        // HB-1041 addendum 9: a self-delimiting length of zero
+        // is the same zero-byte frame the plain code-0 branch
+        // refuses — a multistream packet built on it proved a
+        // duration no decoder could play.
+        if (decoded === undefined || decoded.length < 1 || decoded.length > MAX_OPUS_FRAME_BYTES) {
             return undefined;
         }
         const next = decoded.next + decoded.length;
@@ -867,9 +873,13 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
         });
     }
     if (!isBytes(input) || (0, safe_render_js_1.intrinsicByteLength)(input) < 4 || !startsWithAscii((0, safe_render_js_1.copyIntrinsicBytes)(input), 0, 'OggS')) {
-        return input;
+        // HB-801 addendum 12: untouched means byte for
+        // byte, not the caller's own buffer — a host
+        // writing into the result must not rewrite
+        // its input through the alias.
+        return isBytes(input) ? (0, safe_render_js_1.copyIntrinsicBytes)(input) : input;
     }
-    const { packets, serial, preSkip, complete, streamCount } = parseOggOpusInternal(input);
+    const { packets, serial, preSkip, complete, streamCount, durationSamples } = parseOggOpusInternal(input);
     const head = packets[0];
     // HB-801 addendum 3: the second packet was written back as
     // the tags page on assumption — a stream whose second
@@ -884,7 +894,7 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
         !startsWithAscii(head, 0, 'OpusHead') ||
         tags === undefined ||
         !startsWithAscii(tags, 0, 'OpusTags')) {
-        return input;
+        return (0, safe_render_js_1.copyIntrinsicBytes)(input);
     }
     // HB-801 addendum 8: a multistream packet holds one
     // self-delimiting Opus packet per stream — regrouping
@@ -893,14 +903,14 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
     // regroup. Like a non-code-0 stream, a multistream
     // stream keeps the untouched promise.
     if (streamCount > 1) {
-        return input;
+        return (0, safe_render_js_1.copyIntrinsicBytes)(input);
     }
     const audioPackets = packets.slice(2);
     // Only a stream of single-frame (code 0) packets is regrouped;
     // anything else (already code 3, or code 1/2 with a different
     // layout) is left untouched rather than misread.
     if (audioPackets.length === 0 || audioPackets.some((packet) => packet.length < 1 || (packet[0] & 0x03) !== 0)) {
-        return input;
+        return (0, safe_render_js_1.copyIntrinsicBytes)(input);
     }
     const frames = audioPackets.map((packet) => ({
         configStereo: packet[0] >> 2,
@@ -914,7 +924,7 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
     // a valid stream. Like a non-code-0 stream, such a stream is
     // returned untouched rather than mis-encoded.
     if (frames.some((frame) => frame.data.length > MAX_CODE3_FRAME_DATA)) {
-        return input;
+        return (0, safe_render_js_1.copyIntrinsicBytes)(input);
     }
     // HB-801 addendum 7: a TOC-only code-0 packet carries a
     // zero-byte frame — regrouping it minted a code-3 packet
@@ -922,7 +932,7 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
     // still reported a complete stream. Like the over-length
     // frame above, such a stream keeps the untouched promise.
     if (frames.some((frame) => frame.data.length === 0)) {
-        return input;
+        return (0, safe_render_js_1.copyIntrinsicBytes)(input);
     }
     const pages = [];
     let sequence = 0;
@@ -962,7 +972,18 @@ const repacketizeOggOpusToCode3 = (input, framesPerPacket = 3) => {
             lengths.push(...encodeOpusFrameLength(group[k].length));
         }
         const packet = concatBytes([new Uint8Array([toc, frameCountByte, ...lengths]), ...group]);
-        const audioPages = buildOggPage(index >= frames.length ? 0x04 : 0x00, preSkip + samplesDone, serial, sequence, packet);
+        // HB-801 addendum 11: the final page keeps the
+        // stream's end-trimming — its granule is the
+        // original final granule (preSkip + the playable
+        // duration the parse agreed), never past the
+        // regrouped cumulative count. Stamping the raw
+        // cumulative expanded a trimmed stream's
+        // duration to the full TOC total.
+        const isFinalGroup = index >= frames.length;
+        const granule = isFinalGroup && durationSamples !== undefined
+            ? Math.min(preSkip + samplesDone, preSkip + durationSamples)
+            : preSkip + samplesDone;
+        const audioPages = buildOggPage(isFinalGroup ? 0x04 : 0x00, granule, serial, sequence, packet);
         pages.push(...audioPages);
         sequence += audioPages.length;
     }

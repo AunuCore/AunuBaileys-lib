@@ -20,6 +20,7 @@ import test from 'node:test'
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { buildOutgoing } from '../dist/esm/services/content.js'
+import { computeMediaEncSha256 } from '../dist/esm/services/media.js'
 import { MediaService, NEWSLETTER_MEDIA_PATH } from '../dist/esm/services/media.js'
 import { MessagesService } from '../dist/esm/services/messages.js'
 import { sendSoundSticker } from '../dist/esm/services/sound-sticker.js'
@@ -303,7 +304,7 @@ const chunkBytes = (fourCC, data) => {
 
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = chunkBytes('VP8L', data)
@@ -391,7 +392,9 @@ test('D-1768-A: a sound sticker sends end-to-end to a channel (real MessagesServ
 		uploads.push({ bytes, mediaType, options })
 		// The descriptor's fileSha256 must hash the uploaded
 		// bytes (batch 3.0.20 G50 descriptor verification).
-		return { ...uploadDescriptor, fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()) }
+		// Batch 3.0.25 amendment (item 76): the enc hash is the
+// one this mediaKey produces over the uploaded bytes.
+		return { ...uploadDescriptor, fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), fileEncSha256: computeMediaEncSha256(mkey, mediaType, bytes) }
 	}
 	const sender = { send: (jid, content) => service.send(jid, content, { messageId: 'CH-SOUND' }) }
 	const built = await sendSoundSticker(sender, CHANNEL, vp8lWebP(32, 32), opusStream(), upload, {

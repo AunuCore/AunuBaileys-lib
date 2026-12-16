@@ -31,6 +31,12 @@ export interface Transport {
 	 * 'open'. Callers that commit state on a successful send must use
 	 * this form — the plain send() cannot observe an async write
 	 * failure (HB-526).
+	 *
+	 * HB-982 addendum 131: the send buffer is capped — when the
+	 * peer stops reading and the queued bytes pass the cap, send
+	 * refuses with TransportError 'send-buffer-full' and the
+	 * transport failure-closes instead of buffering without
+	 * bound and leaving sendTracked promises unsettled forever.
 	 */
 	sendTracked(data: Uint8Array): Promise<void>
 	/** Close the connection. Idempotent; resolves when fully closed. */
@@ -96,6 +102,8 @@ const isLiveFunction = (value: unknown): boolean => {
 	}
 }
 
+const BACKOFF_OPTION_KEYS = new Set(['baseMs', 'factor', 'maxMs'])
+
 const requireBackoffOptions = (options: BackoffOptions | undefined): BackoffOptions => {
 	// HB-975 addendum 29: only an omitted options value defaults —
 	// a present null/array/string silently became the default
@@ -106,6 +114,28 @@ const requireBackoffOptions = (options: BackoffOptions | undefined): BackoffOpti
 
 	if (options === null || typeof options !== 'object' || isArrayValue(options)) {
 		throw new TransportError('bad-options', 'backoff options must be an object when supplied')
+	}
+
+	// HB-729 addendum 23: a typo'd key (`baseMS`) used to drop
+	// silently and the schedule ran on the 1 s default. Unknown
+	// keys refuse structured; an options record whose keys
+	// cannot be enumerated (a revoked Proxy) keeps this
+	// surface's degrade-to-defaults verdict instead.
+	let keys: string[]
+	try {
+		keys = Object.keys(options)
+	} catch {
+		return {}
+	}
+
+	if (keys.length > 64) {
+		throw new TransportError('bad-options', 'backoff options carry too many keys')
+	}
+
+	for (const key of keys) {
+		if (!BACKOFF_OPTION_KEYS.has(key)) {
+			throw new TransportError('bad-options', `backoff options received an unrecognised key: ${key}`, { key })
+		}
 	}
 
 	return options
@@ -223,16 +253,19 @@ export class ReconnectTimer {
 			this.pendingDelay = 0
 			try {
 				const result: unknown = this.callback()
-				if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
-					const then = (result as { then?: unknown }).then
-					if (typeof then === 'function') {
-						// An async callback is legal for a void type; its
-						// rejection must not orphan (HB-676 add. 25).
-						// HB-676 addendum 68: settle whatever then()
-						// returns as well as the callback result.
-						settleThenable(result)
-					}
-				}
+				// An async callback is legal for a void type; its
+				// rejection must not orphan (HB-676 add. 25).
+				// HB-676 addendum 68: settle whatever then()
+				// returns as well as the callback result.
+				// HB-676 addendum 145: settle directly, with
+				// no pre-read of `then` — the pre-read
+				// consumed a flipping getter's one function
+				// answer and the helper's own read then saw
+				// a non-thenable, so the callback's then()
+				// was never called and its rejection
+				// orphaned. The helper's single read is the
+				// only read; plain results settle trivially.
+				settleThenable(result)
 			} catch {
 				// A throwing callback must not take the process down as an
 				// uncaught exception; the owner surfaces failures through

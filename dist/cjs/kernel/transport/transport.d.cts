@@ -18,6 +18,12 @@ export interface Transport {
      * 'open'. Callers that commit state on a successful send must use
      * this form — the plain send() cannot observe an async write
      * failure (HB-526).
+     *
+     * HB-982 addendum 131: the send buffer is capped — when the
+     * peer stops reading and the queued bytes pass the cap, send
+     * refuses with TransportError 'send-buffer-full' and the
+     * transport failure-closes instead of buffering without
+     * bound and leaving sendTracked promises unsettled forever.
      */
     sendTracked(data: Uint8Array): Promise<void>;
     /** Close the connection. Idempotent; resolves when fully closed. */

@@ -235,7 +235,12 @@ test('HB-720 control: with a real clock the restore picks the true winner (m1 OK
 
 // ---- HB-702 add. 1 ---------------------------------------------------------
 
-test('HB-702 add.1: a throwing loadSignedPreKey in the re-mint guard surfaces as signal/prekey-failed, never a raw Error', async () => {
+// Batch 3.0.25 amendment (HB-976 add. 3, item 339): a
+// load-throw occupant is stepped over as corrupt; with
+// every keyed load throwing, the verified-empty budget
+// exhausts and the terminal verdict is the structured
+// corrupt-signed-pre-key refusal — still never raw.
+test('HB-702 add.1: a throwing loadSignedPreKey in the re-mint guard surfaces structured, never a raw Error', async () => {
 	const makeStore = (throwOnKeyedLoad) => {
 		const inner = new InMemorySignalStore()
 		return new Proxy(inner, {
@@ -252,7 +257,7 @@ test('HB-702 add.1: a throwing loadSignedPreKey in the re-mint guard surfaces as
 		})
 	}
 	const provider = new EngineSignalProvider(makeStore(true))
-	await assert.rejects(() => provider.generateSignedPreKey(99), hasCode('signal/prekey-failed'))
+	await assert.rejects(() => provider.generateSignedPreKey(99), hasCode('signal/corrupt-signed-pre-key'))
 	// Control: a healthy store fulfils the same call.
 	const healthy = new EngineSignalProvider(makeStore(false))
 	const rec = await healthy.generateSignedPreKey(99)

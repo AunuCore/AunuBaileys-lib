@@ -1,5 +1,8 @@
 import type { BuilderSender } from './message-builder.js';
 import { type ContentInput, type MessageKeyInput, type ViewOnceVersion } from './message-proto.js';
+export interface RelayPortOptions {
+    timeoutMs?: number;
+}
 /** Sender port for surfaces whose payload is finished proto bytes rather than a content value. */
 export type RelayProtoSender = (chatJid: string, protoBytes: Uint8Array) => Promise<unknown>;
 /** Local v3 bound on one broadcast relay fan-out (see the fragment entry). */
@@ -99,6 +102,74 @@ export declare class BroadcastRelay {
 }
 /** Convenience: relay one content value to a broadcast JID list through a sender port. */
 export declare const broadcastJidList: (sender: BroadcastRelaySender, jidList: unknown, content: ContentInput, options?: BroadcastRelayOptions) => Promise<BroadcastRelayResult>;
+/**
+ * HB-1062: a business broadcast list is addressed as one
+ * `<id>@broadcast` chat and fanned out sender-key style,
+ * like a group — one stanza to the list address, the
+ * sender key distributed to the member devices behind the
+ * port. The per-JID BroadcastRelay above cannot express
+ * that shape (it sends individually per recipient), so the
+ * list surface rides its own port: `sendSenderKey` puts
+ * the one sender-key stanza on the wire for the list,
+ * `distributeSenderKey` (when the port offers it) carries
+ * the key distribution to the member devices first, and
+ * `retryToDevice` is the recorded retry form — the stanza
+ * re-sent with `to` naming the list and `participant`
+ * naming the one device, without a participants node.
+ */
+export interface BroadcastListSender {
+    sendSenderKey: (listJid: string, protoBytes: Uint8Array, opts?: RelaySendOptions) => Promise<unknown>;
+    distributeSenderKey?: (listJid: string, deviceJids: string[]) => Promise<unknown>;
+    retryToDevice: (listJid: string, participantDeviceJid: string, protoBytes: Uint8Array) => Promise<unknown>;
+}
+/** Local v3 bound on the member devices one list distribution names. */
+export declare const MAX_BROADCAST_LIST_DEVICES = 1024;
+export interface BroadcastListRelayResult {
+    /** Canonical list address the stanza was sent to. */
+    listJid: string;
+    /** The single shared build of the content (generate/relay parity: built once, sent as-is). */
+    protoBytes: Uint8Array;
+    requiresBiz: boolean;
+    messageSecret?: Uint8Array;
+    /** Member devices the sender-key distribution was attempted for, in caller order. */
+    distributedTo: string[];
+    failures: BroadcastRelayFailure[];
+}
+/**
+ * Validate the member-device list of one broadcast-list
+ * distribution (HB-1062): 1..MAX_BROADCAST_LIST_DEVICES
+ * user addresses (a device suffix is kept — distribution
+ * is per device), deduplicated on the full device form.
+ */
+export declare const validateBroadcastListDevices: (input: unknown) => string[];
+export declare class BroadcastListRelay {
+    private readonly sender?;
+    constructor(sender?: BroadcastListSender | undefined);
+    /**
+     * Send one content value to a broadcast list sender-key
+     * style (HB-1062): the content is built once through the
+     * shared outgoing builder, the sender key is distributed
+     * to the member devices when the port offers
+     * distribution, and one sender-key stanza goes to the
+     * list address. A distribution failure is recorded and
+     * the send still proceeds — the retry form below is how
+     * an undistributed device recovers.
+     */
+    relay(listJidInput: unknown, deviceJidsInput: unknown, content: ContentInput, optionsInput?: BroadcastRelayOptions): Promise<BroadcastListRelayResult>;
+    /**
+     * The recorded retry form (HB-1062): re-send the stanza
+     * bytes with `to` naming the list and `participant`
+     * naming the one device that missed it, without a
+     * participants node. The port owns the stanza shape;
+     * this surface owns the address verdicts.
+     */
+    retry(listJidInput: unknown, participantDeviceInput: unknown, protoBytesInput: unknown, optionsInput?: RelayPortOptions): Promise<{
+        listJid: string;
+        participant: string;
+    }>;
+}
+/** Convenience: relay one content value to a broadcast list through a sender-key port. */
+export declare const broadcastListSend: (sender: BroadcastListSender, listJid: unknown, deviceJids: unknown, content: ContentInput, options?: BroadcastRelayOptions) => Promise<BroadcastListRelayResult>;
 export interface AudioNormalizeParams {
     /** Integrated loudness target in LUFS. Local v3 contract: default -16, range -60..0. */
     targetLufs?: number;
@@ -133,11 +204,12 @@ export interface AudioNormalizeResult {
 /** Loudness normaliser with an injectable processor port. One instance, no module-level state. */
 export declare class AudioNormalizer {
     private readonly processor?;
-    constructor(processor?: AudioNormalizeProcessor | undefined);
+    private readonly timeoutMs;
+    constructor(processor?: AudioNormalizeProcessor | undefined, options?: RelayPortOptions);
     normalizeAudio(audioInput: unknown, paramsInput?: AudioNormalizeParams): Promise<AudioNormalizeResult>;
 }
 /** Convenience matching the recorded surface name: normalise audio through an injected processor. */
-export declare const normalizeAudioWith: (processor: AudioNormalizeProcessor, audio: unknown, params?: AudioNormalizeParams) => Promise<AudioNormalizeResult>;
+export declare const normalizeAudioWith: (processor: AudioNormalizeProcessor, audio: unknown, params?: AudioNormalizeParams, options?: RelayPortOptions) => Promise<AudioNormalizeResult>;
 export declare const validateKeepMessageKey: (input: unknown) => MessageKeyInput;
 /**
  * Keep-in-chat port (local v3 contract): apply or remove the kept
@@ -154,7 +226,8 @@ export interface KeepInChatPort {
 /** Keep / unkeep surface over an injected port. One instance, no module-level state. */
 export declare class KeepInChat {
     private readonly port?;
-    constructor(port?: KeepInChatPort | undefined);
+    private readonly timeoutMs;
+    constructor(port?: KeepInChatPort | undefined, options?: RelayPortOptions);
     keepMessage(keyInput: unknown): Promise<{
         key: MessageKeyInput;
         keep: true;
@@ -166,11 +239,11 @@ export declare class KeepInChat {
     private apply;
 }
 /** Convenience matching the recorded surface names. */
-export declare const keepInChat: (port: KeepInChatPort, key: unknown) => Promise<{
+export declare const keepInChat: (port: KeepInChatPort, key: unknown, options?: RelayPortOptions) => Promise<{
     key: MessageKeyInput;
     keep: true;
 }>;
-export declare const unkeepInChat: (port: KeepInChatPort, key: unknown) => Promise<{
+export declare const unkeepInChat: (port: KeepInChatPort, key: unknown, options?: RelayPortOptions) => Promise<{
     key: MessageKeyInput;
     keep: false;
 }>;
@@ -219,7 +292,7 @@ export declare const buildLocationButtonCard: (specInput: LocationButtonCardSpec
  * of naming a secretless build nobody received. The location is not
  * a biz-required kind, so its bytes are unchanged by the rebuild.
  */
-export declare const sendLocationButtonCard: (sender: BroadcastRelaySender, jidInput: unknown, spec: LocationButtonCardSpec) => Promise<BuiltLocationButtonCard>;
+export declare const sendLocationButtonCard: (sender: BroadcastRelaySender, jidInput: unknown, spec: LocationButtonCardSpec, options?: RelayPortOptions) => Promise<BuiltLocationButtonCard>;
 export interface BuiltViewOnceText {
     content: ContentInput;
     viewOnce: ViewOnceVersion;
@@ -228,7 +301,7 @@ export interface BuiltViewOnceText {
 /** Builds a view-once text: plain conversation text under the catalogued view-once modifier (default v2). */
 export declare const buildViewOnceText: (textInput: unknown, versionInput?: unknown) => BuiltViewOnceText;
 /** Delivers a view-once text's finished proto bytes through a proto sender port. */
-export declare const sendViewOnceText: (sender: RelayProtoSender, jidInput: unknown, text: unknown, version?: unknown) => Promise<BuiltViewOnceText>;
+export declare const sendViewOnceText: (sender: RelayProtoSender, jidInput: unknown, text: unknown, version?: unknown, options?: RelayPortOptions) => Promise<BuiltViewOnceText>;
 export interface BuiltStickerReaction {
     content: ContentInput;
     protoBytes: Uint8Array;
@@ -240,7 +313,7 @@ export interface BuiltStickerReaction {
  */
 export declare const buildStickerReaction: (keyInput: unknown, textInput: unknown, senderTimestampMsInput?: unknown) => BuiltStickerReaction;
 /** Sends a sticker reaction through a sender port. */
-export declare const sendStickerReaction: (sender: BuilderSender, jidInput: unknown, key: unknown, text: unknown, senderTimestampMs?: unknown) => Promise<BuiltStickerReaction>;
+export declare const sendStickerReaction: (sender: BuilderSender, jidInput: unknown, key: unknown, text: unknown, senderTimestampMs?: unknown, options?: RelayPortOptions) => Promise<BuiltStickerReaction>;
 /**
  * footerAudio is DEFERRED: only its name and the recorder's own note
  * that clients do not render it are recorded; no footer-audio field

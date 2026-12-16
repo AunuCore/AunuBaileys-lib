@@ -13,7 +13,7 @@
 import { randomBytes } from 'node:crypto'
 
 import type { TypedBus } from '../bus/bus.js'
-import type { SessionPort } from '../client/client.js'
+import type { ParticipatingSync, SessionPort } from '../client/client.js'
 import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
@@ -21,7 +21,7 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
-import { GROUP_BOT_PRODUCTS, copyGroupMetadata, parseGroupNode, participantOutcomeStatus, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
+import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseParticipantOutcomes, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
 import type { DomainService } from './host.js'
 import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, childrenNamed, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
 
@@ -91,6 +91,19 @@ export interface CommunityMetadata {
 	 */
 	memberAddMode?: 'admin' | 'all_member'
 	addressingMode?: string
+	/** HB-1078: subject attribution (`s_o` family + `s_t`), when stated in domain. */
+	subjectAuthor?: string
+	subjectAuthorPn?: string
+	subjectAuthorUsername?: string
+	subjectSetAt?: number
+	/** HB-1078: the winning description's attribution (its `participant` family + `t`), paired with its body. */
+	descriptionAuthor?: string
+	descriptionAuthorPn?: string
+	descriptionAuthorUsername?: string
+	descriptionSetAt?: number
+	/** HB-1078: the owner's PN / username forms (`creator_pn` / `creator_username`), when stated. */
+	ownerPn?: string
+	ownerUsername?: string
 }
 
 /** One linked sub-group entry of a community (the <sub_groups> listing shape). */
@@ -138,18 +151,27 @@ const MAX_COMMUNITY_EXAMINE = 16_384
 /** HB-982 addendum 40: longest display text (subject/description) surfaced or sent (mirrors groups). */
 const MAX_DISPLAY_TEXT_LENGTH = 4096
 
+/** HB-939 addendum 1: the recorded invite-code charset (mirrors groups) — a code carrying '/', '?', '#' or '%' is not a code. */
+const INVITE_CODE_PATTERN = /^[A-Za-z0-9_-]+$/
+
+/**
+ * HB-1018 addendum 99: the display-text alphabet the
+ * group parser already enforces (addendum 96) — peer
+ * display text refuses C0/DEL/C1 controls (tab/newline/
+ * carriage-return stay legal formatting) and the bidi
+ * embedding/override and isolate controls, inbound and
+ * outbound alike.
+ */
+const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
+
 /** HB-982 addendum 10: one total participant budget per bulk pass (mirrors groups). */
 const MAX_TOTAL_PARTICIPANTS = 65_536
 
 /** Cap on communities taken from one participating result (invariant A: every collection is bounded). */
 const MAX_COMMUNITIES = 2048
 
-/** Cap on membership-approval requests read from one response. */
-const MAX_APPROVAL_REQUESTS = 1024
-
-/** HB-982 addendum 24: per-entry attribute budget on an approval request. */
-const MAX_APPROVAL_ATTRS_PER_ENTRY = 64
-const MAX_APPROVAL_ATTR_VALUE_CHARS = 1024
+/** HB-795 addendum 60: cap on community ids remembered as seen, so a complete bulk answer can evict the absent ones (invariant A: every collection is bounded). */
+const MAX_SEEN_COMMUNITY_IDS = MAX_COMMUNITIES * 4
 
 /** Longest disappearing-message duration the server offers (90 days), mirroring the group guard. */
 const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
@@ -213,6 +235,69 @@ const pnAddressOf = (value: string | undefined): string | undefined => {
 
 const lidAddressOf = (value: string | undefined): string | undefined =>
 	canonicalUserAddressOf(value, ['user-lid'])
+
+/**
+ * HB-1078: an attribution username form (mirrors
+ * groups) — a username carrying an '@' must name a
+ * user domain in canonical spelling; a bare username
+ * keeps its clean-identifier text.
+ */
+const usernameFieldOf = (value: string | undefined): string | undefined => {
+	if (!isCleanIdentifier(value)) {
+		return undefined
+	}
+
+	return value.includes('@') ? userAddressOf(value) : value
+}
+
+interface AttributionFields {
+	author?: string
+	authorPn?: string
+	authorUsername?: string
+}
+
+/**
+ * HB-914 addendum 8 (mirrors groups): attrOf maps a
+ * present-but-empty attribute to undefined, so sites where
+ * presence itself carries meaning read the raw slot: absent
+ * stays absent, while a present empty or non-string value —
+ * or an unreadable attrs map — is present-but-malformed,
+ * never absent.
+ */
+const rawStringAttr = (node: BinaryNode, name: string): { present: boolean; value?: string } => {
+	let raw: unknown
+	try {
+		raw = node?.attrs?.[name]
+	} catch {
+		return { present: true }
+	}
+
+	if (raw === undefined) {
+		return { present: false }
+	}
+
+	return typeof raw === 'string' ? { present: true, value: raw } : { present: true }
+}
+
+/** HB-1078: one attribution triple off a wire node (mirrors groups, HB-849 addendum 16 guard included). */
+const attributionOf = (node: BinaryNode, authorAttr: string, pnAttr: string, usernameAttr: string): AttributionFields => {
+	const author = userAddressOf(attrOf(node, authorAttr))
+	const pnCandidate = pnAddressOf(attrOf(node, pnAttr))
+	// HB-849 addendum 30: the author's class comes from
+	// classifyAddress, not the '@lid' suffix — a hosted-LID
+	// author read as PN lost its legitimate PN pairing
+	// (mirrors groups).
+	const authorPn =
+		pnCandidate !== undefined && author !== undefined && classifyAddress(author) === 'user-pn' && pnCandidate.split('@')[0] !== author.split('@')[0]
+			? undefined
+			: pnCandidate
+	const authorUsername = usernameFieldOf(attrOf(node, usernameAttr))
+	return {
+		...(author !== undefined ? { author } : {}),
+		...(authorPn !== undefined ? { authorPn } : {}),
+		...(authorUsername !== undefined ? { authorUsername } : {})
+	}
+}
 
 const newDescriptionId = (): string => randomBytes(6).toString('hex')
 
@@ -336,7 +421,14 @@ const outcomeIdentitiesOf = (entry: BinaryNode): string[] => {
 
 	const primaryUser = primary.split('@')[0] as string
 	const primaryIsLid = primaryKind === 'user-lid'
-	const phoneCandidate = pnAddressOf(nonBlankId(rawPhoneNumber))
+	// HB-849 addendum 28: the field gate takes the raw
+	// attribute, like the roster (addendum 20) and the
+	// group outcome (addendum 27) — nonBlankId refused
+	// the spaced bare form, so a LID answer pairing
+	// through '+62 811-1111' lost its PN candidate and
+	// the outcome read 'missing'. pnAddressOf binds
+	// both forms itself.
+	const phoneCandidate = pnAddressOf(rawPhoneNumber)
 	const phoneNumber =
 		phoneCandidate !== undefined && !primaryIsLid && phoneCandidate.split('@')[0] !== primaryUser ? undefined : phoneCandidate
 	const lidCandidate = lidAddressOf(nonBlankId(rawLid))
@@ -389,7 +481,13 @@ const assertNonEmptyString = (value: unknown, what: string): string => {
 	// jid, code alike) — it departed verbatim and resolved.
 	// HB-982 addendum 40: overlong caller text is refused like
 	// blank text — a 1.000.000-char subject departed verbatim.
-	if (typeof value !== 'string' || value.length > MAX_DISPLAY_TEXT_LENGTH || value.trim().length === 0 || hasLoneSurrogate(value)) {
+	if (
+		typeof value !== 'string' ||
+		value.length > MAX_DISPLAY_TEXT_LENGTH ||
+		value.trim().length === 0 ||
+		hasLoneSurrogate(value) ||
+		DISPLAY_TEXT_FORBIDDEN.test(value)
+	) {
 		throw new KernelError('service/invalid-request', `${what} must be a non-empty string within the length cap`, {})
 	}
 
@@ -402,12 +500,45 @@ const assertNonEmptyString = (value: unknown, what: string): string => {
  * let '6281 @s.whatsapp.net' depart verbatim. Display text
  * (subjects) keeps the trim-empty guard; identifiers use this.
  */
+/**
+ * HB-729 addendum 21: refuse object keys outside the
+ * recorded set up front (the group settingUpdate
+ * addendum 12 judgement).
+ */
+const rejectUnknownKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		throw new KernelError('service/invalid-request', `${what} could not be read`, {})
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key })
+		}
+	}
+}
+
+const COMMUNITY_INVITE_KEY_KEYS: ReadonlySet<string> = new Set(['chat', 'id', 'fromMe', 'participant'])
+const COMMUNITY_INVITE_MESSAGE_KEYS: ReadonlySet<string> = new Set(['groupJid', 'inviteCode', 'inviteExpiration'])
+
 const assertNonBlankId = (value: unknown, what: string): string => {
 	if (!isCleanIdentifier(value)) {
 		throw new KernelError('service/invalid-request', `${what} must be a non-empty string`, {})
 	}
 
 	return value
+}
+
+/** HB-939 addendum 1: an outbound invite code takes the recorded charset too — 'a/b' departed verbatim (mirrors groups). */
+const assertInviteCode = (value: unknown, what: string): string => {
+	const code = assertNonBlankId(value, what)
+	if (!INVITE_CODE_PATTERN.test(code)) {
+		throw new KernelError('service/invalid-request', `${what} must be an invite code in the recorded charset`, {})
+	}
+
+	return code
 }
 
 /**
@@ -536,7 +667,17 @@ const nonBlankText = (value: string | undefined): string | undefined =>
 	// (mirrors groups).
 	// HB-1018 addendum 67: inbound lone-surrogate text counts
 	// as absent too.
-	value !== undefined && value.length <= MAX_DISPLAY_TEXT_LENGTH && value.trim().length > 0 && !hasLoneSurrogate(value) ? value : undefined
+	// HB-1018 addendum 99: control/bidi-bearing display
+	// text counts as absent the same way (mirrors groups
+	// addendum 96) — a U+202E subject surfaced verbatim
+	// and spoofed the rendered name.
+	value !== undefined &&
+	value.length <= MAX_DISPLAY_TEXT_LENGTH &&
+	value.trim().length > 0 &&
+	!hasLoneSurrogate(value) &&
+	!DISPLAY_TEXT_FORBIDDEN.test(value)
+		? value
+		: undefined
 
 /**
  * Strict non-negative integer parse for server-supplied values that
@@ -646,10 +787,19 @@ export const parseCommunityNode = (
 	// with its own id.
 	const participantCap = Math.max(0, Math.min(MAX_PARTICIPANTS, Math.trunc(participantBudget) || 0))
 	const seenTags = new Set<string>()
-	let descriptionWinner: { description: string; descriptionId?: string } | undefined
+	let descriptionWinner: { description: string; descriptionId?: string; attribution: AttributionFields; setAt?: number } | undefined
 	let descriptionIdFallback: string | undefined
 	let memberAddWinner: 'admin' | 'all_member' | undefined
 	let memberAddSeen = false
+	// HB-914 addendum 15: joinApprovalMode was presence-only —
+	// a stated community_join state="off" (and any unrecorded
+	// state) read as ON. A recorded state decides; bare
+	// presence without a state keeps the presence reading; a
+	// present-but-unrecorded state fabricates no ON (mirrors
+	// groups).
+	let joinApprovalWinner: boolean | undefined
+	let joinApprovalStateSeen = false
+	let joinApprovalExamined = 0
 	let ephemeralWinner: number | undefined
 	let linkedParentWinner: string | undefined
 	let addressingWinner: 'lid' | 'pn' | undefined
@@ -705,9 +855,15 @@ export const parseCommunityNode = (
 				if (descriptionWinner === undefined) {
 					const body = usableDescriptionBodyOf(entry)
 					if (body !== undefined) {
+						// HB-1078: the winning candidate's
+						// attribution rides with its body
+						// (mirrors groups).
+						const setAt = strictEpochSeconds(attrOf(entry, 't'))
 						descriptionWinner = {
 							description: body,
-							...(candidateId !== undefined ? { descriptionId: candidateId } : {})
+							attribution: attributionOf(entry, 'participant', 'participant_pn', 'participant_username'),
+							...(candidateId !== undefined ? { descriptionId: candidateId } : {}),
+							...(setAt !== undefined ? { setAt } : {})
 						}
 					}
 				}
@@ -719,6 +875,36 @@ export const parseCommunityNode = (
 						memberAddWinner = 'admin'
 					} else if (text === 'all_member_add') {
 						memberAddWinner = 'all_member'
+					}
+				}
+			} else if (tag === 'membership_approval_mode') {
+				// HB-914 addendum 15: the first recorded
+				// community_join state decides; an unrecorded
+				// state marks the statement present-but-
+				// unrecorded without shadowing a recorded
+				// state behind it. The inner scan spends its
+				// own examined budget (mirrors groups).
+				if (joinApprovalWinner === undefined) {
+					for (const { tag: joinTag, node: joinNode } of iterateChildren(entry)) {
+						joinApprovalExamined += 1
+						if (joinApprovalExamined > MAX_PARTICIPANT_EXAMINE) {
+							break
+						}
+
+						if (joinTag !== 'community_join') {
+							continue
+						}
+
+						const stateAttr = rawStringAttr(joinNode, 'state')
+						if (!stateAttr.present) {
+							continue
+						}
+
+						joinApprovalStateSeen = true
+						if (stateAttr.value === 'on' || stateAttr.value === 'off') {
+							joinApprovalWinner = stateAttr.value === 'on'
+							break
+						}
 					}
 				}
 			} else if (tag === 'ephemeral') {
@@ -760,7 +946,12 @@ export const parseCommunityNode = (
 			const participantId = userAddressOf(participantIdOf(entry))
 			if (participantId) {
 				const idUser = participantId.split('@')[0] as string
-				const idIsLid = participantId.endsWith('@lid')
+				// HB-849 addendum 30: the id's class comes from
+				// classifyAddress, not the '@lid' suffix — a
+				// hosted-LID primary read as PN dropped its
+				// legitimate PN pairing and accepted a foreign
+				// LID pairing as its own (mirrors groups).
+				const idIsLid = classifyAddress(participantId) === 'user-lid'
 				// HB-849 addendum 16 (mirrors groups): an
 				// identity field in the id's own domain
 				// naming a different userpart is omitted;
@@ -883,14 +1074,24 @@ export const parseCommunityNode = (
 	// unstated.
 	const size = Math.max(strictGroupSize(attrOf(community, 'size')) ?? 0, seenParticipantCount)
 
+	// HB-1078 addendum 1: the stated subject is pinned
+	// once — the attribution below pairs with it, so a
+	// blank/bidi/absent subject must not publish its
+	// author or stamp as a ghost attribution (mirrors
+	// groups).
+	const statedSubject = nonBlankText(attrOf(community, 'subject'))
 	const metadata: CommunityMetadata = {
 		id,
-		subject: nonBlankText(attrOf(community, 'subject')) ?? '',
+		subject: statedSubject ?? '',
 		size,
 		participants,
 		announce: seenTags.has('announcement'),
 		restrict: seenTags.has('locked'),
-		joinApprovalMode: seenTags.has('membership_approval_mode'),
+		// HB-914 addendum 15: a recorded community_join state
+		// decides; bare presence without a state keeps the
+		// presence reading; a present-but-unrecorded state
+		// fabricates no ON (mirrors groups).
+		joinApprovalMode: joinApprovalWinner ?? (seenTags.has('membership_approval_mode') && !joinApprovalStateSeen),
 		// A community node is marked by its <parent> child; a node
 		// that instead names a default sub-community or a linked
 		// parent is the same kind of node seen from the other side.
@@ -931,8 +1132,69 @@ export const parseCommunityNode = (
 		if (descriptionWinner.descriptionId !== undefined) {
 			metadata.descriptionId = descriptionWinner.descriptionId
 		}
+
+		// HB-1078: the description attribution pairs with
+		// the winning body, like its id.
+		if (descriptionWinner.attribution.author !== undefined) {
+			metadata.descriptionAuthor = descriptionWinner.attribution.author
+		}
+
+		if (descriptionWinner.attribution.authorPn !== undefined) {
+			metadata.descriptionAuthorPn = descriptionWinner.attribution.authorPn
+		}
+
+		if (descriptionWinner.attribution.authorUsername !== undefined) {
+			metadata.descriptionAuthorUsername = descriptionWinner.attribution.authorUsername
+		}
+
+		if (descriptionWinner.setAt !== undefined) {
+			metadata.descriptionSetAt = descriptionWinner.setAt
+		}
 	} else if (descriptionIdFallback !== undefined) {
 		metadata.descriptionId = descriptionIdFallback
+	}
+
+	// HB-1078: subject attribution (`s_o` family + `s_t`)
+	// and the owner's alternate forms ride the community
+	// node itself (mirrors groups).
+	// HB-1078 addendum 1: the subject attribution pairs
+	// with a stated subject — an unstated subject (blank,
+	// bidi-only, absent) publishes no author and no stamp
+	// (mirrors groups).
+	if (statedSubject !== undefined) {
+		const subjectAttribution = attributionOf(community, 's_o', 's_o_pn', 's_o_username')
+		if (subjectAttribution.author !== undefined) {
+			metadata.subjectAuthor = subjectAttribution.author
+		}
+
+		if (subjectAttribution.authorPn !== undefined) {
+			metadata.subjectAuthorPn = subjectAttribution.authorPn
+		}
+
+		if (subjectAttribution.authorUsername !== undefined) {
+			metadata.subjectAuthorUsername = subjectAttribution.authorUsername
+		}
+
+		const subjectSetAt = strictEpochSeconds(attrOf(community, 's_t'))
+		if (subjectSetAt !== undefined) {
+			metadata.subjectSetAt = subjectSetAt
+		}
+	}
+
+	const ownerPnCandidate = pnAddressOf(attrOf(community, 'creator_pn'))
+	if (
+		ownerPnCandidate !== undefined &&
+		// HB-849 addendum 30: the owner's class comes from
+		// classifyAddress — a hosted-LID owner read as PN
+		// lost its legitimate PN pairing here (mirrors groups).
+		!(owner !== undefined && classifyAddress(owner) === 'user-pn' && ownerPnCandidate.split('@')[0] !== owner.split('@')[0])
+	) {
+		metadata.ownerPn = ownerPnCandidate
+	}
+
+	const ownerUsername = usernameFieldOf(attrOf(community, 'creator_username'))
+	if (ownerUsername !== undefined) {
+		metadata.ownerUsername = ownerUsername
 	}
 
 	if (linkedParentWinner !== undefined) {
@@ -995,7 +1257,13 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 			break
 		}
 
-		if (tag !== 'community') {
+		// HB-609 addendum 100: the identical interactive
+		// query is answered under either container tag in
+		// the recorded shapes — accepting only <community>
+		// here made this method refuse the <group> shape
+		// outright. Both tags are candidates under the
+		// same identity binding below.
+		if (tag !== 'community' && tag !== 'group') {
 			continue
 		}
 
@@ -1048,7 +1316,10 @@ const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetada
 			break
 		}
 
-		if (tag !== 'group') {
+		// HB-609 addendum 100: mirror of the community
+		// scan above — <community> is a candidate here
+		// too, under the same identity binding.
+		if (tag !== 'group' && tag !== 'community') {
 			continue
 		}
 
@@ -1100,304 +1371,12 @@ const inviteCodeOf = (result: BinaryNode): string | undefined => {
 		}
 
 		const code = nonBlankId(attrOf(node, 'code'))
-		if (code !== undefined) {
+		if (code !== undefined && INVITE_CODE_PATTERN.test(code)) {
 			return code
 		}
 	}
 
 	return undefined
-}
-
-/** Read the per-participant outcomes under one named response node. */
-const parseParticipantOutcomes = (
-	node: BinaryNode | undefined,
-	operation: string,
-	participantList: string[],
-	// HB-982 addendum 111: the caller hands one examined
-	// budget across every action container in the
-	// response — the budget used to restart per call.
-	examinedBudget?: { remaining: number }
-): ParticipantOutcome[] => {
-	if (!node) {
-		throw new KernelError('communities/invalid-response', `${operation} response carried no outcome node`, {})
-	}
-
-	// An entry without an id names no participant, so it earns no
-	// outcome at all — reporting it with the default '200' would
-	// fabricate a success the server never stated.
-	const outcomes: ParticipantOutcome[] = []
-	// HB-1007 add. 1: an outcome naming a jid this call never
-	// requested was accepted and, at status '200', emitted as
-	// applied (mirrors the HB-1007 group filter). Only requested
-	// jids earn outcomes; a bare requested id matches its
-	// full-jid answer form.
-	const requested = new Set(participantList)
-	const requestedBare = new Set(participantList.filter((entry) => !entry.includes('@')))
-	// HB-982: cap the response like every sibling parser — an
-	// anomalous response must not grow the outcomes without bound.
-	// HB-1007 addendum 2: bare answers count only on participant
-	// domains (a '@newsletter' answer was accepted as applied),
-	// and the first outcome per jid wins over conflicting
-	// duplicates (mirrors the group filter).
-	const seenOutcomeJids = new Set<string>()
-	// HB-982 addendum 68: the cap counts outcomes that pass
-	// the requested/dedupe filter — capping the raw child
-	// scan first let 1024 unrequested entries shadow the
-	// one valid outcome behind them. A separate examined
-	// budget bounds the scan (mirrors the groups parser).
-	let outcomesExamined = 0
-	for (const { tag: entryTag, node: entry } of iterateChildren(node)) {
-		// HB-982 addendum 108: junk-tag children spend the
-		// budget too — counting only participant entries
-		// let an unbounded junk prefix walk whole.
-		outcomesExamined++
-		if (outcomesExamined > MAX_PARTICIPANT_EXAMINE || outcomes.length >= MAX_PARTICIPANTS) {
-			break
-		}
-
-		if (examinedBudget !== undefined) {
-			examinedBudget.remaining -= 1
-			if (examinedBudget.remaining < 0) {
-				break
-			}
-		}
-
-		if (entryTag !== 'participant') {
-			continue
-		}
-
-		// HB-852 addenda 5/6 + HB-1004 addendum 208
-		// (mirrors groups): identity resolves through the
-		// roster chain with the raw jid as fallback, from
-		// one snapshot read, and every valid identity form
-		// the entry states is matched — a leading-zero or
-		// cross-form (PN<->LID) answer used to earn no
-		// outcome here and read as 'missing'.
-		const identities = outcomeIdentitiesOf(entry)
-		if (identities.length === 0) {
-			continue
-		}
-
-		// HB-795 addendum 29: matching keys on the canonical
-		// spelling — a device-suffixed or leading-zero answer
-		// names the requested participant, and two spellings
-		// of one answer earn one outcome (mirrors groups).
-		// HB-852 addendum 6: the outcome names the requested
-		// form that matched, so the fill and the emit credit
-		// the participant the host asked about, in the form
-		// it asked.
-		let matchedRequested: string | undefined
-		for (const identity of identities) {
-			if (requested.has(identity)) {
-				matchedRequested = identity
-				break
-			}
-
-			const bareUser =
-				identity.endsWith('@s.whatsapp.net') || identity.endsWith('@lid') ? identity.split('@')[0] : undefined
-			if (bareUser !== undefined && requestedBare.has(bareUser)) {
-				matchedRequested = bareUser
-				break
-			}
-		}
-
-		if (matchedRequested === undefined) {
-			continue
-		}
-
-		// HB-795 add. 26: one bare requested id answered in
-		// both address forms (PN and LID) earned two
-		// outcomes for one participant (mirrors groups).
-		// The dedupe key is the matched requested identity.
-		const outcomeKey = `req:${matchedRequested}`
-		if (seenOutcomeJids.has(outcomeKey)) {
-			continue
-		}
-
-		// HB-974 addendum 17: a present-but-malformed error
-		// earns no outcome — never a fabricated '200'
-		// (mirrors groups).
-		const status = participantOutcomeStatus(entry)
-		if (status === undefined) {
-			continue
-		}
-
-		seenOutcomeJids.add(outcomeKey)
-		outcomes.push({ jid: matchedRequested, status })
-	}
-
-	return outcomes
-}
-
-/**
- * HB-852 addendum 3: a requested participant the response never
- * named — or named only with a malformed status, which earns no
- * outcome in the parser above — used to vanish from the result
- * while the call resolved as a partial success (mirrors groups).
- * Every requested participant earns an explicit outcome; an
- * unanswered one is 'missing', never a fabricated '200'. The fill
- * runs after candidate selection, so an empty first container
- * still yields to a fuller one behind it.
- */
-const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantList: string[]): ParticipantOutcome[] => {
-	const answeredJids = new Set(outcomes.map((entry) => entry.jid))
-	for (const participant of participantList) {
-		if (!answeredJids.has(participant)) {
-			outcomes.push({ jid: participant, status: 'missing' })
-		}
-	}
-
-	return outcomes
-}
-
-/**
- * Read the approval-request records under one named
- * response node. The request entries are plain attribute
- * records on the wire; copy only string attributes into a
- * fresh record so the caller never receives the response
- * node's own map.
- */
-const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: { remaining: number }): Record<string, string>[] => {
-	// HB-982 addendum 68: the cap counts records that state
-	// at least one copied attribute, deduplicated — capping
-	// the raw child scan first let 1024 empty or duplicate
-	// entries shadow the distinct tail behind them. A
-	// separate examined budget bounds the scan.
-	const records: Record<string, string>[] = []
-	// HB-795 add. 26: the same approval request listed
-	// twice surfaced twice. Requests dedupe by their
-	// jid when stated, else by the whole copied record;
-	// first copy wins.
-	const seenRequests = new Set<string>()
-	let examinedRequests = 0
-	for (const { tag: requestTag, node: entry } of iterateChildren(node)) {
-		// HB-982 addendum 108: junk-tag children spend the
-		// budget too, like the outcome scan above.
-		examinedRequests++
-		if (examinedRequests > MAX_APPROVAL_REQUESTS * 8) {
-			break
-		}
-
-		// HB-982 addendum 111: the caller's budget spans
-		// every approval container in the response.
-		if (examinedBudget !== undefined) {
-			examinedBudget.remaining -= 1
-			if (examinedBudget.remaining < 0) {
-				break
-			}
-		}
-
-		if (requestTag !== 'membership_approval_request') {
-			continue
-		}
-
-		const record = ((): Record<string, string> => {
-			const record: Record<string, string> = {}
-			// HB-982 addendum 24: the entry count was capped
-			// but each entry's attribute map was copied whole
-			// — one entry carrying 100_000 attrs cost a full
-			// copy. Copy at most the per-entry budget and
-			// skip oversize values.
-			// HB-982 addendum 108: Object.entries
-			// materialised the whole map (every value read)
-			// before the copy budget could break. The
-			// enumeration now walks keys lazily under its
-			// own examined budget, reading a value only
-			// when its key is examined.
-			let copied = 0
-			let attrsExamined = 0
-			// HB-1004 addendum 143: a throwing attrs getter
-			// is a malformed response entry, refused
-			// structurally instead of escaping raw.
-			let attrsRecord: Record<string, unknown>
-			try {
-				const rawAttrs: unknown = entry.attrs
-				attrsRecord = rawAttrs !== null && typeof rawAttrs === 'object' ? (rawAttrs as Record<string, unknown>) : {}
-			} catch {
-				throw new KernelError('communities/invalid-response', 'approval request entry attributes could not be read', {})
-			}
-
-			try {
-				for (const name in attrsRecord) {
-					attrsExamined += 1
-					if (attrsExamined > MAX_APPROVAL_ATTRS_PER_ENTRY * 8 || copied >= MAX_APPROVAL_ATTRS_PER_ENTRY) {
-						break
-					}
-
-					if (!Object.prototype.hasOwnProperty.call(attrsRecord, name)) {
-						continue
-					}
-
-					const value: unknown = attrsRecord[name]
-					// HB-1018 addendum 79: a lone-surrogate
-					// value was copied verbatim into the
-					// host record — it states nothing
-					// well-formed, so it is omitted like a
-					// blank one.
-					// HB-1018 addendum 92: a blank value
-					// states nothing either — a record
-					// {jid: ''} passed the stated-attribute
-					// check below, surfaced as a requester,
-					// and its '' dedupe key swallowed every
-					// later blank-jid request. Blank values
-					// are not copied; a record left with no
-					// copied attribute is skipped below, and
-					// a blank-jid record dedupes by its whole
-					// remaining record.
-					if (
-						typeof value === 'string' &&
-						value.length <= MAX_APPROVAL_ATTR_VALUE_CHARS &&
-						!hasLoneSurrogate(value) &&
-						value.trim().length > 0
-					) {
-						record[name] = value
-						copied += 1
-					}
-				}
-			} catch {
-				throw new KernelError('communities/invalid-response', 'approval request entry attributes could not be read', {})
-			}
-
-			return record
-		})()
-
-		if (Object.keys(record).length === 0) {
-			continue
-		}
-
-		// HB-795 addendum 29: the same requester in a
-		// device-suffixed spelling is the same request —
-		// dedupe keys on the canonical spelling, and the
-		// record carries it too.
-		// HB-849 addendum 19: the spelling helper only
-		// normalised — a newsletter, group or non-digit
-		// jid surfaced verbatim as a requester fact and
-		// dedupe key. The record's jid binds to the
-		// canonical capped user address like every other
-		// surfaced identity in this file; a present jid
-		// naming no user omits the record.
-		if (record['jid'] !== undefined) {
-			const boundJid = userAddressOf(canonicalParticipantSpelling(record['jid']))
-			if (boundJid === undefined) {
-				continue
-			}
-
-			record['jid'] = boundJid
-		}
-
-		const requestKey = record['jid'] ?? JSON.stringify(record)
-		if (seenRequests.has(requestKey)) {
-			continue
-		}
-
-		seenRequests.add(requestKey)
-		records.push(record)
-		if (records.length >= MAX_APPROVAL_REQUESTS) {
-			break
-		}
-	}
-
-	return records
 }
 
 export class CommunitiesService implements DomainService {
@@ -1414,6 +1393,27 @@ export class CommunitiesService implements DomainService {
 	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
 	/** HB-631 addendum 4: the disposed latch — dispose() was a no-op, so every community query and emit still departed from a disposed service. */
 	private disposedFlag = false
+	// HB-631 addendum 12: the lifecycle epoch — dispose
+	// advances it, and every emitting method pins the epoch
+	// at departure so a pre-dispose resolution cannot
+	// publish into a restarted lifecycle (the GroupsService
+	// epochAtSend discipline, mirrored).
+	private lifecycleEpoch = 0
+	/**
+	 * HB-795 addendum 60: community ids this service has
+	 * seen (participating bulk answers, metadata reads),
+	 * insertion-ordered and capped. A complete bulk
+	 * answer that does not name a seen id proves the
+	 * membership ended, so the group cache entry for it
+	 * is invalidated instead of serving pre-leave
+	 * metadata forever (the group bulk pass's addendum
+	 * 54, mirrored).
+	 */
+	private readonly seenCommunityIds = new Set<string>()
+	/** HB-1035 addendum 36: unsubscribe handle for the core participating-sync subscription. */
+	private unsubscribeParticipatingSync: (() => void) | undefined
+	/** HB-1035 addendum 36: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
+	private participatingSyncGeneration = 0
 
 	private assertLive(): void {
 		if (this.disposedFlag) {
@@ -1479,6 +1479,91 @@ export class CommunitiesService implements DomainService {
 		}
 
 		this.iq = new IqClient(port)
+		this.subscribeParticipatingSync()
+	}
+
+	/**
+	 * HB-1035 addendum 36: ingest participating results
+	 * the core fetched while answering communities
+	 * dirty marks, so the `groups` clean vouches for a
+	 * sync this surface actually received (the
+	 * communityFetchAllParticipating tail). Installed
+	 * from the constructor AND start(), released by
+	 * dispose() — the GroupsService discipline. A port
+	 * without the optional subscription simply never
+	 * delivers a core result, as before.
+	 */
+	private subscribeParticipatingSync(): void {
+		if (this.unsubscribeParticipatingSync !== undefined) {
+			return
+		}
+
+		let slot: unknown
+		try {
+			slot = (this.port as { onParticipatingSync?: unknown }).onParticipatingSync
+		} catch {
+			throw new KernelError('service/invalid-request', 'CommunitiesService port.onParticipatingSync could not be read', {})
+		}
+
+		if (slot === undefined) {
+			return
+		}
+
+		if (typeof slot !== 'function' || !isLiveCallable(slot)) {
+			throw new KernelError('service/invalid-request', 'CommunitiesService port.onParticipatingSync must be a function when supplied', {})
+		}
+
+		const generation = this.participatingSyncGeneration + 1
+		this.participatingSyncGeneration = generation
+		const handler = (sync: ParticipatingSync): void => {
+			if (generation !== this.participatingSyncGeneration || this.disposedFlag) {
+				return
+			}
+
+			try {
+				if (!sync || typeof sync !== 'object' || sync.kind !== 'communities' || !sync.result || typeof sync.result !== 'object') {
+					return
+				}
+
+				this.applyCommunityParticipatingResult(sync.result, this.lifecycleEpoch)
+			} catch {
+				// A malformed core result ingests nothing;
+				// the core's clean already vouched for the
+				// fetch, and the next mark refetches.
+			}
+		}
+		let unsubscribe: unknown
+		try {
+			unsubscribe = (slot as (handler: (sync: ParticipatingSync) => void) => unknown).call(this.port, handler)
+		} catch (error) {
+			this.participatingSyncGeneration += 1
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw new KernelError('service/invalid-request', 'CommunitiesService port.onParticipatingSync threw when subscribing', {})
+		}
+
+		if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
+			this.participatingSyncGeneration += 1
+			throw new KernelError('service/invalid-request', 'CommunitiesService port.onParticipatingSync must return an unsubscribe function', {})
+		}
+
+		this.unsubscribeParticipatingSync = unsubscribe as () => void
+	}
+
+	/** HB-795 addendum 60: remember one seen community id under the seen cap, oldest first out. */
+	private noteSeenCommunity(id: string): void {
+		if (this.seenCommunityIds.has(id)) {
+			return
+		}
+
+		while (this.seenCommunityIds.size >= MAX_SEEN_COMMUNITY_IDS) {
+			const oldest = this.seenCommunityIds.values().next().value as string
+			this.seenCommunityIds.delete(oldest)
+		}
+
+		this.seenCommunityIds.add(id)
 	}
 
 	/**
@@ -1489,10 +1574,14 @@ export class CommunitiesService implements DomainService {
 	 * whose write already landed, nor replace the
 	 * original error on a failure path.
 	 */
-	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K], epochAtSend: number): void {
 		// HB-631 addendum 4: no emit leaves a disposed service,
 		// including a call still in flight when dispose() lands.
-		if (this.disposedFlag || this.busEmit === undefined) {
+		// HB-631 addendum 12: a stale-epoch emit is dropped
+		// too — the result belongs to a lifecycle that was
+		// disposed while the query was in flight, and a
+		// restart must not inherit its publications.
+		if (this.disposedFlag || epochAtSend !== this.lifecycleEpoch || this.busEmit === undefined) {
 			return
 		}
 
@@ -1504,11 +1593,27 @@ export class CommunitiesService implements DomainService {
 	}
 
 	start(): void {
+		this.subscribeParticipatingSync()
 		this.disposedFlag = false
 	}
 
 	dispose(): void {
 		this.disposedFlag = true
+		this.lifecycleEpoch += 1
+		// HB-1035 addendum 36: the participating-sync
+		// generation moves before its handle runs, so a
+		// handler a dead handle strands is inert from
+		// here on.
+		this.participatingSyncGeneration += 1
+		const unsubscribeParticipatingSync = this.unsubscribeParticipatingSync
+		this.unsubscribeParticipatingSync = undefined
+		if (unsubscribeParticipatingSync !== undefined) {
+			try {
+				settleThenable(unsubscribeParticipatingSync())
+			} catch {
+				// The generation guard still silences the handler.
+			}
+		}
 	}
 
 	private communityQuery(jid: string, type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {
@@ -1541,8 +1646,8 @@ export class CommunitiesService implements DomainService {
 	 * group-participants.update drops the entry so the next read
 	 * refetches the roster.
 	 */
-	private emitCommunityUpdate(update: Record<string, unknown>): void {
-		this.emitEvent('groups.update', { groups: [update] })
+	private emitCommunityUpdate(update: Record<string, unknown>, epochAtSend: number): void {
+		this.emitEvent('groups.update', { groups: [update] }, epochAtSend)
 	}
 
 	/**
@@ -1558,21 +1663,23 @@ export class CommunitiesService implements DomainService {
 	 * normalized so the catch path itself cannot throw and mask
 	 * the original failure.
 	 */
-	private emitCacheInvalidation(id: string): void {
-		this.emitEvent('group-participants.update', { id })
+	private emitCacheInvalidation(id: string, epochAtSend: number): void {
+		this.emitEvent('group-participants.update', { id }, epochAtSend)
 	}
 
 	private async mutate<T>(id: string, run: () => Promise<T>): Promise<T> {
+		const epochAtSend = this.lifecycleEpoch
 		try {
 			return await run()
 		} catch (error) {
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
 	}
 
 	async communityMetadata(jid: string): Promise<CommunityMetadata> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityMetadata jid')
 		const result = await this.communityQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }])
 		// HB-1007 add. 1: the response identity was never checked
@@ -1585,12 +1692,29 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.emitEvent('groups.upsert', { groups: [copyCommunityMetadata(metadata)] })
+		this.emitEvent('groups.upsert', { groups: [copyCommunityMetadata(metadata)] }, epochAtSend)
+		// HB-865 addendum 5: this fresh read is newer than
+		// whatever the group cache holds for the same
+		// @g.us id, but the upsert above is not a cache
+		// input (the group cache listens to groups.update
+		// merges and participant invalidations, and a
+		// full record never merges). Announce the
+		// invalidation so the next group read refetches
+		// instead of serving the pre-read entry forever.
+		this.emitCacheInvalidation(metadata.id, epochAtSend)
+		// HB-795 addendum 60: a metadata read is a sighting
+		// — a later complete bulk answer that omits this
+		// id proves the membership ended.
+		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			this.noteSeenCommunity(metadata.id)
+		}
+
 		return metadata
 	}
 
 	async communityCreate(subject: string, body?: string): Promise<GroupMetadata> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonEmptyString(subject, 'communityCreate subject')
 		// HB-982 addendum 73: the body was lone-checked but
 		// never length-capped — a 100k body departed verbatim
@@ -1607,7 +1731,8 @@ export class CommunitiesService implements DomainService {
 			(typeof body !== 'string' ||
 				body.length > MAX_DISPLAY_TEXT_LENGTH ||
 				(body.length > 0 && body.trim().length === 0) ||
-				hasLoneSurrogate(body))
+				hasLoneSurrogate(body) ||
+				DISPLAY_TEXT_FORBIDDEN.test(body))
 		) {
 			throw new KernelError('service/invalid-request', 'communityCreate body must be a string within the length cap when present', {})
 		}
@@ -1655,12 +1780,13 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
+		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
 		return metadata
 	}
 
 	async communityCreateGroup(subject: string, participants: string[], parentCommunityJid: string): Promise<GroupMetadata> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonEmptyString(subject, 'communityCreateGroup subject')
 		const participantList = assertParticipants(participants, 'communityCreateGroup')
 		assertNonBlankId(parentCommunityJid, 'communityCreateGroup parentCommunityJid')
@@ -1696,12 +1822,13 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] })
+		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
 		return metadata
 	}
 
 	async communityLinkGroup(groupJid: string, communityJid: string): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(groupJid, 'communityLinkGroup groupJid')
 		assertNonBlankId(communityJid, 'communityLinkGroup communityJid')
 		const groupId = normalizeId(groupJid)
@@ -1712,19 +1839,20 @@ export class CommunitiesService implements DomainService {
 			])
 		} catch (error) {
 			// HB-865 add. 4: the link may already be applied.
-			this.emitCacheInvalidation(groupId)
-			this.emitCacheInvalidation(communityId)
+			this.emitCacheInvalidation(groupId, epochAtSend)
+			this.emitCacheInvalidation(communityId, epochAtSend)
 			throw error
 		}
 
 		// HB-865 add. 4: linking rewrites the cached linkedParent /
 		// isCommunity of both ids — success used to stay silent.
-		this.emitCacheInvalidation(groupId)
-		this.emitCacheInvalidation(communityId)
+		this.emitCacheInvalidation(groupId, epochAtSend)
+		this.emitCacheInvalidation(communityId, epochAtSend)
 	}
 
 	async communityUnlinkGroup(groupJid: string, communityJid: string): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(groupJid, 'communityUnlinkGroup groupJid')
 		assertNonBlankId(communityJid, 'communityUnlinkGroup communityJid')
 		const groupId = normalizeId(groupJid)
@@ -1735,14 +1863,14 @@ export class CommunitiesService implements DomainService {
 			])
 		} catch (error) {
 			// HB-865 add. 4: the unlink may already be applied.
-			this.emitCacheInvalidation(groupId)
-			this.emitCacheInvalidation(communityId)
+			this.emitCacheInvalidation(groupId, epochAtSend)
+			this.emitCacheInvalidation(communityId, epochAtSend)
 			throw error
 		}
 
 		// HB-865 add. 4: same silent-success facet as link.
-		this.emitCacheInvalidation(groupId)
-		this.emitCacheInvalidation(communityId)
+		this.emitCacheInvalidation(groupId, epochAtSend)
+		this.emitCacheInvalidation(communityId, epochAtSend)
 	}
 
 	/**
@@ -1888,6 +2016,7 @@ export class CommunitiesService implements DomainService {
 
 	async communityLeave(id: string): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(id, 'communityLeave id')
 		// HB-968: the <community id> child carries the caller's id
 		// too — a bare id used to ride here verbatim while the
@@ -1900,18 +2029,19 @@ export class CommunitiesService implements DomainService {
 		)
 		// HB-865 add. 3: the left community's cached metadata must
 		// not keep being served as if still a member.
-		this.emitEvent('group-participants.update', { id: communityId, action: 'remove' })
+		this.emitEvent('group-participants.update', { id: communityId, action: 'remove' }, epochAtSend)
 	}
 
 	async communityUpdateSubject(jid: string, subject: string): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityUpdateSubject jid')
 		assertNonEmptyString(subject, 'communityUpdateSubject subject')
 		const id = normalizeId(jid)
 		await this.mutate(id, () =>
 			this.communityQuery(id, 'set', [{ tag: 'subject', attrs: {}, content: new TextEncoder().encode(subject) }])
 		)
-		this.emitCommunityUpdate({ id, subject })
+		this.emitCommunityUpdate({ id, subject }, epochAtSend)
 	}
 
 	async communityRequestParticipantsList(jid: string): Promise<Record<string, string>[]> {
@@ -1964,7 +2094,7 @@ export class CommunitiesService implements DomainService {
 				// own (HB-795 addendum 26): by jid when
 				// stated, else by the whole record; first
 				// copy wins.
-				for (const record of parseApprovalRequestRecords(node, examinedBudget)) {
+				for (const record of parseApprovalRequestRecords(node, examinedBudget, 'communities/invalid-response')) {
 					if (records.length >= MAX_APPROVAL_REQUESTS) {
 						break
 					}
@@ -2004,6 +2134,7 @@ export class CommunitiesService implements DomainService {
 		action: CommunityRequestAction
 	): Promise<ParticipantOutcome[]> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityRequestParticipantsUpdate jid')
 		const participantList = assertParticipants(participants, 'communityRequestParticipantsUpdate')
 		if (action !== 'approve' && action !== 'reject') {
@@ -2076,7 +2207,7 @@ export class CommunitiesService implements DomainService {
 					// missing-fill reported unstated
 					// failures. The scan stops once every
 					// requested participant is answered.
-					for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList, examinedBudget)) {
+					for (const outcome of parseParticipantOutcomes(actionNode, 'communityRequestParticipantsUpdate', participantList, 'communities/invalid-response', examinedBudget)) {
 						if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
 							outcomes.push(outcome)
 						}
@@ -2093,7 +2224,7 @@ export class CommunitiesService implements DomainService {
 			}
 
 			if (!sawActionNode) {
-				outcomes = parseParticipantOutcomes(undefined, 'communityRequestParticipantsUpdate', participantList)
+				outcomes = parseParticipantOutcomes(undefined, 'communityRequestParticipantsUpdate', participantList, 'communities/invalid-response')
 			}
 
 			outcomes = fillMissingOutcomes(outcomes, participantList)
@@ -2101,18 +2232,22 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
 		// HB-865 add. 3: an approved request changes the roster the
 		// group cache serves; announce the applied subset.
 		const applied = outcomes.filter((entry) => entry.status === '200')
 		if (applied.length > 0) {
-			this.emitEvent('group-participants.update', {
-				id,
-				participants: applied.map((entry) => entry.jid),
-				action
-			})
+			this.emitEvent(
+				'group-participants.update',
+				{
+					id,
+					participants: applied.map((entry) => entry.jid),
+					action
+				},
+				epochAtSend
+			)
 		}
 
 		return outcomes
@@ -2120,6 +2255,7 @@ export class CommunitiesService implements DomainService {
 
 	async communityParticipantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityParticipantsUpdate jid')
 		const participantList = assertParticipants(participants, 'communityParticipantsUpdate')
 		if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
@@ -2175,7 +2311,7 @@ export class CommunitiesService implements DomainService {
 				// answered — a partial first container
 				// used to shadow the fuller answer
 				// behind it.
-				for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList, examinedBudget)) {
+				for (const outcome of parseParticipantOutcomes(actionNode, 'communityParticipantsUpdate', participantList, 'communities/invalid-response', examinedBudget)) {
 					if (!outcomes.some((entry) => entry.jid === outcome.jid)) {
 						outcomes.push(outcome)
 					}
@@ -2187,7 +2323,7 @@ export class CommunitiesService implements DomainService {
 			}
 
 			if (!sawActionNode) {
-				outcomes = parseParticipantOutcomes(undefined, 'communityParticipantsUpdate', participantList)
+				outcomes = parseParticipantOutcomes(undefined, 'communityParticipantsUpdate', participantList, 'communities/invalid-response')
 			}
 
 			outcomes = fillMissingOutcomes(outcomes, participantList)
@@ -2195,7 +2331,7 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
 		// HB-865 add. 3: announce the applied subset on the same
@@ -2203,11 +2339,15 @@ export class CommunitiesService implements DomainService {
 		// dropped instead of serving the pre-write participants.
 		const applied = outcomes.filter((entry) => entry.status === '200')
 		if (applied.length > 0) {
-			this.emitEvent('group-participants.update', {
-				id,
-				participants: applied.map((entry) => entry.jid),
-				action
-			})
+			this.emitEvent(
+				'group-participants.update',
+				{
+					id,
+					participants: applied.map((entry) => entry.jid),
+					action
+				},
+				epochAtSend
+			)
 		}
 
 		return outcomes
@@ -2215,6 +2355,7 @@ export class CommunitiesService implements DomainService {
 
 	async communityUpdateDescription(jid: string, description?: string): Promise<string> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityUpdateDescription jid')
 		// HB-1018 addendum 79: the length cap stood alone —
 		// a lone-surrogate description encoded to U+FFFD on
@@ -2229,7 +2370,8 @@ export class CommunitiesService implements DomainService {
 			(typeof description !== 'string' ||
 				description.length > MAX_DISPLAY_TEXT_LENGTH ||
 				(description.length > 0 && description.trim().length === 0) ||
-				hasLoneSurrogate(description))
+				hasLoneSurrogate(description) ||
+				DISPLAY_TEXT_FORBIDDEN.test(description))
 		) {
 			throw new KernelError('service/invalid-request', 'communityUpdateDescription description must be a string within the length cap when present', {})
 		}
@@ -2269,7 +2411,7 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(communityId)
+			this.emitCacheInvalidation(communityId, epochAtSend)
 			throw error
 		}
 
@@ -2281,7 +2423,7 @@ export class CommunitiesService implements DomainService {
 		// null explicitly — an id-only emit merged as a
 		// version bump and kept the deleted body paired with
 		// the deletion id in the group cache.
-		this.emitCommunityUpdate({ id: communityId, description: description ? description : null, descriptionId: id })
+		this.emitCommunityUpdate({ id: communityId, description: description ? description : null, descriptionId: id }, epochAtSend)
 		return id
 	}
 
@@ -2300,18 +2442,38 @@ export class CommunitiesService implements DomainService {
 	async communityRevokeInvite(jid: string): Promise<string> {
 		this.assertLive()
 		assertNonBlankId(jid, 'communityRevokeInvite jid')
-		const result = await this.communityQuery(jid, 'set', [{ tag: 'invite', attrs: {} }])
-		const code = inviteCodeOf(result)
+		// HB-661 addendum 1: the community mirror of the
+		// group revoke — the server-side rotation used to
+		// emit nothing, so a host holding the old code
+		// kept a revoked code forever. Announce it on
+		// the invite notification's shape; a failed
+		// write states the staleness and drops the
+		// cached entry (the HB-865 addendum 4 shape).
+		const communityId = normalizeId(jid)
+		const epochAtSend = this.lifecycleEpoch
+		let code: string | undefined
+		try {
+			const result = await this.communityQuery(jid, 'set', [{ tag: 'invite', attrs: {} }])
+			code = inviteCodeOf(result)
+		} catch (error) {
+			this.emitCacheInvalidation(communityId, epochAtSend)
+			this.emitCommunityUpdate({ id: communityId, inviteCode: null }, epochAtSend)
+			throw error
+		}
+
 		if (!code) {
+			this.emitCacheInvalidation(communityId, epochAtSend)
+			this.emitCommunityUpdate({ id: communityId, inviteCode: null }, epochAtSend)
 			throw new KernelError('communities/invalid-response', 'revoke invite response carried no code', {})
 		}
 
+		this.emitCommunityUpdate({ id: communityId, inviteCode: code }, epochAtSend)
 		return code
 	}
 
 	async communityAcceptInvite(code: string): Promise<string> {
 		this.assertLive()
-		assertNonBlankId(code, 'communityAcceptInvite code')
+		assertInviteCode(code, 'communityAcceptInvite code')
 		const result = await this.communityServerQuery('set', [{ tag: 'invite', attrs: { code } }])
 		// HB-609 addendum 63: the first <community> child
 		// used to decide the verdict — a jid-less first
@@ -2393,6 +2555,15 @@ export class CommunitiesService implements DomainService {
 			throw new KernelError('service/invalid-request', 'communityAcceptInviteV4 requires an invite message', {})
 		}
 
+		// HB-729 addendum 21: an unrecognised key (a
+		// typo'd 'inviteExpiraton') was dropped while the
+		// recognised fields applied and the accept
+		// departed without the expiration the host
+		// believed it sent. Refuse keys outside the
+		// recorded sets up front, before any query.
+		rejectUnknownKeys(key as Record<string, unknown>, COMMUNITY_INVITE_KEY_KEYS, 'communityAcceptInviteV4 key')
+		rejectUnknownKeys(inviteMessage as Record<string, unknown>, COMMUNITY_INVITE_MESSAGE_KEYS, 'communityAcceptInviteV4 inviteMessage')
+
 		// HB-1004 add. 16: snapshot every field exactly once.
 		// Validation and the wire attributes used to re-read the
 		// caller's objects, so a getter flipping after validation
@@ -2420,7 +2591,7 @@ export class CommunitiesService implements DomainService {
 		// spelling.
 		const adminJid = canonicalOutboundUser(admin, 'communityAcceptInviteV4 key.chat')
 		assertNonBlankId(groupJid, 'communityAcceptInviteV4 inviteMessage.groupJid')
-		assertNonBlankId(inviteCode, 'communityAcceptInviteV4 inviteMessage.inviteCode')
+		assertInviteCode(inviteCode, 'communityAcceptInviteV4 inviteMessage.inviteCode')
 		// HB-1005: the expiration was guarded only by Number.isFinite
 		// and stringified verbatim, so a negative, fractional or
 		// exponent-form value (-5, 1.5, 1e21) departed as the wire
@@ -2488,13 +2659,20 @@ export class CommunitiesService implements DomainService {
 
 	async communityGetInviteInfo(code: string): Promise<CommunityMetadata> {
 		this.assertLive()
-		assertNonBlankId(code, 'communityGetInviteInfo code')
+		const epochAtSend = this.lifecycleEpoch
+		assertInviteCode(code, 'communityGetInviteInfo code')
 		const result = await this.communityServerQuery('get', [{ tag: 'invite', attrs: { code } }])
-		return parseCommunityResponse(result)
+		const metadata = parseCommunityResponse(result)
+		// HB-865 addendum 5: a fresh invite-info read is
+		// newer than the group cache entry for the same
+		// id — invalidate it like the metadata read does.
+		this.emitCacheInvalidation(metadata.id, epochAtSend)
+		return metadata
 	}
 
 	async communityToggleEphemeral(jid: string, expiration: number): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityToggleEphemeral jid')
 		// An invalid duration must not collapse to 0, which would
 		// silently DISABLE disappearing messages; refuse it at the
@@ -2516,14 +2694,15 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
-		this.emitCommunityUpdate({ id, ephemeralDuration: expiration })
+		this.emitCommunityUpdate({ id, ephemeralDuration: expiration }, epochAtSend)
 	}
 
 	async communitySettingUpdate(jid: string, setting: CommunitySetting): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communitySettingUpdate jid')
 		if (setting !== 'announcement' && setting !== 'not_announcement' && setting !== 'locked' && setting !== 'unlocked') {
 			throw new KernelError(
@@ -2540,19 +2719,23 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
-		this.emitCommunityUpdate({
-			id,
-			...(setting === 'announcement' || setting === 'not_announcement'
-				? { announce: setting === 'announcement' }
-				: { restrict: setting === 'locked' })
-		})
+		this.emitCommunityUpdate(
+			{
+				id,
+				...(setting === 'announcement' || setting === 'not_announcement'
+					? { announce: setting === 'announcement' }
+					: { restrict: setting === 'locked' })
+			},
+			epochAtSend
+		)
 	}
 
 	async communityMemberAddMode(jid: string, mode: CommunityMemberAddMode): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityMemberAddMode jid')
 		if (mode !== 'admin_add' && mode !== 'all_member_add') {
 			throw new KernelError('service/invalid-request', "communityMemberAddMode mode must be 'admin_add' or 'all_member_add'", {})
@@ -2565,14 +2748,15 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
-		this.emitCommunityUpdate({ id, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' })
+		this.emitCommunityUpdate({ id, memberAddMode: mode === 'all_member_add' ? 'all_member' : 'admin' }, epochAtSend)
 	}
 
 	async communityJoinApprovalMode(jid: string, mode: CommunityJoinApprovalState): Promise<void> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityJoinApprovalMode jid')
 		if (mode !== 'on' && mode !== 'off') {
 			throw new KernelError('service/invalid-request', "communityJoinApprovalMode mode must be 'on' or 'off'", {})
@@ -2593,14 +2777,15 @@ export class CommunitiesService implements DomainService {
 			// HB-865 add. 4: the write may already be applied on
 			// the server (response lost after apply) — invalidate
 			// the cached metadata before the error propagates.
-			this.emitCacheInvalidation(id)
+			this.emitCacheInvalidation(id, epochAtSend)
 			throw error
 		}
-		this.emitCommunityUpdate({ id, joinApprovalMode: mode === 'on' })
+		this.emitCommunityUpdate({ id, joinApprovalMode: mode === 'on' }, epochAtSend)
 	}
 
 	async communityFetchAllParticipating(): Promise<Record<string, CommunityMetadata>> {
 		this.assertLive()
+		const epochAtSend = this.lifecycleEpoch
 		const result = await this.communityServerQuery('get', [
 			{
 				tag: 'participating',
@@ -2611,6 +2796,17 @@ export class CommunitiesService implements DomainService {
 				]
 			}
 		])
+		return this.applyCommunityParticipatingResult(result, epochAtSend)
+	}
+
+	/**
+	 * HB-1035 addendum 36: apply one participating
+	 * communities result — the shared tail of the
+	 * explicit fetch above and of a core result the
+	 * communities dirty-mark answer fetched (subscribed
+	 * through SessionPort.onParticipatingSync).
+	 */
+	private applyCommunityParticipatingResult(result: BinaryNode, epochAtSend: number): Record<string, CommunityMetadata> {
 		// HB-609 addendum 61: the first <communities>
 		// container used to decide the verdict — an empty
 		// first container shadowed the participating list
@@ -2620,6 +2816,15 @@ export class CommunitiesService implements DomainService {
 		// the group bulk pass).
 		let data: Record<string, CommunityMetadata> = {}
 		let sawCommunitiesNode = false
+		// HB-795 addendum 60: completeness of the bulk
+		// scan — absence from a COMPLETE participating
+		// answer proves the membership ended, so seen
+		// ids it does not name are evicted below; a scan
+		// any budget cut short proves nothing about the
+		// communities behind the cut and evicts nothing
+		// (the group addendum 54, mirrored).
+		let bulkComplete = true
+		let bulkPresentIds = new Set<string>()
 		// HB-982 addendum 108: the candidate scan counts
 		// every child examined — junk children ahead of
 		// the container used to walk without bound.
@@ -2627,6 +2832,7 @@ export class CommunitiesService implements DomainService {
 		for (const { tag: candidateTag, node: communitiesNode } of iterateChildren(result)) {
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
+				bulkComplete = false
 				break
 			}
 
@@ -2652,11 +2858,16 @@ export class CommunitiesService implements DomainService {
 			// them. A separate examined budget bounds the scan.
 			let communitiesExamined = 0
 			let communitiesParsed = 0
+			let candidateComplete = true
 			for (const { tag: communityTag, node: communityNode } of iterateChildren(communitiesNode)) {
 				// HB-982 addendum 108: junk-tag children
 				// spend the budget too.
 				communitiesExamined += 1
 				if (communitiesExamined > MAX_COMMUNITY_EXAMINE || communitiesParsed >= MAX_COMMUNITIES) {
+					// HB-795 addendum 60: the scan stopped
+					// before the container ended — absence
+					// from this answer proves nothing.
+					candidateComplete = false
 					break
 				}
 
@@ -2694,9 +2905,16 @@ export class CommunitiesService implements DomainService {
 				}
 			}
 
+			bulkPresentIds = seenIds
 			if (communitiesParsed > 0) {
+				// The winning candidate's own completeness
+				// decides — an earlier discarded container
+				// proves nothing either way.
+				bulkComplete = candidateComplete
 				break
 			}
+
+			bulkComplete = bulkComplete && candidateComplete
 		}
 
 		if (!sawCommunitiesNode) {
@@ -2705,7 +2923,46 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit copies so a listener cannot poison
 		// the records this caller receives.
-		this.emitEvent('groups.update', { groups: Object.values(data).map(copyCommunityMetadata) })
+		this.emitEvent('groups.update', { groups: Object.values(data).map(copyCommunityMetadata) }, epochAtSend)
+		// HB-865 addendum 5: the full records above never
+		// merge into the group cache (a participants-
+		// bearing update is owned by the cache-write
+		// path), so without this the cache kept serving
+		// pre-read entries for every community the bulk
+		// just refreshed. Invalidate each refreshed id;
+		// the next group read refetches it whole.
+		for (const metadata of Object.values(data)) {
+			this.emitCacheInvalidation(metadata.id, epochAtSend)
+		}
+
+		// HB-795 addendum 60: a complete bulk answer that
+		// does not name a seen community proves this
+		// account no longer participates in it — the
+		// return value already says so, and the group
+		// cache must not keep serving the pre-leave
+		// metadata as a second, contradictory answer.
+		// Invalidate every absent seen id (and stop
+		// remembering it: it is no longer seen
+		// participating), then remember the ids this
+		// answer did name. A truncated scan evicts and
+		// remembers nothing. The epoch guard keeps a
+		// pre-dispose resolution from mutating the
+		// restarted lifecycle's seen set.
+		if (bulkComplete && !this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			for (const seenId of [...this.seenCommunityIds]) {
+				if (bulkPresentIds.has(seenId)) {
+					continue
+				}
+
+				this.seenCommunityIds.delete(seenId)
+				this.emitCacheInvalidation(seenId, epochAtSend)
+			}
+
+			for (const presentId of bulkPresentIds) {
+				this.noteSeenCommunity(presentId)
+			}
+		}
+
 		return data
 	}
 }

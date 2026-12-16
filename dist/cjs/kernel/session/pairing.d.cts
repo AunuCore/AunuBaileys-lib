@@ -63,6 +63,17 @@ export declare class PairingMachine {
     constructor(options?: PairingMachineOptions);
     get state(): PairingState;
     get attempts(): number;
+    /**
+     * HB-721 addendum 6: charge one attempt against the
+     * window WITHOUT a state transition — a pairing-code
+     * request failure is a spent pairing attempt (spec
+     * Bagian 10 budget) while the transport session stays
+     * open and the machine stays in its awaiting state for
+     * the host's next request. Returns true when this
+     * charge spends the budget; the caller then drives the
+     * machine to `failed` through the ordinary edges.
+     */
+    chargeAttempt(): boolean;
     /** QR challenges re-issued so far within the current attempt (spec Bagian 10 cap: MAX_QR_CHALLENGE_REISSUES). */
     get qrReissues(): number;
     /** Pairing codes re-issued so far within the current attempt (spec Bagian 10 cap: MAX_CODE_CHALLENGE_REISSUES). */

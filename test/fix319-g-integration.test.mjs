@@ -42,7 +42,7 @@ const DEL = '\u007f'
 // Minimal VP8L WebP the EXIF stamper can size (fix319-e pattern).
 const vp8lWebP = (width, height) => {
 	const bits = (width - 1) | ((height - 1) << 14)
-	const data = new Uint8Array(5)
+	const data = new Uint8Array(6) /* batch 3.0.25 item 210: VP8L data byte past the header */
 	data[0] = 0x2f
 	new DataView(data.buffer).setUint32(1, bits, true)
 	const chunk = new Uint8Array(8 + data.length + (data.length % 2))
@@ -126,7 +126,9 @@ test('HB-1018 add. 25: media-inspect drops a control-bearing mimetype and locato
 		}
 	})
 	assert.equal(ready.status, 'ready')
-	assert.equal(ready.media.mimetype, undefined)
+	// HB-974 add. 54: a control-bearing mimetype substitutes
+	// the plain default.
+	assert.equal(ready.media.mimetype, 'image/jpeg')
 	assert.equal(ready.media.directPath, '/v/x')
 
 	for (const media of [

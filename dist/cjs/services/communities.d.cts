@@ -28,6 +28,19 @@ export interface CommunityMetadata {
      */
     memberAddMode?: 'admin' | 'all_member';
     addressingMode?: string;
+    /** HB-1078: subject attribution (`s_o` family + `s_t`), when stated in domain. */
+    subjectAuthor?: string;
+    subjectAuthorPn?: string;
+    subjectAuthorUsername?: string;
+    subjectSetAt?: number;
+    /** HB-1078: the winning description's attribution (its `participant` family + `t`), paired with its body. */
+    descriptionAuthor?: string;
+    descriptionAuthorPn?: string;
+    descriptionAuthorUsername?: string;
+    descriptionSetAt?: number;
+    /** HB-1078: the owner's PN / username forms (`creator_pn` / `creator_username`), when stated. */
+    ownerPn?: string;
+    ownerUsername?: string;
 }
 /** One linked sub-group entry of a community (the <sub_groups> listing shape). */
 export interface CommunityLinkedGroup {
@@ -78,8 +91,38 @@ export declare class CommunitiesService implements DomainService {
     private readonly busEmit;
     /** HB-631 addendum 4: the disposed latch — dispose() was a no-op, so every community query and emit still departed from a disposed service. */
     private disposedFlag;
+    private lifecycleEpoch;
+    /**
+     * HB-795 addendum 60: community ids this service has
+     * seen (participating bulk answers, metadata reads),
+     * insertion-ordered and capped. A complete bulk
+     * answer that does not name a seen id proves the
+     * membership ended, so the group cache entry for it
+     * is invalidated instead of serving pre-leave
+     * metadata forever (the group bulk pass's addendum
+     * 54, mirrored).
+     */
+    private readonly seenCommunityIds;
+    /** HB-1035 addendum 36: unsubscribe handle for the core participating-sync subscription. */
+    private unsubscribeParticipatingSync;
+    /** HB-1035 addendum 36: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
+    private participatingSyncGeneration;
     private assertLive;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
+    /**
+     * HB-1035 addendum 36: ingest participating results
+     * the core fetched while answering communities
+     * dirty marks, so the `groups` clean vouches for a
+     * sync this surface actually received (the
+     * communityFetchAllParticipating tail). Installed
+     * from the constructor AND start(), released by
+     * dispose() — the GroupsService discipline. A port
+     * without the optional subscription simply never
+     * delivers a core result, as before.
+     */
+    private subscribeParticipatingSync;
+    /** HB-795 addendum 60: remember one seen community id under the seen cap, oldest first out. */
+    private noteSeenCommunity;
     /**
      * HB-1004 addendum 204: forward one event through the
      * bound snapshot, isolated — a host emit that throws
@@ -155,5 +198,13 @@ export declare class CommunitiesService implements DomainService {
     communityMemberAddMode(jid: string, mode: CommunityMemberAddMode): Promise<void>;
     communityJoinApprovalMode(jid: string, mode: CommunityJoinApprovalState): Promise<void>;
     communityFetchAllParticipating(): Promise<Record<string, CommunityMetadata>>;
+    /**
+     * HB-1035 addendum 36: apply one participating
+     * communities result — the shared tail of the
+     * explicit fetch above and of a core result the
+     * communities dirty-mark answer fetched (subscribed
+     * through SessionPort.onParticipatingSync).
+     */
+    private applyCommunityParticipatingResult;
 }
 //# sourceMappingURL=communities.d.ts.map

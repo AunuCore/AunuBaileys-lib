@@ -124,6 +124,17 @@ const sanitizeVersion = (value, what) => {
             }
             out.push(part);
         }
+        // HB-676 addendum 131: reconcile the walk against the
+        // pinned length claim. An iterator yielding fewer
+        // components than its length promised was silently
+        // truncated — a zero-yield answer committed [] as the
+        // highest version and poisoned every later resolve on
+        // the shared chain. A short (or non-integer-length)
+        // walk is the same version-invalid verdict as a
+        // malformed component.
+        if (out.length !== shapeLength) {
+            fail('version-invalid', `${what} must be an array of 1..${MAX_VERSION_COMPONENTS} version components`, { what });
+        }
     }
     catch (error) {
         if (isKernelError(error)) {
@@ -283,7 +294,7 @@ const sharedChainByFile = new Map();
 const sharedChainForStorage = (storage) => {
     let shared = sharedChainByStorage.get(storage);
     if (shared === undefined) {
-        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, floorPending: false, floorRepairInFlight: false, fileKey: undefined };
+        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, highestReturned: undefined, committing: false, floorPending: false, floorRepairInFlight: false, fileKey: undefined, fileAliases: [] };
         sharedChainByStorage.set(storage, shared);
     }
     return shared;
@@ -298,12 +309,29 @@ const sharedChainForStorage = (storage) => {
  * itself may not exist yet, so realpath falls back to the
  * resolved parent directory plus the basename.
  */
-const canonicalFileKey = (file) => {
+const canonicalFilePath = (file, depth = 0) => {
     const absolute = (0, node_path_1.resolve)(file);
     try {
         return (0, node_fs_1.realpathSync)(absolute);
     }
     catch {
+        // HB-1000 addendum 10: a dangling symlink's realpath
+        // fails (its target does not exist yet), and the
+        // parent+basename fallback spelled the SYMLINK's own
+        // name — the target's direct spelling keyed a
+        // different chain until the first write created the
+        // file. Resolve the link target lexically against
+        // the link's directory instead, so both spellings
+        // name the target. The depth bound ends symlink
+        // loops at the fallback below.
+        if (depth < 16) {
+            try {
+                return canonicalFilePath((0, node_path_1.resolve)((0, node_path_1.dirname)(absolute), (0, node_fs_1.readlinkSync)(absolute)), depth + 1);
+            }
+            catch {
+                // Not a symlink (or unreadable): fall through.
+            }
+        }
         try {
             return (0, node_path_1.join)((0, node_fs_1.realpathSync)((0, node_path_1.dirname)(absolute)), (0, node_path_1.basename)(absolute));
         }
@@ -312,15 +340,52 @@ const canonicalFileKey = (file) => {
         }
     }
 };
+/**
+ * HB-1000 addendum 10: the chain key for a file that EXISTS
+ * is its inode identity (dev + ino), not its path spelling.
+ * Two hardlink names for one inode realpath to two
+ * different paths, so path keying built two commit chains
+ * (and two single-flights) over one memory file — the
+ * unserialized commits addenda 1/5 exist to prevent. A
+ * file that does not exist yet keys by its canonical path;
+ * sharedChainForFile aliases that key to the inode key
+ * once the file appears.
+ */
+const canonicalFileKey = (file) => {
+    const path = canonicalFilePath(file);
+    try {
+        const info = (0, node_fs_1.statSync)(path);
+        return `inode:${info.dev}:${info.ino}`;
+    }
+    catch {
+        return path;
+    }
+};
 const sharedChainForFile = (file) => {
     const fileKey = canonicalFileKey(file);
     let shared = sharedChainByFile.get(fileKey);
     if (shared === undefined) {
-        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, floorPending: false, floorRepairInFlight: false, fileKey };
+        // HB-1000 addendum 10: the file may have appeared
+        // since a chain was filed under its canonical path
+        // key — adopt that chain under the inode key
+        // instead of splitting commits across two chains.
+        const pathKey = canonicalFilePath(file);
+        if (pathKey !== fileKey) {
+            shared = sharedChainByFile.get(pathKey);
+            if (shared !== undefined) {
+                sharedChainByFile.set(fileKey, shared);
+                shared.fileAliases.push(fileKey);
+            }
+        }
+    }
+    if (shared === undefined) {
+        shared = { chain: Promise.resolve(), flights: new Map(), inFlight: 0, highestCommitted: undefined, highestReturned: undefined, committing: false, floorPending: false, floorRepairInFlight: false, fileKey, fileAliases: [fileKey] };
         sharedChainByFile.set(fileKey, shared);
     }
     return shared;
 };
+/** HB-1000 addendum 10: the chain filed for a file, without creating one (bare reads). */
+const findFileChain = (file) => sharedChainByFile.get(canonicalFileKey(file)) ?? sharedChainByFile.get(canonicalFilePath(file));
 /**
  * Drop a file chain's map entry once nothing is in flight on it
  * (HB-1000 addendum 2). HB-1000 addendum 6: never while a floor
@@ -330,8 +395,14 @@ const sharedChainForFile = (file) => {
  * the older version the late write had landed.
  */
 const releaseFileChain = (shared) => {
-    if (shared.fileKey !== undefined && shared.inFlight === 0 && !shared.floorPending && sharedChainByFile.get(shared.fileKey) === shared) {
-        sharedChainByFile.delete(shared.fileKey);
+    if (shared.fileKey !== undefined && shared.inFlight === 0 && !shared.floorPending) {
+        // HB-1000 addendum 10: drop every alias filed for
+        // this chain (path key and inode key alike).
+        for (const alias of shared.fileAliases) {
+            if (sharedChainByFile.get(alias) === shared) {
+                sharedChainByFile.delete(alias);
+            }
+        }
     }
 };
 const resolveStorage = (options) => {
@@ -351,7 +422,28 @@ const resolveStorage = (options) => {
         // lost the remembered floor.
         const read = hostRead(() => (storage && typeof storage === 'object' && probeIsArray(storage) === false ? storage.read : undefined));
         const write = hostRead(() => (storage && typeof storage === 'object' && probeIsArray(storage) === false ? storage.write : undefined));
-        if (typeof read !== 'function' || typeof write !== 'function') {
+        // HB-1004 addendum 283: the typeof verdict accepts a
+        // revoked callable Proxy ('function' without
+        // throwing), so a dead port passed construction —
+        // its read then degraded to "nothing stored", the
+        // remembered floor regressed, and the regression
+        // was persisted. Probe liveness beside typeof,
+        // like the BoundedMap hook verdicts: a callable
+        // that cannot answer its own prototype is refused
+        // at construction.
+        const isLiveFunction = (value) => {
+            if (typeof value !== 'function') {
+                return false;
+            }
+            try {
+                Object.getPrototypeOf(value);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        };
+        if (!isLiveFunction(read) || !isLiveFunction(write)) {
             fail('version-invalid-options', 'storage must be a port with read/write functions when present');
         }
         const readFn = read;
@@ -366,7 +458,12 @@ const resolveStorage = (options) => {
         // HB-1000 addendum 5: storage and chain both take the
         // canonical spelling, so every alias of one file reads,
         // writes and serializes as the same memory.
-        const canonical = canonicalFileKey(file);
+        // HB-1000 addendum 10: the storage path is the
+        // canonical PATH (a dangling symlink resolves to its
+        // target, so writes land where the target spelling
+        // reads); the chain keys by inode identity inside
+        // sharedChainForFile.
+        const canonical = canonicalFilePath(file);
         return { storage: fileStorage(canonical), shared: sharedChainForFile(canonical), file: canonical };
     }
     return fail('version-invalid-options', 'createVersionStore requires a file path or a storage port');
@@ -382,13 +479,41 @@ class VersionStoreImpl {
         if (!options || typeof options !== 'object' || probeIsArray(options) !== false) {
             fail('version-invalid-options', 'createVersionStore requires an options object');
         }
+        // HB-729 addendum 19: an unknown option key is a
+        // typo that silently dropped what it named — a
+        // `storag` port beside a file was ignored, a
+        // `portTimeoutMS` bound never applied, a
+        // `fetchLatst` left the floor stale. Refuse keys
+        // outside the written set.
+        const optionKeys = hostRead(() => Object.keys(options));
+        for (const optionKey of optionKeys) {
+            if (optionKey !== 'file' && optionKey !== 'fetchLatest' && optionKey !== 'storage' && optionKey !== 'portTimeoutMs') {
+                fail('version-invalid-options', `createVersionStore options carry an unknown key "${optionKey}"`, { key: optionKey });
+            }
+        }
         const resolved = resolveStorage(options);
         this.storage = resolved.storage;
         this.shared = resolved.shared;
         this.file = resolved.file;
         const fetchLatest = hostRead(() => options.fetchLatest);
-        if (fetchLatest !== undefined && typeof fetchLatest !== 'function') {
-            fail('version-invalid-options', 'fetchLatest must be a function when present');
+        // HB-1004 addendum 283: probe liveness beside
+        // typeof (see resolveStorage) — a revoked fetch
+        // port answered 'function', passed construction,
+        // and masqueraded as an ordinary failed fetch on
+        // every resolve.
+        if (fetchLatest !== undefined) {
+            let live = typeof fetchLatest === 'function';
+            if (live) {
+                try {
+                    Object.getPrototypeOf(fetchLatest);
+                }
+                catch {
+                    live = false;
+                }
+            }
+            if (!live) {
+                fail('version-invalid-options', 'fetchLatest must be a function when present');
+            }
         }
         this.fetchLatest = fetchLatest;
         this.portTimeoutMs = sanitizePortTimeoutMs(hostRead(() => options.portTimeoutMs));
@@ -430,6 +555,24 @@ class VersionStoreImpl {
             shared.highestCommitted = [...version];
         }
     }
+    /** HB-1000 addendum 9: record a version a resolve returned, persisted or not. */
+    noteReturned(shared, version) {
+        if (shared.highestReturned === undefined || (0, exports.compareVersions)(version, shared.highestReturned) > 0) {
+            shared.highestReturned = [...version];
+        }
+    }
+    /** HB-1000 addendum 9: the in-process floor — the newer of the persisted and the returned highs. */
+    floorOf(shared) {
+        const committed = shared.highestCommitted;
+        const returned = shared.highestReturned;
+        if (committed === undefined) {
+            return returned;
+        }
+        if (returned === undefined) {
+            return committed;
+        }
+        return (0, exports.compareVersions)(returned, committed) > 0 ? returned : committed;
+    }
     /**
      * HB-1000 addendum 4: an abandoned write has finally
      * settled. If it landed, it may have overwritten a newer
@@ -448,7 +591,10 @@ class VersionStoreImpl {
                 if (landed) {
                     this.noteCommitted(shared, written);
                 }
-                const highest = shared.highestCommitted;
+                // HB-1000 addendum 9: the repair restores the
+                // in-process floor (returned versions included),
+                // not only the persisted high.
+                const highest = this.floorOf(shared);
                 if (highest === undefined) {
                     return;
                 }
@@ -470,6 +616,7 @@ class VersionStoreImpl {
                     const pendingRepair = this.storage.write(JSON.stringify({ version: highest }));
                     const settled = await this.settlePort(pendingRepair);
                     if (settled.ok) {
+                        this.noteCommitted(shared, highest);
                         shared.floorPending = false;
                     }
                     else {
@@ -500,8 +647,12 @@ class VersionStoreImpl {
         // timed-out write can land late UNDER that version; the
         // repair rewrites storage, and until it lands this floor
         // keeps the answer monotonic.
+        // HB-1000 addendum 9: the floor also covers versions
+        // a resolve RETURNED whose persist write failed — the
+        // process never answers older than it already handed
+        // out.
         const shared = this.peekShared();
-        const highest = shared.highestCommitted;
+        const highest = this.floorOf(shared);
         if (highest !== undefined && (stored === undefined || (0, exports.compareVersions)(highest, stored) > 0)) {
             // HB-1000 addendum 6: a pending floor (the repair
             // write failed or timed out) is retried here,
@@ -511,26 +662,64 @@ class VersionStoreImpl {
             // attempt registers its own late-write repair; a
             // rejected one simply stays pending for the next
             // remembered().
+            // HB-1000 addendum 7: the retry runs ON the shared
+            // chain and re-reads storage inside it. The direct
+            // write used to race a concurrent commit: the
+            // repair's stale snapshot landed after the commit
+            // and regressed storage below the version the
+            // commit had just persisted, while its settle-ok
+            // cleared floorPending for a floor storage no
+            // longer held. Inside the chain, the repair reads
+            // the current floor and storage, writes only when
+            // storage still sits below the floor, and sets
+            // floorPending from a post-settle comparison
+            // against the then-current floor.
             if (shared.floorPending && !shared.floorRepairInFlight) {
                 shared.floorRepairInFlight = true;
                 shared.inFlight += 1;
-                try {
-                    const pendingRepair = this.storage.write(JSON.stringify({ version: highest }));
-                    const settled = await this.settlePort(pendingRepair);
-                    if (settled.ok) {
-                        shared.floorPending = false;
+                const repair = async () => {
+                    try {
+                        const floorNow = this.floorOf(shared);
+                        if (floorNow === undefined) {
+                            shared.floorPending = false;
+                            return;
+                        }
+                        const storedNow = await this.readStored();
+                        if (storedNow !== undefined && (0, exports.compareVersions)(storedNow, floorNow) >= 0) {
+                            shared.floorPending = false;
+                            return;
+                        }
+                        try {
+                            const pendingRepair = this.storage.write(JSON.stringify({ version: floorNow }));
+                            const settled = await this.settlePort(pendingRepair);
+                            if (settled.ok) {
+                                this.noteCommitted(shared, floorNow);
+                                const after = await this.readStored();
+                                const floorAfter = this.floorOf(shared);
+                                shared.floorPending =
+                                    floorAfter !== undefined && (after === undefined || (0, exports.compareVersions)(after, floorAfter) < 0);
+                            }
+                            else {
+                                this.repairAfterLateWrite(shared, pendingRepair, floorNow);
+                            }
+                        }
+                        catch {
+                            // Stays pending; the floor still answers.
+                        }
                     }
-                    else {
-                        this.repairAfterLateWrite(shared, pendingRepair, highest);
+                    finally {
+                        shared.floorRepairInFlight = false;
+                        shared.inFlight -= 1;
+                        releaseFileChain(shared);
                     }
-                }
-                catch {
-                    // Stays pending; the floor still answers.
-                }
-                finally {
-                    shared.floorRepairInFlight = false;
-                    shared.inFlight -= 1;
-                    releaseFileChain(shared);
+                };
+                const enqueued = shared.chain.then(repair);
+                shared.chain = enqueued.then(() => undefined, () => undefined);
+                // A remembered() running INSIDE a commit link
+                // must not await the link it is part of; the
+                // enqueued repair runs right after it.
+                if (!shared.committing) {
+                    await enqueued;
                 }
             }
             return [...highest];
@@ -542,7 +731,7 @@ class VersionStoreImpl {
         if (this.file === undefined) {
             return this.shared;
         }
-        return sharedChainByFile.get(this.file) ?? this.shared;
+        return findFileChain(this.file) ?? this.shared;
     }
     async readStored() {
         // HB-872: a storage READ failure reads as "nothing stored",
@@ -591,6 +780,17 @@ class VersionStoreImpl {
         }
         if (!parsed || typeof parsed !== 'object' || probeIsArray(parsed) !== false) {
             return undefined;
+        }
+        // HB-1015 addendum 29: the stored record's key set
+        // is closed — this store's writer emits {version}
+        // and nothing else, so a record carrying a foreign
+        // key is corrupt by construction and reads as
+        // nothing stored, like the duplicate-key record
+        // above.
+        for (const recordKey of Object.keys(parsed)) {
+            if (recordKey !== 'version') {
+                return undefined;
+            }
         }
         return trySanitizeVersion(parsed['version']);
     }
@@ -648,7 +848,12 @@ class VersionStoreImpl {
         // orphaned onto a chain the map no longer holds.
         shared.inFlight += 1;
         try {
-            return await this.resolveOnceInner(shared);
+            const version = await this.resolveOnceInner(shared);
+            // HB-1000 addendum 9: every version handed to a
+            // caller joins the in-process floor, persisted
+            // or not.
+            this.noteReturned(shared, version);
+            return version;
         }
         finally {
             shared.inFlight -= 1;
@@ -708,42 +913,16 @@ class VersionStoreImpl {
         // pre-fetch snapshot, so the older fetch answer landing last
         // overwrote (and returned) a downgrade of the newer one.
         const commit = shared.chain.then(async () => {
-            const current = await this.remembered();
-            const floor = current !== undefined && (stored === undefined || (0, exports.compareVersions)(current, stored) > 0) ? current : stored;
-            if (floor === undefined || (0, exports.compareVersions)(fetched, floor) > 0) {
-                // HB-872: persistence is best-effort — a failed write
-                // must not discard the newer version just learned.
-                // HB-1000 addendum 3: a write that never settles is
-                // a failed write at the bound — the commit link
-                // settles, so the next resolve is never parked
-                // behind it.
-                // HB-1000 addendum 4: the bound limits the WAIT,
-                // not the landing. A write abandoned at the bound
-                // can still land after a newer commit persisted,
-                // overwriting it with the older version. Track
-                // the highest durably persisted version, and when
-                // an abandoned write finally settles, repair
-                // storage back up to it.
-                try {
-                    const pendingWrite = this.storage.write(JSON.stringify({ version: fetched }));
-                    const settled = await this.settlePort(pendingWrite);
-                    if (settled.ok) {
-                        this.noteCommitted(shared, fetched);
-                        // HB-1000 addendum 6: this write landed
-                        // the floor version in bound — storage
-                        // is confirmed at the floor.
-                        shared.floorPending = false;
-                    }
-                    else {
-                        this.repairAfterLateWrite(shared, pendingWrite, fetched);
-                    }
-                }
-                catch {
-                    // The fetched version is returned regardless.
-                }
-                return fetched;
+            // HB-1000 addendum 7: mark the link's execution so
+            // a remembered() inside it enqueues its floor
+            // repair without awaiting this link.
+            shared.committing = true;
+            try {
+                return await this.commitFetched(shared, stored, fetched);
             }
-            return floor;
+            finally {
+                shared.committing = false;
+            }
         });
         const tail = commit.then(() => undefined, () => undefined);
         shared.chain = tail;
@@ -754,6 +933,58 @@ class VersionStoreImpl {
         // resolveOnce drops the entry when the chain's
         // in-flight count returns to zero.
         return commit;
+    }
+    /** The serialized compare-and-persist body of resolve() (HB-1000), run as one commit-chain link. */
+    async commitFetched(shared, stored, fetched) {
+        const current = await this.remembered();
+        const floor = current !== undefined && (stored === undefined || (0, exports.compareVersions)(current, stored) > 0) ? current : stored;
+        if (floor === undefined || (0, exports.compareVersions)(fetched, floor) > 0) {
+            // HB-872: persistence is best-effort — a failed write
+            // must not discard the newer version just learned.
+            // HB-1000 addendum 3: a write that never settles is
+            // a failed write at the bound — the commit link
+            // settles, so the next resolve is never parked
+            // behind it.
+            // HB-1000 addendum 4: the bound limits the WAIT,
+            // not the landing. A write abandoned at the bound
+            // can still land after a newer commit persisted,
+            // overwriting it with the older version. Track
+            // the highest durably persisted version, and when
+            // an abandoned write finally settles, repair
+            // storage back up to it.
+            try {
+                const pendingWrite = this.storage.write(JSON.stringify({ version: fetched }));
+                const settled = await this.settlePort(pendingWrite);
+                if (settled.ok) {
+                    this.noteCommitted(shared, fetched);
+                    // HB-1000 addendum 6: this write landed
+                    // the floor version in bound — storage
+                    // is confirmed at the floor.
+                    shared.floorPending = false;
+                }
+                else {
+                    // HB-1000 addendum 9: a write abandoned at
+                    // the bound is a failed write (addendum 3),
+                    // so the returned floor is pending until a
+                    // repair persists it — remembered() retries
+                    // it on the chain instead of waiting for a
+                    // late landing that may never come. The
+                    // late-write repair still guards the
+                    // landing itself.
+                    shared.floorPending = true;
+                    this.repairAfterLateWrite(shared, pendingWrite, fetched);
+                }
+            }
+            catch {
+                // The fetched version is returned regardless.
+                // HB-1000 addendum 9: it joins the returned
+                // floor (resolveOnce), and the floor is
+                // pending until a later repair persists it.
+                shared.floorPending = true;
+            }
+            return fetched;
+        }
+        return floor;
     }
 }
 /** Create a version memory store (recorded surface, entry J). */

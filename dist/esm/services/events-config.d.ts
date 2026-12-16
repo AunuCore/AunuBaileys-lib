@@ -1,4 +1,4 @@
-export declare const SERVICE_EVENT_NAMES: readonly ["connection.update", "creds.update", "messaging-history.set", "messaging-history.status", "chats.upsert", "chats.update", "chats.delete", "lid-mapping.update", "presence.update", "contacts.upsert", "contacts.update", "messages.upsert", "messages.update", "messages.delete", "messages.media-update", "messages.reaction", "messages.decrypt-failure", "messages.meta-ai", "message-receipt.update", "groups.upsert", "groups.update", "group-participants.update", "group.join-request", "group.member-tag.update", "blocklist.set", "blocklist.update", "call", "labels.edit", "labels.association", "newsletter.reaction", "newsletter.view", "newsletter-participants.update", "newsletter-settings.update", "newsletter.status", "message-capping.update", "chats.lock", "settings.update", "interop", "session.watchdog"];
+export declare const SERVICE_EVENT_NAMES: readonly ["connection.update", "creds.update", "messaging-history.set", "messaging-history.status", "chats.upsert", "chats.update", "chats.delete", "lid-mapping.update", "presence.update", "contacts.upsert", "contacts.update", "messages.upsert", "messages.update", "messages.delete", "messages.media-update", "messages.reaction", "messages.decrypt-failure", "messages.unrecoverable", "messages.meta-ai", "message-receipt.update", "groups.upsert", "groups.update", "group-participants.update", "group.join-request", "group.member-tag.update", "blocklist.set", "blocklist.update", "call", "labels.edit", "labels.association", "newsletter.reaction", "newsletter.view", "newsletter-participants.update", "newsletter-settings.update", "newsletter.status", "message-capping.update", "broadcast-lists.upsert", "broadcast-lists.delete", "chats.lock", "settings.update", "interop", "session.watchdog"];
 export type ServiceEventName = (typeof SERVICE_EVENT_NAMES)[number];
 /** One chat record of a 'messaging-history.set' payload: the conversation facts the history pipeline surfaces, plus its last message only. */
 export interface MessagingHistoryChat {
@@ -121,6 +121,11 @@ export type ServiceEventMap = {
         messageId?: string;
         reason?: string;
     };
+    'messages.unrecoverable': {
+        key?: unknown;
+        reason: string;
+        requestId?: string;
+    };
     'messages.meta-ai': {
         payload?: unknown;
     };
@@ -202,6 +207,12 @@ export type ServiceEventMap = {
     };
     'message-capping.update': {
         cap?: number;
+    };
+    'broadcast-lists.upsert': {
+        lists: unknown[];
+    };
+    'broadcast-lists.delete': {
+        ids: string[];
     };
     'chats.lock': {
         id: string;

@@ -398,12 +398,19 @@ const makeClient = (rig, options = {}) => {
 		url: 'ws://rig.invalid',
 		certRootPublicKey: rig.rootPair.publicKey,
 		certRootSerial: 0,
+		// Batch 3.0.25 amendment: pin the wire version so
+		// handshake timing never waits on the live version
+		// fetch (network latency is not under test here).
+		payloadOptions: { appVersion: { primary: 2, secondary: 3000, tertiary: 1056665813 } },
 		credsStore: new MemoryCredsStore(),
 		transportFactory: () => {
 			holder.transport = new FakeTransport(rig)
 			return holder.transport
 		},
-		reconnect: { enabled: true, maxAttempts: 0, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0 },
+		// Batch 3.0.25 amendment (HB-729 add. 23): unknown
+		// reconnect keys now refuse at construction; the
+		// fast-recovery intent rides the real backoff shape.
+		reconnect: { enabled: true, backoff: { baseMs: 5, factor: 1, maxMs: 10 } },
 		...options
 	})
 	return { client, holder }
@@ -506,6 +513,25 @@ test('HB-913: a reseed sweep removal lands behind an in-flight peer session save
 	releaseSave()
 	assert.equal(dec.decode(await decrypting), 'hello-2')
 	await reseeding
+	// Batch 3.0.25 amendment (HB-913 add. 5): a removal
+	// queued on a busy peer chain is no longer awaited by
+	// the sweep (awaiting it deadlocks against the identity
+	// bootstrap cycle) — it runs in chain order after the
+	// in-flight operation settles. Chain-routed operations
+	// already observe the post-removal state; a direct store
+	// read must wait for the queued removals to land.
+	const removalDeadline = Date.now() + 5000
+	while (
+		(await storeB.loadSession('628111.1')) !== undefined ||
+		(await storeB.loadPeerIdentity('628111.1')) !== undefined
+	) {
+		if (Date.now() > removalDeadline) {
+			break
+		}
+
+		await sleep(5)
+	}
+
 	assert.equal(await storeB.loadSession('628111.1'), undefined, 'the swept session stays gone after the in-flight save lands')
 	assert.equal(await storeB.loadPeerIdentity('628111.1'), undefined, 'the swept pin stays gone')
 })
@@ -1642,7 +1668,8 @@ test('HB-930: a fresh manual connect after pairing exhaustion re-arms the client
 	const { client, holder } = makeClient(rig, {
 		initialCreds: registeredRaw(),
 		connectTimeoutMs: 150,
-		reconnect: { enabled: true, maxAttempts: 0, baseDelayMs: 5, maxDelayMs: 10, jitterRatio: 0, backoff: { baseMs: 5, factor: 1, maxMs: 10 } }
+		// Batch 3.0.25 amendment (HB-729 add. 23): see makeClient.
+		reconnect: { enabled: true, backoff: { baseMs: 5, factor: 1, maxMs: 10 } }
 	})
 	await client.connect()
 	assert.equal(client.session.state(), 'registered')

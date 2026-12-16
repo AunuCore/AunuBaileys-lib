@@ -103,14 +103,20 @@ test('HB-631 add. 3: a resync to a different version mid-patch rejects as diverg
 	const { patcher, queries, resolvers } = makePatcher()
 	const pending = patcher.applyPatch(patchSpec)
 	await waitFor(() => queries.length === 1, 'the patch query')
-	patcher.resyncCollection('regular_low', { version: 5, hash: new Uint8Array(128), indexValueMap: new Map() })
+	// Batch 3.0.25 amendment (HB-631 add. 10, item 68): a
+	// live version PAST the accepted one now counts as the
+	// fold landed by fetch, so the divergence shape is a
+	// resync AT the accepted version (1) whose index map
+	// does not carry this patch's fold — still never a
+	// silent success.
+	patcher.resyncCollection('regular_low', { version: 1, hash: new Uint8Array(128), indexValueMap: new Map() })
 	resolvers[0]()
 	await assert.rejects(
 		pending,
 		(err) => err instanceof KernelError && err.code === 'service/app-state-diverged',
 		'the accepted-but-unfoldable patch surfaces the divergence'
 	)
-	assert.equal(patcher.collectionState('regular_low').version, 5, 'the resynced state stands')
+	assert.equal(patcher.collectionState('regular_low').version, 1, 'the resynced state stands')
 })
 
 test('HB-631 add. 3: dispose mid-patch rejects disposed and resurrects no state', async () => {
