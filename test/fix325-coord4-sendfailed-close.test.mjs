@@ -58,20 +58,23 @@ const stopBlackhole = async (wss) => {
 	await new Promise((resolve) => wss.close(resolve))
 }
 
-// Send 4 MiB chunks until one stays pending for a grace
-// window: the kernel buffers are full and the paused peer
-// cannot drain them, so that chunk is genuinely queued.
+// Send 8 MiB chunks until one stays pending across a long
+// window: a chunk that is merely slow to flush completes
+// well inside 2 s on loopback, so a chunk still pending
+// after 2 s means the kernel buffers are full and the
+// paused peer cannot drain them — genuinely queued, and
+// it stays queued through close()'s 2 s force window too.
 // Returns its rejection-as-value promise.
 const queueProbe = async (transport) => {
 	await transport.connect()
-	for (let chunk = 0; chunk < 40; chunk++) {
-		const tracked = transport.sendTracked(new Uint8Array(4 * 1024 * 1024).fill(7))
+	for (let chunk = 0; chunk < 30; chunk++) {
+		const tracked = transport.sendTracked(new Uint8Array(8 * 1024 * 1024).fill(7))
 		const outcome = await Promise.race([
 			tracked.then(
 				() => 'resolved',
 				() => 'rejected'
 			),
-			sleep(400).then(() => 'pending')
+			sleep(2000).then(() => 'pending')
 		])
 		if (outcome === 'pending') {
 			// Wrapped: returning the promise itself from this
@@ -88,7 +91,7 @@ const queueProbe = async (transport) => {
 		assert.equal(outcome, 'resolved', 'filler chunks flush or stay pending, never reject early')
 	}
 
-	assert.fail('the pipe never filled: 160 MiB absorbed without a pending write')
+	assert.fail('the pipe never filled: 240 MiB absorbed without a pending write')
 }
 
 test('item 295 / HB-1058 add. 1: a host-ordered close emits no send-failed for its queued writes', async () => {
