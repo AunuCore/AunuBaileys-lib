@@ -58,37 +58,57 @@ const stopBlackhole = async (wss) => {
 	await new Promise((resolve) => wss.close(resolve))
 }
 
-// Send 8 MiB chunks until one stays pending across a long
-// window: a chunk that is merely slow to flush completes
-// well inside 2 s on loopback, so a chunk still pending
-// after 2 s means the kernel buffers are full and the
-// paused peer cannot drain them — genuinely queued, and
-// it stays queued through close()'s 2 s force window too.
-// Returns its rejection-as-value promise.
+// Fill until TWO consecutive chunks stay pending: the
+// first pending chunk can still trickle out as the peer's
+// receive buffer autotunes, but a second chunk queued
+// behind it (12 MiB in the ws sender, under the 16 MiB
+// cap) cannot drain through close()'s 2 s force window.
+// The second chunk is the probe. Returns its
+// rejection-as-value promise.
 const queueProbe = async (transport) => {
 	await transport.connect()
+	const sendChunk = (bytes) => {
+		const tracked = transport.sendTracked(new Uint8Array(bytes).fill(7))
+		return {
+			tracked,
+			outcome: Promise.race([
+				tracked.then(
+					() => 'resolved',
+					() => 'rejected'
+				),
+				sleep(2000).then(() => 'pending')
+			])
+		}
+	}
+
 	for (let chunk = 0; chunk < 30; chunk++) {
-		const tracked = transport.sendTracked(new Uint8Array(8 * 1024 * 1024).fill(7))
-		const outcome = await Promise.race([
-			tracked.then(
+		const first = sendChunk(8 * 1024 * 1024)
+		const firstOutcome = await first.outcome
+		assert.notEqual(firstOutcome, 'rejected', 'filler chunks flush or stay pending, never reject early')
+		if (firstOutcome !== 'pending') {
+			continue
+		}
+
+		const second = sendChunk(4 * 1024 * 1024)
+		const secondOutcome = await Promise.race([
+			second.tracked.then(
 				() => 'resolved',
 				() => 'rejected'
 			),
-			sleep(2000).then(() => 'pending')
+			sleep(1000).then(() => 'pending')
 		])
-		if (outcome === 'pending') {
+		assert.notEqual(secondOutcome, 'rejected', 'filler chunks flush or stay pending, never reject early')
+		if (secondOutcome === 'pending') {
 			// Wrapped: returning the promise itself from this
 			// async helper would make `await queueProbe(...)`
 			// adopt it and deadlock against the close below.
 			return {
-				rejection: tracked.then(
+				rejection: second.tracked.then(
 					() => undefined,
 					(err) => err
 				)
 			}
 		}
-
-		assert.equal(outcome, 'resolved', 'filler chunks flush or stay pending, never reject early')
 	}
 
 	assert.fail('the pipe never filled: 240 MiB absorbed without a pending write')
