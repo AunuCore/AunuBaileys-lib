@@ -46,6 +46,7 @@ const keepAlive = () => {
 
 test('HB-948 add.9: never-settling saves stay bounded under repair tracking', async () => {
 	const stopKeepAlive = keepAlive()
+	try {
 	let current = baseCreds()
 	let saveCalls = 0
 	const manager = new PairingCodeManager({
@@ -77,11 +78,14 @@ test('HB-948 add.9: never-settling saves stay bounded under repair tracking', as
 	await manager.dispose()
 	const disposeMs = Date.now() - startedAt
 	assert.ok(disposeMs < 700, `dispose paid ${disposeMs}ms of per-save budgets`)
-	stopKeepAlive()
+	} finally {
+		stopKeepAlive()
+	}
 })
 
 test('HB-948 add.9 control: settling saves leave nothing tracked', async () => {
 	const stopKeepAlive = keepAlive()
+	try {
 	let current = baseCreds()
 	const manager = new PairingCodeManager({
 		port: { query: async () => helloResponse(), sendNode: () => {} },
@@ -99,5 +103,7 @@ test('HB-948 add.9 control: settling saves leave nothing tracked', async () => {
 	await manager.requestPairingCode('6281234567890')
 	assert.equal(manager.savesInFlight.size, 0)
 	await manager.dispose()
-	stopKeepAlive()
+	} finally {
+		stopKeepAlive()
+	}
 })
