@@ -1125,7 +1125,22 @@ export const sendSoundSticker = async (
 	// flag, exactly as before.
 	const uploadOptions: SoundStickerUploadOptions | undefined =
 		classifyAddress(jidInput as string) === 'newsletter' ? { newsletter: true } : undefined
-	const built = await buildSoundSticker(upload, stickerInput, audioInput, optionsInput, uploadOptions)
+	// HB-1004 addendum 334: the options resolve exactly
+	// once, here — the plain snapshot goes to the build
+	// and its portTimeoutMs bounds the send, as on the
+	// plain sticker surface. Resolving again after the
+	// uploads let a flipping portTimeoutMs getter
+	// convict a healthy send (or abort it before it
+	// was tried) although both blobs had landed.
+	const resolvedOptions = resolveSoundStickerOptions(optionsInput)
+	const optionsSnapshot: SoundStickerOptions = {
+		...(resolvedOptions.seconds !== undefined ? { seconds: resolvedOptions.seconds } : {}),
+		...(resolvedOptions.ptt !== undefined ? { ptt: resolvedOptions.ptt } : {}),
+		...(resolvedOptions.maxSeconds !== undefined ? { maxSeconds: resolvedOptions.maxSeconds } : {}),
+		...(resolvedOptions.mentions !== undefined ? { mentions: [...resolvedOptions.mentions] } : {}),
+		portTimeoutMs: resolvedOptions.portTimeoutMs
+	}
+	const built = await buildSoundSticker(upload, stickerInput, audioInput, optionsSnapshot, uploadOptions)
 	// HB-676 addendum 86: a sender-port failure is wrapped
 	// like the upload port's — a raw throw (synchronous or
 	// rejected) used to escape this surface with no code. A
@@ -1135,7 +1150,7 @@ export const sendSoundSticker = async (
 	try {
 		await awaitPortBounded(
 			() => send.call(sender, jidInput as string, built.content) as Promise<unknown>,
-			resolveSoundStickerOptions(optionsInput).portTimeoutMs,
+			resolvedOptions.portTimeoutMs,
 			'the sound sticker sender port'
 		)
 	} catch (error) {

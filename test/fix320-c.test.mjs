@@ -338,8 +338,26 @@ test('HB-800 add. 2: a malformed TOFU pin answers signal/corrupt-peer-identity, 
 test('HB-982 add. 29: peerSessionInfo caps record text before parsing, genuine record still answers', async () => {
 	const peer = new EngineSignalProvider(new InMemorySignalStore())
 	const peerIdentity = await peer.identityKeyPair()
-	const goodKey = Buffer.from(peerIdentity.publicKey).toString('base64')
-	const genuine = JSON.stringify({ _sessions: { [goodKey]: { registrationId: 42, indexInfo: { closed: -1, used: 1, baseKey: goodKey } } } })
+	const prefixed = (bytes) => (bytes.length === 33 ? bytes : Uint8Array.from([5, ...bytes]))
+	const goodKey = Buffer.from(prefixed(peerIdentity.publicKey)).toString('base64')
+	// Batch 3.0.27 (HB-636 add.54): peerSessionInfo answers only
+	// for records inside the load domain, so the genuine fixture
+	// is a full loadable session entry (ratchet + one chain).
+	const eph = generateX25519KeyPair()
+	const b64 = (bytes) => Buffer.from(bytes).toString('base64')
+	const genuineEntry = {
+		registrationId: 42,
+		indexInfo: { closed: -1, used: 1, baseKey: goodKey, baseKeyType: 2, remoteIdentityKey: goodKey },
+		currentRatchet: {
+			rootKey: b64(new Uint8Array(32).fill(7)),
+			ephemeralKeyPair: { pubKey: b64(prefixed(eph.publicKey)), privKey: b64(eph.privateKey) },
+			previousCounter: 0
+		},
+		_chains: {
+			[b64(prefixed(eph.publicKey))]: { chainType: 1, chainKey: { counter: -1, key: b64(new Uint8Array(32).fill(9)) }, messageKeys: {} }
+		}
+	}
+	const genuine = JSON.stringify({ _sessions: { [goodKey]: genuineEntry } })
 	let injected = genuine
 	const inner = new InMemorySignalStore()
 	const store = new Proxy(inner, {
@@ -352,7 +370,7 @@ test('HB-982 add. 29: peerSessionInfo caps record text before parsing, genuine r
 	const provider = new EngineSignalProvider(store)
 	assert.equal((await provider.peerSessionInfo('6281234567890'))?.registrationId, 42)
 	injected = JSON.stringify({
-		_sessions: { [goodKey]: { registrationId: 42, indexInfo: { closed: -1, used: 1, baseKey: goodKey } } },
+		_sessions: { [goodKey]: genuineEntry },
 		pad: 'x'.repeat(9 * 1024 * 1024)
 	})
 	assert.equal(await provider.peerSessionInfo('6281234567890'), undefined, 'an over-cap record is not parsed whole')

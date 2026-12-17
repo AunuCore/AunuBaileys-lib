@@ -161,8 +161,13 @@ const canonicalChatId = (value: string): string => {
 				return refuse()
 			}
 
+			// HB-849 addendum 34: a group segment of "0"
+			// (after leading zeros drop) names no group —
+			// the ghost 0@g.us indexed patches like a real
+			// chat. The group choke points refuse it; the
+			// chat binding mirrors them.
 			const canonical = segments.map(canonicalChatSegment)
-			return canonical.some((segment) => segment === undefined) ? refuse() : `${canonical.join('-')}@g.us`
+			return canonical.some((segment) => segment === undefined || segment === '0') ? refuse() : `${canonical.join('-')}@g.us`
 		}
 		case 'broadcast': {
 			// The one named broadcast is `status`; a broadcast
@@ -1241,7 +1246,7 @@ export interface TcTokenManagerDeps {
 	store: TcTokenStorePort
 	/** Session query for the issuance iq; without it issuance is a structured refusal. */
 	query?: (node: BinaryNode) => Promise<BinaryNode>
-	/** Clock override (ms); a non-finite reading falls back to the wall clock. */
+	/** Clock override (ms); a throwing, non-finite or out-of-domain reading falls back to the wall clock. */
 	now?: () => number
 	/**
 	 * Storage-JID resolver (the LID resolution the donor keys
@@ -1576,9 +1581,43 @@ export class TcTokenManager {
 	}
 
 	private nowSeconds(): number {
-		const value = this.nowFn()
-		const ms = Number.isFinite(value) ? value : Date.now()
-		return Math.floor(ms / 1000)
+		// HB-1004 addendum 320: the clock port was read
+		// without a guard — a throwing clock escaped raw
+		// without a code, and a negative or out-of-domain
+		// reading departed as the wire t, after which the
+		// unstoreable answer made every call re-issue. A
+		// reading that does not land in the strict
+		// timestamp domain (a safe integer past the epoch
+		// under the 2100 ceiling) falls back to the wall
+		// clock, like the documented non-finite case; a
+		// wall clock outside the domain is the structured
+		// refusal, never a fabricated t.
+		const domainSeconds = (ms: number): number | undefined => {
+			if (!Number.isFinite(ms)) {
+				return undefined
+			}
+
+			const seconds = Math.floor(ms / 1000)
+			return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 4_102_444_800 ? seconds : undefined
+		}
+
+		let reading: number | undefined
+		try {
+			reading = domainSeconds(this.nowFn())
+		} catch {
+			reading = undefined
+		}
+
+		if (reading !== undefined) {
+			return reading
+		}
+
+		const fallback = domainSeconds(Date.now())
+		if (fallback === undefined) {
+			throw new KernelError('service/send-failed', 'the tc-token clock could not be read', {})
+		}
+
+		return fallback
 	}
 
 	private storageKey(storageJid: string): string {

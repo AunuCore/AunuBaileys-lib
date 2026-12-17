@@ -1467,8 +1467,8 @@ class ClientFacade {
     appStateResyncGeneration = 0;
     /** HB-1026: structured close the server asked for (failure/stream:error/QR exhaustion), consumed by onTransportClosed so the host sees the real code/reason. */
     pendingServerClose;
-    /** Wall-clock of the last inbound transport data on the attached transport (HB-1023 liveness). */
-    lastInboundAt = 0;
+    /** Monotonic stamp of the last inbound transport data on the attached transport (HB-1023 liveness; HB-1004 addendum 331: elapsed time, never wall time — a forward wall-clock jump aged the stamp past the threshold and closed a healthy session). */
+    lastInboundMonoAt = 0;
     /**
      * The single scheduled warm-up job (spec resource-budget.md,
      * Prewarm row: exactly 1 active job per client). `scheduled` jobs
@@ -3472,12 +3472,42 @@ class ClientFacade {
                 state: this.machine.state
             });
         }
-        if (this.ended || this.machine.state === 'closed' || this.machine.state === 'failed') {
+        if (this.ended || this.machine.state === 'closed') {
             // end() (or another lifecycle step) moved the machine while
             // the store write was in flight: the credentials are saved,
             // but announcing them or registering on a closed client
             // would resurrect a session the host already shut down.
             throw new SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state });
+        }
+        if (this.machine.state === 'failed') {
+            // HB-750 addendum 5: the transport dropped mid-save
+            // and the reconnect attempt budget exhausted into
+            // `failed` before the save landed — but the save DID
+            // land: the server-issued registration stands
+            // persisted with `me` filled, and the charges that
+            // exhausted the budget were reconnect failures
+            // during this very completion, not a pairing
+            // rejection. Throwing client-closed here stranded
+            // a completed pairing in `failed` (a retry refused
+            // pairing-not-awaiting; only a manual resetPairing
+            // recovered). The completed pairing supersedes the
+            // spent budget exactly as validation-ok from
+            // `validating` clears the window: announce the
+            // creds, clear the window through the reset edge,
+            // and re-arm the reconnect so the session promotes
+            // through the ordinary handshake validation.
+            this.events.emit('creds', { creds: publicCredsView(normalized) });
+            if (this.ended || this.machine.state === 'closed') {
+                throw new SessionError('client-closed', 'the client was closed while pairing completed', { state: this.machine.state });
+            }
+            this.pairingCodeManager.markPairingCompleted();
+            this.transition('reset');
+            this.reconnectTimer.reset();
+            if (this.reconnectEnabled) {
+                this.events.emit('connection', { state: 'reconnecting' });
+                this.reconnectTimer.schedule();
+            }
+            return;
         }
         if (this.machine.state === 'registered') {
             // A transport drop mid-save already promoted the session
@@ -5564,7 +5594,7 @@ class ClientFacade {
      */
     startKeepAlive() {
         this.stopKeepAlive();
-        this.lastInboundAt = Date.now();
+        this.lastInboundMonoAt = performance.now();
         const interval = this.keepAliveIntervalMs;
         this.keepAliveTimer = setInterval(() => {
             if (!this.isOpen || this.ended) {
@@ -5576,7 +5606,7 @@ class ClientFacade {
             // through the failure path so recovery semantics
             // (attempt accounting, reconnect) own what happens
             // next instead of pinging a corpse forever.
-            if (Date.now() - this.lastInboundAt > interval + 5_000) {
+            if (performance.now() - this.lastInboundMonoAt > interval + 5_000) {
                 this.failureClose = true;
                 const transport = this.transport;
                 if (transport) {
@@ -5586,7 +5616,7 @@ class ClientFacade {
             }
             // The iq ping is what actually holds the session: the
             // server answers it, and that answer refreshes
-            // lastInboundAt through onTransportData. A failed ping
+            // the liveness stamp through onTransportData. A failed ping
             // is not fatal by itself — the liveness check above
             // decides when silence becomes a lost connection.
             // HB-1023 addendum 3: one ping in flight at a time —
@@ -7164,9 +7194,19 @@ class ClientFacade {
         // drop the transport so the close path runs the recovery
         // semantics instead of early-returning as if end() was called.
         this.rejectFrameWaiter(error);
+        // HB-813 addendum 3: the expired frame is dropped, so
+        // the transport's stall signal disarms here — left
+        // armed, its own partial-frame timer terminated the
+        // socket a second time behind this close.
+        this.syncPartialFrameSignal();
+        // HB-813 addendum 3: only the first failure close is
+        // issued (the HB-813 addendum 2 guard the decrypt
+        // path already carried) — a chunk landing while this
+        // close is in flight used to arm a second close().
+        const closeAlreadyArmed = this.failureClose;
         this.failureClose = true;
         const transport = this.transport;
-        if (transport) {
+        if (transport && !closeAlreadyArmed) {
             this.closeTransportQuietly(transport);
         }
     }
@@ -7232,9 +7272,18 @@ class ClientFacade {
                 // Already disposed by end(); the failure close below stands.
             }
             this.syncPartialFrameSignal();
+            // HB-813 addendum 3: only the first failure close
+            // is issued — the reassembler resets above, so
+            // every further garbage chunk throws again and
+            // used to arm another close() (another listener
+            // + force-timer on a real transport) while the
+            // first close was still in flight. The decrypt
+            // path has carried this guard since HB-813
+            // addendum 2; the framing path takes it too.
+            const closeAlreadyArmed = this.failureClose;
             this.failureClose = true;
             const transport = this.transport;
-            if (transport) {
+            if (transport && !closeAlreadyArmed) {
                 this.closeTransportQuietly(transport);
             }
             return;
@@ -7248,7 +7297,7 @@ class ClientFacade {
         // zombie session open. Partial bytes keep their
         // reassembler deadline instead.
         if (frames.length > 0) {
-            this.lastInboundAt = Date.now();
+            this.lastInboundMonoAt = performance.now();
         }
         for (const frame of frames) {
             if (!this.cipher) {

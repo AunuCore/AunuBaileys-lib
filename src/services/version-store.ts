@@ -406,8 +406,43 @@ interface SharedCommitChain {
 	inFlight: number
 }
 
-const sharedChainByStorage = new WeakMap<object, SharedCommitChain>()
-const sharedChainByFile = new Map<string, SharedCommitChain>()
+// HB-1000 addendum 11: the package ships dual ESM+CJS, so a
+// host can load two copies of this module in one process.
+// Module-level chain maps gave each copy its own chain over
+// the same storage or file: both copies re-read before
+// either write landed, and the older version landing last
+// regressed the remembered floor. The registry therefore
+// lives on globalThis under a Symbol.for key — the one
+// namespace both module copies compute identically — so
+// every copy serializes on the same chain. The stored
+// shape is validated before adoption: a foreign or stale
+// registry value degrades to a fresh chain, never a crash.
+interface SharedChainRegistry {
+	byStorage: WeakMap<object, SharedCommitChain>
+	byFile: Map<string, SharedCommitChain>
+}
+
+const SHARED_CHAIN_REGISTRY_KEY = Symbol.for('aunucore.version-store.shared-chains.v1')
+
+const sharedChainRegistry = (): SharedChainRegistry => {
+	const host = globalThis as Record<symbol, unknown>
+	const existing = host[SHARED_CHAIN_REGISTRY_KEY]
+	if (
+		existing !== null &&
+		typeof existing === 'object' &&
+		(existing as SharedChainRegistry).byStorage instanceof WeakMap &&
+		(existing as SharedChainRegistry).byFile instanceof Map
+	) {
+		return existing as SharedChainRegistry
+	}
+
+	const registry: SharedChainRegistry = { byStorage: new WeakMap(), byFile: new Map() }
+	host[SHARED_CHAIN_REGISTRY_KEY] = registry
+	return registry
+}
+
+const sharedChainByStorage = sharedChainRegistry().byStorage
+const sharedChainByFile = sharedChainRegistry().byFile
 
 const sharedChainForStorage = (storage: object): SharedCommitChain => {
 	let shared = sharedChainByStorage.get(storage)
@@ -1163,5 +1198,13 @@ class VersionStoreImpl implements VersionStore {
 
 }
 
-/** Create a version memory store (recorded surface, entry J). */
+/**
+ * Create a version memory store (recorded surface, entry J).
+ * Instances over one storage or file in this process —
+ * including instances from the package's other module copy
+ * (dual ESM+CJS) — share one commit chain (HB-1000 addendum
+ * 11), so concurrent resolves never regress the remembered
+ * floor. Separate processes over one file are NOT
+ * coordinated: run one writer process per memory file.
+ */
 export const createVersionStore = (options: VersionStoreOptions): VersionStore => new VersionStoreImpl(options)

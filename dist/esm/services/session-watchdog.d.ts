@@ -42,9 +42,29 @@ export declare class SessionWatchdogService implements DomainService {
     dispose(): void;
     /** Record inbound activity: re-arms the episode and closes a fired one with one 'recovered' report. */
     markInbound(): void;
+    /**
+     * Publish the 'recovered' report closing a fired
+     * episode. The caller clears firedForEpisode first
+     * (HB-698 addendum 29); a failed emit re-arms it so
+     * the report is retried, never burned.
+     */
+    private emitRecovered;
     /** One synchronous check; returns true exactly when it emitted a deaf report. */
     checkNow(): boolean;
     getState(): SessionWatchdogState;
+    /**
+     * The episode clock (HB-1004 addendum 329): safeNow()
+     * monotonicized against the episode's high-water
+     * mark. A reading at or past the mark advances it and
+     * ends any rollback; a reading below it is a rollback
+     * — the clock freezes at the mark and advances with
+     * the new domain's elapsed time (from the rollback's
+     * lowest reading), so stamps never move backwards, a
+     * forward correction credits only real elapsed time,
+     * and a sustained rollback still measures real quiet
+     * time instead of silencing the watchdog.
+     */
+    private effectiveNow;
     private safeNow;
 }
 //# sourceMappingURL=session-watchdog.d.ts.map

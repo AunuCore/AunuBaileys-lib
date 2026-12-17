@@ -135,12 +135,14 @@ test('HB-609 add. 84 controls: a decodable unknown signed pre-key and a corrupt 
 		)
 	}
 	{
-		// The HB-660 addenda 2/3 control shape: a genuine
-		// envelope with a corrupt duplicate trailing field is
-		// the engine's to classify, not the mirror's refusal.
+		// The HB-660 addenda 2/3 shape: a genuine envelope
+		// with a corrupt duplicate trailing field. Batch
+		// 3.0.27 (HB-609 add.112): a dangling wire-0 varint
+		// at the tail refuses the trim (fields 5+6 must be
+		// complete), so the mirror verdict stands.
 		const { b, first } = await firstContact()
 		const body = Uint8Array.from([...first.body, 0x30, 0x80])
-		assert.notEqual(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', body)), 'signal/invalid-ciphertext')
+		assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', body)), 'signal/invalid-ciphertext')
 	}
 })
 

@@ -91,7 +91,13 @@ const mp3Frame = () => {
 
 test('item 269: an out-of-domain MP4 duration is omitted, dimensions stand', () => {
 	const video = mp4(concat(mvhdV1(1, 8589934592), trak(tkhd(640, 360))))
-	assert.equal(computeVideoMetadata(video), undefined)
+	// Batch 3.0.27 (HB-1073 add.14): proven dimensions stand with
+	// the out-of-domain duration omitted, aligned with
+	// computeMediaMetadata below.
+	const videoMetadata = computeVideoMetadata(video)
+	assert.equal(videoMetadata?.width, 640)
+	assert.equal(videoMetadata?.height, 360)
+	assert.equal(videoMetadata?.seconds, undefined)
 	assert.equal(computeAudioDurationSeconds(video), undefined)
 	const metadata = computeMediaMetadata(video)
 	assert.equal(metadata.seconds, undefined)

@@ -220,7 +220,7 @@ const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 // from inside a content boundary.
 const MAX_CONTENT_STRING_LENGTH = 262_144
 /** Total encoded-size ceiling of one built message proto (HB-982 addendum 142): collections are capped per dimension, but 256 capped cards of uncapped text still materialised multi-MiB protos. Two MiB sits past every recorded shape's legitimate size and well inside the writer's per-field ceiling. */
-const MAX_MESSAGE_PROTO_BYTES = 2_097_152
+export const MAX_MESSAGE_PROTO_BYTES = 2_097_152
 
 const reqString = (value: unknown, what: string): string => {
 	if (typeof value !== 'string' || value.length === 0 || hasLoneSurrogate(value)) {
@@ -470,6 +470,9 @@ const optDimension = (value: unknown, what: string): number | undefined => {
 // session-class field-length error.
 const MAX_WAVEFORM_BYTES = 1024
 
+/** Largest blob the media downloader accepts (its 1 GiB cap ceiling) — a fileLength past it names nothing downloadable. */
+const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024
+
 /**
  * The seconds a media builder stamps (HB-1073): an explicit
  * caller seconds always wins; without one, the duration
@@ -567,6 +570,21 @@ const mediaBytesOf = (media: MediaInput): Uint8Array | undefined => {
 
 	if (!isBytesValue(mediaBytes) || trueByteLength(mediaBytes) <= 0) {
 		fail('invalid-bytes', 'media.mediaBytes must be a non-empty Uint8Array when present', { what: 'media.mediaBytes' })
+	}
+
+	// HB-982 addendum 158: the bytes themselves take
+	// the fileLength domain before any copy — mediaBytes
+	// past the 1 GiB download ceiling without a stated
+	// fileLength used to be copied whole, hashed and
+	// encrypted into a proto no downloader could ever
+	// fetch, because the domain judged only claims the
+	// caller happened to state.
+	const mediaByteLength = trueByteLength(mediaBytes as Uint8Array)
+	if (mediaByteLength > MAX_MEDIA_FILE_LENGTH) {
+		fail('invalid-number', `media.mediaBytes must name a downloadable blob of 1 to ${MAX_MEDIA_FILE_LENGTH} bytes`, {
+			what: 'media.mediaBytes',
+			length: mediaByteLength
+		})
 	}
 
 	return new Uint8Array(mediaBytes as Uint8Array)
@@ -1232,7 +1250,21 @@ const BOT_CAPABILITY_TYPES_INTERNAL: Readonly<Record<string, number>> = {
 	AI_RICH_RESPONSE_READ_ALOUD_ENABLED: 87,
 	AI_RICH_RESPONSE_ITEM_LISTS_ENABLED: 88,
 	RICH_RESPONSE_SIDE_BY_SIDE_BUFFER_BOTH: 89,
-	AI_MUSE_JARVIS_ENVELOPE_GZIP_ENABLED: 90
+	AI_MUSE_JARVIS_ENVELOPE_GZIP_ENABLED: 90,
+	// HB-1087: names 91–100 allocated from the recorded
+	// capability enum — the numbers always encoded, so
+	// refusing the names only made the same wire value
+	// unspellable.
+	AI_RICH_RESPONSE_INLINE_MEDIA_LIGHTBOX_ENABLED: 91,
+	HATCH_DEVICE_NODE_HOST: 92,
+	AI_MUSE_JARVIS_PAYLOAD_GZIP_ENABLED: 93,
+	AI_RICH_RESPONSE_A2UI_CARDS_ENABLED: 94,
+	AI_RICH_RESPONSE_READ_ALOUD_LENGTH_APPROXIMATION_ENABLED: 95,
+	AI_RICH_RESPONSE_READ_ALOUD_ACTION_TRAY_ENABLED: 96,
+	RICH_RESPONSE_SIDE_BY_SIDE_PARALLEL_STREAMING: 97,
+	AI_MUSE_WALLET_SETUP_UR_ENABLED: 98,
+	AI_MUSE_WALLET_SETUP_ADD_CARD_ENABLED: 99,
+	AI_MUSE_CONNECTOR_RECONNECT_CARD_ENABLED: 100
 }
 
 export const BOT_CAPABILITY_TYPES: Readonly<Record<string, number>> = Object.freeze({ ...BOT_CAPABILITY_TYPES_INTERNAL })
@@ -4172,8 +4204,6 @@ const MEDIA_MIMETYPE_DEFAULTS: Readonly<Record<MediaCoreKind, string>> = {
 // rides whole. One plain file name: no separator, no
 // control, at most 255 characters.
 const MAX_MEDIA_FILE_NAME_LENGTH = 255
-/** Largest blob the media downloader accepts (its 1 GiB cap ceiling) — a fileLength past it names nothing downloadable. */
-const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024
 /** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
 const MAX_EPOCH_SECONDS = 4_102_444_800
 
@@ -4232,7 +4262,7 @@ const writeMediaCore = (
 	fields: { url: number; mimetype: number; fileSha256: number; fileLength?: number; mediaKey?: number; fileEncSha256?: number; directPath?: number; mediaKeyTimestamp?: number; jpegThumbnail?: number; caption?: number },
 	allowedMediaHosts?: ReadonlySet<string>,
 	kind: MediaCoreKind = 'document'
-): void => {
+): Uint8Array | undefined => {
 	const url = reqString(media.url, 'media.url')
 	// HB-1018 addendum 85: the encoder is the public content
 	// boundary, so a locator the downloader itself refuses
@@ -4320,7 +4350,15 @@ const writeMediaCore = (
 	// (see verifyMediaBytesClaims). The plaintext pair
 	// needs no separate enc judgement: its fileEncSha256
 	// equals the fileSha256 the bytes just proved.
-	verifyMediaBytesClaims(mediaBytesOf(media), kind, {
+	// HB-1004 addendum 333: the snapshot is returned to
+	// the builder — the seconds and dimensions readers
+	// judge this same copy, so one build reads
+	// mediaBytes exactly once and every stamped fact
+	// names the blob whose hash was just verified. A
+	// flipping getter used to verify one blob here and
+	// stamp another blob's facts beside its hash.
+	const mediaBytesSnapshot = mediaBytesOf(media)
+	verifyMediaBytesClaims(mediaBytesSnapshot, kind, {
 		fileSha256,
 		...(fileLength !== undefined ? { fileLength } : {}),
 		...(mediaKey !== undefined ? { mediaKey } : {}),
@@ -4386,6 +4424,8 @@ const writeMediaCore = (
 	if (fields.jpegThumbnail !== undefined && jpegThumbnail !== undefined) {
 		writer.bytesField(fields.jpegThumbnail, jpegThumbnail)
 	}
+
+	return mediaBytesSnapshot
 }
 
 interface MediaCoreParsed {
@@ -4691,8 +4731,8 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const input = (content as { video: VideoInput }).video
 			reqRecord(input, 'video')
 			const inner = new ProtoWriter()
-			writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, allowedMediaHosts, 'video')
-			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'video.seconds')
+			const mediaBytesSnapshot = writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, allowedMediaHosts, 'video')
+			const seconds = mediaSecondsOf(input.seconds, mediaBytesSnapshot, 'video.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -4704,7 +4744,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			// HB-1073 addendum 8: absent dimensions stamp
 			// the computed ones; stated dimensions the
 			// bytes refute refuse (mediaDimensionsOf).
-			const { width, height } = mediaDimensionsOf(input.width, input.height, input.mediaBytes)
+			const { width, height } = mediaDimensionsOf(input.width, input.height, mediaBytesSnapshot)
 			if (height !== undefined) {
 				inner.varintField(9, height)
 			}
@@ -4741,8 +4781,8 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const input = (content as { audio: AudioInput }).audio
 			reqRecord(input, 'audio')
 			const inner = new ProtoWriter()
-			writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
-			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'audio.seconds')
+			const mediaBytesSnapshot = writeMediaCore(inner, input, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
+			const seconds = mediaSecondsOf(input.seconds, mediaBytesSnapshot, 'audio.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -5706,8 +5746,8 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			}
 
 			const audioWriter = new ProtoWriter()
-			writeMediaCore(audioWriter, audio as unknown as AudioInput, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
-			const seconds = mediaSecondsOf(audio['seconds'], audio['mediaBytes'], 'stickerAudio.audio.seconds')
+			const mediaBytesSnapshot = writeMediaCore(audioWriter, audio as unknown as AudioInput, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
+			const seconds = mediaSecondsOf(audio['seconds'], mediaBytesSnapshot, 'stickerAudio.audio.seconds')
 			if (seconds !== undefined) {
 				audioWriter.varintField(5, seconds)
 			}
@@ -6029,8 +6069,26 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch, topLevel = false, depth = 0): Uint8Array => {
 	checkDepth(depth)
 	const record = reqRecord(input, 'interactive')
-	const buttonsRaw = record['buttons']
-	const cardsRaw = record['cards']
+	// HB-1004 addendum 338: pin every field read below in
+	// one guarded pass — the buttons/cards reads and the
+	// subtitle/footer/params reads used to run bare, so a
+	// throwing getter escaped this public encoder as a raw
+	// Error while the pinned bodyText/headerTitle reads
+	// (addendum 110) refused structured.
+	let buttonsRaw: unknown
+	let cardsRaw: unknown
+	let headerSubtitleRaw: unknown
+	let footerTextRaw: unknown
+	let messageParamsJsonRaw: unknown
+	try {
+		buttonsRaw = record['buttons']
+		cardsRaw = record['cards']
+		headerSubtitleRaw = record['headerSubtitle']
+		footerTextRaw = record['footerText']
+		messageParamsJsonRaw = record['messageParamsJson']
+	} catch {
+		fail('invalid-interactive', 'interactive buttons/cards could not be read')
+	}
 	// A present-but-malformed field used to be dropped silently: a string
 	// `buttons` or a numeric `headerTitle` encoded as if absent, shipping
 	// a different message than the one the host asked for. Fail structured
@@ -6074,13 +6132,13 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
 	}
 
 	const inner = new ProtoWriter()
-	if (hasHeader || record['headerSubtitle'] !== undefined) {
+	if (hasHeader || headerSubtitleRaw !== undefined) {
 		const header = new ProtoWriter()
 		if (hasHeader) {
 			header.stringField(1, headerTitleRaw as string)
 		}
 
-		const subtitle = optString(record['headerSubtitle'], 'interactive.headerSubtitle')
+		const subtitle = optString(headerSubtitleRaw, 'interactive.headerSubtitle')
 		if (subtitle !== undefined) {
 			header.stringField(2, subtitle)
 		}
@@ -6092,12 +6150,12 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
 		inner.bytesField(2, new ProtoWriter().stringField(1, bodyTextRaw as string).finish())
 	}
 
-	const footerText = optString(record['footerText'], 'interactive.footerText')
+	const footerText = optString(footerTextRaw, 'interactive.footerText')
 	if (footerText !== undefined) {
 		inner.bytesField(3, new ProtoWriter().stringField(1, footerText).finish())
 	}
 
-	if (hasButtons || record['messageParamsJson'] !== undefined) {
+	if (hasButtons || messageParamsJsonRaw !== undefined) {
 		const flow = new ProtoWriter()
 		if (hasButtons) {
 			// HB-795 add. 10: two buttons carrying the same id
@@ -6137,7 +6195,7 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
 			}
 		}
 
-		const messageParamsJson = optString(record['messageParamsJson'], 'interactive.messageParamsJson')
+		const messageParamsJson = optString(messageParamsJsonRaw, 'interactive.messageParamsJson')
 		if (messageParamsJson !== undefined) {
 			flow.stringField(2, messageParamsJson)
 		}
@@ -6455,12 +6513,21 @@ const writeMediaPreviewCore = (
 	media: MediaInput,
 	fields: { mimetype: number; fileLength?: number; jpegThumbnail?: number; caption?: number },
 	kind: MediaCoreKind
-): void => {
+): Uint8Array | undefined => {
 	writer.stringField(fields.mimetype, reqMediaMimetype(media.mimetype, kind))
 	const caption = optMediaText(media.caption, 'media.caption')
 	if (caption !== undefined && fields.caption !== undefined) {
 		writer.stringField(fields.caption, caption)
 	}
+
+	// HB-1004 addendum 333: the preview builder takes
+	// the same single snapshot the full builder does —
+	// mediaBytes is read once here and returned, so
+	// the fileLength judgement below and the seconds
+	// and dimensions readers all judge one copy. A
+	// flipping getter used to verify the length
+	// against one blob and stamp another's facts.
+	const mediaBytesSnapshot = mediaBytesOf(media)
 
 	const fileLength = optCount(media.fileLength, 'media.fileLength')
 	if (fileLength !== undefined) {
@@ -6473,7 +6540,7 @@ const writeMediaPreviewCore = (
 		// claim the full core judges — a length the
 		// held bytes refute refuses here too, so a
 		// relayed preview never restates it.
-		verifyMediaBytesClaims(mediaBytesOf(media), kind, { fileLength })
+		verifyMediaBytesClaims(mediaBytesSnapshot, kind, { fileLength })
 
 		if (fields.fileLength !== undefined) {
 			writer.varintField(fields.fileLength, BigInt(fileLength))
@@ -6484,6 +6551,8 @@ const writeMediaPreviewCore = (
 	if (jpegThumbnail !== undefined && fields.jpegThumbnail !== undefined) {
 		writer.bytesField(fields.jpegThumbnail, jpegThumbnail)
 	}
+
+	return mediaBytesSnapshot
 }
 
 const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | undefined, depth: number): Uint8Array => {
@@ -6521,8 +6590,8 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			const input = (content as { video: VideoInput }).video
 			reqRecord(input, 'video')
 			const inner = new ProtoWriter()
-			writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4, caption: 7, jpegThumbnail: 16 }, 'video')
-			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'video.seconds')
+			const mediaBytesSnapshot = writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4, caption: 7, jpegThumbnail: 16 }, 'video')
+			const seconds = mediaSecondsOf(input.seconds, mediaBytesSnapshot, 'video.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -6534,7 +6603,7 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			// HB-1073 addendum 8: absent dimensions stamp
 			// the computed ones; stated dimensions the
 			// bytes refute refuse (mediaDimensionsOf).
-			const { width, height } = mediaDimensionsOf(input.width, input.height, input.mediaBytes)
+			const { width, height } = mediaDimensionsOf(input.width, input.height, mediaBytesSnapshot)
 			if (height !== undefined) {
 				inner.varintField(9, height)
 			}
@@ -6564,8 +6633,8 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			const input = (content as { audio: AudioInput }).audio
 			reqRecord(input, 'audio')
 			const inner = new ProtoWriter()
-			writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4 }, 'audio')
-			const seconds = mediaSecondsOf(input.seconds, input.mediaBytes, 'audio.seconds')
+			const mediaBytesSnapshot = writeMediaPreviewCore(inner, input, { mimetype: 2, fileLength: 4 }, 'audio')
+			const seconds = mediaSecondsOf(input.seconds, mediaBytesSnapshot, 'audio.seconds')
 			if (seconds !== undefined) {
 				inner.varintField(5, seconds)
 			}
@@ -6733,8 +6802,8 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			}
 
 			const audioWriter = new ProtoWriter()
-			writeMediaPreviewCore(audioWriter, audio as unknown as AudioInput, { mimetype: 2, fileLength: 4 }, 'audio')
-			const seconds = mediaSecondsOf(audio['seconds'], audio['mediaBytes'], 'stickerAudio.audio.seconds')
+			const mediaBytesSnapshot = writeMediaPreviewCore(audioWriter, audio as unknown as AudioInput, { mimetype: 2, fileLength: 4 }, 'audio')
+			const seconds = mediaSecondsOf(audio['seconds'], mediaBytesSnapshot, 'stickerAudio.audio.seconds')
 			if (seconds !== undefined) {
 				audioWriter.varintField(5, seconds)
 			}

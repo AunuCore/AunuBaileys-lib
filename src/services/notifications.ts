@@ -328,7 +328,10 @@ const canonicalGroupAddressOf = (value: unknown): string | undefined => {
 	}
 
 	const segments = parsed.user.split('-')
-	if (segments.length > 2 || segments.some((segment) => !CANONICAL_SENDER_SEGMENT.test(segment))) {
+	// HB-849 addendum 34: a group segment of "0" names
+	// no group — a w:gp2 stanza from 0@g.us passed this
+	// authority gate and emitted updates for the ghost.
+	if (segments.length > 2 || segments.some((segment) => !CANONICAL_SENDER_SEGMENT.test(segment) || segment === '0')) {
 		return undefined
 	}
 
@@ -1231,7 +1234,18 @@ export class NotificationsService implements DomainService {
 						const chatId = metadata.id
 						const chatName = metadata.subject
 						const chatCreation = metadata.creation
-						if (!statementOnce('create', chatId)) {
+						// HB-795 addendum 65: the dedupe keyed on
+						// the group id alone, so a second create
+						// in one stanza carrying different
+						// metadata was swallowed as a duplicate
+						// of the first. The statement is the
+						// metadata the upsert carries — an exact
+						// repeat still dedupes, a restated group
+						// emits its own upsert.
+						const createStatement = JSON.stringify(metadata, (_key, value: unknown) =>
+							value instanceof Uint8Array ? [...value] : value
+						)
+						if (!statementOnce('create', createStatement)) {
 							break
 						}
 
@@ -1920,8 +1934,16 @@ export class NotificationsService implements DomainService {
 				// first container or a blank first field
 				// shadowed the stated settings behind it.
 				// Each field takes the first usable text
-				// across the settings candidates in order.
-				const settings: Record<string, unknown> = {}
+				// inside its own container.
+				// HB-609 addendum 116: the first-usable fill
+				// ran across containers, pairing the first
+				// container's name with the second's
+				// description — a statement the server never
+				// made — and losing the second name. Two
+				// <settings> in one update are two sequential
+				// statements; each container emits its own
+				// fields, and only an exact repeat of the
+				// preceding statement dedupes.
 				for (const { tag: settingsTag, node: settingsNode } of iterateChildren(child)) {
 					if (!spendExamined(budget)) {
 						break
@@ -1931,37 +1953,30 @@ export class NotificationsService implements DomainService {
 						continue
 					}
 
+					const settings: Record<string, unknown> = {}
 					// HB-1018 add. 14: blank settings text states
 					// nothing — it used to be stored as the name /
 					// description fact ' '.
-					if (settings['name'] === undefined) {
-						const name = firstUsableFieldText(settingsNode, 'name', budget)
-						if (name !== undefined) {
-							settings['name'] = name
-						}
+					const name = firstUsableFieldText(settingsNode, 'name', budget)
+					if (name !== undefined) {
+						settings['name'] = name
 					}
 
-					if (settings['description'] === undefined) {
-						const description = firstUsableFieldText(settingsNode, 'description', budget)
-						if (description !== undefined) {
-							settings['description'] = description
-						}
+					const description = firstUsableFieldText(settingsNode, 'description', budget)
+					if (description !== undefined) {
+						settings['description'] = description
 					}
 
-					if (settings['name'] !== undefined && settings['description'] !== undefined) {
-						break
+					// HB-672 add. 2: a <settings/> that parsed
+					// no fields is not a settings change —
+					// emitting an empty settings object would
+					// report a change that never happened.
+					if (
+						Object.keys(settings).length > 0 &&
+						statementOnce('settings', JSON.stringify([settings['name'] ?? '', settings['description'] ?? '']))
+					) {
+						this.emitEvent('newsletter-settings.update', { jid: from, settings }, generation)
 					}
-				}
-
-				// HB-672 add. 2: an <update> whose <settings/> parsed
-				// no fields is not a settings change — emitting an
-				// empty settings object would report a change that
-				// never happened.
-				if (
-					Object.keys(settings).length > 0 &&
-					statementOnce('settings', JSON.stringify([settings['name'] ?? '', settings['description'] ?? '']))
-				) {
-					this.emitEvent('newsletter-settings.update', { jid: from, settings }, generation)
 				}
 			}
 			// A <message> child carries proto-encoded channel content:
@@ -2102,8 +2117,8 @@ export class NotificationsService implements DomainService {
 		// HB-609 addendum 61: reading only the first child let
 		// an unrecorded first child shadow the recorded change
 		// behind it and the callback never fired. Recorded
-		// candidates are tried in order until one yields
-		// devices (the addendum 58 shape); each candidate's
+		// candidates are read in order (the addendum 58
+		// shape); each candidate's
 		// tag is pinned at its single read (HB-1004 addendum
 		// 97), so the action check and the callback payload
 		// name the same tag.
@@ -2112,6 +2127,15 @@ export class NotificationsService implements DomainService {
 		// scan spend it together (the device budget used
 		// to restart per candidate).
 		const budget: ExaminedBudget = { remaining: MAX_ENTRY_EXAMINE }
+		// HB-609 addendum 110: the walk returned after the
+		// first change that yielded devices, so a second
+		// device change in the same stanza (an add beside
+		// a remove, a second add naming other devices) was
+		// lost once the stanza was acked. Every recorded
+		// change now reaches the callback in stanza order;
+		// only an exact repeat of the immediately preceding
+		// statement dedupes (the addendum 62 shape).
+		let lastDevicesStatement: string | undefined
 		for (const { tag: changeTag, node: change } of iterateChildren(node)) {
 			if (!spendExamined(budget)) {
 				break
@@ -2167,8 +2191,11 @@ export class NotificationsService implements DomainService {
 			}
 
 			if (devices.length > 0 && callbackUser !== undefined) {
-				this.invokeCallback(this.options.onDevicesUpdate, generation, { user: callbackUser, action: changeTag, devices })
-				return
+				const statement = JSON.stringify([changeTag, devices])
+				if (statement !== lastDevicesStatement) {
+					lastDevicesStatement = statement
+					this.invokeCallback(this.options.onDevicesUpdate, generation, { user: callbackUser, action: changeTag, devices })
+				}
 			}
 		}
 	}

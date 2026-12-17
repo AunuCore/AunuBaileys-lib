@@ -116,14 +116,6 @@ export interface GroupInviteMessageInput {
     inviteCode: string;
     inviteExpiration?: number;
 }
-/**
- * HB-1081: the per-participant outcome and approval-request
- * parsers shared by the group and community surfaces — the
- * membership_requests_action / membership_approval_requests
- * wire is one shape for both, so one parser serves both
- * (moved here from the community service when the group
- * join-request surface was allocated).
- */
 /** Cap on membership-approval requests read from one response. */
 export declare const MAX_APPROVAL_REQUESTS = 1024;
 /** Read the per-participant outcomes under one named response node. */

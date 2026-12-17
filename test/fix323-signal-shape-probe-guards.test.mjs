@@ -19,7 +19,7 @@ import test from 'node:test'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const GROUP = '120363001@g.us'
-const SENDER = '628111'
+const SENDER = '628111.1' // HB-729 add.47: holders are canonical peer ids
 const enc = new TextEncoder()
 const dec = new TextDecoder()
 
@@ -94,7 +94,7 @@ const genuineSenderState = async () => {
 	const receiver = new EngineSignalProvider(receiverStore)
 	const { distributionMessage } = await sender.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, SENDER, distributionMessage)
-	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:${SENDER}.1`)
+	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:${SENDER}`)
 	assert.ok(state)
 	return { sender, state }
 }

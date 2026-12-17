@@ -29,6 +29,7 @@ import { TypedBus } from '../dist/esm/bus/index.js'
 import { IdentityMap } from '../dist/esm/identity/index.js'
 import { KernelError, SessionError, SignalError, TransportError } from '../dist/esm/kernel/errors.js'
 import { ProtoWriter } from '../dist/esm/kernel/session/proto.js'
+import { generateX25519KeyPair } from '../dist/esm/kernel/session/index.js'
 import { buildOutgoing, relayOutgoing } from '../dist/esm/services/content.js'
 import { AIRichBuilder, ButtonBuilder, ButtonV2Builder, CarouselBuilder } from '../dist/esm/services/message-builder.js'
 import { buildMessageProto, contentKindOf, parseMessageProto } from '../dist/esm/services/message-proto.js'
@@ -500,6 +501,38 @@ const makeRealRig = async (serviceOptions = {}) => {
 	return { a, b, port, bus, events, service, resets: () => resets }
 }
 
+const readFields = (body) => {
+	const out = []
+	let i = 0
+	while (i < body.length) {
+		const tag = body[i]
+		const field = tag >> 3
+		const wire = tag & 7
+		i += 1
+		if (wire === 0) {
+			const start = i
+			while (body[i] & 0x80) i += 1
+			i += 1
+			out.push({ field, wire, start, end: i })
+		} else if (wire === 2) {
+			let len = 0
+			let shift = 0
+			while (body[i] & 0x80) {
+				len |= (body[i] & 0x7f) << shift
+				shift += 7
+				i += 1
+			}
+			len |= (body[i] & 0x7f) << shift
+			i += 1
+			out.push({ field, wire, start: i, end: i + len })
+			i += len
+		} else {
+			break
+		}
+	}
+	return out
+}
+
 const stanzaFromB = async (b, protoBytes, id) => {
 	const encrypted = await b.encryptForPeer(A_ID, protoBytes)
 	return {
@@ -605,17 +638,27 @@ test('HB-609 add.3 control: a genuinely undecryptable message still counts towar
 	// must still count, escalate and recover. This pins the
 	// routing selective: only the two validation codes take the
 	// non-escalating path. The genuine first message on B's new
-	// chain lands first: a corrupted FIRST message on a provably
-	// fresh chain is HB-609 add. 40 territory (invalid-ciphertext,
-	// no strike), so the corrupted follow-ups (counters 1..3,
-	// ephemeral garbled into an unprovable provenance) are the
-	// genuine-strike pattern this control pins.
+	// chain lands first. Batch 3.0.27 (HB-609 add. 111) widened
+	// the fresh-chain content verdict to the whole skip window:
+	// a garbled ephemeral whose previousCounter still continues
+	// the stored chain is provably content-only now. The
+	// genuine-strike pattern is therefore an unprovable
+	// provenance — a fabricated ephemeral whose
+	// previousCounter continues no stored chain.
 	port.inject(await stanzaFromB(b, buildOutgoing({ text: 'pembuka rantai' }).protoBytes, 'OK-1'))
 	await waitFor(() => events.upserts.some((m) => m.id === 'OK-1'), 'genuine first message on the new chain commits')
 	for (const id of ['BAD-1', 'BAD-2', 'BAD-3']) {
 		const stanza = await stanzaFromB(b, buildOutgoing({ text: `bad ${id}` }).protoBytes, id)
-		const body = new Uint8Array(stanza.content[0].content)
-		body[Math.floor(body.length / 2)] ^= 0xff
+		let body = new Uint8Array(stanza.content[0].content)
+		// Fabricate the ephemeral (field 1 bytes at offset 3)
+		// and rewrite previousCounter (field 3) to continue no
+		// stored chain: provenance is unprovable, so the engine
+		// MAC failure is a genuine strike.
+		const fake = generateX25519KeyPair().publicKey
+		body.set(fake.length === 33 ? fake : Uint8Array.from([5, ...fake]), 3)
+		const fields = readFields(body.subarray(1))
+		const pc = fields.find((field) => field.field === 3)
+		body = Uint8Array.from([...body.subarray(0, pc.start + 1), 7, ...body.subarray(pc.end + 1)])
 		stanza.content[0].content = body
 		port.inject(stanza)
 	}

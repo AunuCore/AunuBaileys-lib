@@ -86,10 +86,16 @@ test('HB-1015 add.25: duplicate, escaped-equivalent and nested keys refuse in ho
 	await seed('{"keyId":1,"holders":[],"meta":{"x":1,"x":2}}')
 	await rejectsWithCode(auth.signalStore.loadGroupSenderKeyHolders('g1'), 'auth-state/corrupt-record', 'duplicate')
 
-	await seed('{"keyId":1,"holders":["a{\\"x\\":1}"]}')
+	// Batch 3.0.27 (HB-729 add.47): holders must be canonical
+	// peer ids, so the braces-in-a-string control rides a
+	// canonical holder; a non-canonical holder string now
+	// refuses as a corrupt record on its own.
+	await seed('{"keyId":1,"holders":["628111.1"]}')
 	const loaded = await auth.signalStore.loadGroupSenderKeyHolders('g1')
 	assert.equal(loaded.keyId, 1, 'braces inside a string value are not keys')
-	assert.deepEqual(loaded.holders, ['a{"x":1}'])
+	assert.deepEqual(loaded.holders, ['628111.1'])
+	await seed('{"keyId":1,"holders":["a{\\"x\\":1}"]}')
+	await rejectsWithCode(auth.signalStore.loadGroupSenderKeyHolders('g1'), 'auth-state/corrupt-record', 'holder')
 })
 
 test('HB-1015 add.25: duplicate keys refuse in stored session and tombstone texts', async () => {

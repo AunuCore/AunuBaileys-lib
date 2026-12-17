@@ -61,6 +61,18 @@ const LOW_ORDER_PROBE_PRIVATE_KEY: KeyObject = createPrivateKey({
 })
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
 
+// HB-982 addendum 156: the low-order verdict is a pure
+// function of the 32 u bytes, but each verdict costs a DH.
+// The session guard asks it for every chain key of a record
+// (up to 256 chains x 128 entries), so a cap-legal record
+// forced tens of thousands of DH operations per save/load
+// and blocked the guard for seconds. Verdicts are memoised
+// by the u bytes themselves (public material, no secret) in
+// a bounded map, the pairVerdictCache discipline below: a
+// repeated verdict is a map lookup, never a second DH.
+const LOW_ORDER_VERDICT_CACHE_MAX = 8192
+const lowOrderVerdictCache = new Map<string, boolean>()
+
 export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
 	try {
 		if (intrinsicByteLength(uCoordinate) !== 32) return true
@@ -69,13 +81,28 @@ export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
 		// makes the measured bytes the judged bytes even for
 		// a view whose accessors lie about its contents.
 		const u = new Uint8Array(uCoordinate)
+		const cacheKey = Buffer.from(u).toString('hex')
+		const cached = lowOrderVerdictCache.get(cacheKey)
+		if (cached !== undefined) {
+			return cached
+		}
+
 		const publicKey = createPublicKey({
 			key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(u)]),
 			format: 'der',
 			type: 'spki'
 		})
 		const shared = diffieHellman({ privateKey: LOW_ORDER_PROBE_PRIVATE_KEY, publicKey })
-		return shared.every((byte) => byte === 0)
+		const verdict = shared.every((byte) => byte === 0)
+		if (lowOrderVerdictCache.size >= LOW_ORDER_VERDICT_CACHE_MAX) {
+			const oldest = lowOrderVerdictCache.keys().next().value
+			if (oldest !== undefined) {
+				lowOrderVerdictCache.delete(oldest)
+			}
+		}
+
+		lowOrderVerdictCache.set(cacheKey, verdict)
+		return verdict
 	} catch {
 		return true
 	}
@@ -107,6 +134,52 @@ export const isCanonicalCurvePoint = (uCoordinate: Uint8Array): boolean => {
 			if (byte < 0xff) return true
 		}
 		return (u[0] as number) < 0xed
+	} catch {
+		return false
+	}
+}
+
+/**
+ * HB-974 addendum 68: symmetric key material filled with one
+ * corruption byte derives every message key from public
+ * constants, exactly like the all-zero material addendum 57
+ * refuses. The two fills corruption actually produces are
+ * 0x00 (zero-filled memory, file holes) and 0xff (erased
+ * flash); both are publicly derivable, so every boundary
+ * that refused all-zero material refuses these fills too.
+ */
+export const isZeroOrErasedFillBytes = (bytes: Uint8Array): boolean => {
+	try {
+		const copy = new Uint8Array(bytes)
+		if (copy.byteLength === 0) return false
+		const first = copy[0] as number
+		if (first !== 0 && first !== 0xff) return false
+		return copy.every((byte) => byte === first)
+	} catch {
+		return false
+	}
+}
+
+/**
+ * HB-974 addendum 67: a private key whose X25519 clamp lands
+ * on the publicly known scalar 2^254 — the all-zero key and
+ * its clamp twins (low three bits of byte 0 and every bit
+ * but 254 clear) — derives a public key anyone can compute,
+ * so its pair proof proves nothing: anyone can sign as this
+ * identity, forge group messages, or derive its DH secrets.
+ * Zero-filled store corruption must read as corruption, not
+ * as a publicly derivable identity.
+ */
+export const isPubliclyDerivablePrivateKey = (privateKey: Uint8Array): boolean => {
+	try {
+		if (intrinsicByteLength(privateKey) !== 32) return false
+		const bytes = new Uint8Array(privateKey)
+		if (((bytes[0] as number) & 0xf8) !== 0) return false
+		for (let index = 1; index < 31; index += 1) {
+			if (bytes[index] !== 0) return false
+		}
+
+		return ((bytes[31] as number) & 0x3f) === 0
 	} catch {
 		return false
 	}
@@ -173,8 +246,27 @@ export const mergeEvictedRanges = (ranges: EvictedIterationRange[]): EvictedIter
 	return merged
 }
 
-export const evictedRangesContain = (ranges: EvictedIterationRange[], iteration: number): boolean =>
-	ranges.some((range) => iteration >= range.from && iteration <= range.through)
+/**
+ * HB-982 addendum 155: membership is a bounded scan.
+ * Ranges are written under MAX_EVICTED_RANGES, so an
+ * over-cap list is a corrupt host value, never a
+ * verdict source — examining past the cap only burns
+ * CPU on the decrypt path (a 200.000-entry list was
+ * scanned whole per message). The scan reads by index
+ * under the same count-while-iterating budget, so a
+ * hostile iterator is never consulted either.
+ */
+export const evictedRangesContain = (ranges: EvictedIterationRange[], iteration: number): boolean => {
+	let examined = 0
+	for (let index = 0; index < ranges.length; index += 1) {
+		examined += 1
+		if (examined > MAX_EVICTED_RANGES) break
+		const range = ranges[index] as EvictedIterationRange
+		if (iteration >= range.from && iteration <= range.through) return true
+	}
+
+	return false
+}
 
 export const noteEvictedRange = (
 	ranges: EvictedIterationRange[] | undefined,
@@ -185,6 +277,61 @@ export const noteEvictedRange = (
 /** The ranges a legacy scalar-only record stands for. */
 export const legacyEvictedRanges = (evictedThrough: number | undefined): EvictedIterationRange[] =>
 	evictedThrough === undefined ? [] : [{ from: 0, through: evictedThrough }]
+
+/**
+ * HB-627 addendum 26: the sender-key watermark and its
+ * ranges are one record written two ways — production keeps
+ * the scalar at the largest range end behind the oldest
+ * retained skipped entry (syncSkippedEvictionScalar), and
+ * classification reads the ranges when present. A foreign
+ * state whose two spellings disagree (watermark 50 over
+ * ranges [0..10], or empty ranges under a watermark)
+ * inverts replay-vs-evicted classification for the
+ * iterations between them, so the guards cross-check them:
+ * empty ranges carry no watermark, and a present watermark
+ * is exactly that largest range end.
+ */
+export const senderEvictionCoherent = (
+	ranges: EvictedIterationRange[] | undefined,
+	watermark: number | undefined,
+	oldestRetainedIteration: number | undefined
+): boolean => {
+	if (ranges === undefined) return true
+	if (ranges.length === 0) return watermark === undefined
+	if (watermark === undefined) return true
+	let expected: number | undefined
+	for (const range of ranges) {
+		if (oldestRetainedIteration === undefined || range.through < oldestRetainedIteration) {
+			expected = expected === undefined ? range.through : Math.max(expected, range.through)
+		}
+	}
+
+	return watermark === expected
+}
+
+/**
+ * HB-627 addendum 26: the tombstone mirror of the sender
+ * rule. A partial prune's ranges name exactly the counters
+ * it shed, so their largest end is the watermark; a
+ * whole-chain prune's ranges name only the slots the chain
+ * still held, below its final counter, so any end at or
+ * below the watermark coheres (the through bound itself is
+ * checked beside this).
+ */
+export const tombstoneEvictionCoherent = (
+	ranges: EvictedIterationRange[] | undefined,
+	watermark: number,
+	wholeChain: boolean
+): boolean => {
+	if (ranges === undefined || wholeChain) return true
+	if (ranges.length === 0) return false
+	let largestThrough = -1
+	for (const range of ranges) {
+		largestThrough = Math.max(largestThrough, range.through)
+	}
+
+	return largestThrough === watermark
+}
 
 export interface SenderKeyState {
 	keyId: number
@@ -438,8 +585,8 @@ export const assertSenderKeyStateConsistent = (
 	// refuses — a save that accepted it landed a state no
 	// load can use, exactly the divergence this mirror
 	// exists to prevent.
-	if (state.chainKey.every((byte) => byte === 0)) {
-		fail('chainKey is all zero')
+	if (isZeroOrErasedFillBytes(state.chainKey)) {
+		fail('chainKey is zero or erased-flash fill')
 	}
 
 	let previousSkippedIteration = -1
@@ -448,8 +595,8 @@ export const assertSenderKeyStateConsistent = (
 		// key — an all-zero slot decrypts under keys derived
 		// from a public constant, so a forged body with a
 		// publicly computable MAC is accepted as genuine.
-		if (entry.messageKey.every((byte) => byte === 0)) {
-			fail('a skipped message key is all zero')
+		if (isZeroOrErasedFillBytes(entry.messageKey)) {
+			fail('a skipped message key is zero or erased-flash fill')
 		}
 		if (entry.iteration >= state.iteration) {
 			fail('a skipped message key entry is not behind the chain iteration')
@@ -493,12 +640,19 @@ export const assertSenderKeyStateConsistent = (
 	// range over a held key would answer no-sender-key
 	// for a redelivery whose key is right here).
 	if (state.skippedEvictedRanges !== undefined) {
-		if (state.skippedEvictedRanges.length > MAX_EVICTED_RANGES) {
-			fail('the skipped-key eviction ranges exceed the written cap')
-		}
-
+		// HB-982 addendum 155: count while iterating — a
+		// hostile array whose length claims a handful
+		// while its iterator yields 200.000 ranges walked
+		// whole behind the length check. The cap binds
+		// the pulls, not the claimed length.
+		let examinedRanges = 0
 		let previousThrough = -1
 		for (const range of state.skippedEvictedRanges) {
+			examinedRanges += 1
+			if (examinedRanges > MAX_EVICTED_RANGES) {
+				fail('the skipped-key eviction ranges exceed the written cap')
+			}
+
 			if (range.from > range.through || range.through >= state.iteration || range.from <= previousThrough) {
 				fail('the skipped-key eviction ranges are not sorted behind the chain iteration')
 			}
@@ -510,6 +664,16 @@ export const assertSenderKeyStateConsistent = (
 			if (evictedRangesContain(state.skippedEvictedRanges, entry.iteration)) {
 				fail('a skipped-key eviction range covers a retained skipped entry')
 			}
+		}
+
+		// HB-627 addendum 26: the watermark and the ranges
+		// must tell the same eviction story — classification
+		// reads the ranges, so a watermark naming evictions
+		// the ranges do not (or empty ranges under one)
+		// answers replayed-message for iterations that were
+		// genuinely shed, and evicted for consumed ones.
+		if (!senderEvictionCoherent(state.skippedEvictedRanges, state.skippedEvictedThrough, oldestSkipped?.iteration)) {
+			fail('the skipped-key eviction watermark does not cohere with its evicted ranges')
 		}
 	}
 
@@ -596,8 +760,8 @@ export const assertSenderKeyStateConsistent = (
 		// the same refusal as the state's — the distribution
 		// parser refuses an all-zero chain key, so a snapshot
 		// carrying one is not a distribution a peer accepts.
-		if (snapshotChainKey.every((byte) => byte === 0)) {
-			fail('distributionMessage chainKey is all zero')
+		if (isZeroOrErasedFillBytes(snapshotChainKey)) {
+			fail('distributionMessage chainKey is zero or erased-flash fill')
 		}
 		const snapshotSigningKey = decodeField(snapshot['signingPublicKey'], 33, true)
 		if (
@@ -629,6 +793,15 @@ export const assertSenderKeyStateConsistent = (
 	}
 
 	if (state.signingPrivateKey !== undefined) {
+		// HB-974 addendum 67: a zero (or clamp-twin) signing
+		// private key passes the pair probe below under its
+		// publicly derivable public key — anyone could forge
+		// this chain's group messages. Refuse it before the
+		// probe, like every other private-key boundary.
+		if (isPubliclyDerivablePrivateKey(state.signingPrivateKey)) {
+			fail('signingPrivateKey is publicly derivable')
+		}
+
 		let pairWhole = false
 		try {
 			const probe = new TextEncoder().encode('sender-key signing pair probe')
@@ -673,6 +846,16 @@ const PAIR_VERDICT_CACHE_MAX = 8192
 const pairVerdictCache = new Map<string, boolean>()
 
 export const isKeyPairConsistent = (publicKey: Uint8Array, privateKey: Uint8Array): boolean => {
+	// HB-974 addendum 67: the pair proof below cannot tell a
+	// genuine pair from the zero private key paired with its
+	// publicly derivable public key — the clamp makes the
+	// proof verify for a scalar anyone can compute. A
+	// publicly derivable private is inconsistent by
+	// definition, whatever public key it is paired with.
+	if (isPubliclyDerivablePrivateKey(privateKey)) {
+		return false
+	}
+
 	// HB-625 addendum 20: the cache key frames both lengths. The
 	// bare concatenation let a re-split pair (pub[0..32],
 	// pub[32]||priv) inherit the genuine 33/32 pair's cached
@@ -913,8 +1096,8 @@ export const assertSerializedSessionConsistent = (
 		// HB-974 addendum 57: mirror the load guard — an
 		// all-zero root key accepted here would be a
 		// record every load then refuses.
-		if ((ratchet['rootKey'] as Uint8Array).every((byte) => byte === 0)) {
-			fail('a session entry rootKey is all zero')
+		if (isZeroOrErasedFillBytes(ratchet['rootKey'] as Uint8Array)) {
+			fail('a session entry rootKey is zero or erased-flash fill')
 		}
 		const ephemeral = rec(ratchet['ephemeralKeyPair'], 'a session entry ephemeralKeyPair is missing')
 		if (!isPublicKey(ephemeral['pubKey'])) fail('a session entry ephemeral pubKey is not a 33-byte prefixed public key')
@@ -1005,8 +1188,8 @@ export const assertSerializedSessionConsistent = (
 				// HB-974 addendum 57: zeroed chain key
 				// material is refused at save, mirroring
 				// the load guard's corrupt-session.
-				if ((keyMaterial as Uint8Array).every((byte) => byte === 0)) {
-					fail('a chain key is all zero')
+				if (isZeroOrErasedFillBytes(keyMaterial as Uint8Array)) {
+					fail('a chain key is zero or erased-flash fill')
 				}
 			}
 			if (chainType === 1) {
@@ -1027,13 +1210,24 @@ export const assertSerializedSessionConsistent = (
 				fail('a chain holds too many skipped message keys')
 			}
 			const chainCounter = chainKey['counter'] as number
+			const chainHasMaterial = keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false
 			for (const [slot, messageKey] of Object.entries(messageKeys)) {
 				// HB-636 addendum 33: the bound is the load
 				// guard's strict one — a slot AT the chain
 				// counter resurrects a consumed key, and
 				// accepting it here stored a record every
 				// load then refused.
-				if (!/^(0|[1-9]\d*)$/.test(slot) || Number(slot) >= chainCounter) {
+				// HB-982 addendum 157: the load guard's one
+				// honest exception binds here too — a
+				// material-less receiving chain closed by a
+				// ratchet step holds the buffered key for
+				// exactly its counter; refusing it rejected
+				// the record the step produced.
+				if (
+					!/^(0|[1-9]\d*)$/.test(slot) ||
+					Number(slot) > chainCounter ||
+					(Number(slot) === chainCounter && !(chainType === 2 && !chainHasMaterial))
+				) {
 					fail('a stored message key slot is not a canonical counter within the chain')
 				}
 				if (measure(messageKey) !== 32) {
@@ -1043,8 +1237,8 @@ export const assertSerializedSessionConsistent = (
 				// key itself — an all-zero slot is a publicly
 				// derivable key, refused here like the zero
 				// chain material above.
-				if ((messageKey as Uint8Array).every((byte) => byte === 0)) {
-					fail('a stored message key is all zero')
+				if (isZeroOrErasedFillBytes(messageKey as Uint8Array)) {
+					fail('a stored message key is zero or erased-flash fill')
 				}
 			}
 		}

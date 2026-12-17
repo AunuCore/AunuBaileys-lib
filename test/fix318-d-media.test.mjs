@@ -301,20 +301,31 @@ test('HB-878 add. 8: a whitespace-only direct_path beside a valid url counts as 
 	}
 })
 
-test('HB-878 add. 8 controls: blank locators alone and a malformed direct_path stay invalid-response', async () => {
+test('HB-878 add. 8 controls: blank locators alone stay invalid-response; a malformed direct_path beside a valid url is dropped', async () => {
 	for (const payload of [
 		{ direct_path: '   ' },
-		{ direct_path: '   ', url: '   ' },
-		{ direct_path: 'dl/ok', url: 'https://mmg.whatsapp.net/dl/ok' }
+		{ direct_path: '   ', url: '   ' }
 	]) {
 		const { media } = uploadWithPayload(payload)
 		await assert.rejects(() => upload(media), hasCode('service/invalid-response'))
 	}
+	// Batch 3.0.27 (HB-878 add.27): a broken non-blank locator beside
+	// a valid companion is dropped and the pair re-derived — the
+	// relative direct_path never embeds verbatim.
+	const { media } = uploadWithPayload({ direct_path: 'dl/ok', url: 'https://mmg.whatsapp.net/dl/ok' })
+	const out = await upload(media)
+	assert.equal(out.url, 'https://mmg.whatsapp.net/dl/ok')
+	assert.equal(out.directPath, '/dl/ok')
 })
 
-test('HB-1018 add. 15: a padded upload-response url is refused instead of embedded verbatim', async () => {
+test('HB-1018 add. 15: a padded upload-response url is never embedded verbatim', async () => {
+	// Batch 3.0.27 (HB-878 add.27): the padded url is dropped and
+	// rebuilt clean from host + directPath; the padding never
+	// reaches the returned locator.
 	const { media } = uploadWithPayload({ direct_path: '/dl/ok', url: ' https://mmg.whatsapp.net/dl/ok ' })
-	await assert.rejects(() => upload(media), hasCode('service/invalid-response'))
+	const padded = await upload(media)
+	assert.equal(padded.url, 'https://up.example.test/dl/ok')
+	assert.equal(padded.directPath, '/dl/ok')
 
 	const control = uploadWithPayload({ direct_path: '/dl/ok', url: 'https://mmg.whatsapp.net/dl/ok' })
 	const out = await upload(control.media)

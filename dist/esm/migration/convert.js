@@ -26,7 +26,7 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js';
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { MAX_APP_STATE_COLLECTIONS, MAX_APP_STATE_SYNC_KEYS, MAX_EPOCH_SECONDS, normalizeCredentials, normalizeKeyMaterial, snapshotCredentials } from '../kernel/session/creds.js';
-import { assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, isCanonicalCurvePoint, isKeyPairConsistent, isLowOrderCurvePoint, MAX_EVICTED_RANGES } from '../signal/signal-store.js';
+import { assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, isCanonicalCurvePoint, isKeyPairConsistent, isLowOrderCurvePoint, MAX_EVICTED_RANGES, mergeEvictedRanges } from '../signal/signal-store.js';
 // Collection budgets mirror the v3 store caps (invariant A): a source
 // directory larger than the target store is rejected per component
 // past the cap instead of being silently truncated by eviction.
@@ -214,10 +214,17 @@ const createDestinationKeys = () => ({
  */
 const normalizePeerIdentityIdentifier = (rawName, explicitDevice) => {
     const userPart = rawName.split('@')[0] ?? '';
-    const name = userPart.split(/[:.]/)[0] ?? '';
-    if (!PEER_NAME_PATTERN.test(name)) {
+    const rawPeerName = userPart.split(/[:.]/)[0] ?? '';
+    if (!PEER_NAME_PATTERN.test(rawPeerName)) {
         return undefined;
     }
+    // HB-975 addendum 81: a purely numeric name is a decimal
+    // user part, and the provider's canonical spelling
+    // carries no leading zero (HB-1027 addendum 4) — a pin
+    // stored under '00628222.5' is never hit by the
+    // provider's '628222.5' lookup, silently dropping the
+    // peer's identity-change protection.
+    const name = /^[0-9]+$/.test(rawPeerName) ? rawPeerName.replace(/^0+(?=[0-9])/, '') : rawPeerName;
     let device;
     if (explicitDevice !== undefined) {
         if (typeof explicitDevice !== 'number' ||
@@ -779,7 +786,14 @@ const peerAddressFromUserPart = (userPart) => {
     if (!match) {
         return undefined;
     }
-    const name = match[1];
+    // HB-975 addendum 81: the provider canonicalises a
+    // purely numeric peer name by stripping leading zeros
+    // (HB-1027 addendum 4) — rendering the legacy spelling
+    // verbatim stored the session (and every sender-key
+    // state through this same parse) at a ghost address no
+    // provider lookup ever queries.
+    const rawName = match[1];
+    const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
     let device = 1;
     if (match[2] !== undefined) {
         // The device is range-sanitised at this boundary: an
@@ -1116,16 +1130,14 @@ const senderKeyStateFromRecord = (value) => {
             state.skippedMessageKeys.sort((a, b) => a.iteration - b.iteration);
             const dropped = state.skippedMessageKeys.slice(0, state.skippedMessageKeys.length - MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
             state.skippedMessageKeys = state.skippedMessageKeys.slice(-MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
-            const ranges = [];
-            for (const entry of dropped) {
-                const last = ranges[ranges.length - 1];
-                if (last !== undefined && entry.iteration === last.through + 1) {
-                    last.through = entry.iteration;
-                }
-                else {
-                    ranges.push({ from: entry.iteration, through: entry.iteration });
-                }
-            }
+            // HB-627 addendum 25: sparse dropped iterations
+            // built one range each — past the 256-range cap
+            // the consistency guard rejected the whole state
+            // although mergeEvictedRanges coarsens ranges to
+            // the cap by bridging the smallest gaps. The
+            // watermark still names the last dropped entry,
+            // never a coarsened range width.
+            const ranges = mergeEvictedRanges(dropped.map((entry) => ({ from: entry.iteration, through: entry.iteration })));
             state.skippedEvictedThrough = dropped[dropped.length - 1].iteration;
             state.skippedEvictedRanges = ranges;
         }
@@ -1359,8 +1371,28 @@ const isValidLidMappingPair = (pnJid, lidJid) => {
     // 1-32 digits; an unbounded digit check let a 33-digit user
     // through conversion and apply pre-validation, to be refused
     // by link() only after every other write had landed.
-    const numericUser = (jid) => /^[0-9]{1,32}$/.test(jid.split('@')[0]?.split(':')[0] ?? '');
+    // HB-975 addendum 79: the mirror must carry the identity
+    // map's canonical domain whole — a leading-zero user (and
+    // user "0", HB-1027 addendum 8) passed the digit check
+    // here, landed every write, and only then met link()'s
+    // refusal, stranding the migration half-applied.
+    const numericUser = (jid) => /^[1-9][0-9]{0,31}$/.test(jid.split('@')[0]?.split(':')[0] ?? '');
     return classifyAddress(pnJid) === 'user-pn' && classifyAddress(lidJid) === 'user-lid' && numericUser(pnJid) && numericUser(lidJid);
+};
+/**
+ * HB-975 addendum 80: the identity map keys pairs by their
+ * canonical form (device stripped, hosted servers folded to
+ * the plain class), so collision dedup must judge that form
+ * too — raw-string dedup let '628111@hosted' beside
+ * '628111@s.whatsapp.net' through as a second mapping, and
+ * the later link silently displaced the first pair while the
+ * summary counted both.
+ */
+const canonicalLidMappingKey = (jid) => {
+    const user = jid.split('@')[0]?.split(':')[0] ?? '';
+    const server = jid.split('@')[1] ?? '';
+    const folded = server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server;
+    return `${user}@${folded}`;
 };
 const convertLidMappingFile = async (dir, name, pn, result, report, seen) => {
     // The predecessor writes a `<lid>_reverse` bookkeeping file beside
@@ -1401,12 +1433,12 @@ const convertLidMappingFile = async (dir, name, pn, result, report, seen) => {
     // that mapping when linked (the identity map cleans up the stale
     // reverse entry), so the collision is rejected here instead of
     // silently dropping the first pair at apply time.
-    if (seen.lidPns.has(pnJid) || seen.lidLids.has(lidJid)) {
+    if (seen.lidPns.has(canonicalLidMappingKey(pnJid)) || seen.lidLids.has(canonicalLidMappingKey(lidJid))) {
         report.add(`lid-mapping/${pn}`, 'rejected', 'LID mapping shares a phone-number or LID side with an earlier mapping; the first pair is kept and this one does not displace it', name);
         return;
     }
-    seen.lidPns.add(pnJid);
-    seen.lidLids.add(lidJid);
+    seen.lidPns.add(canonicalLidMappingKey(pnJid));
+    seen.lidLids.add(canonicalLidMappingKey(lidJid));
     result.lidMappings.push({ pnJid, lidJid });
     report.add(`lid-mapping/${pn}`, 'moved', 'LID<->PN mapping carried over as conversion data; applied when the caller supplies an identity map', name);
 };
@@ -1982,7 +2014,17 @@ export const applyMigration = async (result, targets) => {
         const mergedCollections = { ...(creds.appStateCollections ?? {}) };
         for (const [name, record] of Object.entries(migratedAppStateCollections)) {
             const existing = mergedCollections[name];
-            if (existing && (existing.version !== record.version || existing.hash !== record.hash)) {
+            // HB-975 addendum 82: the collection hash is a
+            // fold over indexValueMap, so equal version+hash
+            // over different maps is incoherent — one side is
+            // corrupt. Comparing only version+hash let the
+            // migrated map silently overwrite the creds map,
+            // installing a basis its own hash does not fold
+            // to; the map itself joins the conflict verdict.
+            const mapsDiverge = existing !== undefined &&
+                (Object.keys(existing.indexValueMap).length !== Object.keys(record.indexValueMap).length ||
+                    Object.entries(record.indexValueMap).some(([mapKey, mapValue]) => existing.indexValueMap[mapKey] !== mapValue));
+            if (existing && (existing.version !== record.version || existing.hash !== record.hash || mapsDiverge)) {
                 badResult('applyMigration result.appStateSyncVersions conflicts with a collection already in result.creds', 'appStateSyncVersions');
             }
             mergedCollections[name] = record;
@@ -2794,11 +2836,15 @@ export const applyMigration = async (result, targets) => {
         const appliedLidPns = new Set();
         const appliedLidLids = new Set();
         for (const mapping of lidMappings) {
-            if (appliedLidPns.has(mapping.pnJid) || appliedLidLids.has(mapping.lidJid)) {
+            // HB-975 addendum 80: collisions judge the
+            // canonical key the identity map links by — a
+            // hosted spelling of an applied PN is the same
+            // pair side, not a second mapping to count.
+            if (appliedLidPns.has(canonicalLidMappingKey(mapping.pnJid)) || appliedLidLids.has(canonicalLidMappingKey(mapping.lidJid))) {
                 continue;
             }
-            appliedLidPns.add(mapping.pnJid);
-            appliedLidLids.add(mapping.lidJid);
+            appliedLidPns.add(canonicalLidMappingKey(mapping.pnJid));
+            appliedLidLids.add(canonicalLidMappingKey(mapping.lidJid));
             await applySave('lid-mapping', () => linkIdentity.call(identityMapRaw, mapping.pnJid, mapping.lidJid));
             lidMappingCount += 1;
         }

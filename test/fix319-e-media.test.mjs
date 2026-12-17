@@ -191,13 +191,21 @@ test('HB-1018 add. 25: control-bearing media_conn auth and upload-response locat
 	await assert.rejects(() => upload(badAuth.media), hasCode('service/invalid-response'))
 	assert.equal(badAuth.fetches(), 0)
 
+	// Batch 3.0.27 (HB-878 add.27): a control-bearing locator beside
+	// a valid companion is dropped and the pair re-derived clean;
+	// the control byte never reaches the returned locator.
 	for (const payload of [
 		{ direct_path: '/dl/\u0001ok', url: 'https://mmg.whatsapp.net/dl/ok' },
 		{ direct_path: '/dl/ok', url: 'https://mmg.whatsapp.net/dl/\u0001ok' }
 	]) {
 		const { media } = uploadService(payload)
-		await assert.rejects(() => upload(media), hasCode('service/invalid-response'))
+		const out = await upload(media)
+		assert.ok(out.url.endsWith('/dl/ok') && !out.url.includes('\u0001'), `control byte survived in ${out.url}`)
+		assert.equal(out.directPath, '/dl/ok')
 	}
+	// Both locators control-bearing: nothing valid to derive from.
+	const both = uploadService({ direct_path: '/dl/\u0001ok', url: 'https://mmg.whatsapp.net/dl/\u0001ok' })
+	await assert.rejects(() => upload(both.media), hasCode('service/invalid-response'))
 })
 
 test('HB-1018 add. 25: photo-reaction key/descriptor and sound-sticker url/jid refuse controls', async () => {

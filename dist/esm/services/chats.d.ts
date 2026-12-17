@@ -149,7 +149,7 @@ export interface TcTokenManagerDeps {
     store: TcTokenStorePort;
     /** Session query for the issuance iq; without it issuance is a structured refusal. */
     query?: (node: BinaryNode) => Promise<BinaryNode>;
-    /** Clock override (ms); a non-finite reading falls back to the wall clock. */
+    /** Clock override (ms); a throwing, non-finite or out-of-domain reading falls back to the wall clock. */
     now?: () => number;
     /**
      * Storage-JID resolver (the LID resolution the donor keys

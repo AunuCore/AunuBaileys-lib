@@ -969,25 +969,36 @@ const mp4TkhdDimensions = (bytes, box) => {
     const height = readU32BE(bytes, widthOffset + 4) >>> 16;
     return width > 0 && height > 0 ? { width, height } : undefined;
 };
-/** Whether an mdia's hdlr names a video track. */
-const mp4TrackIsVideo = (bytes, mdia, budget) => {
+/**
+ * What an mdia's hdlr names (HB-1073 addendum 13):
+ * 'video' for a vide handler, 'explicit-other' when
+ * an hdlr is present but names something else (or is
+ * too short to read its handler type), and 'absent'
+ * when the walk found no hdlr at all. The three
+ * states matter because the dimension fallback
+ * exists for tracks no handler names — a handler
+ * that explicitly names soun/hint is a naming, not
+ * an absence, and its track's dimensions are not
+ * video dimensions.
+ */
+const mp4TrackHandler = (bytes, mdia, budget) => {
     let offset = mdia.start;
     while (offset + 8 <= mdia.end) {
         budget.examined += 1;
         if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
-            return false;
+            return 'absent';
         }
         const box = mp4BoxAt(bytes, offset, mdia.end);
         if (box === undefined) {
-            return false;
+            return 'absent';
         }
         if (box.type === 'hdlr') {
             // version/flags (4) + pre_defined (4) + handler_type.
-            return box.start + 12 <= box.end && fourCCBE(bytes, box.start + 8) === 'vide';
+            return box.start + 12 <= box.end && fourCCBE(bytes, box.start + 8) === 'vide' ? 'video' : 'explicit-other';
         }
         offset = box.end;
     }
-    return false;
+    return 'absent';
 };
 /**
  * MP4 (ISO-BMFF) metadata from the moov box: duration
@@ -1052,7 +1063,7 @@ const computeMp4Metadata = (bytes) => {
         }
         else if (box.type === 'trak') {
             let dimensions;
-            let isVideo = false;
+            let handler = 'absent';
             let trackOffset = box.start;
             while (trackOffset + 8 <= box.end) {
                 budget.examined += 1;
@@ -1077,14 +1088,22 @@ const computeMp4Metadata = (bytes) => {
                     }
                 }
                 else if (child.type === 'mdia') {
-                    isVideo = mp4TrackIsVideo(bytes, child, budget);
+                    handler = mp4TrackHandler(bytes, child, budget);
                 }
                 trackOffset = child.end;
             }
             if (dimensions !== undefined) {
-                fallbackDimensions ??= dimensions;
-                if (isVideo) {
+                // HB-1073 addendum 13: the fallback serves
+                // only a track no hdlr names — a track
+                // whose handler explicitly names a
+                // non-video kind contributes no video
+                // dimensions, however dimensioned its
+                // tkhd is.
+                if (handler === 'video') {
                     videoDimensions ??= dimensions;
+                }
+                else if (handler === 'absent') {
+                    fallbackDimensions ??= dimensions;
                 }
             }
         }
@@ -1232,6 +1251,16 @@ const computeMp3DurationSeconds = (bytes) => {
                 }
             }
             if (!resumed) {
+                // HB-1073 addendum 11: a resync that spent its
+                // budget with frame-sized bytes still
+                // unexamined cannot tell a genuine stream end
+                // from frames hiding behind the junk — the
+                // prefix duration must not stamp as the
+                // file's. Junk examined all the way to EOF
+                // inside the budget keeps the proven prefix.
+                if (scanned >= MAX_MP3_RESYNC_BYTES && cursor + 4 <= bytes.length) {
+                    return undefined;
+                }
                 break;
             }
             continue;
@@ -1280,7 +1309,13 @@ const computeAmrDurationSeconds = (bytes) => {
         frames += 1;
         offset += size;
     }
-    return frames > 0 ? frames * 0.02 : undefined;
+    // HB-1073 addendum 12: AMR frames carry no sync or
+    // checksum, so the one fact this walk can judge is
+    // its landing — a duration stamps only when the
+    // walk ends exactly at EOF. A truncated final frame
+    // used to vanish silently and tail junk was counted
+    // as frames, stamping a duration the bytes refute.
+    return frames > 0 && offset === bytes.length ? frames * 0.02 : undefined;
 };
 /**
  * HB-1073 addendum 1: the encoder's seconds fields
@@ -1334,6 +1369,11 @@ export const computeAudioDurationSeconds = (input) => {
  * dimensions — the facts a video builder stamps as
  * seconds/width/height. Undefined when the bytes
  * carry no usable moov or no dimensioned track.
+ * HB-1073 addendum 14: a duration that is absent or
+ * leaves the uint32 stamp domain is omitted (the
+ * addendum 1 discipline), never a reason to discard
+ * dimensions the same bytes prove — the two
+ * exported metadata answers must agree.
  */
 export const computeVideoMetadata = (input) => {
     try {
@@ -1342,16 +1382,12 @@ export const computeVideoMetadata = (input) => {
             return undefined;
         }
         const metadata = computeMp4Metadata(bytes);
-        if (metadata?.durationSeconds === undefined || metadata.width === undefined || metadata.height === undefined) {
+        if (metadata?.width === undefined || metadata.height === undefined) {
             return undefined;
         }
-        const seconds = stampableSeconds(metadata.durationSeconds);
-        if (seconds === undefined) {
-            return undefined;
-        }
+        const seconds = metadata.durationSeconds !== undefined ? stampableSeconds(metadata.durationSeconds) : undefined;
         return {
-            seconds,
-            durationSeconds: metadata.durationSeconds,
+            ...(seconds !== undefined ? { seconds, durationSeconds: metadata.durationSeconds } : {}),
             width: metadata.width,
             height: metadata.height
         };

@@ -45,6 +45,7 @@ import {
 	legacyEvictedRanges,
 	MAX_EVICTED_RANGES,
 	mergeEvictedRanges,
+	tombstoneEvictionCoherent,
 	type EvictedIterationRange,
 	type SenderKeyState,
 	type SessionPruneTombstone,
@@ -571,13 +572,15 @@ const decodeEvictedRanges = (raw: unknown, what: string, maxThrough: number): Ev
 		fail('corrupt-record', `${what} must be a JSON array of evicted ranges`)
 	}
 
-	if ((raw as unknown[]).length > MAX_EVICTED_RANGES) {
-		fail('corrupt-record', `${what} exceed the written range cap`)
-	}
-
 	const decoded: EvictedIterationRange[] = []
 	let previousThrough = -1
 	for (const entry of raw as unknown[]) {
+		// HB-982 addendum 155: count while iterating —
+		// the length check alone let a hostile iterator
+		// yield past the cap unbounded.
+		if (decoded.length >= MAX_EVICTED_RANGES) {
+			fail('corrupt-record', `${what} exceed the written range cap`)
+		}
 		if (!isRecord(entry)) {
 			fail('corrupt-record', `${what} entries must be objects`)
 		}
@@ -1223,6 +1226,19 @@ export class MemoryAuthKeyValueStore implements AuthKeyValueStore {
 	async set(key: string, value: string): Promise<void> {
 		checkKey(key)
 		checkValue(value)
+		// HB-982 addendum 159: the entry ceiling every sibling
+		// backend enforces (the file backend's 50.000, the
+		// adapter's enumeration cap) binds here too — without
+		// it this reference backend grew without bound and
+		// every list copied the whole key set before the
+		// adapter's walk cap could judge it. Overwriting an
+		// existing entry at the ceiling stays lawful.
+		if (!this.entries.has(key) && this.entries.size >= MAX_BACKEND_KEY_ENUMERATION) {
+			fail('corrupt-record', `the in-memory auth store holds at most ${MAX_BACKEND_KEY_ENUMERATION} entries`, {
+				entries: this.entries.size
+			})
+		}
+
 		this.entries.set(key, value)
 	}
 
@@ -1233,7 +1249,21 @@ export class MemoryAuthKeyValueStore implements AuthKeyValueStore {
 
 	async list(prefix: string): Promise<string[]> {
 		checkListPrefix(prefix)
-		return [...this.entries.keys()].filter((key) => key.startsWith(prefix))
+		// HB-982 addendum 159: one bounded pass over the key
+		// set instead of spreading it whole first. The walk
+		// does not refuse past the enumeration ceiling: the
+		// set ceiling stops this backend growing there, but a
+		// foreign-flooded store must stay listable or the
+		// adapter trim (HB-725 addendum 5) could never shrink
+		// it back under its caps.
+		const keys: string[] = []
+		for (const key of this.entries.keys()) {
+			if (key.startsWith(prefix)) {
+				keys.push(key)
+			}
+		}
+
+		return keys
 	}
 }
 
@@ -2769,6 +2799,17 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	// as fresh). Pruned to the live key set on every trim, like the
 	// write-order map, so it stays bounded by the collection's size.
 	const baselineByCollection = new Map<string, Set<string>>()
+	// HB-725 addenda 10 + 11: the clear epoch each
+	// collection's baseline was fixed under. The epoch is
+	// shared namespace state (sharedChains), so a sibling
+	// instance's clear is visible here even though this
+	// instance's maps are its own: when the epoch moves, the
+	// baseline and write order restart — every key now
+	// present arrived after the clear. Keying on the epoch
+	// also covers a collection this instance never trimmed
+	// before the clear, whose baseline the clearing
+	// instance's own reset could not reach.
+	const baselineEpochByCollection = new Map<string, number>()
 	let writeSequence = 0
 	const writeOrderFor = (innerPrefix: string): Map<string, number> => {
 		let order = writeOrderByCollection.get(innerPrefix)
@@ -2832,6 +2873,27 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		const deletedVictimValues = new Map<string, string>()
 		let evictionsNoted = false
 		try {
+			// HB-725 addenda 10 + 11: a clear by ANY instance
+			// of this namespace bumps the shared epoch; this
+			// instance's eviction state restarts with it. The
+			// restart runs before the just-saved key is
+			// stamped, so post-clear stamps survive it, and a
+			// collection first trimmed after a clear starts
+			// from an empty baseline instead of fixing one
+			// over post-clear keys. The one fixation that is
+			// not a restart is the first ever, under epoch 0
+			// (no clear has happened): pre-existing keys are
+			// the baseline there, as addendum 2 wrote.
+			const epoch = sharedChains.epoch
+			if (baselineEpochByCollection.get(innerPrefix) !== epoch) {
+				if (baselineEpochByCollection.has(innerPrefix) || epoch !== 0) {
+					baselineByCollection.set(innerPrefix, new Set())
+					writeOrderByCollection.delete(innerPrefix)
+				}
+
+				baselineEpochByCollection.set(innerPrefix, epoch)
+			}
+
 			// HB-725 addendum 1, second half: stamp the just-saved key
 			// with this instance's write order BEFORE victims are
 			// chosen. Serialization (serializeCollection) stops two
@@ -4064,7 +4126,34 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// HB-1004 add. 2: encode at the head, like savePreKey.
 			const encoded = encodeSenderKeyState(state)
 			await serializeCollection('sender-key:', async (rescueOrigin) => {
-				await set(`sender-key:${stateKey}`, encoded)
+				// HB-982 addendum 159 interaction: a backend at its
+				// entry ceiling refuses the new key before the trim
+				// can shrink a foreign-flooded collection, so trim
+				// first (the incoming key stays protected) and
+				// retry the write once.
+				let written = false
+				for (let attempt = 0; attempt < 64 && !written; attempt += 1) {
+					try {
+						await set(`sender-key:${stateKey}`, encoded)
+						written = true
+					} catch (error) {
+						if (!isKernelError(error)) {
+							throw error
+						}
+
+						// One trim batch may not free enough room
+						// under a backend ceiling far above the
+						// collection cap; keep trimming (each batch
+						// shrinks the collection) until the write
+						// lands.
+						await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin)
+					}
+				}
+
+				if (!written) {
+					await set(`sender-key:${stateKey}`, encoded)
+				}
+
 				await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin)
 			})
 		},
@@ -4221,7 +4310,24 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			const parsed = parseJsonRecord(text, 'a stored group sender-key holders record')
 			assertStoredRecordKeys(parsed, HOLDERS_SAVE_KEYS, 'a stored group sender-key holders record')
 			const keyId = reqStoredId(parsed['keyId'], 'group sender-key holders keyId', 0, 0xffffffff)
-			const loadList = (raw: unknown, what: string): string[] => {
+
+			// HB-729 addendum 47: the holder domain is the
+			// provider's canonical peer-id domain, mirrored
+			// here like the length cap — a ghost spelling
+			// stored on this backend is a record the
+			// provider refuses on every load.
+			const isCanonicalHolderId = (holder: string, accounts: boolean): boolean => {
+				const match = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/.exec(holder)
+				if (!match) return false
+				const rawName = match[1] as string
+				const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName
+				if (/^[0-9]+$/.test(name) && (name === '0' || name.length > 32)) return false
+				if (accounts) return holder === name
+				const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10)
+				if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255) return false
+				return holder === `${name}.${deviceId}`
+			}
+			const loadList = (raw: unknown, what: string, accounts = false): string[] => {
 				if (!Array.isArray(raw)) {
 					fail('corrupt-record', `${what} must be a JSON array of holder ids`)
 				}
@@ -4234,7 +4340,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 						fail('corrupt-record', `${what} examines more entries than the examined budget`)
 					}
 					const holder = reqStoredString(rawHolder, 'group sender-key holder')
-					if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder)) {
+					if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder) || !isCanonicalHolderId(holder, accounts)) {
 						fail('corrupt-record', 'a stored group sender-key holder is not a valid holder id')
 					}
 					if (seenLoaded.has(holder)) {
@@ -4258,8 +4364,19 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					? { previousHolders: loadList(previousRaw, 'a stored group sender-key previous holders list') }
 					: {}),
 				...(accountsRaw !== undefined
-					? { holderAccounts: loadList(accountsRaw, 'a stored group sender-key holder accounts list') }
+					? { holderAccounts: loadList(accountsRaw, 'a stored group sender-key holder accounts list', true) }
 					: {})
+			}
+			// HB-1044 addendum 15: a stored baseline missing a
+			// holder account blinds departure detection for
+			// that account — corrupt here, refused at save.
+			if (snapshot.holderAccounts !== undefined) {
+				const baseline = new Set(snapshot.holderAccounts)
+				for (const holder of snapshot.holders) {
+					if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+						fail('corrupt-record', 'a stored group sender-key holder accounts baseline does not cover every holder account')
+					}
+				}
 			}
 			// HB-1046 addendum 3: refresh the snapshot's
 			// write-order recency on every load hit, mirroring
@@ -4297,7 +4414,24 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				fail('invalid-record', 'group sender-key holders could not be read (an accessor threw)')
 			}
 			const keyId = reqId(keyIdRaw, 'group sender-key holders keyId', 0, 0xffffffff)
-			const validateList = (raw: unknown, what: string): string[] => {
+
+			// HB-729 addendum 47: the holder domain is the
+			// provider's canonical peer-id domain, mirrored
+			// here like the length cap — a ghost spelling
+			// stored on this backend is a record the
+			// provider refuses on every load.
+			const isCanonicalHolderId = (holder: string, accounts: boolean): boolean => {
+				const match = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/.exec(holder)
+				if (!match) return false
+				const rawName = match[1] as string
+				const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName
+				if (/^[0-9]+$/.test(name) && (name === '0' || name.length > 32)) return false
+				if (accounts) return holder === name
+				const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10)
+				if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255) return false
+				return holder === `${name}.${deviceId}`
+			}
+			const validateList = (raw: unknown, what: string, accounts = false): string[] => {
 				if (probeIsArray(raw) !== true) {
 					fail('invalid-record', `${what} must be an array`)
 				}
@@ -4314,8 +4448,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 							fail('invalid-record', 'a group sender-key holder must be a non-empty string of at most 256 characters')
 						}
 						const holder = rawHolder as string
-						if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder)) {
-							fail('invalid-record', 'a group sender-key holder must be a non-empty string of at most 256 characters')
+						if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder) || !isCanonicalHolderId(holder, accounts)) {
+							fail('invalid-record', 'a group sender-key holder must be a canonical peer id')
 						}
 						if (seen.has(holder)) {
 							continue
@@ -4335,15 +4469,27 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				}
 				return copied
 			}
+			const validatedHolders = validateList(holdersRaw, 'group sender-key holders')
+			const validatedAccounts =
+				accountsRaw !== undefined ? validateList(accountsRaw, 'group sender-key holder accounts', true) : undefined
+			// HB-1044 addendum 15: the departure baseline must
+			// cover every holder account (see the load side).
+			if (validatedAccounts !== undefined) {
+				const baseline = new Set(validatedAccounts)
+				for (const holder of validatedHolders) {
+					if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+						fail('invalid-record', 'group sender-key holder accounts do not cover every holder account')
+					}
+				}
+			}
+
 			const encoded = JSON.stringify({
 				keyId,
-				holders: validateList(holdersRaw, 'group sender-key holders'),
+				holders: validatedHolders,
 				...(previousRaw !== undefined
 					? { previousHolders: validateList(previousRaw, 'group sender-key previous holders') }
 					: {}),
-				...(accountsRaw !== undefined
-					? { holderAccounts: validateList(accountsRaw, 'group sender-key holder accounts') }
-					: {})
+				...(validatedAccounts !== undefined ? { holderAccounts: validatedAccounts } : {})
 			})
 			await serializeCollection('group-sender-key-holders:', async (rescueOrigin) => {
 				await set(`group-sender-key-holders:${groupId}`, encoded)
@@ -4408,6 +4554,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 						: decodeEvictedRanges(entry['evictedRanges'], 'session prune tombstone evicted ranges', 0xffffffff)
 				if (evictedRanges !== undefined && evictedRanges.some((range) => range.through > evictedThrough)) {
 					fail('corrupt-record', 'a stored session prune tombstone evicted range runs past its eviction watermark')
+				}
+				// HB-627 addendum 26: a partial prune's ranges
+				// must reach its watermark (see
+				// tombstoneEvictionCoherent).
+				if (!tombstoneEvictionCoherent(evictedRanges, evictedThrough, entry['wholeChain'] as boolean)) {
+					fail('corrupt-record', 'a stored session prune tombstone evicted ranges do not reach its eviction watermark')
 				}
 				// HB-627 addendum 15: a duplicate chainId merges
 				// (max watermark, OR whole-chain) exactly like
@@ -4511,6 +4663,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 							: validateEvictedRanges(evictedRangesRaw, 'session prune tombstone evicted ranges', 0xffffffff)
 					if (validRanges !== undefined && validRanges.some((range) => range.through > validCounter)) {
 						fail('invalid-record', 'a session prune tombstone evicted range runs past its eviction watermark')
+					}
+					// HB-627 addendum 26: a partial prune's
+					// ranges must reach its watermark (see
+					// tombstoneEvictionCoherent).
+					if (!tombstoneEvictionCoherent(validRanges, validCounter, wholeChain as boolean)) {
+						fail('invalid-record', 'a session prune tombstone evicted ranges do not reach its eviction watermark')
 					}
 					// HB-627 addendum 15: merge duplicates like
 					// the memory store (max watermark, OR
@@ -4761,6 +4919,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				// first. Baselines restart empty (every
 				// key now present arrived after the clear),
 				// write order and notice suppression reset.
+				// Addenda 10 + 11: this reset reaches only
+				// this instance's fixed baselines; sibling
+				// instances and collections never trimmed
+				// restart through the epoch keying in
+				// enforceCap, which the epoch bump below
+				// drives.
 				for (const innerPrefix of baselineByCollection.keys()) {
 					baselineByCollection.set(innerPrefix, new Set())
 				}

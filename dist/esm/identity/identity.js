@@ -130,7 +130,12 @@ export const resolveOutboundAddress = (input) => {
 // leading zero — '00123' keyed a ghost mapping the canonical
 // '123' lookup could never find, and the ghost form rode
 // participant_alt claims into lid-mapping emissions.
-const USER_PART_PATTERN = /^(?:0|[1-9][0-9]{0,31})$/;
+// HB-1027 addendum 8: user part "0" names no account either —
+// a participant_alt claim of '0@s.whatsapp.net' was accepted
+// as a mapping and rewrote PN-only content to that dead
+// address instead of holding it. The chats surface already
+// refuses '0' as a user; the link domain now matches.
+const USER_PART_PATTERN = /^[1-9][0-9]{0,31}$/;
 export class IdentityMap {
     /**
      * HB-1039: ONE bounded primary map (PN -> pair) is the source of

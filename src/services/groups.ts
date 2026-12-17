@@ -556,6 +556,53 @@ const MAX_EPHEMERAL_DURATION_SECONDS = 7_776_000
  * join-request surface was allocated).
  */
 
+/**
+ * HB-1004 addendum 322: the examined budget an exported
+ * parser receives is caller input — its remaining field
+ * was read and written unguarded, so a throwing getter,
+ * a hostile valueOf, or a throwing setter escaped raw
+ * without a code, and a NaN budget never exhausted.
+ * The budget is snapshotted once under a guard and
+ * sanitised to a finite count (NaN is the exhausted
+ * budget, the participantBudget judgement); the parse
+ * spends the snapshot, and each spend writes through
+ * to the caller's object best-effort, so a shared
+ * budget still accumulates across containers while a
+ * hostile setter cannot replace the parse verdict.
+ */
+const bindExaminedBudget = (examinedBudget: { remaining: number } | undefined, errorCode: string): { remaining: number } | undefined => {
+	if (examinedBudget === undefined) {
+		return undefined
+	}
+
+	let raw: unknown
+	try {
+		raw = examinedBudget.remaining
+	} catch {
+		throw new KernelError(errorCode, 'the examined budget could not be read', {})
+	}
+
+	if (typeof raw !== 'number') {
+		throw new KernelError(errorCode, 'the examined budget must be a number', {})
+	}
+
+	let remaining = Number.isFinite(raw) ? Math.trunc(raw) : raw === Number.POSITIVE_INFINITY ? MAX_PARTICIPANT_EXAMINE : 0
+	return {
+		get remaining(): number {
+			return remaining
+		},
+		set remaining(value: number) {
+			remaining = value
+			try {
+				examinedBudget.remaining = value
+			} catch {
+				// The budget is a bound, not data — a hostile
+				// setter must not replace the parse verdict.
+			}
+		}
+	}
+}
+
 /** Cap on membership-approval requests read from one response. */
 export const MAX_APPROVAL_REQUESTS = 1024
 
@@ -639,6 +686,7 @@ export const parseParticipantOutcomes = (
 	// and the first outcome per jid wins over conflicting
 	// duplicates (mirrors the group filter).
 	const seenOutcomeJids = new Set<string>()
+	examinedBudget = bindExaminedBudget(examinedBudget, errorCode)
 	// HB-982 addendum 68: the cap counts outcomes that pass
 	// the requested/dedupe filter — capping the raw child
 	// scan first let 1024 unrequested entries shadow the
@@ -809,6 +857,7 @@ export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: {
 	// jid when stated, else by the whole copied record;
 	// first copy wins.
 	const seenRequests = new Set<string>()
+	examinedBudget = bindExaminedBudget(examinedBudget, errorCode)
 	let examinedRequests = 0
 	for (const { tag: requestTag, node: entry } of iterateChildren(node)) {
 		// HB-982 addendum 108: junk-tag children spend the
@@ -1010,7 +1059,13 @@ const normalizeGroupId = (id: string, errorCode = 'service/invalid-request'): st
 	// (the user-address bound) — only the total identifier
 	// length capped it before, so a 200-digit segment departed
 	// as a group query and keyed the cache.
-	if (!/^(?:0|[1-9][0-9]{0,31})(?:-(?:0|[1-9][0-9]{0,31}))?$/.test(userPart)) {
+	// HB-849 addendum 34: a segment of exactly "0" is
+	// canonical spelling but names no group — the group
+	// segment "0" is a ghost group and a creator segment
+	// "0" is the dead PSA user — yet it parsed, departed
+	// as a query target, and keyed the cache. Each segment
+	// must carry a non-zero leading digit.
+	if (!/^[1-9][0-9]{0,31}(?:-[1-9][0-9]{0,31})?$/.test(userPart)) {
 		throw new KernelError(errorCode, 'a group id must carry a canonical decimal userpart', {})
 	}
 
@@ -1425,6 +1480,7 @@ const parseGroupNodeWithTruncation = (
 	// settled.
 	// HB-982 addendum 149: one inner-scan budget for every
 	// field candidate in this parse (see fieldChildrenNamed).
+	examinedBudget = bindExaminedBudget(examinedBudget, 'groups/invalid-response')
 	const fieldBudget: FieldScanBudget = examinedBudget ?? { remaining: MAX_PARTICIPANT_EXAMINE }
 	let childrenExamined = 0
 	// HB-897 addendum 8: a walk stopped by either examined
@@ -1526,6 +1582,18 @@ const parseGroupNodeWithTruncation = (
 					if (parsed !== undefined && parsed <= MAX_EPHEMERAL_DURATION_SECONDS) {
 						ephemeralWinner = parsed
 					}
+				}
+			} else if (tag === 'not_ephemeral') {
+				// HB-897 addendum 12: the metadata parser
+				// ignored the recorded off form — the same
+				// server fact read as unstated here and as
+				// 0 from <ephemeral expiration="0"/> and
+				// from the notification path, so a fresh
+				// fetch erased the merged 0. not_ephemeral
+				// states duration 0 and settles the field,
+				// first stated setting wins.
+				if (ephemeralWinner === undefined) {
+					ephemeralWinner = 0
 				}
 			} else if (tag === 'linked_parent') {
 				if (linkedParentWinner === undefined) {
@@ -3728,7 +3796,7 @@ export class GroupsService implements DomainService {
 		// HB-871: the emit below carries the normalized id (see
 		// updateSubject) — the wire and the cache use that form.
 		const id = normalizeGroupId(jid)
-		const epochAtSend = this.metadataCacheEpoch
+		let epochAtSend = this.metadataCacheEpoch
 		// HB-922: the metadata read only supplies the optional
 		// `prev` token — a failed read (cache/transport) used to
 		// fail the whole call before the write was ever tried,
@@ -3748,6 +3816,18 @@ export class GroupsService implements DomainService {
 		// the superseded id in every host store that merged
 		// it (the community mirror already emits its id).
 		const descriptionId = description ? newKey() : undefined
+		// HB-631 addendum 24: the epoch was pinned at the
+		// head — a dispose -> start cycle landing during
+		// the metadata read moved it, so the write below
+		// departed into the new lifecycle while the
+		// publish gate stayed on the old epoch and the
+		// landed write published nothing there. Re-pin
+		// immediately before the write: the gate judges
+		// the lifecycle the write actually departs in
+		// (the settingUpdate addendum 20 shape). A write
+		// resolving across a later cycle still publishes
+		// nothing — no re-pin happens after it.
+		epochAtSend = this.metadataCacheEpoch
 		try {
 			await this.groupQuery(jid, 'set', [
 				{
@@ -3798,7 +3878,7 @@ export class GroupsService implements DomainService {
 
 	async participantsUpdate(jid: string, participants: string[], action: ParticipantAction): Promise<ParticipantOutcome[]> {
 		this.assertLive()
-		const epochAtSend = this.metadataCacheEpoch
+		let epochAtSend = this.metadataCacheEpoch
 		// HB-982 addendum 66: a total cap binds the whole call —
 		// the per-stanza batching below had no total bound, so a
 		// 10.240-entry list departed as ten queries in one call.
@@ -3928,6 +4008,15 @@ export class GroupsService implements DomainService {
 		try {
 			for (let offset = 0; offset < uniqueParticipantList.length; offset += MAX_PARTICIPANTS) {
 				const batch = uniqueParticipantList.slice(offset, offset + MAX_PARTICIPANTS)
+				// HB-631 addendum 24: re-pin before each batch
+				// query — a dispose -> start cycle landing
+				// between batches moved the head pin, so the
+				// later batches departed into the new
+				// lifecycle while their emits and the final
+				// invalidation stayed gated on the old epoch
+				// and the landed batches published nothing
+				// there (the settingUpdate addendum 20 shape).
+				epochAtSend = this.metadataCacheEpoch
 				const result = await this.groupQuery(jid, 'set', [
 					{
 						tag: action,
@@ -5179,8 +5268,8 @@ export class GroupsService implements DomainService {
 		// used to decide the verdict — an empty first
 		// container shadowed the participating list behind
 		// it and the call resolved with {}. Candidates are
-		// tried in order until one yields a parsed group
-		// (the addendum 58 shape); a candidate that parses
+		// merged in order (addendum 115) until a complete
+		// one ends the answer; a candidate that parses
 		// nothing wrote no cache entry and retired no ticket,
 		// so trying the next one is side-effect free.
 		let data: Record<string, GroupMetadata> = {}
@@ -5198,6 +5287,24 @@ export class GroupsService implements DomainService {
 		// value it already applied from a notification.
 		let staleIds = new Set<string>()
 		let sawGroupsNode = false
+		// HB-609 addendum 115: the first container won as
+		// soon as it parsed one group, even when a budget
+		// had truncated its scan — the fuller container
+		// behind it was discarded and the call resolved
+		// with a partial list. Candidates now merge with
+		// id dedupe until a complete container ends the
+		// answer; the dedupe set, the parsed cap, and the
+		// participant budget therefore span the candidate
+		// loop. Completeness is the last scanned
+		// candidate's: a complete container proves the
+		// merged answer whole (absence eviction stays
+		// conservative — the merged present set only ever
+		// names more ids than that container alone).
+		const seenIds = new Set<string>()
+		let participantBudget = MAX_TOTAL_PARTICIPANTS
+		let groupsParsed = 0
+		let lastCandidateComplete = false
+		let candidateScanTruncated = false
 		// HB-982 addendum 108: the candidate scan counts
 		// every child examined — junk children ahead of
 		// the container used to walk without bound.
@@ -5205,7 +5312,7 @@ export class GroupsService implements DomainService {
 		for (const { tag: candidateTag, node: groupsNode } of iterateChildren(result)) {
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_RESPONSE_CHILD_EXAMINE) {
-				bulkComplete = false
+				candidateScanTruncated = true
 				break
 			}
 
@@ -5214,8 +5321,6 @@ export class GroupsService implements DomainService {
 			}
 
 			sawGroupsNode = true
-			data = {}
-			staleIds = new Set<string>()
 			// HB-795 add. 7: a duplicated id inside one bulk response
 			// used to stale itself — the first copy's cache write moved
 			// the sequence, so the second copy read as stale, was
@@ -5223,16 +5328,13 @@ export class GroupsService implements DomainService {
 			// return, cache and emit gave three answers. The first
 			// copy of an id wins everywhere; later duplicates are
 			// skipped before they can touch any of the three.
-			const seenIds = new Set<string>()
 			// HB-982 addendum 10: one total participant budget for the
 			// whole bulk pass (return + cache copy + emit copy).
-			let participantBudget = MAX_TOTAL_PARTICIPANTS
 			// HB-982 addendum 49: the group cap counts successfully
 			// parsed groups — capping the raw scan first let 2048
 			// malformed entries shadow a valid group behind them. A
 			// separate examined budget bounds the scan.
 			let groupsExamined = 0
-			let groupsParsed = 0
 			let candidateComplete = true
 			for (const { tag: groupTag, node: groupNode } of iterateChildren(groupsNode)) {
 				// HB-982 addendum 108: junk-tag children
@@ -5266,7 +5368,6 @@ export class GroupsService implements DomainService {
 						continue
 					}
 
-					participantBudget -= meta.participants.length
 					groupsParsed += 1
 					seenIds.add(meta.id)
 					data[meta.id] = meta
@@ -5312,6 +5413,13 @@ export class GroupsService implements DomainService {
 
 						continue
 					}
+					// HB-609 addendum 115: the participant
+					// budget is spent only by a record that
+					// passed the stale guard — a stale record
+					// used to consume the shared budget before
+					// the guard proved it stale, starving the
+					// live records behind it.
+					participantBudget -= meta.participants.length
 					// HB-794: the cache holds a copy, not the object handed
 					// back to the caller and emitted on the bus.
 					// HB-897 addenda 6/8: a record whose roster
@@ -5331,16 +5439,15 @@ export class GroupsService implements DomainService {
 			}
 
 			bulkPresentIds = seenIds
-			if (groupsParsed > 0) {
-				// The winning candidate's own completeness
-				// decides — an earlier discarded container
-				// proves nothing either way.
-				bulkComplete = candidateComplete
+			lastCandidateComplete = candidateComplete
+			if (candidateComplete && groupsParsed > 0) {
+				// A complete container ends the answer:
+				// the merged records stand whole.
 				break
 			}
-
-			bulkComplete = bulkComplete && candidateComplete
 		}
+
+		bulkComplete = !candidateScanTruncated && lastCandidateComplete
 
 		if (!sawGroupsNode) {
 			throw new KernelError('groups/invalid-response', 'participating response carried no groups node', {})

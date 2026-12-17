@@ -769,7 +769,7 @@ test('HB-863 add. 3: a failed rollback surfaces on onStoreFailure and the retry 
 
 	store.failSpkSave = true
 	store.failRollback = true
-	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/prekey-failed'))
+	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/store-failed')) // HB-636 add.55: a store-origin save failure keeps its origin code
 	assert.ok(failures.length >= 1, 'the rollback failure must surface on the host seam, not vanish')
 	assert.equal(failures[0].code, 'signal/store-failed')
 

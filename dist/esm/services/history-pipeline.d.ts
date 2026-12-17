@@ -96,6 +96,7 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
      */
     private notificationChain;
     private readonly notificationsInFlight;
+    private notificationDepth;
     constructor(options: HistorySyncServiceOptions);
     /** Emit one history event through the bound snapshot, isolated (HB-1004 addendum 268). */
     private emitHistory;
@@ -125,6 +126,16 @@ export declare class HistorySyncService implements HistorySyncRouteTarget {
      * still serializes. Reads are guarded: a throwing
      * accessor yields no key here and takes the inner
      * pipeline's structured verdict there.
+     *
+     * HB-1086 addendum 1: the key is a JSON tuple, not a
+     * separator-joined string — a session id carrying
+     * "|path:/p" collided with the session+path pair and
+     * the second chunk inherited the first's verdict
+     * unprocessed. The tuple also carries fromMe and
+     * progress (a non-fromMe copy coalesced onto the
+     * genuine run, a progress-100 copy onto progress-50),
+     * and chunkOrder keys unclamped (the 1e6 clamp folded
+     * distinct orders together).
      */
     private notificationCoalesceKey;
     private handleNotificationInner;

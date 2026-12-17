@@ -23,6 +23,7 @@ import { parseInteropJid } from './interop.js'
 import type { BuilderSender } from './message-builder.js'
 import {
 	buildMessageProto,
+	MAX_MESSAGE_PROTO_BYTES,
 	type ContentInput,
 	type LocationInput,
 	type MessageKeyInput,
@@ -98,6 +99,30 @@ const hostRead = <T>(read: () => T, fail: () => never): T => {
 const isCappedDigitSegment = (segment: string): boolean =>
 	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
+/**
+ * The keyable device index a JID carries, mirroring the
+ * send path's deviceIndexOf (HB-858 addendum 20): the bare
+ * form is device 0, a decimal suffix names its device
+ * through Number (':05' is ':5'), and a suffix past the
+ * 0..255 range names no device a frame may address.
+ */
+const deviceIndexOf = (jid: string): number | undefined => {
+	const at = jid.lastIndexOf('@')
+	const userPart = at > 0 ? jid.slice(0, at) : jid
+	const colon = userPart.lastIndexOf(':')
+	if (colon <= 0) {
+		return 0
+	}
+
+	const deviceText = userPart.slice(colon + 1)
+	if (!/^\d+$/.test(deviceText)) {
+		return undefined
+	}
+
+	const device = Number(deviceText)
+	return Number.isSafeInteger(device) && device <= 255 ? device : undefined
+}
+
 const isDigitChatAddress = (value: string): boolean => {
 	const interop = parseInteropJid(value)
 	if (interop !== undefined) {
@@ -113,10 +138,17 @@ const isDigitChatAddress = (value: string): boolean => {
 		case 'user-pn':
 		case 'user-lid':
 		case 'newsletter':
-			return isCappedDigitSegment(parsed.user)
+			// HB-858 addendum 20: this copy never took
+			// addendum 19 — a user spelling whose device
+			// suffix is unkeyable names no device the
+			// relay may frame to, exactly as the send
+			// path judges it.
+			return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
 		case 'group': {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+			// HB-858 addendum 20: a group id carries no
+			// device suffix (addendum 19's group arm).
+			return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(value) === 0
 		}
 
 		case 'broadcast':
@@ -764,7 +796,9 @@ const isDigitDeviceAddress = (value: string): boolean => {
 	}
 
 	const parsed = parseJid(value)
-	return parsed !== undefined && isCappedDigitSegment(parsed.user)
+	// HB-858 addendum 20: a member device past the keyable
+	// range names no device the distribution may address.
+	return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
 }
 
 /**
@@ -991,6 +1025,16 @@ export class BroadcastListRelay {
 			return serviceFail('broadcast-list-invalid-retry', 'a broadcast-list retry needs the non-empty proto bytes of the original send')
 		}
 
+		// HB-982 addendum 163: bytes past the tree's own
+		// message proto cap cannot be a build of this tree —
+		// refuse before the copy instead of allocating an
+		// unbounded duplicate for an impossible stanza.
+		if (protoLength > MAX_MESSAGE_PROTO_BYTES) {
+			return serviceFail('broadcast-list-invalid-retry', `a broadcast-list retry proto must be at most ${MAX_MESSAGE_PROTO_BYTES} bytes`, {
+				length: protoLength
+			})
+		}
+
 		await sendViaPort('broadcast-list retry', () => retryToDevice.call(sender, listJid as never, participant as never, new Uint8Array(protoBytesInput as Uint8Array) as never), timeoutMs)
 		return { listJid, participant: participant as string }
 	}
@@ -1207,11 +1251,15 @@ const isKeepChatAddress = (jid: string): boolean => {
 		case 'user-pn':
 		case 'user-lid':
 		case 'newsletter':
+			// HB-858 addendum 20: the keep bindings take
+			// addendum 19's device arms with the relay
+			// gate above — one target, one verdict.
+			return isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
 		case 'broadcast':
 			return isCappedDigitSegment(parsed.user)
 		case 'group': {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+			return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(jid) === 0
 		}
 
 		default:
@@ -1225,7 +1273,7 @@ const isKeepParticipantAddress = (jid: string): boolean => {
 	}
 
 	const parsed = parseJid(jid)
-	return parsed !== undefined && isCappedDigitSegment(parsed.user)
+	return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
 }
 
 export const validateKeepMessageKey = (input: unknown): MessageKeyInput => {
@@ -1445,6 +1493,17 @@ export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): Buil
 		latitude: hostRead(() => record['latitude'], specFail) as number,
 		longitude: hostRead(() => record['longitude'], specFail) as number
 	}
+	// HB-1018 addendum 112: the card's display texts take
+	// the builder text class (control/C1/bidi/zero-width
+	// refused) beside the trim-empty and lone-surrogate
+	// arms — an ESC-bearing location name rode out as
+	// display text, the escape-injection class the media
+	// caption gate already refuses.
+	const isCardText = (value: unknown): value is string =>
+		typeof value === 'string' &&
+		value.trim().length > 0 &&
+		!hasLoneSurrogate(value) &&
+		!/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/.test(value)
 	const name = hostRead(() => record['name'], specFail)
 	if (name !== undefined) {
 		// HB-1018 add. 6: whitespace-only name/buttonId (and the
@@ -1453,7 +1512,7 @@ export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): Buil
 		// Addendum 64: a lone surrogate is not text either — the
 		// encoder mangles it to U+FFFD while the built content
 		// record keeps the original.
-		if (typeof name !== 'string' || name.trim().length === 0 || hasLoneSurrogate(name)) {
+		if (!isCardText(name)) {
 			return contentFail('location-card-invalid-spec', 'location card name must be a non-empty string when present')
 		}
 
@@ -1462,7 +1521,7 @@ export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): Buil
 
 	const address = hostRead(() => record['address'], specFail)
 	if (address !== undefined) {
-		if (typeof address !== 'string' || address.trim().length === 0 || hasLoneSurrogate(address)) {
+		if (!isCardText(address)) {
 			return contentFail('location-card-invalid-spec', 'location card address must be a non-empty string when present')
 		}
 
@@ -1470,7 +1529,7 @@ export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): Buil
 	}
 
 	const bodyText = hostRead(() => record['bodyText'], specFail) ?? address ?? name
-	if (typeof bodyText !== 'string' || bodyText.trim().length === 0 || hasLoneSurrogate(bodyText)) {
+	if (!isCardText(bodyText)) {
 		return contentFail('location-card-missing-text', 'a location button card needs at least a name, an address or a body text')
 	}
 
@@ -1478,12 +1537,15 @@ export const buildLocationButtonCard = (specInput: LocationButtonCardSpec): Buil
 	// read let a getter answer 'open' then throw raw.
 	const rawButtonId = hostRead(() => record['buttonId'], specFail)
 	const buttonId = rawButtonId === undefined ? 'open-location' : rawButtonId
-	if (typeof buttonId !== 'string' || buttonId.trim().length === 0 || hasLoneSurrogate(buttonId)) {
+	// HB-1018 addendum 112: the button id is an identifier —
+	// whitespace anywhere refuses beside the text class, or
+	// the tap reports an id no reply matcher can name.
+	if (!isCardText(buttonId) || /\s/.test(buttonId)) {
 		return contentFail('location-card-invalid-spec', 'location card buttonId must be a non-empty string when present')
 	}
 
 	const footerText = hostRead(() => record['footerText'], specFail)
-	if (footerText !== undefined && (typeof footerText !== 'string' || footerText.trim().length === 0 || hasLoneSurrogate(footerText))) {
+	if (footerText !== undefined && !isCardText(footerText)) {
 		return contentFail('location-card-invalid-spec', 'location card footerText must be a non-empty string when present')
 	}
 
@@ -1812,6 +1874,11 @@ export const sendStickerReaction = async (
 	// device-stripped AND leading-zero-normalised. Stripping
 	// the device alone judged '00123@…' and '123@…' different
 	// chats and refused a reaction naming its own chat.
+	// HB-914 addendum 18: the hosted spelling class folds
+	// with it — 'hosted' and 's.whatsapp.net' are one PN
+	// class, 'hosted.lid' and 'lid' one LID class, so a
+	// reaction naming its chat under the twin spelling was
+	// refused as a mismatch although both name one chat.
 	const bareOf = (address: string): string => {
 		const parsed = parseJid(address)
 		if (parsed === undefined) {
@@ -1822,7 +1889,8 @@ export const sendStickerReaction = async (
 			.split('-')
 			.map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
 			.join('-')
-		return `${user}@${parsed.server}`
+		const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server
+		return `${user}@${server}`
 	}
 	const builtKey = (built.content as { reaction: { key: MessageKeyInput } }).reaction.key
 	if (bareOf(builtKey.chat) !== bareOf(jid)) {

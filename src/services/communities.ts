@@ -348,7 +348,11 @@ const normalizeId = (id: string, errorCode = 'service/invalid-request'): string 
 	// hyphen-joined decimal segments, each canonical.
 	// HB-849 addendum 10: each segment also caps at 32
 	// digits, mirroring the group choke point.
-	if (!/^(?:0|[1-9][0-9]{0,31})(?:-(?:0|[1-9][0-9]{0,31}))?$/.test(userPart)) {
+	// HB-849 addendum 34: a segment of exactly "0" names
+	// no community either (the ghost group segment and
+	// the dead creator segment) — each segment must
+	// carry a non-zero leading digit.
+	if (!/^[1-9][0-9]{0,31}(?:-[1-9][0-9]{0,31})?$/.test(userPart)) {
 		throw new KernelError(errorCode, 'a community id must carry a canonical decimal userpart', {})
 	}
 
@@ -747,6 +751,51 @@ interface FieldScanBudget {
 	remaining: number
 }
 
+/**
+ * HB-1004 addendum 322: the examined budget an exported
+ * parser receives is caller input — its remaining field
+ * was read and written unguarded, so a throwing getter,
+ * a hostile valueOf, or a throwing setter escaped raw
+ * without a code, and a NaN budget never exhausted.
+ * The budget is snapshotted once under a guard and
+ * sanitised to a finite count (NaN is the exhausted
+ * budget); the parse spends the snapshot, and each
+ * spend writes through to the caller's object
+ * best-effort (mirrors the group parser).
+ */
+const bindExaminedBudget = (examinedBudget: { remaining: number } | undefined, errorCode: string): { remaining: number } | undefined => {
+	if (examinedBudget === undefined) {
+		return undefined
+	}
+
+	let raw: unknown
+	try {
+		raw = examinedBudget.remaining
+	} catch {
+		throw new KernelError(errorCode, 'the examined budget could not be read', {})
+	}
+
+	if (typeof raw !== 'number') {
+		throw new KernelError(errorCode, 'the examined budget must be a number', {})
+	}
+
+	let remaining = Number.isFinite(raw) ? Math.trunc(raw) : raw === Number.POSITIVE_INFINITY ? MAX_PARTICIPANT_EXAMINE : 0
+	return {
+		get remaining(): number {
+			return remaining
+		},
+		set remaining(value: number) {
+			remaining = value
+			try {
+				examinedBudget.remaining = value
+			} catch {
+				// The budget is a bound, not data — a hostile
+				// setter must not replace the parse verdict.
+			}
+		}
+	}
+}
+
 const fieldChildrenNamed = (node: BinaryNode, tag: string, budget: FieldScanBudget): BinaryNode[] => {
 	const children: BinaryNode[] = []
 	for (const entry of iterateChildren(node)) {
@@ -872,6 +921,7 @@ export const parseCommunityNode = (
 	// long. Every child examined spends the budget now.
 	// HB-982 addendum 149: one inner-scan budget for every
 	// field candidate in this parse (see fieldChildrenNamed).
+	examinedBudget = bindExaminedBudget(examinedBudget, 'communities/invalid-response')
 	const fieldBudget: FieldScanBudget = examinedBudget ?? { remaining: MAX_PARTICIPANT_EXAMINE }
 	let childrenExamined = 0
 	for (const { tag, node: entry } of iterateChildren(community)) {
@@ -959,6 +1009,14 @@ export const parseCommunityNode = (
 					if (parsed !== undefined && parsed <= MAX_EPHEMERAL_DURATION_SECONDS) {
 						ephemeralWinner = parsed
 					}
+				}
+			} else if (tag === 'not_ephemeral') {
+				// HB-897 addendum 12: the recorded off form
+				// states duration 0 here too (mirrors the
+				// group parser) — ignoring it read
+				// ephemeral-off as unstated.
+				if (ephemeralWinner === undefined) {
+					ephemeralWinner = 0
 				}
 			} else if (tag === 'linked_parent') {
 				if (linkedParentWinner === undefined) {
@@ -1880,6 +1938,16 @@ export class CommunitiesService implements DomainService {
 		assertNonBlankId(communityJid, 'communityLinkGroup communityJid')
 		const groupId = normalizeId(groupJid)
 		const communityId = normalizeId(communityJid)
+		// HB-865 addendum 8: a group linking to itself
+		// names the same id as parent and sub-group — a
+		// structurally impossible relation that departed
+		// as a query and resolved as a change. The
+		// normalised equality (bare and qualified
+		// spellings alike) refuses before any query.
+		if (groupId === communityId) {
+			throw new KernelError('service/invalid-request', 'communityLinkGroup cannot link a group to itself', {})
+		}
+
 		try {
 			await this.communityQuery(communityId, 'set', [
 				{ tag: 'links', attrs: {}, content: [{ tag: 'link', attrs: { link_type: 'sub_group', jid: groupId } }] }
@@ -1904,6 +1972,13 @@ export class CommunitiesService implements DomainService {
 		assertNonBlankId(communityJid, 'communityUnlinkGroup communityJid')
 		const groupId = normalizeId(groupJid)
 		const communityId = normalizeId(communityJid)
+		// HB-865 addendum 8: the self-link refusal above,
+		// mirrored — unlinking a group from itself is the
+		// same impossible relation.
+		if (groupId === communityId) {
+			throw new KernelError('service/invalid-request', 'communityUnlinkGroup cannot unlink a group from itself', {})
+		}
+
 		try {
 			await this.communityQuery(communityId, 'set', [
 				{ tag: 'unlink', attrs: { unlink_type: 'sub_group', jid: groupId } }
@@ -1963,7 +2038,12 @@ export class CommunitiesService implements DomainService {
 		// (the later copy's subject riding along as a second
 		// fact). The first copy of an id wins; a duplicate does
 		// not spend the listing cap either.
-		const seenLinkedIds = new Set<string>()
+		// HB-795 addendum 66: first-copy-wins per id let a
+		// sparse first entry ({id} alone) swallow the rich
+		// fields its twin stated. A duplicate now completes
+		// the fields the first entry left unstated — the
+		// first stated value wins per field.
+		const linkedById = new Map<string, CommunityLinkedGroup>()
 		let candidatesExamined = 0
 		// HB-982 addendum 111: the linked examined budget
 		// spans every sub_groups container — it used to
@@ -2013,12 +2093,6 @@ export class CommunitiesService implements DomainService {
 					continue
 				}
 
-				if (seenLinkedIds.has(linkedId)) {
-					continue
-				}
-
-				seenLinkedIds.add(linkedId)
-				const entry: CommunityLinkedGroup = { id: linkedId, subject: nonBlankText(attrOf(groupNode, 'subject')) ?? '' }
 				// HB-964: parse strictly like the metadata parsers —
 				// Number() with only a NaN guard surfaced Infinity,
 				// negatives, fractions, hex and rounded unsafe values
@@ -2027,21 +2101,45 @@ export class CommunitiesService implements DomainService {
 				// HB-897 addendum 5: the range ceilings apply
 				// here too — an out-of-range stamp or size is
 				// omitted like a garbage one.
+				const subject = nonBlankText(attrOf(groupNode, 'subject'))
 				const creation = strictEpochSeconds(attrOf(groupNode, 'creation'))
+				const owner = userAddressOf(nonBlankId(attrOf(groupNode, 'creator')))
+				const size = strictGroupSize(attrOf(groupNode, 'size'))
+				const existing = linkedById.get(linkedId)
+				if (existing !== undefined) {
+					if (existing.subject === '' && subject !== undefined) {
+						existing.subject = subject
+					}
+
+					if (existing.creation === undefined && creation !== undefined) {
+						existing.creation = creation
+					}
+
+					if (existing.owner === undefined && owner !== undefined) {
+						existing.owner = owner
+					}
+
+					if (existing.size === undefined && size !== undefined) {
+						existing.size = size
+					}
+
+					continue
+				}
+
+				const entry: CommunityLinkedGroup = { id: linkedId, subject: subject ?? '' }
 				if (creation !== undefined) {
 					entry.creation = creation
 				}
 
-				const owner = userAddressOf(nonBlankId(attrOf(groupNode, 'creator')))
 				if (owner !== undefined) {
 					entry.owner = owner
 				}
 
-				const size = strictGroupSize(attrOf(groupNode, 'size'))
 				if (size !== undefined) {
 					entry.size = size
 				}
 
+				linkedById.set(linkedId, entry)
 				linkedGroups.push(entry)
 			}
 
@@ -2406,7 +2504,7 @@ export class CommunitiesService implements DomainService {
 
 	async communityUpdateDescription(jid: string, description?: string): Promise<string> {
 		this.assertLive()
-		const epochAtSend = this.lifecycleEpoch
+		let epochAtSend = this.lifecycleEpoch
 		assertNonBlankId(jid, 'communityUpdateDescription jid')
 		// HB-1018 addendum 79: the length cap stood alone —
 		// a lone-surrogate description encoded to U+FFFD on
@@ -2442,6 +2540,14 @@ export class CommunitiesService implements DomainService {
 		}
 		const communityId = normalizeId(jid)
 		const id = newDescriptionId()
+		// HB-631 addendum 24: re-pin immediately before
+		// the write — a dispose -> start cycle landing
+		// during the metadata read moved the head pin,
+		// so the write departed into the new lifecycle
+		// while its emit stayed gated on the old epoch
+		// and the landed write published nothing there
+		// (mirrors the group updateDescription).
+		epochAtSend = this.lifecycleEpoch
 		try {
 			if (description) {
 				await this.communityQuery(jid, 'set', [
@@ -2876,6 +2982,19 @@ export class CommunitiesService implements DomainService {
 		// (the group addendum 54, mirrored).
 		let bulkComplete = true
 		let bulkPresentIds = new Set<string>()
+		// HB-609 addendum 115: a truncated first container
+		// won as soon as it parsed one community, discarding
+		// the fuller container behind it. Candidates merge
+		// with id dedupe until a complete container ends
+		// the answer (mirrors the group bulk pass); the
+		// dedupe set, parsed cap, and participant budget
+		// span the candidate loop, and completeness is the
+		// last scanned candidate's.
+		const seenIds = new Set<string>()
+		let participantBudget = MAX_TOTAL_PARTICIPANTS
+		let communitiesParsed = 0
+		let lastCandidateComplete = false
+		let candidateScanTruncated = false
 		// HB-982 addendum 108: the candidate scan counts
 		// every child examined — junk children ahead of
 		// the container used to walk without bound.
@@ -2883,7 +3002,7 @@ export class CommunitiesService implements DomainService {
 		for (const { tag: candidateTag, node: communitiesNode } of iterateChildren(result)) {
 			candidatesExamined += 1
 			if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
-				bulkComplete = false
+				candidateScanTruncated = true
 				break
 			}
 
@@ -2892,23 +3011,19 @@ export class CommunitiesService implements DomainService {
 			}
 
 			sawCommunitiesNode = true
-			data = {}
 			// HB-795 add. 8: a duplicated id inside one bulk response
 			// used to win later-wins — the second copy overwrote the
 			// first in the return value and spent the shared
 			// participant budget a second time. The first copy of an
 			// id wins everywhere (mirrors groups add. 7); later
 			// duplicates are skipped before they can touch either.
-			const seenIds = new Set<string>()
 			// HB-982 addendum 10: one total participant budget for the
 			// bulk pass.
-			let participantBudget = MAX_TOTAL_PARTICIPANTS
 			// HB-982 addendum 56: the cap counts successfully parsed
 			// communities — capping the raw scan first let 2048
 			// malformed entries shadow a valid community behind
 			// them. A separate examined budget bounds the scan.
 			let communitiesExamined = 0
-			let communitiesParsed = 0
 			let candidateComplete = true
 			for (const { tag: communityTag, node: communityNode } of iterateChildren(communitiesNode)) {
 				// HB-982 addendum 108: junk-tag children
@@ -2957,16 +3072,13 @@ export class CommunitiesService implements DomainService {
 			}
 
 			bulkPresentIds = seenIds
-			if (communitiesParsed > 0) {
-				// The winning candidate's own completeness
-				// decides — an earlier discarded container
-				// proves nothing either way.
-				bulkComplete = candidateComplete
+			lastCandidateComplete = candidateComplete
+			if (candidateComplete && communitiesParsed > 0) {
 				break
 			}
-
-			bulkComplete = bulkComplete && candidateComplete
 		}
+
+		bulkComplete = !candidateScanTruncated && lastCandidateComplete
 
 		if (!sawCommunitiesNode) {
 			throw new KernelError('communities/invalid-response', 'participating response carried no communities node', {})

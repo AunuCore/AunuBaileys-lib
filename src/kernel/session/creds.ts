@@ -1552,7 +1552,17 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 	private pairingWindow: PairingAttemptWindow | undefined
 
 	async loadPairingWindow(): Promise<PairingAttemptWindow | undefined> {
-		return this.pairingWindow ? { ...this.pairingWindow } : undefined
+		if (!this.pairingWindow) {
+			return undefined
+		}
+
+		// HB-907 addendum 4: the load domain mirrors the save
+		// domain — a window stored lawfully becomes far-future
+		// when the clock rolls back past the skew bound, and
+		// returning it verbatim handed the machine a start the
+		// save boundary refuses as corrupt. The adapter load
+		// already refuses it (addendum 3); this store does too.
+		return assertPairingWindowShape({ ...this.pairingWindow })
 	}
 
 	async savePairingWindow(window: PairingAttemptWindow): Promise<void> {

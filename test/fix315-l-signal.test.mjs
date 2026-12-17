@@ -140,11 +140,14 @@ test('HB-905 add. 1: peerSessionInfo answers undefined for out-of-shape registra
 	const badKey = Buffer.from(pub(0x06)).toString('base64')
 	injected = JSON.stringify({ _sessions: { [badKey]: { registrationId: 42, indexInfo: { closed: -1, used: 5, baseKey: badKey } } } })
 	assert.equal(await provider.peerSessionInfo('peer'), undefined)
-	// C3: wrong-typed registrationId stays undefined, and a
-	// well-shaped entry still speaks for the peer.
+	// C3: wrong-typed registrationId stays undefined. Batch
+	// 3.0.27 (HB-636 add.54): peerSessionInfo is gated by the
+	// load domain, so a record with no ratchet/chains — a
+	// corrupt-session at load — stays silent too; only a
+	// record the loader accepts speaks for the peer.
 	injected = JSON.stringify({ _sessions: { AAAA: { registrationId: 'x', indexInfo: { closed: -1 } } } })
 	assert.equal(await provider.peerSessionInfo('peer'), undefined)
 	const goodKey = Buffer.from(pub()).toString('base64')
 	injected = JSON.stringify({ _sessions: { [goodKey]: { registrationId: 42, indexInfo: { closed: -1, used: 5, baseKey: goodKey } } } })
-	assert.deepEqual(await provider.peerSessionInfo('peer'), { registrationId: 42, baseKey: goodKey })
+	assert.equal(await provider.peerSessionInfo('peer'), undefined)
 })

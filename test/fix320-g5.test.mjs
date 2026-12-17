@@ -946,9 +946,13 @@ test('HB-1018 add. 74: lone-surrogate status/vote/contact/history/appstate text 
 
 // ---- HB-1018 addendum 75: upload response URL ----
 
-test('HB-1018 add. 75: lone-surrogate upload response URL refused', async () => {
+test('HB-1018 add. 75: lone-surrogate upload response URL never embedded verbatim', async () => {
+	// Batch 3.0.27 (HB-878 add.27): the lone-surrogate url is dropped
+	// and rebuilt clean from host + directPath.
 	const bad = uploadService({ direct_path: '/dl/ok', url: `https://mmg.whatsapp.net/dl/${LONE}` })
-	await assert.rejects(() => upload(bad.media), (error) => error && typeof error.code === 'string')
+	const out = await upload(bad.media)
+	assert.equal(out.url, 'https://up.example.test/dl/ok')
+	assert.equal(out.directPath, '/dl/ok')
 	assert.equal(isValidMediaDownloadUrl(`https://mmg.whatsapp.net/dl/ok${EMOJI}`), true)
 })
 

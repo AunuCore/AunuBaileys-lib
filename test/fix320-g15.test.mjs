@@ -802,7 +802,11 @@ test('HB-878 add. 12: non-default ports and userinfo are refused at every media 
 	const svc2 = new MediaService(portWith(iqNode([hostNode('mmg.whatsapp.net')])), undefined, {
 		fetch: async () => jsonResp({ direct_path: '/v/a', url: 'https://user:pass@mmg.whatsapp.net/v/a' })
 	})
-	await assert.rejects(svc2.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image' }), hasCode('service/invalid-response'))
+	// Batch 3.0.27 (HB-878 add.27): the userinfo url is dropped
+	// and rebuilt clean from host + directPath.
+	const uploaded = await svc2.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image' })
+	assert.equal(uploaded.url, 'https://mmg.whatsapp.net/v/a')
+	assert.equal(uploaded.directPath, '/v/a')
 
 	const hops = []
 	const svc3 = new MediaService(portWith(iqNode([hostNode('mmg.whatsapp.net')])), undefined, {

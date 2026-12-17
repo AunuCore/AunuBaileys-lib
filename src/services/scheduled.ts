@@ -488,7 +488,20 @@ const fBytes = (fields: ProtoField[], field: number): Uint8Array | undefined =>
 
 const fString = (fields: ProtoField[], field: number): string | undefined => {
 	const bytes = fBytes(fields, field)
-	return bytes === undefined ? undefined : new TextDecoder().decode(bytes)
+	if (bytes === undefined) {
+		return undefined
+	}
+
+	// HB-1031 addendum 4: the envelope's string fields
+	// decode fatally — a non-fatal decode turned invalid
+	// UTF-8 into U+FFFD replacement characters, minting
+	// an identifier no encoder of this tree could have
+	// produced instead of refusing the envelope.
+	try {
+		return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+	} catch {
+		return fail('invalid-envelope', 'a scheduled envelope string field is not valid UTF-8', { field })
+	}
 }
 
 const fNum = (fields: ProtoField[], field: number): number | undefined => {

@@ -779,7 +779,22 @@ export const sendSticker = async (sender, jidInput, bytesInput, upload, optionsI
     // the newsletter paths; a chat target passes no flag, exactly as
     // on the sound-sticker surface.
     const uploadOptions = classifyAddress(jidInput) === 'newsletter' ? { newsletter: true } : undefined;
-    const built = await buildSticker(upload, bytesInput, optionsInput, uploadOptions);
+    // HB-1004 addendum 334: the options resolve exactly
+    // once, here — the plain snapshot goes to the build
+    // and its portTimeoutMs bounds the send. Resolving
+    // again after the upload let a flipping
+    // portTimeoutMs getter convict a healthy send (or
+    // abort it before it was tried) although the blob
+    // had already landed.
+    const resolvedOptions = resolveBuildStickerOptions(optionsInput);
+    const optionsSnapshot = {
+        ...(resolvedOptions.pack !== undefined ? { pack: resolvedOptions.pack } : {}),
+        ...(resolvedOptions.isAvatar !== undefined ? { isAvatar: resolvedOptions.isAvatar } : {}),
+        ...(resolvedOptions.isLottie !== undefined ? { isLottie: resolvedOptions.isLottie } : {}),
+        ...(resolvedOptions.mentions !== undefined ? { mentions: [...resolvedOptions.mentions] } : {}),
+        portTimeoutMs: resolvedOptions.portTimeoutMs
+    };
+    const built = await buildSticker(upload, bytesInput, optionsSnapshot, uploadOptions);
     // HB-676 addendum 86: a sender-port failure is wrapped
     // like the upload port's — a raw throw (synchronous or
     // rejected) used to escape this surface with no code. A
@@ -787,7 +802,7 @@ export const sendSticker = async (sender, jidInput, bytesInput, upload, optionsI
     // HB-1043 addendum 11: the send await is time-bounded
     // like the upload await.
     try {
-        await awaitPortBounded(() => send.call(sender, jidInput, built.content), resolveBuildStickerOptions(optionsInput).portTimeoutMs, 'the sticker sender port');
+        await awaitPortBounded(() => send.call(sender, jidInput, built.content), resolvedOptions.portTimeoutMs, 'the sticker sender port');
     }
     catch (error) {
         // HB-676 addendum 146: the verdict carries the

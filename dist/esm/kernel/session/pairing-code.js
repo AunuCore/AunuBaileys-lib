@@ -902,6 +902,17 @@ export class PairingCodeManager {
         const hostSaveCreds = hostRead(() => (host && typeof host === 'object' ? host.saveCreds : undefined), 'bad-pairing-code-options', optFail);
         const hostIsRegistered = hostRead(() => (host && typeof host === 'object' ? host.isRegistered : undefined), 'bad-pairing-code-options', optFail);
         const hostOnCredsRestored = hostRead(() => (host && typeof host === 'object' ? host.onCredsRestored : undefined), 'bad-pairing-code-options', optFail);
+        // HB-1004 addendum 327: a present-but-non-function
+        // onCredsRestored used to be silently dropped by the
+        // isLiveFunction snapshot below while every sibling
+        // host method refused — the host believed its restore
+        // announcement was wired and it never ran. Only an
+        // absent hook defaults to none.
+        if (hostOnCredsRestored !== undefined && !isLiveFunction(hostOnCredsRestored)) {
+            throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCredsRestored must be a function when supplied', {
+                received: hostOnCredsRestored === null ? 'null' : typeof hostOnCredsRestored
+            });
+        }
         if (!host ||
             typeof host !== 'object' ||
             isArrayValue(host) ||
@@ -932,13 +943,14 @@ export class PairingCodeManager {
                 ? Math.min(Math.max(1, Math.round(saveTimeoutMsOption)), MAX_TIMER_MS)
                 : DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS;
         this.now = nowOption ?? (() => Date.now());
-        this.setTimer =
-            setTimerOption ??
-                ((fn, ms) => {
-                    const handle = setTimeout(fn, ms);
-                    handle.unref?.();
-                    return handle;
-                });
+        // HB-496 addendum 2: the default timers stay ref'd —
+        // an unref'd save/query bound let a process whose
+        // only pending work was the pairing verdict drain its
+        // event loop and exit before the verdict published.
+        // Every timer this manager arms is cleared on settle
+        // or dispose, so a ref'd timer never outlives the
+        // manager.
+        this.setTimer = setTimerOption ?? ((fn, ms) => setTimeout(fn, ms));
         this.clearTimer =
             clearTimerOption ??
                 ((handle) => {
@@ -1551,8 +1563,12 @@ export class PairingCodeManager {
                     waited.add(save);
                     let boundTimer;
                     const bound = new Promise((resolve) => {
+                        // HB-496 addendum 2: ref'd, like the
+                        // setTimer default above — dispose()
+                        // awaiting this bound is pending work
+                        // the process must not exit ahead of.
+                        // The finally below clears it.
                         boundTimer = setTimeout(resolve, this.saveTimeoutMs);
-                        boundTimer.unref?.();
                     });
                     try {
                         // The save keeps the race's handlers, so a

@@ -367,15 +367,25 @@ const uploadWithPayload = (payload) => {
 	return { media: new MediaService(port, undefined, { fetch }), fetches: () => fetches }
 }
 
-test('HB-878 add. 3 (P1): an upload response url on a foreign host is refused as invalid-response', async () => {
+test('HB-878 add. 3 (P1): an upload response url on a foreign host is never embedded', async () => {
+	// Batch 3.0.27 (HB-878 add.27): the foreign-host url is dropped
+	// and rebuilt on the upload host from the valid direct_path;
+	// the foreign locator never reaches the returned pair, and a
+	// foreign url with no valid companion stays invalid-response.
 	const { media, fetches } = uploadWithPayload({ direct_path: '/dl/ok', url: 'https://evil.example.test/harvest' })
-	await assert.rejects(() => media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY }), hasCode('service/invalid-response'))
-	assert.equal(fetches(), 1, 'a malformed response is terminal, not retried across hosts')
+	const out = await media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY })
+	assert.equal(out.url, 'https://up.example.test/dl/ok')
+	assert.equal(out.directPath, '/dl/ok')
+	assert.equal(fetches(), 1, 'the response is judged once, not retried across hosts')
+	const orphan = uploadWithPayload({ url: 'https://evil.example.test/harvest' })
+	await assert.rejects(() => orphan.media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY }), hasCode('service/invalid-response'))
 })
 
-test('HB-878 add. 3 (P2): an upload response url downgraded to http is refused even on an allowlisted host', async () => {
+test('HB-878 add. 3 (P2): an upload response url downgraded to http is never embedded', async () => {
 	const { media } = uploadWithPayload({ direct_path: '/dl/ok', url: 'http://mmg.whatsapp.net/dl/ok' })
-	await assert.rejects(() => media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY }), hasCode('service/invalid-response'))
+	const out = await media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY })
+	assert.equal(out.url, 'https://up.example.test/dl/ok')
+	assert.equal(out.directPath, '/dl/ok')
 })
 
 test('HB-878 add. 3 (P3): an upload response direct_path without a leading slash is refused', async () => {

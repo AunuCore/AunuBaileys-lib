@@ -1,4 +1,6 @@
 export declare const isDigitUserAddress: (value: string) => boolean;
+/** Total encoded-size ceiling of one built message proto (HB-982 addendum 142): collections are capped per dimension, but 256 capped cards of uncapped text still materialised multi-MiB protos. Two MiB sits past every recorded shape's legitimate size and well inside the writer's per-field ceiling. */
+export declare const MAX_MESSAGE_PROTO_BYTES = 2097152;
 export interface QuotedRef {
     id: string;
     chat: string;

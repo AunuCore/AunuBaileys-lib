@@ -328,6 +328,23 @@ const reqText = (value: unknown, what: string): string => {
 	return value as string
 }
 
+/**
+ * The table-cell / suggestion text gate (HB-982 addendum
+ * 162): reqText's trim-empty and length cap, plus the
+ * control/C1/bidi/zero-width and lone-surrogate classes
+ * the builder's text gate refuses — a deferred primitive
+ * is retained and rendered as display text, so it takes
+ * the display-text class, not a bare typeof.
+ */
+const reqCellText = (value: unknown, what: string): string => {
+	const text = reqText(value, what)
+	if (/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) {
+		fail('rich-invalid-primitive', `${what} must not contain control or invisible characters`, { what })
+	}
+
+	return text
+}
+
 const optText = (value: unknown, what: string): void => {
 	if (value === undefined) {
 		return
@@ -442,9 +459,12 @@ const validateDeferredPrimitive = (kind: string, record: Record<string, unknown>
 		case 'table': {
 			for (const row of reqList(record['rows'], `${what}.rows`, MAX_TABLE_ROWS)) {
 				for (const cell of reqList(row, `${what}.rows entry`, MAX_TABLE_CELLS)) {
-					if (typeof cell !== 'string') {
-						fail('rich-invalid-primitive', `${what}.rows cells must be strings`, { what })
-					}
+					// HB-982 addendum 162: a cell takes the
+					// full text gate — the typeof-only check
+					// let empty, control-bearing and
+					// unbounded cells validate although the
+					// count caps beside it were enforced.
+					reqCellText(cell, `${what}.rows cell`)
 				}
 			}
 
@@ -485,9 +505,9 @@ const validateDeferredPrimitive = (kind: string, record: Record<string, unknown>
 		}
 		case 'suggestions': {
 			for (const suggestion of reqList(record['suggestions'], `${what}.suggestions`, MAX_SUGGESTIONS)) {
-				if (typeof suggestion !== 'string' || suggestion.length === 0) {
-					fail('rich-invalid-primitive', `${what}.suggestions entries must be non-empty strings`, { what })
-				}
+				// HB-982 addendum 162: same text gate as
+				// the table cells above.
+				reqCellText(suggestion, `${what}.suggestions entry`)
 			}
 
 			return

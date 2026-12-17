@@ -128,7 +128,7 @@ test('HB-1004 add. 230: revoked throws inside list walks answer structured inval
 	assert.deepEqual(await store.loadRetiredSenderKeyIds('k'), [7])
 })
 
-test('HB-1004 add. 230: a revoked high-water load failure answers structured prekey-failed', async () => {
+test('HB-1004 add. 230: a revoked high-water load failure answers structured store-failed', async () => {
 	const base = new InMemorySignalStore()
 	const wrap = (loadPreKeyHighWater) => ({
 		loadIdentity: () => base.loadIdentity(),
@@ -174,10 +174,10 @@ test('HB-1004 add. 230: a revoked high-water load failure answers structured pre
 	failure = revokedValue()
 	assert.equal(
 		await codeOf(() => provider.generatePreKeys(1, 1)),
-		'signal/prekey-failed',
+		'signal/store-failed',
 		'a revoked store throw keeps the structured prekey verdict'
 	)
 
 	failure = new Error('store went away')
-	assert.equal(await codeOf(() => provider.generatePreKeys(1, 1)), 'signal/prekey-failed')
+	assert.equal(await codeOf(() => provider.generatePreKeys(1, 1)), 'signal/store-failed')
 })

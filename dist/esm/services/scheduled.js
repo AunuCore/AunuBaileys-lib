@@ -384,7 +384,20 @@ export const decryptWithRevealKey = (payload, revealKey) => {
 const fBytes = (fields, field) => fields.find((entry) => entry.field === field)?.bytes;
 const fString = (fields, field) => {
     const bytes = fBytes(fields, field);
-    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+    if (bytes === undefined) {
+        return undefined;
+    }
+    // HB-1031 addendum 4: the envelope's string fields
+    // decode fatally — a non-fatal decode turned invalid
+    // UTF-8 into U+FFFD replacement characters, minting
+    // an identifier no encoder of this tree could have
+    // produced instead of refusing the envelope.
+    try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    }
+    catch {
+        return fail('invalid-envelope', 'a scheduled envelope string field is not valid UTF-8', { field });
+    }
 };
 const fNum = (fields, field) => {
     const entry = fields.find((candidate) => candidate.field === field);

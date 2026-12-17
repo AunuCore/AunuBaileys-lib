@@ -36,17 +36,7 @@ const helloResponse = () => ({
 	]
 })
 
-
-// The manager's save-timeout timers are unref'd; keep the event loop alive
-// with a ref'd interval so CI does not drain before they fire.
-const keepAlive = () => {
-	const timer = setInterval(() => {}, 25)
-	return () => clearInterval(timer)
-}
-
 test('HB-948 add.9: never-settling saves stay bounded under repair tracking', async () => {
-	const stopKeepAlive = keepAlive()
-	try {
 	let current = baseCreds()
 	let saveCalls = 0
 	const manager = new PairingCodeManager({
@@ -78,14 +68,9 @@ test('HB-948 add.9: never-settling saves stay bounded under repair tracking', as
 	await manager.dispose()
 	const disposeMs = Date.now() - startedAt
 	assert.ok(disposeMs < 700, `dispose paid ${disposeMs}ms of per-save budgets`)
-	} finally {
-		stopKeepAlive()
-	}
 })
 
 test('HB-948 add.9 control: settling saves leave nothing tracked', async () => {
-	const stopKeepAlive = keepAlive()
-	try {
 	let current = baseCreds()
 	const manager = new PairingCodeManager({
 		port: { query: async () => helloResponse(), sendNode: () => {} },
@@ -103,7 +88,4 @@ test('HB-948 add.9 control: settling saves leave nothing tracked', async () => {
 	await manager.requestPairingCode('6281234567890')
 	assert.equal(manager.savesInFlight.size, 0)
 	await manager.dispose()
-	} finally {
-		stopKeepAlive()
-	}
 })

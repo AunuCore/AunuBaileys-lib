@@ -177,7 +177,7 @@ test('HB-702: high-water store failures surface as SignalError, never raw host e
 		}
 	}
 	const saveProvider = new EngineSignalProvider(new ThrowingSaveStore())
-	await assert.rejects(() => saveProvider.generatePreKeys(100, 5), hasCode('signal/prekey-failed'))
+	await assert.rejects(() => saveProvider.generatePreKeys(100, 5), hasCode('signal/store-failed'))
 
 	class ThrowingLoadStore extends InMemorySignalStore {
 		async loadPreKeyHighWater() {
@@ -185,8 +185,8 @@ test('HB-702: high-water store failures surface as SignalError, never raw host e
 		}
 	}
 	const loadProvider = new EngineSignalProvider(new ThrowingLoadStore())
-	await assert.rejects(() => loadProvider.generatePreKeys(100, 5), hasCode('signal/prekey-failed'))
-	await assert.rejects(() => loadProvider.ownPreKeyBundle({ oneTimeCount: 1 }), hasCode('signal/prekey-failed'))
+	await assert.rejects(() => loadProvider.generatePreKeys(100, 5), hasCode('signal/store-failed'))
+	await assert.rejects(() => loadProvider.ownPreKeyBundle({ oneTimeCount: 1 }), hasCode('signal/store-failed'))
 })
 
 test('HB-675: same-chain distribution re-delivery carries over buffered skipped message keys', async () => {

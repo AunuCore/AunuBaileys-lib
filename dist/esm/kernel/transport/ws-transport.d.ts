@@ -34,6 +34,15 @@ export declare class WsTransport implements Transport {
     private keepAliveTimer;
     private partialFrameTimer;
     /**
+     * HB-1004 addendum 326: the partial-frame stall deadline
+     * on the monotonic clock. Completions move this stamp;
+     * the single armed timer checks it when it fires and
+     * re-arms only for the remainder — a burst of small
+     * frames used to churn one clearTimeout+setTimeout per
+     * completed frame.
+     */
+    private partialFrameDeadlineAt;
+    /**
      * HB-527 addendum 5: inbound frame-progress tracking for
      * the partial-frame deadline. The deadline's contract is
      * "no completed frame for the budget", but the only
@@ -75,8 +84,14 @@ export declare class WsTransport implements Transport {
      * notified synthetically.
      */
     private readonly notifiedSockets;
-    /** Last moment the peer proved liveness (any inbound message or a pong). */
-    private lastActivityAt;
+    /**
+     * Last moment the peer proved liveness (any inbound
+     * message or a pong), on the monotonic clock: the
+     * keepalive compares elapsed time, and a wall-clock
+     * jump must not age the stamp into a false death
+     * verdict (HB-1004 addendum 331).
+     */
+    private lastActivityMonoAt;
     private readonly options;
     /**
      * HB-1018 addendum 91: the URL as error messages may render
@@ -120,7 +135,7 @@ export declare class WsTransport implements Transport {
      * signal has to cross the boundary explicitly: while a partial
      * frame is pending, a stall timer runs that protocol pongs cannot
      * reset — a peer that sends part of a frame and then only answers
-     * pings otherwise updates lastActivityAt forever and the HB-527
+     * pings otherwise updates the activity stamp forever and the HB-527
      * watchdog never fires, leaving the session wedged open with no
      * completed frame (HB-527 add.1). Reporting `true` again while a
      * timer is already armed does not extend the deadline, so a
@@ -136,8 +151,21 @@ export declare class WsTransport implements Transport {
      * completion signal for it.
      */
     notePartialFramePending(pending: boolean, frameCompleted?: boolean): void;
-    /** Arm (or re-arm) the partial-frame stall timer for one socket generation (HB-527 addenda 3/5). */
+    /**
+     * Arm (or re-anchor) the partial-frame stall deadline
+     * for one socket generation (HB-527 addenda 3/5). The
+     * deadline is a monotonic stamp: re-anchoring moves
+     * the stamp and leaves the armed timer standing, and
+     * the timer re-arms itself for the remainder when it
+     * fires early (HB-1004 addendum 326) — completions
+     * cost no timer churn, and a wall-clock jump cannot
+     * move the deadline.
+     */
     private armPartialFrameTimer;
+    /** Wait until the stored deadline, re-checking it at each firing (HB-1004 addendum 326). */
+    private schedulePartialFrameTimer;
+    /** The partial-frame stall verdict for one socket generation (HB-527). */
+    private firePartialFrameTimeout;
     private resetFrameTracker;
     /**
      * HB-527 addendum 5: watch inbound bytes for frame

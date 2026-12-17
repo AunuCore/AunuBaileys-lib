@@ -40,6 +40,7 @@
 import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
+import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 
 export interface PdoResendKey {
 	remoteJid?: string
@@ -697,11 +698,16 @@ const snapshotPdoResendKey = (value: unknown): PdoResendKey | undefined => {
 		return undefined
 	}
 
+	// HB-1063 addendum 4: the snapshot canonicalises like
+	// the enumeration — a pending entry spelled
+	// '0123@hosted' returned verbatim, and a host matching
+	// the verdict key against its canonical store missed
+	// the record the key names.
 	return {
-		...(remoteJid !== undefined ? { remoteJid } : {}),
+		...(remoteJid !== undefined ? { remoteJid: canonicalPdoJid(remoteJid) } : {}),
 		id,
 		fromMe,
-		...(participant !== undefined ? { participant } : {})
+		...(participant !== undefined ? { participant: canonicalPdoJid(participant) } : {})
 	}
 }
 
@@ -775,7 +781,13 @@ export const classifyPdoResponse = (input: PdoResponseInput): PdoResponseVerdict
 		return { kind: 'unrecoverable', reason: 'unknown-request' }
 	}
 
-	if (decodeFailed === true) {
+	// HB-1063 addendum 5: decodeFailed is a boundary
+	// boolean — a truthy non-boolean (1, 'yes') read as
+	// "not failed" and the payload the caller declared
+	// undecodable was accepted as recovered content. A
+	// malformed flag fails closed like the payload shape
+	// below.
+	if (decodeFailed === true || (decodeFailed !== undefined && typeof decodeFailed !== 'boolean')) {
 		return { kind: 'unrecoverable', reason: 'decode-failed', key }
 	}
 
@@ -783,9 +795,15 @@ export const classifyPdoResponse = (input: PdoResponseInput): PdoResponseVerdict
 		return { kind: 'unrecoverable', reason: 'empty-response', key }
 	}
 
+	// HB-1063 addenda 6+7: the payload is judged and
+	// copied intrinsically — a shadowed length claim
+	// fabricated an accepted verdict over zero bytes (or
+	// discarded real ones), and the plain copy
+	// constructor let a proxy index trap escape raw. An
+	// unmeasurable view takes the decode-failed verdict.
 	let payloadLength = -1
 	try {
-		payloadLength = payloadBytes instanceof Uint8Array ? payloadBytes.length : -1
+		payloadLength = payloadBytes instanceof Uint8Array ? intrinsicByteLength(payloadBytes) : -1
 	} catch {
 		payloadLength = -1
 	}
@@ -798,7 +816,7 @@ export const classifyPdoResponse = (input: PdoResponseInput): PdoResponseVerdict
 		return { kind: 'unrecoverable', reason: 'empty-response', key }
 	}
 
-	return { kind: 'accepted', key, payloadBytes: new Uint8Array(payloadBytes as Uint8Array) }
+	return { kind: 'accepted', key, payloadBytes: copyIntrinsicBytes(payloadBytes as Uint8Array) }
 }
 
 /** The 'messages.unrecoverable' event payload for one unrecoverable verdict (HB-1063). */
@@ -814,7 +832,7 @@ export interface PdoUnrecoverableEvent {
  * host-visible fate carries the reason it died with.
  */
 export const buildPdoUnrecoverableEvent = (verdict: PdoResponseVerdict, requestId?: string): PdoUnrecoverableEvent => {
-	if (!verdict || typeof verdict !== 'object' || verdict.kind !== 'unrecoverable') {
+	if (!verdict || typeof verdict !== 'object') {
 		throw new KernelError('pdo-resend/invalid-input', 'only an unrecoverable PDO verdict builds an unrecoverable event', {})
 	}
 
@@ -822,17 +840,27 @@ export const buildPdoUnrecoverableEvent = (verdict: PdoResponseVerdict, requestI
 	// boundary validation as the correlation — a garbage
 	// reason passed through verbatim and an empty key
 	// object surfaced as a message identity.
+	// HB-1004 addendum 324: the kind read rides the same
+	// guard — a revoked verdict or a throwing kind getter
+	// escaped raw ahead of the structured verdict.
+	let kind: unknown
 	let reason: unknown
 	let verdictKey: unknown
 	try {
-		reason = verdict.reason
-		verdictKey = verdict.key
+		const record = verdict as unknown as Record<string, unknown>
+		kind = record['kind']
+		reason = record['reason']
+		verdictKey = record['key']
 	} catch (error) {
 		if (isKernelErrorValue(error)) {
 			throw error
 		}
 
 		throw new KernelError('pdo-resend/invalid-input', 'a PDO verdict could not be read (an accessor threw)', {})
+	}
+
+	if (kind !== 'unrecoverable') {
+		throw new KernelError('pdo-resend/invalid-input', 'only an unrecoverable PDO verdict builds an unrecoverable event', {})
 	}
 
 	if (reason !== 'empty-response' && reason !== 'decode-failed' && reason !== 'unknown-request') {

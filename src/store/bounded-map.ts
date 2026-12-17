@@ -85,6 +85,37 @@ export class BoundedMap<K, V> {
 	// different value and is a new event the hook must hear.
 	private evictionNoticeSuppressed = false
 	private lastNotifiedEvicted = new Map<K, V>()
+	// HB-759 addendum 7: value identity proves a rescue
+	// only for object values — a primitive (true, a
+	// counter) is equal across entries, so a genuine reuse
+	// of an evicted key carrying the same primitive was
+	// misjudged a rescue hop and its victim was never
+	// notified. A primitive write-back therefore counts
+	// as a rescue only inside the delivery's rescue
+	// window: the microtask turn the hook's deferred
+	// rescue lands in (opened by a microtask queued
+	// before the hook runs, closed by the next). A
+	// primitive set outside the window is a fresh event;
+	// its victims are still chain-filtered (below) so a
+	// timer-deferred rescue cannot ping-pong either.
+	private rescueWindowGeneration = 0
+	private rescueWindowOpen = false
+	// (Key, value) pairs already notified in the current
+	// suppression chain. A rescue-shaped primitive set
+	// (batch match outside the window) notifies its
+	// victims except pairs the chain already delivered —
+	// the hook had its chance to rescue those, and
+	// re-notifying them would restart the ping-pong the
+	// suppression exists to break.
+	private chainNotifiedPairs = new Map<K, V>()
+	// HB-759 addendum 6: bumped whenever the suppression state
+	// is reset (a fitting set, a non-rescue set, a clear).
+	// notifyEvictions captures it before delivery and only
+	// arms suppression in its finally when it is unchanged —
+	// a reset issued by the hook mid-delivery (clear+refill
+	// above all) must not be overwritten by the stale batch
+	// the delivery was carrying.
+	private suppressionGeneration = 0
 	// HB-982 addendum 127: the earliest expiry among live
 	// entries (a lower bound — deletions never raise it, so
 	// it can only be stale-low). pruneExpired consults it
@@ -301,10 +332,13 @@ export class BoundedMap<K, V> {
 			}
 		}
 
+		let chainFilter = false
 		if (evicted.length === 0) {
 			// A set that fits breaks any rescue chain.
 			this.evictionNoticeSuppressed = false
 			this.lastNotifiedEvicted.clear()
+			this.chainNotifiedPairs.clear()
+			this.suppressionGeneration += 1
 		} else if (this.evictionNoticeSuppressed && !this.isRescueHop(key, value)) {
 			// Not a rescue hop: a rescue writes back the very
 			// value just evicted (HB-759 addendum 3), so any
@@ -312,9 +346,16 @@ export class BoundedMap<K, V> {
 			// with a fresh value — is a fresh event the hook
 			// must hear.
 			this.evictionNoticeSuppressed = false
+			this.suppressionGeneration += 1
+			// HB-759 addendum 7: a primitive write-back
+			// outside the rescue window is fresh, but it is
+			// rescue-shaped — its victims take the chain
+			// filter so a deferred rescue chain terminates
+			// instead of ping-ponging.
+			chainFilter = this.isPrimitiveRescueShape(key, value)
 		}
 
-		this.notifyEvictions(evicted)
+		this.notifyEvictions(evicted, chainFilter)
 	}
 
 	/**
@@ -324,14 +365,53 @@ export class BoundedMap<K, V> {
 	 * (HB-759) — otherwise a rescue/pin hook that writes an evicted
 	 * entry back would ping-pong evictions without bound.
 	 */
-	private notifyEvictions(evicted: Array<{ key: K; value: V }>): void {
+	private notifyEvictions(evicted: Array<{ key: K; value: V }>, chainFilter = false): void {
 		if (!this.onEvict || evicted.length === 0 || this.notifyingEvictions || this.evictionNoticeSuppressed) {
 			return
 		}
 
+		// HB-759 addendum 7: a rescue-shaped primitive set
+		// notifies its victims except pairs this chain
+		// already delivered — re-notifying those would
+		// restart the ping-pong. When every victim is
+		// filtered the chain ends here: suppression arms
+		// over the filtered batch and the hook is not
+		// called again.
+		const deliverable = chainFilter
+			? evicted.filter(
+					(entry) => !(this.chainNotifiedPairs.has(entry.key) && Object.is(this.chainNotifiedPairs.get(entry.key), entry.value))
+				)
+			: evicted
+		if (deliverable.length === 0) {
+			this.evictionNoticeSuppressed = true
+			this.lastNotifiedEvicted = new Map(evicted.map((entry) => [entry.key, entry.value]))
+			return
+		}
+
 		this.notifyingEvictions = true
+		const generationAtDelivery = this.suppressionGeneration
+		// HB-759 addendum 7: open the primitive rescue
+		// window for the microtask turn the hook's deferred
+		// rescue lands in. The opening microtask is queued
+		// before the hook runs, so it precedes any rescue
+		// the hook queues; the closing microtask follows
+		// it. A synchronous owner set after this delivery
+		// still sees the window closed.
+		const windowGeneration = ++this.rescueWindowGeneration
+		queueMicrotask(() => {
+			if (windowGeneration !== this.rescueWindowGeneration) {
+				return
+			}
+
+			this.rescueWindowOpen = true
+			queueMicrotask(() => {
+				if (windowGeneration === this.rescueWindowGeneration) {
+					this.rescueWindowOpen = false
+				}
+			})
+		})
 		try {
-			for (const entry of evicted) {
+			for (const entry of deliverable) {
 				try {
 					// HB-676 add. 22: an async hook is type-legal
 					// (its promise is assignable to void); ignoring
@@ -353,8 +433,28 @@ export class BoundedMap<K, V> {
 			}
 		} finally {
 			this.notifyingEvictions = false
-			this.evictionNoticeSuppressed = true
-			this.lastNotifiedEvicted = new Map(evicted.map((entry) => [entry.key, entry.value]))
+			// HB-759 addendum 6: arm suppression only when the
+			// hook left the suppression state untouched during
+			// delivery. A clear+refill (or any fitting set) in
+			// the hook already reset it; overwriting that reset
+			// with this pre-reset batch read a later genuine
+			// reuse of a batch key as a rescue hop and its
+			// victim was never notified.
+			if (this.suppressionGeneration === generationAtDelivery) {
+				this.evictionNoticeSuppressed = true
+				this.lastNotifiedEvicted = new Map(deliverable.map((entry) => [entry.key, entry.value]))
+				// HB-759 addendum 7: record the delivered
+				// pairs in the chain memory — a fresh
+				// (non-shaped) delivery starts a new chain,
+				// a rescue-shaped one extends it.
+				if (!chainFilter) {
+					this.chainNotifiedPairs.clear()
+				}
+
+				for (const entry of deliverable) {
+					this.chainNotifiedPairs.set(entry.key, entry.value)
+				}
+			}
 		}
 	}
 
@@ -370,7 +470,30 @@ export class BoundedMap<K, V> {
 	 * those.
 	 */
 	private isRescueHop(key: K, value: V): boolean {
-		return this.lastNotifiedEvicted.has(key) && Object.is(this.lastNotifiedEvicted.get(key), value)
+		if (!this.lastNotifiedEvicted.has(key) || !Object.is(this.lastNotifiedEvicted.get(key), value)) {
+			return false
+		}
+
+		// HB-759 addendum 7: identity proves a rescue only
+		// for object values. A primitive write-back counts
+		// only inside the delivery's rescue window; outside
+		// it the set is genuine reuse and its victim must
+		// be notified.
+		return this.isIdentityValue(value) || this.rescueWindowOpen
+	}
+
+	/** Whether a value carries identity a write-back can prove (HB-759 addendum 7): objects and functions do; primitives and null do not. */
+	private isIdentityValue(value: V): boolean {
+		return (typeof value === 'object' && value !== null) || typeof value === 'function'
+	}
+
+	/** A primitive set matching the notified batch outside the rescue window: fresh, but rescue-shaped (HB-759 addendum 7). */
+	private isPrimitiveRescueShape(key: K, value: V): boolean {
+		return (
+			!this.isIdentityValue(value) &&
+			this.lastNotifiedEvicted.has(key) &&
+			Object.is(this.lastNotifiedEvicted.get(key), value)
+		)
 	}
 
 	has(key: K): boolean {
@@ -412,6 +535,14 @@ export class BoundedMap<K, V> {
 	clear(): void {
 		this.entries.clear()
 		this.earliestExpiry = undefined
+		// HB-759 addendum 6: the suppression state describes
+		// entries this clear just dropped — a stale batch
+		// surviving it misclassifies the next genuine reuse
+		// of a batch key as a rescue hop.
+		this.evictionNoticeSuppressed = false
+		this.lastNotifiedEvicted.clear()
+		this.chainNotifiedPairs.clear()
+		this.suppressionGeneration += 1
 	}
 
 	/**

@@ -100,10 +100,10 @@ test('item 323: a stored pairing window with an unknown key is corrupt', async (
 
 test('item 323: a stored holders record with an unknown key is corrupt', async () => {
 	const { backend, signalStore } = freshAuth()
-	await signalStore.saveGroupSenderKeyHolders('120363001@g.us', { keyId: 1, holders: ['628111'] })
-	assert.deepEqual(await signalStore.loadGroupSenderKeyHolders('120363001@g.us'), { keyId: 1, holders: ['628111'] })
+	await signalStore.saveGroupSenderKeyHolders('120363001@g.us', { keyId: 1, holders: ['628111.1'] })
+	assert.deepEqual(await signalStore.loadGroupSenderKeyHolders('120363001@g.us'), { keyId: 1, holders: ['628111.1'] })
 	const key = await findKey(backend, 'group-sender-key-holders')
-	await backend.set(key, JSON.stringify({ keyId: 1, holders: ['628111'], extraHolders: ['628999'] }))
+	await backend.set(key, JSON.stringify({ keyId: 1, holders: ['628111.1'], extraHolders: ['628999.1'] }))
 	assert.equal(await codeOf(() => signalStore.loadGroupSenderKeyHolders('120363001@g.us')), 'auth-state/corrupt-record')
 })
 
@@ -142,7 +142,7 @@ test('item 324: the memory store refuses unknown keys on a sender-key state save
 test('item 324: holders, pairing-window and tombstone saves refuse unknown keys', async () => {
 	const { signalStore, credsStore } = freshAuth()
 	assert.equal(
-		await codeOf(() => signalStore.saveGroupSenderKeyHolders('120363001@g.us', { keyId: 1, holders: ['628111'], bogus: 1 })),
+		await codeOf(() => signalStore.saveGroupSenderKeyHolders('120363001@g.us', { keyId: 1, holders: ['628111.1'], bogus: 1 })),
 		'auth-state/invalid-record'
 	)
 	assert.equal(
@@ -158,7 +158,7 @@ test('item 324: holders, pairing-window and tombstone saves refuse unknown keys'
 
 	const memory = new InMemorySignalStore()
 	assert.equal(
-		await codeOf(() => memory.saveGroupSenderKeyHolders('120363001@g.us', { keyId: 1, holders: ['628111'], bogus: 1 })),
+		await codeOf(() => memory.saveGroupSenderKeyHolders('120363001@g.us', { keyId: 1, holders: ['628111.1'], bogus: 1 })),
 		'signal/invalid-record'
 	)
 	assert.equal(

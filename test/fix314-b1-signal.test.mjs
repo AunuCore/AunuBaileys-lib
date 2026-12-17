@@ -399,7 +399,7 @@ test('HB-676 add. 26: an async onStoreFailure hook that rejects never becomes an
 		const seed = await freshSeed()
 		store.failSpkSave = true
 		store.failRollback = true
-		assert.equal(await codeOf(() => provider.reseedIdentity(seed)), 'signal/prekey-failed')
+		assert.equal(await codeOf(() => provider.reseedIdentity(seed)), 'signal/store-failed')
 		await sleep(50)
 		assert.ok(seamCalls >= 1, 'the rollback failure reached the host seam')
 		assert.deepEqual(unhandled, [], 'the async seam rejection was swallowed')

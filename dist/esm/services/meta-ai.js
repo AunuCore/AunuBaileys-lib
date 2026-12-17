@@ -41,31 +41,75 @@ const utf8 = (value) => Buffer.from(value, 'utf8');
 const fail = (code, message, context) => {
     throw new KernelError(`meta-ai/${code}`, message, context);
 };
+// HB-1004 addendum 335: instanceof and Array.isArray
+// both throw on a revoked proxy — the shape probes are
+// guarded so an unprobeable host value takes the
+// structured refusal instead of a raw TypeError.
+const isBytesValue = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 const requireSecret = (secret) => {
     // HB-1004 addendum 91: judge the intrinsic length — a
     // 16-byte secret claiming 32 through a shadowed length
     // derived a bot key from the wrong material.
-    if (!(secret instanceof Uint8Array) || intrinsicByteLength(secret) !== SECRET_LENGTH) {
+    if (!isBytesValue(secret) || intrinsicByteLength(secret) !== SECRET_LENGTH) {
         fail('invalid-secret', `a bot message secret must be a ${SECRET_LENGTH}-byte Uint8Array`, {
-            length: secret instanceof Uint8Array ? intrinsicByteLength(secret) : -1
+            length: isBytesValue(secret) ? intrinsicByteLength(secret) : -1
         });
     }
     return copyIntrinsicBytes(secret);
 };
+/** Raw candidate entries examined per list (HB-982 addendum 160): the accepted cap alone let a non-string iterable be consumed without bound. */
+const MAX_CANDIDATE_SCAN = 64;
 const sanitiseCandidates = (candidates) => {
     if (candidates === undefined) {
         return [undefined];
     }
+    // HB-982 addendum 160: a bare string is not a
+    // candidate list (iterating it minted per-character
+    // salts), a non-iterable is not a list either, and
+    // consumption is budgeted in raw entries examined —
+    // the accepted-string cap never fired on an endless
+    // stream of non-strings.
+    if (typeof candidates === 'string' || candidates === null || typeof candidates !== 'object') {
+        fail('invalid-input', 'msmsg candidates must be a list of strings when present');
+    }
     const seen = new Set();
     const out = [];
-    for (const candidate of candidates) {
-        if (typeof candidate === 'string' && candidate.length > 0 && !seen.has(candidate)) {
-            seen.add(candidate);
-            out.push(candidate);
-            if (out.length >= MAX_CANDIDATES) {
+    let examined = 0;
+    try {
+        for (const candidate of candidates) {
+            examined += 1;
+            if (examined > MAX_CANDIDATE_SCAN) {
                 break;
             }
+            if (typeof candidate === 'string' && candidate.length > 0 && !seen.has(candidate)) {
+                seen.add(candidate);
+                out.push(candidate);
+                if (out.length >= MAX_CANDIDATES) {
+                    break;
+                }
+            }
         }
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        fail('invalid-input', 'msmsg candidates could not be read (an iterator threw)');
     }
     return out.length > 0 ? out : [undefined];
 };
@@ -74,22 +118,52 @@ const sanitiseCandidates = (candidates) => {
  * with the message id, info 'Bot Message', 32 bytes out.
  */
 export const deriveBotMessageKey = (secret, messageId) => {
-    requireSecret(secret);
-    return hkdfSha256(secret, messageId === undefined ? new Uint8Array(0) : utf8(messageId), utf8(BOT_MESSAGE_INFO), 32);
+    const secretBytes = requireSecret(secret);
+    // HB-1004 addendum 335: a non-string message id
+    // reached Buffer.from and escaped as a raw TypeError —
+    // the encrypt surface has refused it structurally
+    // since addendum 87.
+    if (messageId !== undefined && typeof messageId !== 'string') {
+        fail('invalid-message-id', 'an msmsg messageId must be a string when present', { received: typeof messageId });
+    }
+    return hkdfSha256(secretBytes, messageId === undefined ? new Uint8Array(0) : utf8(messageId), utf8(BOT_MESSAGE_INFO), 32);
 };
 /** Decrypt one framed msmsg body, trying the candidate (message id, target JID) combinations in order. */
 export const decryptMsmsgBotMessage = (input) => {
-    const secret = requireSecret(input.secret);
-    if (!(input.encrypted instanceof Uint8Array) || intrinsicByteLength(input.encrypted) < GCM_IV_LENGTH + GCM_TAG_LENGTH + 1) {
+    // HB-1004 addendum 335: the decrypt surface mirrors
+    // the encrypt surface's addendum-87 snapshot — a null
+    // input or a throwing field getter escaped raw
+    // against this module's structured-error promise.
+    if (!input || typeof input !== 'object') {
+        fail('invalid-input', 'an msmsg decrypt input must be an object');
+    }
+    let secretRaw;
+    let encryptedRaw;
+    let messageIdCandidates;
+    let targetJidCandidates;
+    try {
+        secretRaw = input.secret;
+        encryptedRaw = input.encrypted;
+        messageIdCandidates = input.messageIdCandidates;
+        targetJidCandidates = input.targetJidCandidates;
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        fail('invalid-input', 'an msmsg decrypt input could not be read (an accessor threw)');
+    }
+    const secret = requireSecret(secretRaw);
+    if (!isBytesValue(encryptedRaw) || intrinsicByteLength(encryptedRaw) < GCM_IV_LENGTH + GCM_TAG_LENGTH + 1) {
         fail('payload-too-short', 'an msmsg body must carry a 12-byte IV, at least one ciphertext byte, and the 16-byte GCM tag', {
-            length: input.encrypted instanceof Uint8Array ? intrinsicByteLength(input.encrypted) : -1
+            length: isBytesValue(encryptedRaw) ? intrinsicByteLength(encryptedRaw) : -1
         });
     }
-    const encrypted = copyIntrinsicBytes(input.encrypted);
+    const encrypted = copyIntrinsicBytes(encryptedRaw);
     const iv = encrypted.subarray(0, GCM_IV_LENGTH);
     const body = encrypted.subarray(GCM_IV_LENGTH);
-    const messageIds = sanitiseCandidates(input.messageIdCandidates);
-    const targetJids = sanitiseCandidates(input.targetJidCandidates);
+    const messageIds = sanitiseCandidates(messageIdCandidates);
+    const targetJids = sanitiseCandidates(targetJidCandidates);
     for (const messageId of messageIds) {
         const key = deriveBotMessageKey(secret, messageId);
         for (const targetJid of targetJids) {
@@ -154,7 +228,7 @@ export const encryptMsmsgBotMessage = (input) => {
 };
 /** Decode a decrypted msmsg body as an ordinary message proto. */
 export const decodeDecryptedMsmsgMessage = (plaintext) => {
-    if (!(plaintext instanceof Uint8Array) || intrinsicByteLength(plaintext) === 0) {
+    if (!isBytesValue(plaintext) || intrinsicByteLength(plaintext) === 0) {
         fail('invalid-plaintext', 'a decrypted msmsg body must be a non-empty Uint8Array');
     }
     try {
@@ -167,7 +241,10 @@ export const decodeDecryptedMsmsgMessage = (plaintext) => {
         return fail('decode-failed', 'the decrypted msmsg body did not decode as a message proto');
     }
 };
-const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// HB-1004 addendum 336: Array.isArray throws on a
+// revoked proxy — an unprobeable value is not a record
+// the walk may read.
+const isRecord = (value) => typeof value === 'object' && value !== null && !isArrayValue(value);
 /**
  * Parse decoded unified-response data into a bounded, structured
  * shape. The walk is defensive by design: wire-shaped values of the
@@ -208,21 +285,41 @@ export const parseUnifiedResponseData = (data) => {
             pushText(value);
             return;
         }
-        if (Array.isArray(value)) {
-            for (const item of value) {
-                if (parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
-                    break;
+        if (isArrayValue(value)) {
+            try {
+                for (const item of value) {
+                    if (parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
+                        break;
+                    }
+                    walk(item, depth + 1);
                 }
-                walk(item, depth + 1);
+            }
+            catch {
+                // HB-1004 addendum 336: a hostile element
+                // getter ends this branch of the walk —
+                // the parts already gathered stand.
             }
             return;
         }
         if (!isRecord(value)) {
             return;
         }
-        const type = typeof value['type'] === 'string' ? value['type'] : undefined;
+        // HB-1004 addendum 336: every field read is
+        // guarded — a throwing type/text/url getter
+        // escaped the walk raw; an unreadable field is
+        // skipped like a wrong-typed one.
+        const readField = (key) => {
+            try {
+                return value[key];
+            }
+            catch {
+                return undefined;
+            }
+        };
+        const typeValue = readField('type');
+        const type = typeof typeValue === 'string' ? typeValue : undefined;
         for (const key of ['text', 'caption', 'body']) {
-            const field = value[key];
+            const field = readField(key);
             if (typeof field === 'string') {
                 if (type === undefined || type === 'text') {
                     pushText(field);
@@ -230,7 +327,7 @@ export const parseUnifiedResponseData = (data) => {
             }
         }
         for (const key of ['url', 'link']) {
-            const field = value[key];
+            const field = readField(key);
             if (typeof field === 'string') {
                 pushUrl(field);
             }
@@ -241,17 +338,23 @@ export const parseUnifiedResponseData = (data) => {
         // lazily (for-in, not Object.entries) and the loop stops
         // the moment a cap is reached, so a wide record costs the
         // budget, not its full breadth.
-        for (const key in value) {
-            if (!Object.prototype.hasOwnProperty.call(value, key)) {
-                continue;
+        try {
+            for (const key in value) {
+                if (!Object.prototype.hasOwnProperty.call(value, key)) {
+                    continue;
+                }
+                if (parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
+                    break;
+                }
+                if (key === 'text' || key === 'caption' || key === 'body' || key === 'url' || key === 'link' || key === 'type') {
+                    continue;
+                }
+                walk(readField(key), depth + 1);
             }
-            if (parts.length >= MAX_RESPONSE_PARTS || visited > MAX_RESPONSE_VISITED) {
-                break;
-            }
-            if (key === 'text' || key === 'caption' || key === 'body' || key === 'url' || key === 'link' || key === 'type') {
-                continue;
-            }
-            walk(value[key], depth + 1);
+        }
+        catch {
+            // A throwing ownKeys/getPrototypeOf trap ends
+            // this record's branch (HB-1004 addendum 336).
         }
     };
     walk(data, 0);
@@ -264,16 +367,61 @@ export const parseUnifiedResponseData = (data) => {
     return { text, parts, urls };
 };
 /** The plain text of a unified response (its text parts, in order). */
-export const textFromUnifiedResponse = (response) => response.text;
+export const textFromUnifiedResponse = (response) => {
+    // HB-1004 addendum 336: a null response or a throwing
+    // text getter escaped raw; the surface refuses
+    // structurally like the rest of the module.
+    if (!isRecord(response)) {
+        fail('invalid-input', 'a unified response must be an object');
+    }
+    let text;
+    try {
+        text = response['text'];
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        fail('invalid-input', 'a unified response could not be read (an accessor threw)');
+    }
+    if (typeof text !== 'string') {
+        fail('invalid-input', 'a unified response text must be a string');
+    }
+    return text;
+};
 /** The human-readable text carried by a decoded bot message, when it carries any. */
 export const extractBotMessageText = (parsed) => {
-    const content = parsed.content;
-    if (typeof content['text'] === 'string' && content['text'].length > 0) {
-        return content['text'];
+    // HB-1004 addendum 336: snapshot the content reads
+    // under a guard — a null message or a throwing
+    // content/text getter escaped raw.
+    if (!isRecord(parsed)) {
+        fail('invalid-input', 'a decoded bot message must be an object');
     }
-    const extended = content['extendedText'];
-    if (isRecord(extended) && typeof extended['text'] === 'string' && extended['text'].length > 0) {
-        return extended['text'];
+    let content;
+    let text;
+    let extended;
+    let extendedText;
+    try {
+        content = parsed['content'];
+        if (isRecord(content)) {
+            text = content['text'];
+            extended = content['extendedText'];
+            if (isRecord(extended)) {
+                extendedText = extended['text'];
+            }
+        }
+    }
+    catch (error) {
+        if (error instanceof KernelError) {
+            throw error;
+        }
+        fail('invalid-input', 'a decoded bot message could not be read (an accessor threw)');
+    }
+    if (typeof text === 'string' && text.length > 0) {
+        return text;
+    }
+    if (typeof extendedText === 'string' && extendedText.length > 0) {
+        return extendedText;
     }
     return undefined;
 };

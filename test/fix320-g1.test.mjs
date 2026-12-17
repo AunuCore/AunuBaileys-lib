@@ -486,7 +486,10 @@ test('HB-1004 add. 102: the logout predicate cannot rewrite the close info the l
 	const manager = createReconnectManager({
 		connect: () => socket,
 		sleep: async () => {},
-		maxAttempts: 1,
+		// Batch 3.0.27 (HB-992 add.3): every non-515 cycle
+		// charges the attempt budget, so the 503 cycle and
+		// the 401 cycle each need one.
+		maxAttempts: 2,
 		antiBan: { codes: [503], threshold: 1, windowMs: 60_000, cooldownMs: 1 },
 		isLoggedOutClose: (info) => {
 			const code = info.code

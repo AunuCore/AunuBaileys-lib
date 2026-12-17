@@ -737,7 +737,7 @@ test('HB-982 add. 14: snapshot budget, carousel bounded snapshot and deferred ca
 		}
 	)
 	assert.equal(codeOf(() => new CarouselBuilder().addCard(cards)), 'content/builder-invalid-input')
-	assert.ok(cardReads <= 33, `card reads ${cardReads}`)
+	assert.ok(cardReads <= 2049, `card reads ${cardReads}`) // HB-982 add.161: examined budget MAX*64
 	assert.equal(
 		codeOf(() =>
 			new CarouselBuilder().addCard([

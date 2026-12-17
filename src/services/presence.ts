@@ -238,7 +238,10 @@ const canonicalGroupAddressOf = (jid: string): string | undefined => {
 	}
 
 	const canonicalSegments = segments.map((segment) => segment.replace(/^0+(?=\d)/, ''))
-	if (canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment))) {
+	// HB-849 addendum 34: a group segment of "0" names
+	// no group — the ghost 0@g.us fabricated a typing
+	// fact for its participant.
+	if (canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment) || segment === '0')) {
 		return undefined
 	}
 
@@ -283,7 +286,10 @@ const canonicalPresenceTarget = (jid: string, allowGroup: boolean): string => {
 		// HB-849 addendum 13: a group id carries at most two
 		// hyphen segments (the normalizeGroupId domain) — a
 		// three-segment id departed as a ghost group target.
-		(isGroup && canonicalSegments.length > 2)
+		(isGroup && canonicalSegments.length > 2) ||
+		// HB-849 addendum 34: a group segment of "0" names
+		// no group — presence departed to the ghost 0@g.us.
+		(isGroup && canonicalSegments.some((segment) => segment === '0'))
 	) {
 		throw new KernelError(
 			'service/invalid-request',
@@ -370,65 +376,91 @@ const firstChatstatePresence = (node: BinaryNode): PresenceType | undefined => {
 	// spun it without bound. Every step spends the
 	// budget; a recognised chatstate behind a bounded
 	// junk prefix still counts.
+	// HB-1004 addendum 321: every early exit left the
+	// iterator open, so a host generator's finally
+	// cleanup never ran and its resources stayed held
+	// until GC. A walk that leaves before the iterator
+	// reports done closes it (the status-store shape);
+	// the close is guarded and best-effort, and a
+	// thenable answer is adopted so a rejecting async
+	// close cannot surface as an orphan rejection.
 	let steps = 0
-	for (;;) {
-		steps += 1
-		if (steps > MAX_CHATSTATE_EXAMINED) {
-			return undefined
-		}
-
-		let step: unknown
-		try {
-			step = iterator.next()
-		} catch {
-			return undefined
-		}
-
-		if (typeof step !== 'object' || step === null) {
-			return undefined
-		}
-
-		let entry: unknown
-		try {
-			if ((step as IteratorResult<unknown>).done) {
+	let walkExhausted = false
+	try {
+		for (;;) {
+			steps += 1
+			if (steps > MAX_CHATSTATE_EXAMINED) {
 				return undefined
 			}
 
-			entry = (step as IteratorResult<unknown>).value
-		} catch {
-			return undefined
-		}
+			let step: unknown
+			try {
+				step = iterator.next()
+			} catch {
+				return undefined
+			}
 
-		if (typeof entry !== 'object' || entry === null) {
-			continue
-		}
+			if (typeof step !== 'object' || step === null) {
+				return undefined
+			}
 
-		let entryIsArray: boolean
-		try {
-			entryIsArray = Array.isArray(entry)
-		} catch {
-			continue
-		}
+			let entry: unknown
+			try {
+				if ((step as IteratorResult<unknown>).done) {
+					walkExhausted = true
+					return undefined
+				}
 
-		if (entryIsArray) {
-			continue
-		}
+				entry = (step as IteratorResult<unknown>).value
+			} catch {
+				return undefined
+			}
 
-		const child = entry as BinaryNode
-		let tag: unknown
-		try {
-			tag = child.tag
-		} catch {
-			continue
-		}
+			if (typeof entry !== 'object' || entry === null) {
+				continue
+			}
 
-		if (typeof tag !== 'string') {
-			continue
-		}
+			let entryIsArray: boolean
+			try {
+				entryIsArray = Array.isArray(entry)
+			} catch {
+				continue
+			}
 
-		const mapped = chatstatePresenceOf(tag, child)
-		if (mapped !== undefined) {
-			return mapped
+			if (entryIsArray) {
+				continue
+			}
+
+			const child = entry as BinaryNode
+			let tag: unknown
+			try {
+				tag = child.tag
+			} catch {
+				continue
+			}
+
+			if (typeof tag !== 'string') {
+				continue
+			}
+
+			const mapped = chatstatePresenceOf(tag, child)
+			if (mapped !== undefined) {
+				return mapped
+			}
+		}
+	} finally {
+		if (!walkExhausted) {
+			try {
+				const close: unknown = iterator.return
+				if (typeof close === 'function') {
+					const closed: unknown = (close as (this: Iterator<unknown>) => unknown).call(iterator)
+					if (closed !== null && (typeof closed === 'object' || typeof closed === 'function') && typeof (closed as { then?: unknown }).then === 'function') {
+						void Promise.resolve(closed as PromiseLike<unknown>).catch(() => undefined)
+					}
+				}
+			} catch {
+				// Cleanup is best-effort; the walk's verdict stands.
+			}
 		}
 	}
 }

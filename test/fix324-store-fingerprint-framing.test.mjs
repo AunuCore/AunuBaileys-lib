@@ -17,7 +17,12 @@ import { InMemorySignalStore } from '../dist/esm/signal/index.js'
 
 const groupId = (index) => `12036300000000${String(index).padStart(4, '0')}@g.us`
 
-test('HB-759 add.5: holders ["a,s:b"] do not fingerprint-collide with ["a","b"] — the fresh reuse is notified', async () => {
+test('HB-759 add.5: a fresh holders record does not fingerprint-collide with the evicted one — the reuse is notified', async () => {
+	// Batch 3.0.27 (HB-729 add.47): holders are canonical peer
+	// ids, so the separator-bearing holder of the original
+	// add.5 collision is refused at the gate; the framing
+	// property is exercised with canonical lists whose
+	// boundaries differ.
 	let notifications = 0
 	const store = new InMemorySignalStore({
 		onEvict: () => {
@@ -25,22 +30,26 @@ test('HB-759 add.5: holders ["a,s:b"] do not fingerprint-collide with ["a","b"] 
 		}
 	})
 	for (let index = 0; index < 1000; index += 1) {
-		await store.saveGroupSenderKeyHolders(groupId(index), { keyId: 1, holders: ['a', 'b'] })
+		await store.saveGroupSenderKeyHolders(groupId(index), { keyId: 1, holders: ['628111.1', '628222.2'] })
 	}
 
 	// Evicts group 0; its fingerprint is recorded for the
 	// rescue judgement.
-	await store.saveGroupSenderKeyHolders(groupId(1000), { keyId: 1, holders: ['a', 'b'] })
+	await store.saveGroupSenderKeyHolders(groupId(1000), { keyId: 1, holders: ['628111.1', '628222.2'] })
 	assert.equal(notifications, 1)
 
-	// A FRESH record for group 0 whose holder list differs —
-	// under the unframed serialization it fingerprinted
-	// identically to the evicted ["a","b"] record, was judged
-	// a rescue hop, and the eviction it causes (group 1) went
-	// unnotified.
-	await store.saveGroupSenderKeyHolders(groupId(0), { keyId: 1, holders: ['a,s:b'] })
+	await assert.rejects(
+		() => store.saveGroupSenderKeyHolders(groupId(0), { keyId: 1, holders: ['628111.1,s:628222.2'] }),
+		(err) => err && err.code === 'signal/invalid-record',
+		'the separator-bearing holder never reaches the fingerprint'
+	)
+
+	// A FRESH record for group 0 whose holder list differs in
+	// boundary and order: not a rescue hop, so the eviction it
+	// causes (group 1) is notified.
+	await store.saveGroupSenderKeyHolders(groupId(0), { keyId: 1, holders: ['628222.2', '628111.1'] })
 	assert.equal(notifications, 2, 'the fresh reuse must be notified, not swallowed as a rescue hop')
-	assert.deepEqual((await store.loadGroupSenderKeyHolders(groupId(0))).holders, ['a,s:b'])
+	assert.deepEqual((await store.loadGroupSenderKeyHolders(groupId(0))).holders, ['628222.2', '628111.1'])
 })
 
 test('HB-759 add.5: control — a genuine rescue re-save (identical content) stays suppressed', async () => {
@@ -51,14 +60,14 @@ test('HB-759 add.5: control — a genuine rescue re-save (identical content) sta
 		}
 	})
 	for (let index = 0; index < 1000; index += 1) {
-		await store.saveGroupSenderKeyHolders(groupId(index), { keyId: 1, holders: ['a', 'b'] })
+		await store.saveGroupSenderKeyHolders(groupId(index), { keyId: 1, holders: ['628111.1', '628222.2'] })
 	}
 
-	await store.saveGroupSenderKeyHolders(groupId(1000), { keyId: 1, holders: ['a', 'b'] })
+	await store.saveGroupSenderKeyHolders(groupId(1000), { keyId: 1, holders: ['628111.1', '628222.2'] })
 	assert.equal(notifications, 1)
 	// Identical content written back: a rescue hop — the
 	// eviction it causes is counted but not re-notified.
-	await store.saveGroupSenderKeyHolders(groupId(0), { keyId: 1, holders: ['a', 'b'] })
+	await store.saveGroupSenderKeyHolders(groupId(0), { keyId: 1, holders: ['628111.1', '628222.2'] })
 	assert.equal(notifications, 1, 'the rescue hop stays suppressed')
 	assert.ok(store.evictionCounts().senderKey >= 2, 'the rescue eviction still happened and was counted')
 })

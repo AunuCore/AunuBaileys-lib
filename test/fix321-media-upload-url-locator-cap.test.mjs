@@ -46,11 +46,18 @@ const plainReq = (blob, url) => {
 
 // ---- upload response url -----------------------------------------------------
 
-test('item 13: an upload response url past the locator cap is an invalid response', async () => {
+test('item 13: an upload response url past the locator cap is dropped, never returned whole', async () => {
+	// Batch 3.0.27 (HB-878 add.27): the over-cap url is dropped and
+	// rebuilt from host + directPath; with no valid companion the
+	// answer stays an invalid response.
 	const longUrl = `https://mmg.whatsapp.net/mms/image/abc?oh=${'x'.repeat(9000)}`
 	assert.ok(longUrl.length > MAX_MEDIA_LOCATOR_LENGTH)
 	const svc = mkMedia(async () => jsonResp({ direct_path: '/mms/image/abc', url: longUrl }))
-	await assert.rejects(() => svc.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image' }), hasCode('service/invalid-response'))
+	const result = await svc.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image' })
+	assert.equal(result.url, 'https://mmg.whatsapp.net/mms/image/abc')
+	assert.equal(result.directPath, '/mms/image/abc')
+	const orphan = mkMedia(async () => jsonResp({ url: longUrl }))
+	await assert.rejects(() => orphan.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image' }), hasCode('service/invalid-response'))
 })
 
 test('item 13 controls: upload urls at and under the cap are returned whole', async () => {

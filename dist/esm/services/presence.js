@@ -190,7 +190,10 @@ const canonicalGroupAddressOf = (jid) => {
         return undefined;
     }
     const canonicalSegments = segments.map((segment) => segment.replace(/^0+(?=\d)/, ''));
-    if (canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment))) {
+    // HB-849 addendum 34: a group segment of "0" names
+    // no group — the ghost 0@g.us fabricated a typing
+    // fact for its participant.
+    if (canonicalSegments.some((segment) => !/^(?:0|[1-9][0-9]{0,31})$/.test(segment) || segment === '0')) {
         return undefined;
     }
     return `${canonicalSegments.join('-')}@g.us`;
@@ -230,7 +233,10 @@ const canonicalPresenceTarget = (jid, allowGroup) => {
         // HB-849 addendum 13: a group id carries at most two
         // hyphen segments (the normalizeGroupId domain) — a
         // three-segment id departed as a ghost group target.
-        (isGroup && canonicalSegments.length > 2)) {
+        (isGroup && canonicalSegments.length > 2) ||
+        // HB-849 addendum 34: a group segment of "0" names
+        // no group — presence departed to the ghost 0@g.us.
+        (isGroup && canonicalSegments.some((segment) => segment === '0'))) {
         throw new KernelError('service/invalid-request', allowGroup ? 'presence target must be a user or group jid' : 'presenceSubscribe requires a user jid', {});
     }
     return `${canonicalSegments.join('-')}@${parsed.server}`;
@@ -305,59 +311,87 @@ const firstChatstatePresence = (node) => {
     // spun it without bound. Every step spends the
     // budget; a recognised chatstate behind a bounded
     // junk prefix still counts.
+    // HB-1004 addendum 321: every early exit left the
+    // iterator open, so a host generator's finally
+    // cleanup never ran and its resources stayed held
+    // until GC. A walk that leaves before the iterator
+    // reports done closes it (the status-store shape);
+    // the close is guarded and best-effort, and a
+    // thenable answer is adopted so a rejecting async
+    // close cannot surface as an orphan rejection.
     let steps = 0;
-    for (;;) {
-        steps += 1;
-        if (steps > MAX_CHATSTATE_EXAMINED) {
-            return undefined;
-        }
-        let step;
-        try {
-            step = iterator.next();
-        }
-        catch {
-            return undefined;
-        }
-        if (typeof step !== 'object' || step === null) {
-            return undefined;
-        }
-        let entry;
-        try {
-            if (step.done) {
+    let walkExhausted = false;
+    try {
+        for (;;) {
+            steps += 1;
+            if (steps > MAX_CHATSTATE_EXAMINED) {
                 return undefined;
             }
-            entry = step.value;
+            let step;
+            try {
+                step = iterator.next();
+            }
+            catch {
+                return undefined;
+            }
+            if (typeof step !== 'object' || step === null) {
+                return undefined;
+            }
+            let entry;
+            try {
+                if (step.done) {
+                    walkExhausted = true;
+                    return undefined;
+                }
+                entry = step.value;
+            }
+            catch {
+                return undefined;
+            }
+            if (typeof entry !== 'object' || entry === null) {
+                continue;
+            }
+            let entryIsArray;
+            try {
+                entryIsArray = Array.isArray(entry);
+            }
+            catch {
+                continue;
+            }
+            if (entryIsArray) {
+                continue;
+            }
+            const child = entry;
+            let tag;
+            try {
+                tag = child.tag;
+            }
+            catch {
+                continue;
+            }
+            if (typeof tag !== 'string') {
+                continue;
+            }
+            const mapped = chatstatePresenceOf(tag, child);
+            if (mapped !== undefined) {
+                return mapped;
+            }
         }
-        catch {
-            return undefined;
-        }
-        if (typeof entry !== 'object' || entry === null) {
-            continue;
-        }
-        let entryIsArray;
-        try {
-            entryIsArray = Array.isArray(entry);
-        }
-        catch {
-            continue;
-        }
-        if (entryIsArray) {
-            continue;
-        }
-        const child = entry;
-        let tag;
-        try {
-            tag = child.tag;
-        }
-        catch {
-            continue;
-        }
-        if (typeof tag !== 'string') {
-            continue;
-        }
-        const mapped = chatstatePresenceOf(tag, child);
-        if (mapped !== undefined) {
-            return mapped;
+    }
+    finally {
+        if (!walkExhausted) {
+            try {
+                const close = iterator.return;
+                if (typeof close === 'function') {
+                    const closed = close.call(iterator);
+                    if (closed !== null && (typeof closed === 'object' || typeof closed === 'function') && typeof closed.then === 'function') {
+                        void Promise.resolve(closed).catch(() => undefined);
+                    }
+                }
+            }
+            catch {
+                // Cleanup is best-effort; the walk's verdict stands.
+            }
         }
     }
 };

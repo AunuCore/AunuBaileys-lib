@@ -145,7 +145,12 @@ test('HB-878 add. 9: a url-only upload response derives its directPath; a consis
 	assert.equal(pair.directPath, '/v/aaa')
 	assert.equal(pair.url, 'https://mmg.whatsapp.net/v/aaa?x=1')
 
-	await assert.rejects(() => uploadTrial({ direct_path: '/v/aaa', url: 'https://evil.example.test/v/aaa' }), hasCode('service/invalid-response'))
+	// Batch 3.0.27 (HB-878 add.27): a foreign-host url beside a
+	// valid direct_path is dropped and rebuilt on the upload
+	// host; the foreign locator never embeds.
+	const dropped = await uploadTrial({ direct_path: '/v/aaa', url: 'https://evil.example.test/v/aaa' })
+	assert.equal(dropped.directPath, '/v/aaa')
+	assert.ok(!dropped.url.includes('evil.example.test'), `foreign host survived in ${dropped.url}`)
 })
 
 // ---- HB-878 addendum 10 ------------------------------------------------------

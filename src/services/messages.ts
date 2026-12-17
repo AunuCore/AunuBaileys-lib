@@ -1150,9 +1150,11 @@ export interface MessagesServiceOptions {
 	 * answers the member JIDs of one group, used to
 	 * expand a mentioned group into a status post's
 	 * audience and to address its status-mention
-	 * notice. A failing or malformed answer expands
-	 * to nobody; the mention itself still rides the
-	 * status stanza's mentioned-users meta.
+	 * notice. An undefined answer expands to nobody;
+	 * a failing, hanging or malformed answer fails
+	 * the send with the lookup's own structured code
+	 * (addendum 1) instead of silently emptying the
+	 * audience.
 	 */
 	groupParticipants?: (groupJid: string) => string[] | undefined | Promise<string[] | undefined>
 }
@@ -1612,6 +1614,25 @@ const validatedHoldersSnapshot = (
 		holderAccounts = list(accountsRaw)
 		if (holderAccounts === undefined) {
 			return undefined
+		}
+
+		// HB-1044 addendum 15: a baseline missing a holder
+		// account blinds departure detection for that
+		// account. The stores refuse such a snapshot now;
+		// a host provider can still hand one over, so
+		// hydration union-derives the missing accounts from
+		// the holders instead of trusting the gap.
+		const baseline = new Set(holderAccounts)
+		for (const holder of holders) {
+			const account = holderAccountOf(holder)
+			if (!baseline.has(account)) {
+				if (holderAccounts.length >= MAX_DISTRIBUTION_MEMBERS) {
+					return undefined
+				}
+
+				baseline.add(account)
+				holderAccounts.push(account)
+			}
 		}
 	}
 
@@ -2079,6 +2100,14 @@ const isCallerInputPreFrameError = (err: unknown): boolean => {
 		code.startsWith('content/') ||
 		code.startsWith('identity/') ||
 		code === 'messages/group-members-required' ||
+		// HB-1082 addendum 1: a group-participants lookup
+		// failure is raised before any frame exists — the
+		// host's roster seam failed, not a delivery. The
+		// caller holds the structured error and retries
+		// when the roster recovers; a dead letter here
+		// dressed the lookup failure as a lost message.
+		code === 'messages/group-participants-failed' ||
+		code === 'messages/group-participants-timeout' ||
 		// HB-809 addendum 5: the fan-out binding refusals
 		// raise 'messages/invalid-input' inside sendOnce
 		// when a head check was deferred (credentials
@@ -2660,6 +2689,17 @@ const DIGIT_USER_PART = /^\d+$/
 const isCappedDigitSegment = (segment: string): boolean =>
 	DIGIT_USER_PART.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
+/**
+ * HB-688 addendum 4: user "0" is no account — the capped
+ * segment accepted it, so a stanza from 0@s.whatsapp.net
+ * decrypted in slot 0.0, committed, and drew a receipt
+ * to a dead address (a fresh pkmsg would TOFU-pin in the
+ * ghost slot). The receive bindings take the non-zero
+ * segment the identity layer already requires.
+ */
+const isNonZeroDigitSegment = (segment: string): boolean =>
+	isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0'
+
 const isUserAddress = (jid: string): boolean => {
 	const kind = classifyAddress(jid)
 	return kind === 'user-pn' || kind === 'user-lid'
@@ -2676,7 +2716,7 @@ const isDigitUserAddress = (jid: string): boolean => {
 	// passed this binding, encrypted under the bare
 	// fallback slot, and framed to a device that does
 	// not exist.
-	return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
 }
 
 const isKnownChatAddress = (jid: string): boolean => classifyAddress(jid) !== 'other'
@@ -2691,7 +2731,7 @@ const isKnownChatAddress = (jid: string): boolean => classifyAddress(jid) !== 'o
  */
 const isInteropChatAddress = (jid: string): boolean => {
 	const parsed = parseInteropJid(jid)
-	return parsed !== undefined && isCappedDigitSegment(parsed.user)
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user)
 }
 
 const isDigitChatAddress = (jid: string): boolean => {
@@ -2711,7 +2751,7 @@ const isDigitChatAddress = (jid: string): boolean => {
 			// HB-858 addendum 19: a user spelling whose
 			// device suffix is unkeyable names no device
 			// a frame may address.
-			return isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
 		case 'group': {
 			const segments = parsed.user.split('-')
 			// HB-932 addendum 2: a group id carries no
@@ -2719,10 +2759,10 @@ const isDigitChatAddress = (jid: string): boolean => {
 			// reached the provider's deterministic
 			// invalid-group-id refusal instead of this
 			// gate's caller-input verdict.
-			return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(jid) === 0
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(jid) === 0
 		}
 		case 'broadcast':
-			return parsed.user === 'status' || isCappedDigitSegment(parsed.user)
+			return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)
 		default:
 			return false
 	}
@@ -2893,7 +2933,7 @@ const canonicalReceiptAddress = (jid: string): string => {
 /** Receipt types the wire record carries (HB-723 addendum 1): an unrecorded type is omitted, never echoed verbatim. */
 const RECORDED_RECEIPT_TYPES: ReadonlySet<string> = new Set(['read', 'read-self', 'played', 'played-self', 'sender', 'retry', 'mediaretry'])
 
-const assertValidGroupMembers = (members: unknown): void => {
+const assertValidGroupMembers = (members: unknown, slotKeyOf: (member: string) => string = (member) => sessionPeerIdFromJid(member)): void => {
 	if (!isArrayValue(members)) {
 		throw new KernelError('messages/invalid-input', 'send option groupMembers must be an array of member JIDs when supplied', {
 			groupMembersType: typeof members
@@ -2906,6 +2946,11 @@ const assertValidGroupMembers = (members: unknown): void => {
 	// never grows. A separate examined budget keeps a lying
 	// iterator bounded (HB-970 addendum 1: the refusal still
 	// lands during the iteration, not after a full walk).
+	// HB-955 addendum 3: uniqueness is the canonical
+	// session slot the distribution encrypts under, not
+	// the verbatim spelling — 1026 spellings (leading
+	// zeros, device padding, hosted twins) of two devices
+	// exhausted the cap and refused a legitimate send.
 	const seenMembers = new Set<string>()
 	let examinedMembers = 0
 	for (const member of members as unknown[]) {
@@ -2939,7 +2984,8 @@ const assertValidGroupMembers = (members: unknown): void => {
 			})
 		}
 
-		if (seenMembers.has(member)) {
+		const slot = slotKeyOf(member)
+		if (seenMembers.has(slot)) {
 			continue
 		}
 
@@ -2949,7 +2995,7 @@ const assertValidGroupMembers = (members: unknown): void => {
 			})
 		}
 
-		seenMembers.add(member)
+		seenMembers.add(slot)
 	}
 
 }
@@ -3161,6 +3207,23 @@ export const peerIdFromJid = (jid: string): string => {
 		.map((segment) => (/^\d+$/.test(segment) ? segment.replace(/^0+(?=\d)/, '') : segment))
 		.join('-')
 }
+
+/**
+ * HB-684 addendum 6: the server class a spelling belongs
+ * to — 'hosted' and 's.whatsapp.net' are one phone-number
+ * class, 'hosted.lid' and 'lid' one LID class. Identity
+ * equality in this tree is class + normalised user; the
+ * bare peer name alone equates a LID peer whose digits
+ * happen to equal our phone number with our own echo.
+ */
+const serverClassOfJid = (jid: string): string => {
+	const at = jid.lastIndexOf('@')
+	const server = at > 0 ? jid.slice(at + 1) : ''
+	return server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server
+}
+
+/** A peer identity qualified by its server class (HB-684 addendum 6) — the only form self-recognition may compare. */
+const qualifiedPeerId = (jid: string): string => `${serverClassOfJid(jid)}:${peerIdFromJid(jid)}`
 
 /**
  * The device index a JID carries (HB-1045): the decimal suffix
@@ -5615,11 +5678,18 @@ export class MessagesService implements DomainService {
 					}
 
 					if (typeof member === 'string') {
-						if (seenSnapshotMembers.has(member)) {
+						// HB-955 addendum 3: the snapshot
+						// dedupes on the canonical session
+						// slot, like the cap check — verbatim
+						// dedupe truncated the snapshot at
+						// cap+1 spellings of two devices
+						// before the slot cap could judge it.
+						const slot = isDigitUserAddress(member) ? this.canonicalSessionPeerId(member) : member
+						if (seenSnapshotMembers.has(slot)) {
 							continue
 						}
 
-						seenSnapshotMembers.add(member)
+						seenSnapshotMembers.add(slot)
 					}
 
 					bounded.push(member)
@@ -5798,7 +5868,10 @@ export class MessagesService implements DomainService {
 		// validation below; the distribution path re-checks it as a
 		// second line for its other callers.
 		if (opts.groupMembers !== undefined) {
-			assertValidGroupMembers(opts.groupMembers)
+			// HB-955 addendum 3: the cap's slot is the
+			// canonical session slot (identity-linked
+			// forms fold with the spellings).
+			assertValidGroupMembers(opts.groupMembers, (member) => this.canonicalSessionPeerId(member))
 		}
 
 		// HB-1057: the fan-out lists are shape-validated up
@@ -8368,11 +8441,19 @@ export class MessagesService implements DomainService {
 
 	/**
 	 * The validated participants of one group (HB-1082),
-	 * from the host's groupParticipants option: the same
-	 * bounded, degrading discipline as the device
-	 * roster — a failing, hanging or malformed answer
-	 * expands to nobody, and only digit user addresses
-	 * (never ourselves) survive validation.
+	 * from the host's groupParticipants option: bounded
+	 * like the device roster, and only digit user
+	 * addresses (never ourselves) survive validation.
+	 *
+	 * HB-1082 addendum 1: a failing, hanging or malformed
+	 * answer no longer expands to nobody in silence — the
+	 * swallowed empty list failed a status post as a
+	 * misleading broadcast-unsupported dead letter and
+	 * reported its group notice as group-members-required.
+	 * The lookup failure now surfaces with its own code
+	 * (the timeout keeps its dedicated code); an absent
+	 * option or an explicit undefined answer still expands
+	 * to nobody, which is the host stating it has no list.
 	 */
 	private async groupParticipantsOf(groupJid: string, lockGenerations: readonly number[]): Promise<string[]> {
 		if (this.groupParticipantsFn === undefined) {
@@ -8390,8 +8471,17 @@ export class MessagesService implements DomainService {
 						timeoutMs: this.lockTimeoutMs
 					})
 			)
-		} catch {
-			return []
+		} catch (err) {
+			// A structured host verdict (and this lookup's
+			// own timeout above) keeps its code; a raw host
+			// throw takes the lookup-failure code.
+			if (isKernelErrorValue(err)) {
+				throw err
+			}
+
+			throw new KernelError('messages/group-participants-failed', `the group participants for ${groupJid} could not be read: ${safeErrorMessage(err)}`, {
+				chatId: groupJid
+			})
 		}
 
 		if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
@@ -8400,34 +8490,54 @@ export class MessagesService implements DomainService {
 			})
 		}
 
-		if (!isArrayValue(answered)) {
+		if (answered === undefined) {
 			return []
+		}
+
+		if (!isArrayValue(answered)) {
+			throw new KernelError('messages/group-participants-failed', `the group participants for ${groupJid} answered a malformed list`, {
+				chatId: groupJid
+			})
 		}
 
 		const participants: string[] = []
 		const seen = new Set<string>()
 		let examined = 0
-		for (const entry of answered as unknown[]) {
-			examined += 1
-			if (examined > MAX_STATUS_AUDIENCE * 64) {
-				break
+		// HB-1082 addendum 1: the walk reads the host's
+		// live list — a throwing iterator or element
+		// getter is a malformed answer, refused with the
+		// lookup code instead of escaping raw.
+		try {
+			for (const entry of answered as unknown[]) {
+				examined += 1
+				if (examined > MAX_STATUS_AUDIENCE * 64) {
+					break
+				}
+
+				if (typeof entry !== 'string' || !isDigitUserAddress(entry) || this.isSelfAddress(entry)) {
+					continue
+				}
+
+				const canonical = canonicalSendChatId(entry)
+				const key = this.canonicalPeerId(canonical)
+				if (seen.has(key)) {
+					continue
+				}
+
+				seen.add(key)
+				participants.push(canonical)
+				if (participants.length >= MAX_STATUS_AUDIENCE) {
+					break
+				}
+			}
+		} catch (err) {
+			if (isKernelErrorValue(err)) {
+				throw err
 			}
 
-			if (typeof entry !== 'string' || !isDigitUserAddress(entry) || this.isSelfAddress(entry)) {
-				continue
-			}
-
-			const canonical = canonicalSendChatId(entry)
-			const key = this.canonicalPeerId(canonical)
-			if (seen.has(key)) {
-				continue
-			}
-
-			seen.add(key)
-			participants.push(canonical)
-			if (participants.length >= MAX_STATUS_AUDIENCE) {
-				break
-			}
+			throw new KernelError('messages/group-participants-failed', `the group participants for ${groupJid} could not be read (an accessor threw)`, {
+				chatId: groupJid
+			})
 		}
 
 		return participants
@@ -9169,14 +9279,20 @@ export class MessagesService implements DomainService {
 			return false
 		}
 
-		const selfIds = new Set<string>([peerIdFromJid(meJid), this.canonicalPeerId(meJid)])
+		// HB-684 addendum 6: compare server-class-qualified
+		// identities — the bare peer name equated an
+		// unlinked LID peer sharing our phone-number digits
+		// with our own address. Linked forms still meet:
+		// the canonical and alternate spellings are
+		// qualified on both sides.
+		const selfIds = new Set<string>([qualifiedPeerId(meJid), qualifiedPeerId(this.canonicalJid(meJid))])
 		for (const form of this.alternateFormsOf(meJid)) {
-			selfIds.add(peerIdFromJid(form))
+			selfIds.add(qualifiedPeerId(form))
 		}
 
-		const candidateIds = [peerIdFromJid(jid), this.canonicalPeerId(jid)]
+		const candidateIds = [qualifiedPeerId(jid), qualifiedPeerId(this.canonicalJid(jid))]
 		for (const form of this.alternateFormsOf(jid)) {
-			candidateIds.push(peerIdFromJid(form))
+			candidateIds.push(qualifiedPeerId(form))
 		}
 
 		return candidateIds.some((candidate) => selfIds.has(candidate))
@@ -9209,7 +9325,7 @@ export class MessagesService implements DomainService {
 		if (members !== undefined) {
 			// Second line of the HB-762 validation for callers that
 			// reach distribution without passing send()'s gate.
-			assertValidGroupMembers(members)
+			assertValidGroupMembers(members, (member) => this.canonicalSessionPeerId(member))
 		}
 
 		if (!members || members.length === 0) {
@@ -10712,9 +10828,14 @@ export class MessagesService implements DomainService {
 		// reset OUR OWN session and draw a retry receipt to
 		// ourselves. Canonicalising both sides through the identity
 		// map recognises every linked form of our own address.
+		// HB-684 addendum 6: the bare-name leg is
+		// server-class-qualified — an unlinked LID peer
+		// sharing our phone-number digits is a peer, not
+		// our echo; linked cross-form echoes still meet
+		// through the canonical leg.
 		const fromSelf =
 			meJid !== undefined &&
-			(peerIdFromJid(sender) === peerIdFromJid(meJid) || this.canonicalJid(sender) === this.canonicalJid(meJid))
+			(qualifiedPeerId(sender) === qualifiedPeerId(meJid) || this.canonicalJid(sender) === this.canonicalJid(meJid))
 		// HB-1018 add. 5: a whitespace-bearing recipient passed
 		// the length-only check and committed the echo under a
 		// ghost chat; fall back to chatId, as for a missing one.
@@ -11017,14 +11138,54 @@ export class MessagesService implements DomainService {
 				// already at the cap is not attempted (and
 				// not re-announced) again.
 				const botOnlyPendingKey = this.botPendingKeyOf(commitChatId, canonicalSender, id)
-				if (this.botMsmsgFailedAttemptsOf(botOnlyPendingKey) >= MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
+				// HB-1038 addendum 11: the bot-only cap floors on a
+				// durable attempts record, like the signal+bot
+				// pending twin (addendum 8) — the in-memory count
+				// alone reset on restart, so a permanently wrong
+				// secret plus a restart before the cap failed
+				// open without bound and the dead letter never
+				// landed. The record carries the spent attempts
+				// only (no botMsmsg commit flag, no pending flag):
+				// it is cap bookkeeping in the slot the success
+				// marker will overwrite.
+				let durableBotAttempts = 0
+				try {
+					const attemptsRecord = await this.storeGetInbound(commitChatId, id)
+					if (
+						attemptsRecord !== undefined &&
+						attemptsRecord.fromMe === fromSelf &&
+						this.storedSenderMatches(attemptsRecord.from, sender, canonicalSender)
+					) {
+						const spent = attemptsRecord.botMsmsgPendingAttempts
+						durableBotAttempts = typeof spent === 'number' && Number.isInteger(spent) && spent > 0 ? spent : 0
+					}
+				} catch {
+					// The in-process count still bounds this process;
+					// the durable floor is best-effort like the flag.
+				}
+
+				if (Math.max(this.botMsmsgFailedAttemptsOf(botOnlyPendingKey), durableBotAttempts) >= MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
 					return
 				}
 
 				const botOutcome = await this.decryptBotMsmsg(botNode, chatId, id, sender, undefined, hiddenDecryptFail)
-				const noteBotOnlyFailure = (): boolean => {
-					const attempts = this.botMsmsgFailedAttemptsOf(botOnlyPendingKey) + 1
+				const noteBotOnlyFailure = async (): Promise<boolean> => {
+					const attempts = Math.max(this.botMsmsgFailedAttemptsOf(botOnlyPendingKey), durableBotAttempts) + 1
 					this.setBotMsmsgFailedAttempts(botOnlyPendingKey, attempts)
+					try {
+						await this.storeUpsert(commitChatId, {
+							id,
+							chatId: commitChatId,
+							from: sender,
+							fromMe: fromSelf,
+							content: { text: '' },
+							timestamp: this.safeNow(),
+							botMsmsgPendingAttempts: attempts
+						})
+					} catch {
+						// Best-effort durability, as above.
+					}
+
 					if (attempts < MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
 						return false
 					}
@@ -11049,7 +11210,7 @@ export class MessagesService implements DomainService {
 						return ACK_DECLINED
 					}
 
-					return noteBotOnlyFailure() ? undefined : ACK_DECLINED
+					return (await noteBotOnlyFailure()) ? undefined : ACK_DECLINED
 				}
 
 				if (botOutcome === 'unavailable' || (botOutcome === undefined && this.botMessageSecret !== undefined)) {
@@ -11182,8 +11343,16 @@ export class MessagesService implements DomainService {
 					}
 
 					// HB-698 addendum 47: announce complete
-					// — clear the durable marker.
-					await this.clearAnnouncePending({ id, chatId: commitChatId, from: sender, fromMe: fromSelf, content: { text: botOutcome.text }, timestamp: this.safeNow(), botMsmsg: true })
+					// — clear the durable marker. The clear
+					// keys on the committed record itself:
+					// a freshly built copy carries a new
+					// timestamp, the same-record check
+					// refused it once an await landed
+					// between commit and clear, and the
+					// standing marker re-announced the
+					// payload after a restart.
+					const committedBot = await this.storeGetInbound(commitChatId, id).catch(() => undefined)
+					await this.clearAnnouncePending(committedBot ?? { id, chatId: commitChatId, from: sender, fromMe: fromSelf, content: { text: botOutcome.text }, timestamp: this.safeNow(), botMsmsg: true })
 
 					return
 				}
@@ -11691,7 +11860,23 @@ export class MessagesService implements DomainService {
 										: this.signal.decryptFromPeer(legacyPeerId, encType as CiphertextKind, encNode.content)
 								)
 								senderPeerId = legacyPeerId
-							} catch {
+							} catch (legacyErr) {
+								// HB-549 addendum 18: a liveness
+								// failure on the legacy attempt is
+								// not "not this slot" — the
+								// operation timed out and may still
+								// be running against that slot's
+								// state, so the verdict is the
+								// timeout (the addendum-16
+								// alternate-form rule), never the
+								// load-phase failure that draws a
+								// retry receipt over it. A settled
+								// legacy failure keeps the
+								// established propagation.
+								if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(legacyErr))) {
+									throw legacyErr
+								}
+
 								throw rawAttempted ? rawErr : firstErr
 							}
 						}
@@ -17459,12 +17644,33 @@ export class MessagesService implements DomainService {
 	 */
 	private async clearAnnouncePending(stored: StoredMessage): Promise<void> {
 		try {
+			// HB-698 addendum 48: the slot is chat+id, shared
+			// across senders in a group — clear only the
+			// record whose announce completed. A replacement
+			// record landing between the read and the write
+			// (or already standing when the read lands) is
+			// another sender's commit: writing the cleared
+			// copy over it regressed the slot and cleared a
+			// marker whose announce had not finished.
+			const sameRecord = (candidate: StoredMessage): boolean =>
+				candidate.fromMe === stored.fromMe &&
+				candidate.timestamp === stored.timestamp &&
+				this.storedSenderMatches(candidate.from, stored.from, this.canonicalJid(stored.from)) &&
+				JSON.stringify(candidate.content) === JSON.stringify(stored.content)
 			const current = await this.storeGetInbound(stored.chatId, stored.id)
-			if (current === undefined || current.announcePending !== true) {
+			if (current === undefined || current.announcePending !== true || !sameRecord(current)) {
 				return
 			}
 
-			const cleared: StoredMessage = { ...current }
+			// Re-read immediately before the write: a
+			// replacement landing after the first read must
+			// not be regressed by the cleared copy either.
+			const reread = await this.storeGetInbound(stored.chatId, stored.id)
+			if (reread === undefined || reread.announcePending !== true || !sameRecord(reread)) {
+				return
+			}
+
+			const cleared: StoredMessage = { ...reread }
 			delete cleared.announcePending
 			await this.storeUpsert(stored.chatId, cleared)
 			const bareChat = deviceStrippedJid(stored.chatId)

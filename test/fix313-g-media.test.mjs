@@ -319,18 +319,24 @@ test('HB-878 add. 4 control: a download redirect to the same host without a port
 
 // ---- HB-878 add. 5: the upload-response url gate refuses a port ---------------------
 
-test('HB-878 add. 5: an upload response url on an allowlisted host with a non-default port is refused as invalid-response', async () => {
+test('HB-878 add. 5: an upload response url with a non-default port is never embedded verbatim', async () => {
+	// Batch 3.0.27 (HB-878 add.27): the port-bearing url is dropped
+	// and rebuilt on the upload host from the valid direct_path.
 	const { media, fetches } = uploadWithPayload({ direct_path: '/dl/ok', url: 'https://mmg.whatsapp.net:8443/dl/evil' })
-	await assert.rejects(() => media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY }), hasCode('service/invalid-response'))
-	assert.equal(fetches(), 1, 'a malformed response is terminal, not retried across hosts')
+	const out = await media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY })
+	assert.equal(out.url, 'https://up.example.test/dl/ok')
+	assert.equal(out.directPath, '/dl/ok')
+	assert.equal(fetches(), 1, 'the response is judged once, not retried across hosts')
 })
 
-test('HB-878 add. 5: an upload response url on a custom upload host with a non-default port is refused as invalid-response', async () => {
+test('HB-878 add. 5: an upload response url on a custom upload host with a non-default port is never embedded verbatim', async () => {
 	const { media } = uploadWithPayload(
 		{ direct_path: '/dl/ok', url: 'https://up.example.test:8443/dl/evil' },
 		{ customUploadHosts: ['up.example.test'] }
 	)
-	await assert.rejects(() => media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY }), hasCode('service/invalid-response'))
+	const out = await media.uploadMedia(new Uint8Array([1, 2, 3]), { mediaType: 'image', mediaKey: KEY })
+	assert.equal(out.url, 'https://up.example.test/dl/ok')
+	assert.equal(out.directPath, '/dl/ok')
 })
 
 test('HB-878 add. 5 control: an upload response url without a port is accepted verbatim', async () => {

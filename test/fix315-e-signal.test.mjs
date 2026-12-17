@@ -86,7 +86,7 @@ const healScenario = async (faultMethod) => {
 
 test('HB-967 add. 3: fault at the signed-pre-key re-mint rolls the heal back for retry', async () => {
 	const result = await healScenario('saveSignedPreKey')
-	assert.equal(result.first, 'err:signal/prekey-failed')
+	assert.equal(result.first, 'err:signal/store-failed')
 	assert.equal(result.sessions, 0)
 	assert.equal(result.pins, 0)
 	assert.equal(result.decrypt, 'err:signal/no-session')

@@ -572,9 +572,11 @@ export interface MessagesServiceOptions {
      * answers the member JIDs of one group, used to
      * expand a mentioned group into a status post's
      * audience and to address its status-mention
-     * notice. A failing or malformed answer expands
-     * to nobody; the mention itself still rides the
-     * status stanza's mentioned-users meta.
+     * notice. An undefined answer expands to nobody;
+     * a failing, hanging or malformed answer fails
+     * the send with the lookup's own structured code
+     * (addendum 1) instead of silently emptying the
+     * audience.
      */
     groupParticipants?: (groupJid: string) => string[] | undefined | Promise<string[] | undefined>;
 }
@@ -1469,11 +1471,19 @@ export declare class MessagesService implements DomainService {
     private rosterAnswer;
     /**
      * The validated participants of one group (HB-1082),
-     * from the host's groupParticipants option: the same
-     * bounded, degrading discipline as the device
-     * roster — a failing, hanging or malformed answer
-     * expands to nobody, and only digit user addresses
-     * (never ourselves) survive validation.
+     * from the host's groupParticipants option: bounded
+     * like the device roster, and only digit user
+     * addresses (never ourselves) survive validation.
+     *
+     * HB-1082 addendum 1: a failing, hanging or malformed
+     * answer no longer expands to nobody in silence — the
+     * swallowed empty list failed a status post as a
+     * misleading broadcast-unsupported dead letter and
+     * reported its group notice as group-members-required.
+     * The lookup failure now surfaces with its own code
+     * (the timeout keeps its dedicated code); an absent
+     * option or an explicit undefined answer still expands
+     * to nobody, which is the host stating it has no list.
      */
     private groupParticipantsOf;
     /**

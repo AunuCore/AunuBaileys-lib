@@ -95,11 +95,14 @@ test('HB-609 add. 97 controls: complete tails and the HB-660 dangling-value shap
 	{
 		// The HB-660 corrupt trailing id byte shape: a
 		// scalar value varint carrying a byte and dangling
-		// on its continuation bit stays the engine's to
-		// classify, not the mirror's refusal (the
-		// fix325-e-mirror addendum 84 control).
+		// on its continuation bit. Batch 3.0.27 (HB-609
+		// add.112) supersedes the addendum 84 control: a
+		// dangling wire-0 varint at the tail refuses the
+		// trim, because the trim requires fields 5+6
+		// complete, so this shape is never a genuine
+		// HB-660 byte-id tail.
 		const { b, first } = await firstContact()
 		const body = Uint8Array.from([...first.body, 0x30, 0x80])
-		assert.notEqual(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', body)), 'signal/invalid-ciphertext')
+		assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', body)), 'signal/invalid-ciphertext')
 	}
 })

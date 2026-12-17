@@ -22,7 +22,10 @@
 //     must never spin a timer;
 //   - one episode reports once. The episode re-arms only when real
 //     inbound traffic arrives (markInbound), which also closes a
-//     fired episode with a single 'recovered' report.
+//     fired episode with a single 'recovered' report; a reconnect
+//     after an outage closes a fired episode the same way
+//     (HB-1004 addendum 328) — the host that acted on the deaf
+//     report is told the episode ended.
 
 import type { TypedBus } from '../bus/bus.js'
 import { KernelError } from '../kernel/errors.js'
@@ -180,6 +183,23 @@ interface SharedWatchdogEpisode {
 	 * (addendum 24).
 	 */
 	owners: number
+	/**
+	 * HB-1004 addendum 329: the highest clock reading the
+	 * episode has ever observed. Stamps never move
+	 * backwards: traffic stamped during a wall-clock
+	 * rollback used to sit a rollback-delta in the past,
+	 * and the clock correcting forward then credited that
+	 * whole delta as quiet time — a false deaf report on
+	 * a healthy session. While the clock reads below the
+	 * high-water mark, the episode clock freezes at the
+	 * mark and advances with new-domain elapsed time
+	 * (rollbackFloor is the lowest reading of the current
+	 * rollback), so a sustained rollback still measures
+	 * real quiet time and a correction credits only the
+	 * real elapsed span.
+	 */
+	clockHighWater: number
+	rollbackFloor: number | undefined
 }
 
 const SHARED_EPISODE_KEY = Symbol.for('aunucore.watchdog-episode.v1')
@@ -230,6 +250,18 @@ const sharedEpisodeFor = (bus: object, create: () => SharedWatchdogEpisode): Sha
 			// owner count above.
 			if (typeof episode.disconnectedObserved !== 'boolean') {
 				episode.disconnectedObserved = false
+			}
+
+			// HB-1004 addendum 329: an episode minted by an
+			// older build carries no clock high-water mark
+			// — normalise it to the stamp itself, the
+			// highest reading that episode can prove.
+			if (!isValidEpisodeStamp(episode.clockHighWater)) {
+				episode.clockHighWater = episode.lastInboundAt
+			}
+
+			if (episode.rollbackFloor !== undefined && !isValidEpisodeStamp(episode.rollbackFloor)) {
+				episode.rollbackFloor = undefined
 			}
 
 			return episode
@@ -421,7 +453,10 @@ export class SessionWatchdogService implements DomainService {
 		// sibling watchdog over the same bus joins the
 		// episode already running (HB-795 add. 24).
 		this.episodeBus = bus as object
-		this.shared = sharedEpisodeFor(bus as object, () => ({ lastInboundAt: this.safeNow(), firedForEpisode: false, disconnectedObserved: false, owners: 0 }))
+		this.shared = sharedEpisodeFor(bus as object, () => {
+			const stamp = this.safeNow()
+			return { lastInboundAt: stamp, firedForEpisode: false, disconnectedObserved: false, owners: 0, clockHighWater: stamp, rollbackFloor: undefined }
+		})
 		// HB-795 addendum 55: join the episode as a counted
 		// owner (see SharedWatchdogEpisode.owners).
 		this.shared.owners += 1
@@ -475,7 +510,7 @@ export class SessionWatchdogService implements DomainService {
 			return
 		}
 
-		this.shared.lastInboundAt = this.safeNow()
+		this.shared.lastInboundAt = this.effectiveNow()
 		// HB-795 addendum 61: inbound traffic is itself proof
 		// of connection — any disconnect observation is spent.
 		this.shared.disconnectedObserved = false
@@ -488,34 +523,44 @@ export class SessionWatchdogService implements DomainService {
 			// throwing emit re-arms the episode so the next
 			// markInbound retries the report (HB-676 add. 30).
 			this.shared.firedForEpisode = false
-			// HB-676 addendum 140: the emit sequence stamps
-			// this report — an async rejection arriving after
-			// a newer episode already fired (or a newer
-			// recovered report already left) must not re-arm
-			// over that newer state.
-			this.recoveredEmitSeq += 1
-			const emitSeq = this.recoveredEmitSeq
-			try {
-				// HB-676 addendum 79: settle the emit result —
-				// a host bus whose emit is async (assignable
-				// to void) and rejects orphaned that
-				// rejection with no owner. A synchronous
-				// throw still lands in the catch below.
-				// HB-676 addendum 140: adoption also gives the
-				// rejection a handler — settling alone left
-				// the episode closed over a report that never
-				// arrived, so it was never retried. A rejected
-				// emit re-arms the episode exactly like the
-				// synchronous throw, while this report is
-				// still the latest word on the episode.
-				void adoptThenable(this.emit('session.watchdog', { state: 'recovered' })).then(undefined, () => {
-					if (this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
-						this.shared.firedForEpisode = true
-					}
-				})
-			} catch {
-				this.shared.firedForEpisode = true
-			}
+			this.emitRecovered()
+		}
+	}
+
+	/**
+	 * Publish the 'recovered' report closing a fired
+	 * episode. The caller clears firedForEpisode first
+	 * (HB-698 addendum 29); a failed emit re-arms it so
+	 * the report is retried, never burned.
+	 */
+	private emitRecovered(): void {
+		// HB-676 addendum 140: the emit sequence stamps
+		// this report — an async rejection arriving after
+		// a newer episode already fired (or a newer
+		// recovered report already left) must not re-arm
+		// over that newer state.
+		this.recoveredEmitSeq += 1
+		const emitSeq = this.recoveredEmitSeq
+		try {
+			// HB-676 addendum 79: settle the emit result —
+			// a host bus whose emit is async (assignable
+			// to void) and rejects orphaned that
+			// rejection with no owner. A synchronous
+			// throw still lands in the catch below.
+			// HB-676 addendum 140: adoption also gives the
+			// rejection a handler — settling alone left
+			// the episode closed over a report that never
+			// arrived, so it was never retried. A rejected
+			// emit re-arms the episode exactly like the
+			// synchronous throw, while this report is
+			// still the latest word on the episode.
+			void adoptThenable(this.emit('session.watchdog', { state: 'recovered' })).then(undefined, () => {
+				if (this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
+					this.shared.firedForEpisode = true
+				}
+			})
+		} catch {
+			this.shared.firedForEpisode = true
 		}
 	}
 
@@ -546,8 +591,22 @@ export class SessionWatchdogService implements DomainService {
 		// below does.
 		if (this.shared.disconnectedObserved) {
 			this.shared.disconnectedObserved = false
-			this.shared.lastInboundAt = this.safeNow()
+			this.shared.lastInboundAt = this.effectiveNow()
+			// HB-1004 addendum 328: clearing the fired flag
+			// silently swallowed the episode's end — a deaf
+			// episode closed by a reconnect never published
+			// 'recovered', so the host that acted on the
+			// deaf report was never told it ended (the
+			// no-outage control published it from
+			// markInbound). The reconnect closes a fired
+			// episode with the same recovered report; a
+			// failed emit re-arms the flag and the next
+			// markInbound retries it.
+			const wasFired = this.shared.firedForEpisode
 			this.shared.firedForEpisode = false
+			if (wasFired) {
+				this.emitRecovered()
+			}
 		}
 
 		// HB-795 addendum 57: a stamp a sibling wrote from a
@@ -558,11 +617,17 @@ export class SessionWatchdogService implements DomainService {
 		// reported. A stamp outside the domain, or further
 		// ahead of this reader's clock than one check cadence
 		// of skew, is not this session's episode: restart the
-		// episode at this reader's now.
-		const now = this.safeNow()
+		// episode at this reader's now. The comparison runs
+		// on the monotonicized episode clock (HB-1004
+		// addendum 329): a stamp at the high-water mark is
+		// this episode's own, however far the wall clock
+		// rolled back underneath it.
+		const now = this.effectiveNow()
 		if (!isValidEpisodeStamp(this.shared.lastInboundAt) || this.shared.lastInboundAt > now + this.checkIntervalMs) {
 			this.shared.lastInboundAt = now
 			this.shared.firedForEpisode = false
+			this.shared.clockHighWater = now
+			this.shared.rollbackFloor = undefined
 		}
 
 		const quietForMs = now - this.shared.lastInboundAt
@@ -613,7 +678,7 @@ export class SessionWatchdogService implements DomainService {
 		// HB-795 addendum 57: report the same validated stamp
 		// checkNow judges — a raw future/NaN stamp reported a
 		// negative or NaN quiet span to the host.
-		const now = this.safeNow()
+		const now = this.effectiveNow()
 		const stamp = this.shared.lastInboundAt
 		const usable = isValidEpisodeStamp(stamp) && stamp <= now + this.checkIntervalMs
 		return {
@@ -622,6 +687,34 @@ export class SessionWatchdogService implements DomainService {
 			running: this.timer !== undefined,
 			firedForEpisode: this.shared.firedForEpisode
 		}
+	}
+
+	/**
+	 * The episode clock (HB-1004 addendum 329): safeNow()
+	 * monotonicized against the episode's high-water
+	 * mark. A reading at or past the mark advances it and
+	 * ends any rollback; a reading below it is a rollback
+	 * — the clock freezes at the mark and advances with
+	 * the new domain's elapsed time (from the rollback's
+	 * lowest reading), so stamps never move backwards, a
+	 * forward correction credits only real elapsed time,
+	 * and a sustained rollback still measures real quiet
+	 * time instead of silencing the watchdog.
+	 */
+	private effectiveNow(): number {
+		const raw = this.safeNow()
+		const shared = this.shared
+		if (raw >= shared.clockHighWater) {
+			shared.clockHighWater = raw
+			shared.rollbackFloor = undefined
+			return raw
+		}
+
+		if (shared.rollbackFloor === undefined || raw < shared.rollbackFloor) {
+			shared.rollbackFloor = raw
+		}
+
+		return shared.clockHighWater + (raw - shared.rollbackFloor)
 	}
 
 	private safeNow(): number {

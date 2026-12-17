@@ -116,7 +116,7 @@ test('HB-860 add.1 control: a healthy stored mark still seeds allocation and oth
 		}
 	}
 	const throwing = new EngineSignalProvider(new ThrowingMarkStore())
-	await assert.rejects(() => throwing.generatePreKeys(100, 1), hasCode('signal/prekey-failed'))
+	await assert.rejects(() => throwing.generatePreKeys(100, 1), hasCode('signal/store-failed')) // HB-636 add.55: store-origin load failures keep their origin code
 })
 
 // ---- HB-864 / HB-890 store surface -------------------------------------------

@@ -79,6 +79,31 @@ const isRecord = (value: unknown): value is RecordLike => {
 	}
 }
 
+// HB-1004 addendum 325: read one field of a host-supplied
+// node or input record under a guard — a throwing getter
+// (or a proxy trap) used to escape these public surfaces
+// as a raw host throw with no code. The caller names the
+// structured refusal its site already raises.
+const isKernelErrorValue = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
+const hostRead = <T>(read: () => T, fail: () => never): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (isKernelErrorValue(error)) {
+			throw error
+		}
+
+		return fail()
+	}
+}
+
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text)
 
 const hmacSha256 = (key: Uint8Array, data: Uint8Array): Uint8Array =>
@@ -106,13 +131,23 @@ const extractNode = (message: unknown): RecordLike | undefined => {
 		return undefined
 	}
 
-	const wrapped = message['secretEncryptedMessage']
-	if (isRecord(wrapped)) {
-		return wrapped
-	}
+	// HB-1004 addendum 325: the wrapper read and the
+	// bare-node probes run under a guard — a throwing
+	// getter or `in` trap answers "no node" here:
+	// isEncryptedMessageEdit answers false over it, and
+	// decryptMessageEdit raises its structured
+	// payload-missing refusal.
+	try {
+		const wrapped = message['secretEncryptedMessage']
+		if (isRecord(wrapped)) {
+			return wrapped
+		}
 
-	if ('encPayload' in message || 'secretEncType' in message || 'targetMessageKey' in message) {
-		return message
+		if ('encPayload' in message || 'secretEncType' in message || 'targetMessageKey' in message) {
+			return message
+		}
+	} catch {
+		return undefined
 	}
 
 	return undefined
@@ -146,8 +181,14 @@ const requireNormalisedJid = (value: unknown, role: 'sender' | 'editor'): string
 }
 
 const requireOriginalMsgId = (node: RecordLike): string => {
-	const key = node['targetMessageKey']
-	const id = isRecord(key) ? key['id'] : undefined
+	// HB-1004 addendum 325: pin the target key and its id
+	// under the guard — a throwing getter refuses as the
+	// target-missing verdict this site already raises.
+	const targetFail = (): never => {
+		throw new KernelError('messages/message-edit-target-missing', 'the edit add-on target message key could not be read (an accessor threw)')
+	}
+	const key = hostRead(() => node['targetMessageKey'], targetFail)
+	const id = isRecord(key) ? hostRead(() => key['id'], targetFail) : undefined
 	// HB-1018 addendum 10: a whitespace-bearing target id is no
 	// id — the length-only check derived a key for a ghost.
 	if (typeof id !== 'string' || id.trim().length === 0 || /\s/.test(id)) {
@@ -160,7 +201,18 @@ const requireOriginalMsgId = (node: RecordLike): string => {
 /** True when the value is a message (or bare node) carrying a MESSAGE_EDIT secret-encrypted add-on. */
 export const isEncryptedMessageEdit = (message: unknown): boolean => {
 	const node = extractNode(message)
-	return node !== undefined && isEditSecretType(node['secretEncType'])
+	if (node === undefined) {
+		return false
+	}
+
+	// HB-1004 addendum 325: an unreadable secret type is
+	// not an edit — the predicate answers false instead
+	// of letting the host throw escape raw.
+	try {
+		return isEditSecretType(node['secretEncType'])
+	} catch {
+		return false
+	}
 }
 
 /**
@@ -189,19 +241,41 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 		throw new KernelError('messages/message-edit-payload-missing', 'decryptMessageEdit requires an input object carrying the edit add-on')
 	}
 
-	const secret = requireSecret(input.messageSecret)
-	const node = extractNode(input.message)
+	// HB-1004 addendum 325: pin every input and node read
+	// under the guard — a throwing getter on the input
+	// record or the add-on node refuses with the
+	// structured code of the site that needed the value.
+	const inputFail = (): never => {
+		throw new KernelError('messages/message-edit-payload-missing', 'the decryptMessageEdit input could not be read (an accessor threw)')
+	}
+	const messageSecret = hostRead(() => input.messageSecret, inputFail)
+	const inputMessage = hostRead(() => input.message, inputFail)
+	const senderJid = hostRead(() => input.senderJid, inputFail)
+	const editorJid = hostRead(() => input.editorJid, inputFail)
+	const secret = requireSecret(messageSecret)
+	const node = extractNode(inputMessage)
 	if (node === undefined) {
 		throw new KernelError('messages/message-edit-payload-missing', 'the message carries no secret-encrypted add-on node')
 	}
 
-	if (!isEditSecretType(node['secretEncType'])) {
+	const secretEncType = hostRead(
+		() => node['secretEncType'],
+		(): never => {
+			throw new KernelError('messages/message-edit-wrong-type', 'the secret-encrypted add-on type could not be read (an accessor threw)')
+		}
+	)
+	if (!isEditSecretType(secretEncType)) {
 		throw new KernelError('messages/message-edit-wrong-type', 'the secret-encrypted add-on is not a message edit', {
-			secretEncType: typeof node['secretEncType']
+			secretEncType: typeof secretEncType
 		})
 	}
 
-	const payloadRaw = node['encPayload']
+	const payloadRaw = hostRead(
+		() => node['encPayload'],
+		(): never => {
+			throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on payload could not be read (an accessor threw)')
+		}
+	)
 	if (!isBytes(payloadRaw) || intrinsicByteLength(payloadRaw) === 0) {
 		throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload')
 	}
@@ -210,7 +284,12 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 	// gates and the tag slicing below must describe the same
 	// payload a shadowed length claim cannot mis-slice.
 	const payload = copyIntrinsicBytes(payloadRaw)
-	const ivRaw = node['encIv']
+	const ivRaw = hostRead(
+		() => node['encIv'],
+		(): never => {
+			throw new KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV could not be read (an accessor threw)')
+		}
+	)
 	if (!isBytes(ivRaw) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH) {
 		throw new KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
 			length: isBytes(ivRaw) ? intrinsicByteLength(ivRaw) : -1
@@ -220,7 +299,7 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 	const iv = copyIntrinsicBytes(ivRaw)
 
 	const originalMsgId = requireOriginalMsgId(node)
-	const key = deriveMessageEditKey(secret, originalMsgId, input.senderJid, input.editorJid)
+	const key = deriveMessageEditKey(secret, originalMsgId, senderJid, editorJid)
 
 	if (payload.length <= GCM_TAG_LENGTH) {
 		throw new KernelError('messages/message-edit-decrypt-failed', 'the edit payload is too short to carry a GCM tag')

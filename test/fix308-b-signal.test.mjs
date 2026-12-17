@@ -139,7 +139,7 @@ test('HB-863: a reseed whose signed pre-key mint fails rolls back, and a retry c
 	const seed = await freshSeed()
 
 	store.failSignedPreKeySave = true
-	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/prekey-failed'))
+	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/store-failed'))
 
 	// Rollback: the store still holds the ORIGINAL identity set, so
 	// the retry below is a real reseed, not the old no-op wedge.

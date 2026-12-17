@@ -107,9 +107,19 @@ test('item 386 control: an excess under the batch cap trims whole in one save', 
 // ---- item 387: enumeration past the raw-entry veto --------------------------------
 
 test('item 387 (HB-1015 add. 36): peerIdentityIds enumerates a namespace flooded past 50.000 keys', async () => {
-	const inner = new MemoryAuthKeyValueStore()
+	// Batch 3.0.27 (HB-982 add.159): the reference backend now
+	// enforces the 50.000 entry ceiling on set, so the flood is
+	// seeded through a raw Map-backed store — a foreign writer
+	// past the ceiling, which is what this enumeration arm judges.
+	const flooded = new Map()
 	for (let i = 0; i < 50_001; i += 1) {
-		await inner.set(`default:peer-identity:peer${pad5(i)}`, pinB64(1))
+		flooded.set(`default:peer-identity:peer${pad5(i)}`, pinB64(1))
+	}
+	const inner = {
+		get: async (key) => flooded.get(key),
+		set: async (key, value) => flooded.set(key, value),
+		delete: async (key) => flooded.delete(key),
+		list: async (prefix) => [...flooded.keys()].filter((key) => key.startsWith(prefix))
 	}
 
 	const auth = makeAuthStateFromStore(inner)

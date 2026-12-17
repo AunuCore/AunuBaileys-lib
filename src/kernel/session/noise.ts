@@ -808,8 +808,13 @@ export class TransportCipher {
 
 		const sendStart = hostRead(() => initialCounters.send, 'bad-counter', 'transport initial counters could not be read (an accessor threw)')
 		const receiveStart = hostRead(() => initialCounters.receive, 'bad-counter', 'transport initial counters could not be read (an accessor threw)')
-		this.sendCounter = requireCounterStart(sendStart ?? 0, 'send')
-		this.recvCounter = requireCounterStart(receiveStart ?? 0, 'receive')
+		// HB-974 addendum 69: only an omitted counter defaults
+		// to 0 — `?? 0` also coerced an explicit null, so a
+		// host passing null silently reused nonce 0. A present
+		// null (or any other non-integer) takes the structured
+		// bad-counter refusal like every other bad shape.
+		this.sendCounter = requireCounterStart(sendStart === undefined ? 0 : sendStart, 'send')
+		this.recvCounter = requireCounterStart(receiveStart === undefined ? 0 : receiveStart, 'receive')
 	}
 
 	encrypt(plaintext: Uint8Array): Buffer {
@@ -1307,7 +1312,10 @@ export class NoiseInitiator {
 
 	/** The server's static identity key, known after a successful server hello. */
 	get serverIdentityKey(): Buffer | undefined {
-		return this.serverIdentity
+		// HB-1004 addendum 330: hand out a copy — the live
+		// buffer let a caller rewrite the handshake's key
+		// material by mutating the returned Buffer.
+		return this.serverIdentity === undefined ? undefined : Buffer.from(this.serverIdentity)
 	}
 
 	/** Switch to the encrypted transport. Call once, after the finish flight is sent. */
@@ -1424,11 +1432,14 @@ export class NoiseResponder {
 		this.core.mixKey(x25519SharedSecret(this.ephemeral, clientStatic))
 		this.clientPayloadBytes = this.core.decrypt(message.finish.encryptedPayload)
 		this.stage = 'finished'
-		return { clientIdentity: this.clientIdentity, clientPayload: this.clientPayloadBytes }
+		// HB-1004 addendum 330: copies, not the live buffers
+		// (see serverIdentityKey) — the finish result is host
+		// territory from here on.
+		return { clientIdentity: Buffer.from(this.clientIdentity), clientPayload: Buffer.from(this.clientPayloadBytes) }
 	}
 
 	get peerIdentityKey(): Buffer | undefined {
-		return this.clientIdentity
+		return this.clientIdentity === undefined ? undefined : Buffer.from(this.clientIdentity)
 	}
 
 	transport(): TransportCipher {

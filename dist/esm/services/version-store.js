@@ -284,8 +284,22 @@ const fileStorage = (file) => ({
         fail('version-write-failed', 'could not allocate a unique temp file for the version memory');
     }
 });
-const sharedChainByStorage = new WeakMap();
-const sharedChainByFile = new Map();
+const SHARED_CHAIN_REGISTRY_KEY = Symbol.for('aunucore.version-store.shared-chains.v1');
+const sharedChainRegistry = () => {
+    const host = globalThis;
+    const existing = host[SHARED_CHAIN_REGISTRY_KEY];
+    if (existing !== null &&
+        typeof existing === 'object' &&
+        existing.byStorage instanceof WeakMap &&
+        existing.byFile instanceof Map) {
+        return existing;
+    }
+    const registry = { byStorage: new WeakMap(), byFile: new Map() };
+    host[SHARED_CHAIN_REGISTRY_KEY] = registry;
+    return registry;
+};
+const sharedChainByStorage = sharedChainRegistry().byStorage;
+const sharedChainByFile = sharedChainRegistry().byFile;
 const sharedChainForStorage = (storage) => {
     let shared = sharedChainByStorage.get(storage);
     if (shared === undefined) {
@@ -982,6 +996,14 @@ class VersionStoreImpl {
         return floor;
     }
 }
-/** Create a version memory store (recorded surface, entry J). */
+/**
+ * Create a version memory store (recorded surface, entry J).
+ * Instances over one storage or file in this process —
+ * including instances from the package's other module copy
+ * (dual ESM+CJS) — share one commit chain (HB-1000 addendum
+ * 11), so concurrent resolves never regress the remembered
+ * floor. Separate processes over one file are NOT
+ * coordinated: run one writer process per memory file.
+ */
 export const createVersionStore = (options) => new VersionStoreImpl(options);
 //# sourceMappingURL=version-store.js.map

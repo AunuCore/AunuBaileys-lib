@@ -386,7 +386,10 @@ test('HB-609 add. 35 control: MAC-corrupted msg on an UNKNOWN chain stays signal
 	const fields = msgFields(msg.body)
 	const crafted = [...freshKeyField(1, 0x51), ...fields.filter((f) => f.field !== 1)]
 	const body = rebuild(msg.body[0], crafted, msgMac(msg.body))
-	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', body)), 'signal/decrypt-failed')
+	// Batch 3.0.27 (HB-636 add.55): the silence domain now
+	// equals the load domain, so the pre-check speaks for
+	// this record and the content verdict applies.
+	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', body)), 'signal/invalid-ciphertext')
 })
 
 // ---- HB-609 addendum 28: group content failures ------------------------------------------------
@@ -446,10 +449,12 @@ test('HB-609 add. 15 facet 2: trim-arm pkmsg without baseKey is refused as inval
 test('HB-609 add. 15 facet 2 control: genuine pkmsg with a corrupt trailing varint is NOT a mirror refusal', async () => {
 	const { b, pkBody } = await genuineBodies()
 	const body = Uint8Array.from([...pkBody, 0x30, 0x80])
-	// The HB-660 addenda 2/3 control shape: the envelope is
-	// genuine, only its final bytes are corrupt — classifying it
-	// is the engine's job, not the mirror's.
-	assert.notEqual(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', body)), 'signal/invalid-ciphertext')
+	// The HB-660 addenda 2/3 shape: the envelope is genuine,
+	// only its final bytes are corrupt. Batch 3.0.27 (HB-609
+	// add.112): a dangling wire-0 varint at the tail refuses
+	// the trim — the trim requires fields 5+6 complete — so
+	// the mirror verdict is invalid-ciphertext.
+	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', body)), 'signal/invalid-ciphertext')
 })
 
 // ---- service harness (fix309-b style, trimmed) ------------------------------------------------------

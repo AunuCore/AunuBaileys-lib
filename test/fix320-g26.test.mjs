@@ -227,10 +227,13 @@ test('HB-982 add. 79: session pre-checks honour the size cap and examined budget
 		await codeOf(() => storeWith(closedRecord(5000)).encryptForPeer('bob', new Uint8Array([1]))),
 		'signal/corrupt-session'
 	)
-	// Control: a small all-closed record keeps no-session.
+	// Control: a small all-closed record. Batch 3.0.27
+	// (HB-636 add.56): the silence domain is the load domain —
+	// these indexInfo-only entries cannot load, so the verdict
+	// is corrupt-session, not the rebuild path's no-session.
 	assert.equal(
 		await codeOf(() => storeWith(closedRecord(3)).encryptForPeer('bob', new Uint8Array([1]))),
-		'signal/no-session'
+		'signal/corrupt-session'
 	)
 	// Control (add. 48 domain): a small all-closed record
 	// whose entries sit outside the closed domain answers
