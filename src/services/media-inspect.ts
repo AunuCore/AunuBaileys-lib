@@ -17,7 +17,7 @@
 // graphs terminate with an 'unavailable' verdict instead of hanging.
 
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
-import { isValidMediaDirectPath, isValidMediaDownloadUrl, type MediaType } from './media.js'
+import { isValidMediaDirectPathWithQuery, isValidMediaDownloadUrl, type MediaType } from './media.js'
 import { oggOpusDurationSamples } from './ogg-opus.js'
 
 export interface InspectedMedia {
@@ -190,13 +190,20 @@ const MAX_STUB_PARAMETERS_SCANNED = 64
 /** HB-982 addendum 57: raw stub entries examined per node — the scanned cap counts string parameters actually tested, so non-string entries ahead of a real stub no longer spend it; this separate budget keeps the scan bounded. */
 const MAX_STUB_PARAMETERS_EXAMINED = 8192
 
-/** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
-const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefined => {
+/** The unavailable-stub reason a node declares through its stub parameters, when it declares one. fix1273 (HB-982 addendum 167): a descent probe passes its shared budget so the entries this scan examines are charged to it — uncharged, the per-node stub cap multiplied by the descent node cap into tens of millions of iterations inside one inspection. */
+const stubReason = (node: RecordLike, budget?: DescentBudget): MediaDownloadUnavailableReason | undefined => {
 	// HB-1004 addendum 182: the stub read is guarded per field —
 	// a throwing messageStubParameters getter (or a proxy array
 	// whose iteration throws) used to discard the whole
 	// inspection; an unreadable stub declares no reason.
 	const raw = readField(node, 'messageStubParameters')
+	// fix1273: one inspection scans a shared stub array
+	// once — the memo is keyed on the array itself, so
+	// nodes sharing it share the verdict.
+	if (budget !== undefined && Array.isArray(raw) && budget.stubMemo.has(raw)) {
+		return budget.stubMemo.get(raw)
+	}
+
 	const params: unknown[] = []
 	try {
 		if (Array.isArray(raw)) {
@@ -206,6 +213,14 @@ const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefine
 			let examined = 0
 			for (const entry of raw as unknown[]) {
 				examined += 1
+				if (budget !== undefined) {
+					if (budget.examined >= MAX_DESCENT_EXAMINED) {
+						break
+					}
+
+					budget.examined += 1
+				}
+
 				if (examined > MAX_STUB_PARAMETERS_EXAMINED || params.length >= MAX_STUB_PARAMETERS_SCANNED) {
 					break
 				}
@@ -220,6 +235,7 @@ const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefine
 		return undefined
 	}
 
+	let reason: MediaDownloadUnavailableReason | undefined
 	for (const param of params) {
 		if (typeof param !== 'string') {
 			continue
@@ -232,15 +248,21 @@ const stubReason = (node: RecordLike): MediaDownloadUnavailableReason | undefine
 		}
 
 		if (VIEW_ONCE_STUB_PATTERN.test(param)) {
-			return 'view-once-unavailable'
+			reason = 'view-once-unavailable'
+			break
 		}
 
 		if (ABSENT_STUB_PATTERN.test(param)) {
-			return 'message-absent'
+			reason = 'message-absent'
+			break
 		}
 	}
 
-	return undefined
+	if (budget !== undefined && Array.isArray(raw)) {
+		budget.stubMemo.set(raw, reason)
+	}
+
+	return reason
 }
 
 /** The recorded context spoiler flag of one node (D-1506-A), shape-guarded. */
@@ -489,7 +511,7 @@ const isCompleteFound = (found: FoundMedia): boolean => {
  * branch carrying complete media. For the media-type walk a
  * location names no type, so only media tiers count there.
  */
-const nodeVerdictTier = (node: RecordLike, forMediaType: boolean): number => {
+const nodeVerdictTier = (node: RecordLike, forMediaType: boolean, budget?: DescentBudget): number => {
 	const found = findMedia(node)
 	if (found !== undefined && isCompleteFound(found)) {
 		return 2
@@ -503,7 +525,7 @@ const nodeVerdictTier = (node: RecordLike, forMediaType: boolean): number => {
 		return 1
 	}
 
-	if (!forMediaType && stubReason(node) !== undefined) {
+	if (!forMediaType && stubReason(node, budget) !== undefined) {
 		return 1
 	}
 
@@ -522,6 +544,8 @@ const MAX_DESCENT_EXAMINED = 8192
 
 interface DescentBudget {
 	examined: number
+	/** fix1273: stub verdicts by stub-array identity, one inspection's memo — a stub array shared across nodes is scanned once. */
+	stubMemo: Map<object, MediaDownloadUnavailableReason | undefined>
 }
 
 const leadsToVerdictTier = (
@@ -547,7 +571,7 @@ const leadsToVerdictTier = (
 	}
 
 	descentBudget.examined += 1
-	if (nodeVerdictTier(node, forMediaType) >= minTier) {
+	if (nodeVerdictTier(node, forMediaType, descentBudget) >= minTier) {
 		return true
 	}
 
@@ -598,7 +622,7 @@ const getMediaTypeWalk = (visited: Set<object>, start: unknown): MediaType | und
 	// the descent looks for a complete candidate, exactly as
 	// the inspection keeps its incomplete verdict pending.
 	let incompleteType: MediaType | undefined
-	const descentBudget: DescentBudget = { examined: 0 }
+	const descentBudget: DescentBudget = { examined: 0, stubMemo: new Map() }
 	for (let depth = 0; depth <= MAX_UNWRAP_DEPTH; depth++) {
 		if (!isRecord(current) || visited.has(current)) {
 			return incompleteType
@@ -782,7 +806,7 @@ const extractMedia = (record: RecordLike, mediaType: MediaType): ExtractedMedia 
 	// companion locator is what a host hands the downloader —
 	// the downloader gives directPath absolute priority, and an
 	// invalid one riding along would shadow a valid url.
-	const directPath = isValidMediaDirectPath(directPathInput) ? directPathInput : undefined
+	const directPath = isValidMediaDirectPathWithQuery(directPathInput) ? directPathInput : undefined // fix1416 (HB-878 addendum 31)
 	if (directPath !== undefined) {
 		media.directPath = directPath
 	}
@@ -890,7 +914,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 	// stops cycles). getMediaType already counts all descents.
 	let descents = 0
 	const visited = new Set<object>()
-	const descentBudget: DescentBudget = { examined: 0 }
+	const descentBudget: DescentBudget = { examined: 0, stubMemo: new Map() }
 	let current: unknown = input
 
 	const unavailable = (reason: MediaDownloadUnavailableReason, mediaType?: MediaType): MediaDownloadInspection => {
@@ -960,7 +984,7 @@ export const inspectMediaDownload = (input: unknown): MediaDownloadInspection =>
 		// within one node — complete media or a location
 		// on the stub's own node outranks the stub
 		// verdict below instead of being discarded by it.
-		const stub = stubReason(current)
+		const stub = stubReason(current, descentBudget)
 		if (stub !== undefined) {
 			pending ??= { reason: stub }
 		}

@@ -2330,6 +2330,13 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 	const loadSessionAddresses = readTarget(() => signalStore.sessionAddresses)
 	const loadPeerIdentityIds = readTarget(() => signalStore.peerIdentityIds)
 	const loadSenderKeyStateKeys = readTarget(() => signalStore.senderKeyStateKeys)
+	// fix1278 (HB-975 addendum 88): the per-key load
+	// surface the emptiness proof falls back to when a
+	// target store carries no enumeration for a
+	// collection, snapshotted like the rest.
+	const loadSessionByAddress = readTarget(() => signalStore.loadSession)
+	const loadPeerIdentityById = readTarget(() => signalStore.loadPeerIdentity)
+	const loadSenderKeyStateByKey = readTarget(() => signalStore.loadSenderKeyState)
 	const loadPreKeyHighWater = readTarget(() => signalStore.loadPreKeyHighWater)
 	// HB-975 addendum 64: the derived slots both bundled
 	// stores own — the creds store's pairing window and the
@@ -2373,6 +2380,9 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		(loadSessionAddresses !== undefined && !isLiveFunction(loadSessionAddresses)) ||
 		(loadPeerIdentityIds !== undefined && !isLiveFunction(loadPeerIdentityIds)) ||
 		(loadSenderKeyStateKeys !== undefined && !isLiveFunction(loadSenderKeyStateKeys)) ||
+		(loadSessionByAddress !== undefined && !isLiveFunction(loadSessionByAddress)) ||
+		(loadPeerIdentityById !== undefined && !isLiveFunction(loadPeerIdentityById)) ||
+		(loadSenderKeyStateByKey !== undefined && !isLiveFunction(loadSenderKeyStateByKey)) ||
 		(loadPreKeyHighWater !== undefined && !isLiveFunction(loadPreKeyHighWater)) ||
 		(loadPairingWindow !== undefined && !isLiveFunction(loadPairingWindow)) ||
 		(loadRetiredSenderKeyIds !== undefined && !isLiveFunction(loadRetiredSenderKeyIds)) ||
@@ -3435,16 +3445,45 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		nonEmptyTarget('signed pre-key')
 	}
 
+	// fix1278 (HB-975 addendum 88): enumeration is
+	// optional on the store contract, so its absence
+	// cannot skip the proof — a target without it used
+	// to pass with a previous account's sessions still
+	// stored, silently overwritten at migrated
+	// addresses and mixed in at the rest. Without
+	// enumeration each migrated key is probed
+	// directly, the signed-pre-key fallback above; a
+	// target with neither enumeration nor the per-key
+	// load cannot prove the collection empty and
+	// refuses like every unprovable slot.
 	if (loadSessionAddresses !== undefined) {
 		await probeEnumeration('sessions', () => loadSessionAddresses.call(signalStore))
+	} else {
+		for (const address of [...new Set(sessions.map((session) => session.address))]) {
+			if ((await probeRequired('sessions', loadSessionByAddress, () => (loadSessionByAddress as SignalStore['loadSession']).call(signalStore, address))) !== undefined) {
+				nonEmptyTarget('sessions')
+			}
+		}
 	}
 
 	if (loadPeerIdentityIds !== undefined) {
 		await probeEnumeration('peer identities', () => loadPeerIdentityIds.call(signalStore))
+	} else {
+		for (const identifier of [...new Set(peerIdentities.map((identity) => identity.identifier))]) {
+			if ((await probeRequired('peer identities', loadPeerIdentityById, () => (loadPeerIdentityById as SignalStore['loadPeerIdentity']).call(signalStore, identifier))) !== undefined) {
+				nonEmptyTarget('peer identities')
+			}
+		}
 	}
 
 	if (loadSenderKeyStateKeys !== undefined) {
 		await probeEnumeration('sender-key states', () => loadSenderKeyStateKeys.call(signalStore))
+	} else {
+		for (const stateKey of [...new Set(senderKeys.map((senderKey) => senderKey.stateKey))]) {
+			if ((await probeRequired('sender-key states', loadSenderKeyStateByKey, () => (loadSenderKeyStateByKey as SignalStore['loadSenderKeyState']).call(signalStore, stateKey))) !== undefined) {
+				nonEmptyTarget('sender-key states')
+			}
+		}
 	}
 
 	if (loadPreKeyHighWater !== undefined && (await probeTarget('pre-key high-water mark', () => loadPreKeyHighWater.call(signalStore))) !== undefined) {

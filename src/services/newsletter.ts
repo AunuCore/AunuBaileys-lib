@@ -2037,7 +2037,15 @@ export class NewsletterService implements DomainService {
 		// A timeout is the channel's batch-sleep-failed
 		// outcome, exactly like a rejecting sleep.
 		const sleepBounded = async (): Promise<void> => {
-			const slackMs = Math.min(5000, Math.max(50, delayMs))
+			// fix1307: the bound timer is clamped to the same
+			// 32-bit ceiling as the delay — delayMs + slackMs
+			// past MAX_TIMER_MS overflowed Node's timer to
+			// 1 ms and failed a healthy sleep instantly.
+			// (fix1326 / HB-963 addendum 3 is this same
+			// clamp: the slack is capped by the headroom
+			// MAX_TIMER_MS - delayMs, so the bound sum
+			// never overflows.)
+			const slackMs = Math.min(5000, Math.max(50, delayMs), MAX_TIMER_MS - delayMs)
 			let timer: ReturnType<typeof setTimeout> | undefined
 			try {
 				await Promise.race([

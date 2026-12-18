@@ -7,6 +7,11 @@
 // exactly during floods. The timer now arms at the scanned
 // minimum deadline and re-arms on every overflow entry.
 // Driven on a manual timer wheel. Fully offline.
+//
+// fix1334 (HB-1035 addendum 58) moved the overflow
+// deadline to monotonic time, so the wheel also drives
+// performance.now; the earliest-deadline intent is
+// unchanged.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -16,6 +21,7 @@ import { acksFor, makeClient, makeRig, registeredRaw } from './helpers/fix326-b2
 const realSetTimeout = globalThis.setTimeout
 const realClearTimeout = globalThis.clearTimeout
 const realDateNow = Date.now
+const realPerformanceNow = performance.now
 const realSleep = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms))
 
 const installFakeClock = () => {
@@ -34,6 +40,7 @@ const installFakeClock = () => {
 		}
 	}
 	Date.now = () => now
+	performance.now = () => now - 1_700_000_000_000
 	const advance = async (ms) => {
 		const target = now + ms
 		for (;;) {
@@ -61,6 +68,7 @@ const installFakeClock = () => {
 		globalThis.setTimeout = realSetTimeout
 		globalThis.clearTimeout = realClearTimeout
 		Date.now = realDateNow
+		performance.now = realPerformanceNow
 	}
 	return { advance, restore }
 }

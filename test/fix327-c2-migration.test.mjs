@@ -1,3 +1,4 @@
+import { hkdfSync } from 'node:crypto'
 // fix327-c2-migration.test.mjs — batch 3.0.27 cluster C2 items 20
 // (HB-627 add. 25, fix1086), 21 (HB-975 add. 79, fix1087), 22
 // (HB-975 add. 80, fix1088), 23 (HB-975 add. 81, fix1089) and 86
@@ -36,9 +37,9 @@ const pattern = (seed) => Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + see
 const foldHash = (valueMacs) => {
 	const hash = Buffer.alloc(128)
 	for (const valueMac of valueMacs) {
-		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', valueMac).update(Buffer.from([block])).digest()))
+		const expanded = Buffer.from(hkdfSync('sha256', valueMac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 		for (let at = 0; at < 128; at += 2) {
-			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+			hash.writeUInt16LE((hash.readUInt16LE(at) + expanded.readUInt16LE(at)) & 0xffff, at)
 		}
 	}
 

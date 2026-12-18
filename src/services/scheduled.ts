@@ -202,12 +202,24 @@ const canonicalScheduledChatId = (chatId: string): string => {
 		.split('-')
 		.map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
 		.join('-')
-	return `${user}@${parsed.server}`
+	// fix1366 (HB-795 addendum 76): the hosted spellings fold
+	// onto their plain class twins — 'hosted' and
+	// 's.whatsapp.net' are one phone-number class,
+	// 'hosted.lid' and 'lid' one LID class. Keyed verbatim, a
+	// hosted spelling of a chat at its per-chat cap scheduled
+	// past the cap, and a plain cancel missed the hosted
+	// entries.
+	const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server
+	return `${user}@${server}`
 }
 
 /** The capped digit segment every send gate binds (HB-1031 addendum 3): at most 32 significant digits, leading zeros stripped first. */
 const isCappedDigitSegment = (segment: string): boolean =>
 	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
+
+/** HB-858 addendum 24 (fix1292): user "0" is no account — the send gates took the non-zero segment (HB-688 addendum 4) while this copy stayed capped, so a ghost target scheduled cleanly. */
+const isNonZeroDigitSegment = (segment: string): boolean =>
+	isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0'
 
 export type ScheduledTargetKind = 'chat' | 'newsletter'
 
@@ -233,14 +245,21 @@ export const scheduledTargetKindOf = (chatId: unknown): ScheduledTargetKind => {
 	// cleanly here while the send path refused the same
 	// target.
 	const parsed = parseJid(id)
-	const digitUser = parsed !== undefined && isCappedDigitSegment(parsed.user)
+	// fix1292: the non-zero segment and the device arms
+	// join the cap — a zero-segment ghost, an unkeyable
+	// user suffix, or any suffix on a channel/group
+	// address scheduled cleanly here while every send
+	// gate refused the same target.
+	const digitUser = parsed !== undefined && isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255)
+	const digitNewsletter = parsed !== undefined && isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device === 0)
 	const digitGroup =
 		parsed !== undefined &&
+		(parsed.device === undefined || parsed.device === 0) &&
 		(() => {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment)
 		})()
-	if (kind === 'newsletter' && digitUser) {
+	if (kind === 'newsletter' && digitNewsletter) {
 		return 'newsletter'
 	}
 
@@ -335,6 +354,24 @@ const countScheduledMediaAtDepth = (content: ContentInput, depth: number): numbe
 		const inner = forward['content']
 		if (inner === null || typeof inner !== 'object') {
 			throw new KernelError('content/invalid-shape', 'forward content must carry an inner content value', { what: 'forward.content' })
+		}
+
+		return countScheduledMediaAtDepth(inner as ContentInput, depth + 1)
+	}
+
+	// fix1364 (HB-999 addendum 1): a bot-forwarded wrapper
+	// encodes its inner message recursively, like a forward —
+	// an album wrapped in it used to count 0 and sail past
+	// the 1-attachment cap.
+	if (kind === 'botForwarded') {
+		const botForwarded = (content as unknown as { botForwarded: unknown }).botForwarded
+		if (!isRecord(botForwarded)) {
+			throw new KernelError('content/invalid-shape', 'botForwarded content must be an object', { what: 'botForwarded' })
+		}
+
+		const inner = botForwarded['message']
+		if (inner === null || typeof inner !== 'object') {
+			throw new KernelError('content/invalid-shape', 'botForwarded content must carry an inner message value', { what: 'botForwarded.message' })
 		}
 
 		return countScheduledMediaAtDepth(inner as ContentInput, depth + 1)

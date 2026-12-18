@@ -247,7 +247,8 @@ const callBackend = async <T>(
 	// HB-1043 addendum 40: the funnel's bound is an absolute
 	// deadline from invocation — the post-race assimilation
 	// below spends only what remains of it.
-	const deadlineMs = Date.now() + timeoutMs
+	// fix1331 (HB-1043 addendum 46): the assimilation deadline is monotonic — a wall-clock jump forward used to zero the remaining bound and fail a healthy assimilation, a jump backward stretched it (and past ~24.8 days overflowed the timer to 1 ms).
+	const deadlineMs = performance.now() + timeoutMs
 	try {
 		// HB-1043 addendum 24: the raw backend promise is
 		// captured before the race so a write's real
@@ -315,7 +316,7 @@ const callBackend = async <T>(
 			// assimilation keeps its handlers through
 			// adoptThenable, so a late settlement is never
 			// an orphan rejection.
-			const remainingMs = deadlineMs - Date.now()
+			const remainingMs = Math.min(deadlineMs - performance.now(), MAX_BACKEND_TIMER_MS)
 			if (timer !== undefined) {
 				clearTimeout(timer)
 				timer = undefined
@@ -2489,6 +2490,15 @@ interface SharedNamespaceChains {
 const sharedChainsByBackend = new WeakMap<object, Map<string, SharedNamespaceChains>>()
 
 const sharedChainsFor = (store: AuthKeyValueStore, namespace: string): SharedNamespaceChains => {
+	// fix1277 (HB-1004 addendum 340): a primitive store
+	// (null, a string, a number from an unfilled config
+	// slot) is not a WeakMap key — the set below threw a
+	// raw TypeError before checkStoreShape could return
+	// its structured verdict. Judge the key shape first.
+	if ((typeof store !== 'object' || store === null) && typeof store !== 'function') {
+		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs an AuthKeyValueStore with get/set/delete/list methods')
+	}
+
 	let byNamespace = sharedChainsByBackend.get(store)
 	if (byNamespace === undefined) {
 		byNamespace = new Map()
@@ -3281,6 +3291,58 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		return result
 	}
 
+	// fix1279 + fix1280 (HB-725 addenda 12 + 13): a
+	// backend at its entry ceiling refuses a new key
+	// before the collection trim can free a slot, so
+	// every collection save retries write-after-trim —
+	// but only on a ceiling verdict. The sender-key
+	// loop this generalizes retried every KernelError
+	// 64 times, hammering a sick backend 65 writes
+	// deep; a non-ceiling failure now propagates at
+	// once. The ceiling verdicts are the file store's
+	// file-too-large and the in-memory ceiling's
+	// corrupt-record carrying its entry count.
+	const isBackendCeilingVerdict = (error: unknown): boolean => {
+		try {
+			if (!isKernelError(error)) {
+				return false
+			}
+
+			if (error.code === 'auth-state/file-too-large') {
+				return true
+			}
+
+			return error.code === 'auth-state/corrupt-record' && typeof error.context?.['entries'] === 'number'
+		} catch {
+			return false
+		}
+	}
+
+	const setWithCeilingTrimRetry = async (innerKey: string, value: string, trim: () => Promise<void>): Promise<void> => {
+		let written = false
+		for (let attempt = 0; attempt < 64 && !written; attempt += 1) {
+			try {
+				await set(innerKey, value)
+				written = true
+			} catch (error) {
+				if (!isBackendCeilingVerdict(error)) {
+					throw error
+				}
+
+				// One trim batch may not free enough room
+				// under a backend ceiling far above the
+				// collection cap; keep trimming (each
+				// batch shrinks the collection) until
+				// the write lands.
+				await trim()
+			}
+		}
+
+		if (!written) {
+			await set(innerKey, value)
+		}
+	}
+
 	const credsStore: CredsStore & PairingWindowStore = {
 		async load(): Promise<Credentials | undefined> {
 			const text = await get('creds')
@@ -3298,9 +3360,29 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			})
 		},
 		async clear(): Promise<void> {
-			await serializeCollection('creds', async () => {
-				await del('creds')
-			})
+			// fix1282 (HB-732 addendum 6): both deletes
+			// are attempted and failures reported after,
+			// clearAll's discipline — a window delete
+			// failing behind a landed creds delete used
+			// to leave the old identity's spent pairing
+			// budget stored for the next identity, and a
+			// creds delete failing first hid the window
+			// state entirely.
+			let firstFailure: unknown
+			let failureCount = 0
+			const noteFailure = (err: unknown): void => {
+				failureCount += 1
+				if (firstFailure === undefined) firstFailure = err
+			}
+
+			try {
+				await serializeCollection('creds', async () => {
+					await del('creds')
+				})
+			} catch (err) {
+				noteFailure(err)
+			}
+
 			// HB-732 addendum 5: the pairing budget is per
 			// creds identity — clearing the credentials
 			// clears the window with them (on its own
@@ -3309,9 +3391,17 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// store inherits a spent budget and starts in
 			// `failed`. clearAll already removed both;
 			// clear() now matches.
-			await serializeCollection('pairing-window', async () => {
-				await del('pairing-window')
-			})
+			try {
+				await serializeCollection('pairing-window', async () => {
+					await del('pairing-window')
+				})
+			} catch (err) {
+				noteFailure(err)
+			}
+
+			if (failureCount > 0) {
+				throw firstFailure
+			}
 		},
 		async loadPairingWindow(): Promise<PairingAttemptWindow | undefined> {
 			const text = await get('pairing-window')
@@ -3667,7 +3757,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			const encoded = encodePreKey({ keyId, keyPair } as PreKeyRecord, false)
 			const inner = `pre-key:${keyId}`
 			await serializeCollection('pre-key:', async (rescueOrigin) => {
-				await set(inner, encoded)
+				await setWithCeilingTrimRetry(inner, encoded, () => enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner), encoded, rescueOrigin))
 				await enforceCap('pre-key:', MAX_ADAPTER_PRE_KEYS, true, 'preKey', key(inner), encoded, rescueOrigin)
 			})
 		},
@@ -3786,7 +3876,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					storedText = JSON.stringify(stored)
 				}
 
-				await set(inner, storedText)
+				await setWithCeilingTrimRetry(inner, storedText, () => enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner), storedText, rescueOrigin))
 				await enforceCap('signed-pre-key:', MAX_ADAPTER_SIGNED_PRE_KEYS, true, 'signedPreKey', key(inner), storedText, rescueOrigin)
 			})
 		},
@@ -3970,7 +4060,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			assertSerializedSessionConsistent(parsedSession, (reason) => fail('invalid-record', reason))
 
 			await serializeCollection('session:', async (rescueOrigin) => {
-				await set(`session:${address}`, serialized)
+				await setWithCeilingTrimRetry(`session:${address}`, serialized, () => enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`), serialized, rescueOrigin))
 				await enforceCap('session:', MAX_ADAPTER_SESSIONS, false, 'session', key(`session:${address}`), serialized, rescueOrigin)
 			})
 		},
@@ -4037,7 +4127,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// a slow one, storing a pin that was never validated.
 			const encoded = encodeB64(validKey)
 			await serializeCollection('peer-identity:', async (rescueOrigin) => {
-				await set(`peer-identity:${identifier}`, encoded)
+				await setWithCeilingTrimRetry(`peer-identity:${identifier}`, encoded, () => enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`), encoded, rescueOrigin))
 				await enforceCap('peer-identity:', MAX_ADAPTER_PEER_IDENTITIES, false, 'peerIdentity', key(`peer-identity:${identifier}`), encoded, rescueOrigin)
 			})
 		},
@@ -4182,30 +4272,9 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				// entry ceiling refuses the new key before the trim
 				// can shrink a foreign-flooded collection, so trim
 				// first (the incoming key stays protected) and
-				// retry the write once.
-				let written = false
-				for (let attempt = 0; attempt < 64 && !written; attempt += 1) {
-					try {
-						await set(`sender-key:${stateKey}`, encoded)
-						written = true
-					} catch (error) {
-						if (!isKernelError(error)) {
-							throw error
-						}
-
-						// One trim batch may not free enough room
-						// under a backend ceiling far above the
-						// collection cap; keep trimming (each batch
-						// shrinks the collection) until the write
-						// lands.
-						await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin)
-					}
-				}
-
-				if (!written) {
-					await set(`sender-key:${stateKey}`, encoded)
-				}
-
+				// retry the write — fix1280: on ceiling verdicts
+				// only, through the shared helper.
+				await setWithCeilingTrimRetry(`sender-key:${stateKey}`, encoded, () => enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin))
 				await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin)
 			})
 		},
@@ -4341,7 +4410,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// family in both stores' eviction vocabularies.
 			const encodedIds = JSON.stringify(ids)
 			await serializeCollection('retired-sender-key-ids:', async (rescueOrigin) => {
-				await set(`retired-sender-key-ids:${stateKey}`, encodedIds)
+				await setWithCeilingTrimRetry(`retired-sender-key-ids:${stateKey}`, encodedIds, () => enforceCap('retired-sender-key-ids:', MAX_ADAPTER_RETIRED_SENDER_KEY_STATES, false, 'senderKey', key(`retired-sender-key-ids:${stateKey}`), encodedIds, rescueOrigin))
 				await enforceCap('retired-sender-key-ids:', MAX_ADAPTER_RETIRED_SENDER_KEY_STATES, false, 'senderKey', key(`retired-sender-key-ids:${stateKey}`), encodedIds, rescueOrigin)
 			})
 		},
@@ -4544,7 +4613,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				...(validatedAccounts !== undefined ? { holderAccounts: validatedAccounts } : {})
 			})
 			await serializeCollection('group-sender-key-holders:', async (rescueOrigin) => {
-				await set(`group-sender-key-holders:${groupId}`, encoded)
+				await setWithCeilingTrimRetry(`group-sender-key-holders:${groupId}`, encoded, () => enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${groupId}`), encoded, rescueOrigin))
 				await enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${groupId}`), encoded, rescueOrigin)
 			})
 		},
@@ -4767,7 +4836,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			}
 			const encoded = JSON.stringify(entries)
 			await serializeCollection('session-prune-tombstones:', async (rescueOrigin) => {
-				await set(`session-prune-tombstones:${address}`, encoded)
+				await setWithCeilingTrimRetry(`session-prune-tombstones:${address}`, encoded, () => enforceCap('session-prune-tombstones:', MAX_ADAPTER_TOMBSTONE_STATES, false, 'session', key(`session-prune-tombstones:${address}`), encoded, rescueOrigin))
 				await enforceCap('session-prune-tombstones:', MAX_ADAPTER_TOMBSTONE_STATES, false, 'session', key(`session-prune-tombstones:${address}`), encoded, rescueOrigin)
 			})
 		}
@@ -4857,6 +4926,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					fail('corrupt-record', 'a backend key list must be an array of key strings')
 				}
 				let enumerated = 0
+				let walked = 0
 				// HB-1004 addendum 146: a throwing element getter
 				// mid-sweep is collected as a failure and reported
 				// after the sweep — never a raw escape that hides
@@ -4906,12 +4976,22 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 							noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'))
 							break
 						}
-						// HB-982 addendum 26: bound the sweep — past the
-						// enumeration cap the residue is reported as a
-						// failure (after the deletable keys already seen
-						// were attempted), never walked whole.
-						enumerated += 1
-						if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
+						// fix1281 (HB-1015 addendum 40): only
+						// this namespace's keys spend the
+						// enumeration cap — a listing that
+						// returns foreign keys ahead of ours
+						// (a backend ignoring the prefix
+						// filter) used to exhaust the cap on
+						// foreign entries and strand our
+						// collection records past a logout.
+						// Foreign entries step over under
+						// the separate walk bound, the trim
+						// walk's discipline; past either
+						// bound the residue is reported as a
+						// failure after the deletable keys
+						// already seen were attempted.
+						walked += 1
+						if (walked > MAX_TRIM_WALK) {
 							noteFailure(
 								new KernelError('auth-state/corrupt-record', 'a backend key list enumerates more keys than the enumeration cap')
 							)
@@ -4923,7 +5003,20 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 							noteFailure(new KernelError('auth-state/corrupt-record', 'a backend key list holds a non-string key'))
 							continue
 						}
-						if (!entry.startsWith(prefix) || seen.has(entry)) continue
+						if (!entry.startsWith(prefix)) continue
+						// Our own keys spend the cap, duplicates
+						// included (HB-982 addendum 26 pins the
+						// capped sweep on a duplicated listing);
+						// only foreign entries step over free.
+						enumerated += 1
+						if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
+							noteFailure(
+								new KernelError('auth-state/corrupt-record', 'a backend key list enumerates more keys than the enumeration cap')
+							)
+							break
+						}
+
+						if (seen.has(entry)) continue
 						seen.add(entry)
 						if (entry.length > MAX_KEY_LENGTH || KEY_FORBIDDEN_CHARS.test(entry)) {
 							noteFailure(
@@ -5387,7 +5480,8 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			// Each retry backs off briefly, and once the same
 			// deadline the lock wait uses passes, the load fails
 			// with a structured load-timeout instead of spinning.
-			const loadStartedAt = Date.now()
+			// fix1330 (HB-755 addendum 8): elapsed bounds run on the monotonic clock — a wall-clock jump forward used to fail a healthy lock wait instantly, a jump backward stretched it past fileLockTimeoutMs.
+			const loadStartedAt = performance.now()
 			const retryLoad = async (): Promise<void> => {
 				// HB-631 addendum 25: a load retrying under a
 				// continuously renaming sibling ignored
@@ -5398,7 +5492,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				// judges disposal first, and its backoff
 				// sleep wakes at dispose like the lock wait.
 				this.assertOpen()
-				if (Date.now() - loadStartedAt >= this.fileLockTimeoutMs) {
+				if (performance.now() - loadStartedAt >= this.fileLockTimeoutMs) {
 					fail(
 						'load-timeout',
 						`timed out after ${this.fileLockTimeoutMs}ms loading the auth-state file at ${this.path}: other writers kept replacing it during every read`,
@@ -5648,7 +5742,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	 */
 	private async acquireFileLock(): Promise<() => Promise<void>> {
 		const lockPath = `${this.path}.lock`
-		const startedAt = Date.now()
+		const startedAt = performance.now()
 		for (;;) {
 			// HB-631 addendum 23: a dispose during the wait
 			// refuses here on the next pass (dispose also
@@ -5778,7 +5872,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			// released (stat failing, or a holder refreshing its
 			// mtime forever) used to wedge the writer without end —
 			// refuse with a structured error once the deadline passes.
-			if (Date.now() - startedAt >= this.fileLockTimeoutMs) {
+			if (performance.now() - startedAt >= this.fileLockTimeoutMs) {
 				fail(
 					'lock-timeout',
 					`timed out after ${this.fileLockTimeoutMs}ms waiting for the auth-state file lock at ${lockPath}`,
@@ -5906,7 +6000,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 		// deadline discipline as loadMap's — a writer whose snapshot
 		// keeps being invalidated by external renames must fail with
 		// a structured error instead of re-applying forever.
-		const writeStartedAt = Date.now()
+		const writeStartedAt = performance.now()
 		try {
 			for (;;) {
 				const current = await this.loadMap()
@@ -6040,7 +6134,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 						(stampNow === null) !== (loadedStamp === null) ||
 						(stampNow !== null && loadedStamp !== null && !sameStamp(stampNow, loadedStamp)))
 				if (changed) {
-					if (Date.now() - writeStartedAt >= this.fileLockTimeoutMs) {
+					if (performance.now() - writeStartedAt >= this.fileLockTimeoutMs) {
 						fail(
 							'load-timeout',
 							`timed out after ${this.fileLockTimeoutMs}ms writing the auth-state file at ${this.path}: other writers kept replacing it during every write`,
@@ -8077,7 +8171,11 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 		// ETag string, the S3/R2 put answer) reads as
 		// landed; anything else resolved as stored while
 		// nothing was written.
-		if (ack !== undefined && typeof ack !== 'string') {
+		// fix1312: an empty or whitespace-bearing string is
+		// not an ETag — a put that wrote nothing but
+		// answered '' resolved as stored, losing the
+		// credentials silently.
+		if (ack !== undefined && (typeof ack !== 'string' || ack.length === 0 || /[\s\u0000-\u001f\u007f-\u009f]/.test(ack))) {
 			fail('write-failed', 'an object-storage auth-state write answered no usable acknowledgement')
 		}
 	}
@@ -8085,9 +8183,21 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 	async delete(key: string): Promise<void> {
 		checkKey(key)
 		const ack: unknown = await this.deleteCommand(`${this.keyPrefix}${key}`)
-		if (ack !== undefined && typeof ack !== 'boolean') {
+		// fix1312: a false ack is the backend stating it did
+		// not delete — only a void ack or an explicit true
+		// reads as landed (the Redis/Mongo verdict class).
+		if (ack !== undefined && ack !== true) {
 			fail('write-failed', 'an object-storage auth-state delete answered no usable acknowledgement')
 		}
+	}
+
+	// fix1313: expose the write drain like the SQL/Mongo/
+	// Redis backends — without the slot the adapter cannot
+	// hold its serialisation chain for a put that lost the
+	// backend-timeout race, so the late put landed after
+	// clearAll and resurrected cleared credentials.
+	async drainBackendWrites(): Promise<void> {
+		await drainBackendWrites(this.writeTracker)
 	}
 
 	async list(prefix: string): Promise<string[]> {
@@ -8132,19 +8242,50 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 export class InMemoryObjectStorageClient implements ObjectStorageClient {
 	private readonly objects = new Map<string, string>()
 
+	// fix1332 (HB-982 addendum 169): the reference object
+	// client carries the same ceiling and key/value domain
+	// MemoryAuthKeyValueStore took in addendum 159 — without
+	// them direct use of this public client grew without
+	// bound and every list copied the whole key set. Object
+	// keys are full keys (adapter prefix included), so the
+	// length cap admits the prefix beside the store key cap.
+	private checkObjectKey(key: string): void {
+		if (typeof key !== 'string' || key.length === 0 || key.length > MAX_KEY_LENGTH + 64 || KEY_FORBIDDEN_CHARS.test(key)) {
+			fail('invalid-key', 'an object key must be a non-empty string without whitespace or control characters, within the length cap', {
+				length: typeof key === 'string' ? key.length : -1
+			})
+		}
+	}
+
 	async getObject(key: string): Promise<string | undefined> {
+		this.checkObjectKey(key)
 		return this.objects.get(key)
 	}
 
 	async putObject(key: string, value: string): Promise<void> {
+		this.checkObjectKey(key)
+		checkValue(value)
+		if (!this.objects.has(key) && this.objects.size >= MAX_BACKEND_KEY_ENUMERATION) {
+			fail('corrupt-record', `the in-memory object client holds at most ${MAX_BACKEND_KEY_ENUMERATION} entries`, {
+				entries: this.objects.size
+			})
+		}
+
 		this.objects.set(key, value)
 	}
 
 	async deleteObject(key: string): Promise<void> {
+		this.checkObjectKey(key)
 		this.objects.delete(key)
 	}
 
 	async listObjects(prefix: string): Promise<string[]> {
+		if (typeof prefix !== 'string' || prefix.length > MAX_KEY_LENGTH + 64 || KEY_FORBIDDEN_CHARS.test(prefix)) {
+			fail('invalid-key', 'an object list prefix must be a string without whitespace or control characters, within the length cap', {
+				length: typeof prefix === 'string' ? prefix.length : -1
+			})
+		}
+
 		const keys: string[] = []
 		for (const key of this.objects.keys()) {
 			if (key.startsWith(prefix)) {

@@ -1121,22 +1121,64 @@ const completeGroupMetadataFrom = (target: GroupMetadata, source: GroupMetadata)
 		target.subject = source.subject
 	}
 
-	fill('subjectAuthor')
-	fill('subjectAuthorPn')
-	fill('subjectAuthorUsername')
-	fill('subjectSetAt')
+	// fix1306: paired fields complete only as the unit the
+	// parser and the merge keep paired — a description body
+	// pairs only with its own id and attribution, subject
+	// attribution describes only the subject it accompanied,
+	// and a PN pairing stands only against the author it
+	// was stated for. Per-field completion fabricated
+	// pairings no copy ever stated.
+	if (source.subject === target.subject) {
+		fill('subjectAuthor')
+		fill('subjectSetAt')
+		if (target.subjectAuthorPn === undefined) {
+			const paired = pairedPnOf(source.subjectAuthorPn, target.subjectAuthor)
+			if (paired !== undefined) {
+				target.subjectAuthorPn = paired
+			}
+		}
+
+		if (source.subjectAuthor !== undefined && source.subjectAuthor === target.subjectAuthor) {
+			fill('subjectAuthorUsername')
+		}
+	}
+
 	fill('owner')
-	fill('ownerPn')
-	fill('ownerUsername')
+	if (target.ownerPn === undefined) {
+		const paired = pairedPnOf(source.ownerPn, target.owner)
+		if (paired !== undefined) {
+			target.ownerPn = paired
+		}
+	}
+
+	if (source.owner !== undefined && source.owner === target.owner) {
+		fill('ownerUsername')
+	}
+
 	fill('creation')
 	fill('size')
 	fill('ephemeralDuration')
 	fill('description')
-	fill('descriptionId')
-	fill('descriptionAuthor')
-	fill('descriptionAuthorPn')
-	fill('descriptionAuthorUsername')
-	fill('descriptionSetAt')
+	const descriptionPaired = source.description !== undefined && source.description === target.description
+	if (target.descriptionId === undefined && source.descriptionId !== undefined && (target.description === undefined || descriptionPaired)) {
+		target.descriptionId = source.descriptionId
+	}
+
+	if (descriptionPaired) {
+		fill('descriptionAuthor')
+		fill('descriptionSetAt')
+		if (target.descriptionAuthorPn === undefined) {
+			const paired = pairedPnOf(source.descriptionAuthorPn, target.descriptionAuthor)
+			if (paired !== undefined) {
+				target.descriptionAuthorPn = paired
+			}
+		}
+
+		if (source.descriptionAuthor !== undefined && source.descriptionAuthor === target.descriptionAuthor) {
+			fill('descriptionAuthorUsername')
+		}
+	}
+
 	fill('memberAddMode')
 	fill('linkedParent')
 	if (target.encryptionKeys === undefined && source.encryptionKeys !== undefined) {

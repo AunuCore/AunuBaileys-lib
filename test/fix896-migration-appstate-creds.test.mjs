@@ -6,7 +6,7 @@
 // drops it after ~55 s (the diag. 11 field root).
 
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHmac, hkdfSync } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -68,9 +68,9 @@ test('HB-1035 add. 39: BufferJSON-shaped version records normalize into creds co
 		// HB-593 add. 9 (3.0.28): the hash must fold from
 		// the index map or the creds boundary heals it away.
 		const hash = Buffer.alloc(128)
-		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', macValue).update(Buffer.from([block])).digest()))
+		const expanded = Buffer.from(hkdfSync('sha256', macValue, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 		for (let at = 0; at < 128; at += 2) {
-			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+			hash.writeUInt16LE((hash.readUInt16LE(at) + expanded.readUInt16LE(at)) & 0xffff, at)
 		}
 		await fs.writeFile(
 			path.join(dir, 'app-state-sync-version-regular_low.json'),

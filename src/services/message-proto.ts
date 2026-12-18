@@ -54,13 +54,26 @@ const MAX_DIGIT_ADDRESS_LENGTH = 256
 const isCappedDigitSegment = (segment: string): boolean =>
 	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
+/**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the send/receive bindings took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * a ghost address encoded into message keys and
+ * content bindings no real message can carry.
+ */
+const isNonZeroDigitSegment = (segment: string): boolean =>
+	isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0'
+
 export const isDigitUserAddress = (value: string): boolean => {
 	if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
 		return false
 	}
 
 	const parsed = parseJid(value)
-	return parsed !== undefined && USER_SERVERS.has(parsed.server) && isCappedDigitSegment(parsed.user)
+	// fix1292: the keyable-device arm joins the segment
+	// verdict (the send path's addendum 19 verdict) — a
+	// suffix past the keyable range names no device.
+	return parsed !== undefined && USER_SERVERS.has(parsed.server) && isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255)
 }
 
 const isInteropChatAddress = (value: string): boolean => {
@@ -69,7 +82,7 @@ const isInteropChatAddress = (value: string): boolean => {
 	}
 
 	const parsed = parseInteropJid(value)
-	return parsed !== undefined && isCappedDigitSegment(parsed.user)
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user)
 }
 
 /** An author address: a digit user, or the recorded interop form an interop author carries. */
@@ -87,7 +100,7 @@ const isDigitGroupAddress = (value: string): boolean => {
 	}
 
 	const segments = parsed.user.split('-')
-	return segments.length <= 2 && segments.every(isCappedDigitSegment)
+	return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && (parsed.device === undefined || parsed.device === 0)
 }
 
 const isDigitChatAddress = (value: string): boolean => {
@@ -109,15 +122,19 @@ const isDigitChatAddress = (value: string): boolean => {
 		case 'hosted':
 		case 'lid':
 		case 'hosted.lid':
+			return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255)
 		case 'newsletter':
-			return isCappedDigitSegment(parsed.user)
+			// fix1292: a channel address carries no
+			// device suffix (the send path's addendum
+			// 22 verdict).
+			return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device === 0)
 		case 'g.us': {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && (parsed.device === undefined || parsed.device === 0)
 		}
 
 		case 'broadcast':
-			return parsed.user === 'status' || isCappedDigitSegment(parsed.user)
+			return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)
 		default:
 			return false
 	}
@@ -2183,6 +2200,28 @@ const buildChatThemeWallpaperBytes = (value: unknown): { field: number; bytes: U
 	const fileSha256 = optBytes(wallpaper['fileSha256'], 'chatTheme.wallpaper.fileSha256', 32)
 	if (fileSha256 !== undefined) {
 		inner.bytesField(4, fileSha256)
+	}
+
+	// fix1268 (HB-1018 addendum 113): the wallpaper arm
+	// takes the media core's decryptability gate
+	// (addendum 86) — a 32-byte media key, or the
+	// plaintext hash pair. Without it the encoder
+	// published a wallpaper no peer could decrypt,
+	// including the keyless arm a wrong-length wire key
+	// leaves behind at parse.
+	// The enc hash is what claims encryption: an arm
+	// carrying fileSha256 with NO enc hash claims a
+	// plaintext blob the sha identifies (the shape a
+	// wrong-length wire enc hash leaves at parse,
+	// HB-982 addendum 153), so it stays relayable; an
+	// enc hash standing without a key — alone or
+	// beside a differing sha — claims an encrypted
+	// blob nobody can open and refuses.
+	const wallpaperPlaintextClaim =
+		fileSha256 !== undefined &&
+		(fileEncSha256 === undefined || fileEncSha256.every((byte, index) => byte === fileSha256[index]))
+	if (mediaKey === undefined && !wallpaperPlaintextClaim) {
+		fail('invalid-media-key', 'chatTheme.wallpaper.customImage requires a media key or the plaintext hash pair', { what: 'chatTheme.wallpaper.mediaKey' })
 	}
 
 	const chunks: Uint8Array[] = [inner.finish()]
@@ -4862,6 +4901,18 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const inner = new ProtoWriter().stringField(1, reqString(record['text'], 'extendedText.text'))
 			const matchedText = optString(record['matchedText'], 'extendedText.matchedText')
 			if (matchedText !== undefined) {
+				// fix1272 (HB-1018 addendum 114): matchedText
+				// takes the locator domain the preview
+				// builder enforces — no whitespace or
+				// control/bidi marks. A tab-bearing
+				// matchedText encoded verbatim and a
+				// recipient's URL parser stripped the tab,
+				// landing on a different target than the
+				// written bytes name.
+				if (matchedText.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(matchedText)) {
+					fail('invalid-string', 'extendedText.matchedText must be a locator without whitespace or control marks', { what: 'extendedText.matchedText' })
+				}
+
 				// HB-878 addendum 20: matchedText is the
 				// previewed URL a peer renders — a URL
 				// carrying userinfo published the caller's
@@ -4886,12 +4937,17 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.stringField(2, matchedText)
 			}
 
-			const description = optString(record['description'], 'extendedText.description')
+			// fix1272 (HB-1018 addendum 114): the preview
+			// title and description are display text and
+			// take the media display-text domain, like a
+			// caption — an ESC- or bidi-bearing preview
+			// used to encode verbatim.
+			const description = optMediaText(record['description'], 'extendedText.description')
 			if (description !== undefined) {
 				inner.stringField(5, description)
 			}
 
-			const title = optString(record['title'], 'extendedText.title')
+			const title = optMediaText(record['title'], 'extendedText.title')
 			if (title !== undefined) {
 				inner.stringField(6, title)
 			}
@@ -7977,7 +8033,13 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	// It produces no text content here (another shape on the
 	// wire may still win; otherwise the parse ends in the
 	// structured unknown-shape refusal below).
-	if (conversation !== undefined && conversation.length > 0) {
+	// fix1361 (HB-982 addendum 173): the build-side string
+	// cap binds at parse too — a 300k text parsed, committed
+	// and upserted whole, then every relay refused it
+	// 'content/invalid-text': a committed record that could
+	// never relay. An over-cap conversation is the same
+	// invalid shape as an empty one.
+	if (conversation !== undefined && conversation.length > 0 && conversation.length <= MAX_CONTENT_STRING_LENGTH) {
 		result.content = { text: conversation }
 		return result
 	}
@@ -7985,13 +8047,27 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const distribution = present(2)
 	if (distribution !== undefined) {
 		const inner = readProtoFields(distribution)
-		result.content = {
-			senderKeyDistribution: {
-				groupId: fString(inner, 1) ?? '',
-				distribution: fBytes(inner, 2) ?? new Uint8Array(0)
+		const groupId = fString(inner, 1) ?? ''
+		const distributionBytes = fBytes(inner, 2) ?? new Uint8Array(0)
+		// fix1316 (HB-609 addendum 136): a distribution naming
+		// no digit group or carrying no bytes is a ghost
+		// shape — the encoder refuses both (reqGroupAddress /
+		// reqBytes), so committing it stored a record no
+		// relay could ever send and, on the channel plaintext
+		// path, shadowed the valid post behind it. It
+		// produces no content here, like the empty
+		// conversation above; another shape on the wire may
+		// still win, otherwise the parse ends in the
+		// structured unknown-shape refusal.
+		if (isDigitGroupAddress(groupId) && distributionBytes.length > 0) {
+			result.content = {
+				senderKeyDistribution: {
+					groupId,
+					distribution: distributionBytes
+				}
 			}
+			return result
 		}
-		return result
 	}
 
 	const image = present(3)
@@ -8091,20 +8167,28 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		// extended content; the parse falls through like
 		// the empty conversation above.
 		const extendedText = fString(inner, 1)
-		if (extendedText !== undefined && extendedText.length > 0) {
+		// fix1361 (HB-982 addendum 173): the string cap
+		// binds the extended text like the conversation —
+		// over-cap text is the same invalid shape.
+		if (extendedText !== undefined && extendedText.length > 0 && extendedText.length <= MAX_CONTENT_STRING_LENGTH) {
 			const parsed: ExtendedTextInput = { text: extendedText }
+			// fix1272 (HB-1018 addendum 114): the parse
+			// mirrors the encoder's domains — a preview
+			// field outside its domain reads as absent
+			// instead of relaying verbatim to the next
+			// peer, the caption discipline.
 			const matchedText = fString(inner, 2)
-			if (matchedText !== undefined) {
+			if (matchedText !== undefined && matchedText.length <= MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(matchedText)) {
 				parsed.matchedText = matchedText
 			}
 
 			const description = fString(inner, 5)
-			if (description !== undefined) {
+			if (description !== undefined && mediaTextInDomain(description)) {
 				parsed.description = description
 			}
 
 			const title = fString(inner, 6)
-			if (title !== undefined) {
+			if (title !== undefined && mediaTextInDomain(title)) {
 				parsed.title = title
 			}
 
@@ -8177,8 +8261,12 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		// HB-982 addendum 97: the encoder's waveform cap
 		// binds on parse too — an oversize peer waveform is
 		// omitted rather than relayed into a proto the
-		// encoder would refuse.
-		if (waveform !== undefined && waveform.length <= MAX_WAVEFORM_BYTES) {
+		// encoder would refuse. fix1267 (addendum 166): the
+		// floor binds too — a 0-byte waveform carries no
+		// amplitude fact and the encoder refuses empty
+		// bytes, so it reads as absent like the thumbnail
+		// floor instead of failing the whole relay.
+		if (waveform !== undefined && waveform.length > 0 && waveform.length <= MAX_WAVEFORM_BYTES) {
 			parsed.waveform = waveform
 		}
 
@@ -8187,7 +8275,8 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		return result
 	}
 
-	const videoBytes = present(9) ?? present(66)
+	const videoField9 = present(9)
+	const videoBytes = videoField9 ?? present(66)
 	if (videoBytes !== undefined) {
 		const inner = readProtoFields(videoBytes)
 		const parsed: VideoInput = {
@@ -8221,13 +8310,23 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.motionPhotoPresentationOffsetMs = motionOffset
 		}
 
-		if (present(66) !== undefined) {
-			parsed.ptv = true
-		}
+		// fix1270 (HB-729 addendum 51): ptv names the
+		// field the video was actually parsed from. A
+		// field 66 standing beside a parsed field 9 is an
+		// unparsed sibling and stamps nothing; a field 66
+		// that is the source classifies only when it
+		// yields an encodable video core, so an empty
+		// field 66 produces no ghost video content.
+		const fromPtvField = videoField9 === undefined
+		if (!fromPtvField || (parsed.url !== '' && parsed.fileSha256 !== undefined)) {
+			if (fromPtvField) {
+				parsed.ptv = true
+			}
 
-		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
-		result.content = { video: parsed }
-		return result
+			applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
+			result.content = { video: parsed }
+			return result
+		}
 	}
 
 	const protocol = present(12)
@@ -8599,7 +8698,9 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			}
 
 			const stickerAudioWaveform = fBytes(audioInner, 19)
-			if (stickerAudioWaveform !== undefined && stickerAudioWaveform.length <= MAX_WAVEFORM_BYTES) {
+			// fix1267 (HB-982 addendum 166): the 0-byte
+			// floor binds here too, the audio site's twin.
+			if (stickerAudioWaveform !== undefined && stickerAudioWaveform.length > 0 && stickerAudioWaveform.length <= MAX_WAVEFORM_BYTES) {
 				audioParsed.waveform = stickerAudioWaveform
 			}
 
@@ -9899,6 +10000,16 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 	// the intrinsic subarray so every downstream read sees
 	// the same true bytes.
 	const snapshot = new Uint8Array(bytes)
+	// fix1361 (HB-982 addendum 173): the total proto cap
+	// binds at parse like it binds at build — a 3 MB proto
+	// parsed whole past the 2 MiB build ceiling and
+	// committed a record no relay could rebuild.
+	if (snapshot.byteLength > MAX_MESSAGE_PROTO_BYTES) {
+		fail('message-too-large', `the parsed message exceeds the ${MAX_MESSAGE_PROTO_BYTES}-byte message cap`, {
+			length: snapshot.byteLength
+		})
+	}
+
 	const fields = readProtoFields(snapshot)
 	// Own-device copy envelope (HB-1057): field 31 wraps the
 	// message one of our devices sent, naming the destination

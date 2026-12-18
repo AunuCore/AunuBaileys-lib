@@ -159,6 +159,20 @@ export const DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000
  */
 export const DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000
 
+/**
+ * fix1342/fix1343 reconciliation: the monotonic deadline
+ * governs the cooldown and the ref age, but a wall
+ * reading landing just past a deadline is observed
+ * passage (a host clock advanced by its owner, a check
+ * running late), while a wall reading landing far past
+ * it with monotonic time still inside the span is a
+ * clock correction. The wall reading expires the span
+ * only inside this overshoot; beyond it monotonic time
+ * decides, so a correction neither kills a cooldown
+ * into hammering nor refuses a live ref.
+ */
+const CLOCK_CORRECTION_OVERSHOOT_MS = 30_000
+
 /** HB-974 addendum 21: epoch-millisecond ceiling (year 2100) for ref timestamps. */
 const MAX_EPOCH_MS = 4_102_444_800_000
 const MAX_PAIRING_REF_BYTES = 4096
@@ -946,6 +960,8 @@ interface PendingPairing {
 	code: string
 	ref: Buffer
 	generatedAt: number
+	/** HB-721 addendum 10 (fix1343): monotonic companion of generatedAt — the ref's age is measured from this stamp, the same clock family as the pending expiry timer; generatedAt stays epoch for the persisted creds surface. */
+	generatedMonoAt: number
 	/** Snapshot of the credentials as they were before the provisional pairing fields were applied — the only rollback source. */
 	snapshot: Credentials | undefined
 	timer: unknown
@@ -973,9 +989,11 @@ export class PairingCodeManager {
 	private resetRollback: Promise<void> | undefined
 	/** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
 	private inFlightRequest: Promise<string> | undefined
-	/** HB-721 addendum 6: epoch ms until which a classified 429 cooldown refuses new requests locally, before any query leaves. */
-	private rateLimitCooldownUntil = 0
-	/** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm rateLimitCooldownUntil. While set, the gate refuses locally (fail closed). */
+	/** HB-721 addendum 6: monotonic ms until which a classified 429 cooldown refuses new requests locally, before any query leaves (fix1342: the deadline is performance.now()-based — a wall-clock jump must neither kill the cooldown into hammering nor stretch it past the server's retryAfter). */
+	private rateLimitCooldownMonoUntil = 0
+	/** Wall-clock companion of the monotonic cooldown deadline: a wall reading landing just past it is observed passage and expires the cooldown; landing far past it is a clock correction the monotonic deadline overrules (CLOCK_CORRECTION_OVERSHOOT_MS). */
+	private rateLimitCooldownWallUntil = 0
+	/** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm the cooldown deadline. While set, the gate refuses locally (fail closed). */
 	private rateLimitCooldownPendingMs: number | undefined
 	/** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
 	private closed = false
@@ -1222,22 +1240,11 @@ export class PairingCodeManager {
 		return Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now()
 	}
 
-	/**
-	 * The clock for the notification path (HB-676 addendum 13):
-	 * unlike the request path, a throwing clock must never fail
-	 * validation here — the throw escaped the handler, was
-	 * swallowed by the stanza router, and a perfectly valid
-	 * primary_hello notification vanished with no finish ever
-	 * sent. Degrade to the wall clock, the same degradation
-	 * nowOrThrow already applies to a non-finite reading.
-	 */
-	private nowForNotification(): number {
-		try {
-			return this.nowOrThrow()
-		} catch {
-			return Date.now()
-		}
-	}
+	// fix1343: the notification path no longer reads the
+	// injected clock at all — the ref age is monotonic
+	// (performance.now() cannot throw), which keeps the
+	// HB-676 addendum 13 guarantee (a throwing clock must
+	// never kill a valid primary_hello) by construction.
 
 	/** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
 	get pendingCode(): string | undefined {
@@ -1319,8 +1326,13 @@ export class PairingCodeManager {
 		if (this.rateLimitCooldownPendingMs !== undefined) {
 			const pendingMs = this.rateLimitCooldownPendingMs
 			try {
-				const nowMs = this.nowOrThrow()
-				this.rateLimitCooldownUntil = nowMs + pendingMs
+				const wallNow = this.nowOrThrow()
+				// fix1342: the deferred arm lands on the
+				// monotonic deadline; the answering clock
+				// read is still what releases the pending
+				// hold (addendum 8).
+				this.rateLimitCooldownMonoUntil = performance.now() + pendingMs
+				this.rateLimitCooldownWallUntil = wallNow + pendingMs
 				this.rateLimitCooldownPendingMs = undefined
 			} catch {
 				// Still unarmed on the clock; the refusal below
@@ -1330,19 +1342,36 @@ export class PairingCodeManager {
 			throw new PairingRateLimitError(pendingMs)
 		}
 
-		if (this.rateLimitCooldownUntil > 0) {
-			let nowMs: number
-			try {
-				nowMs = this.nowOrThrow()
-			} catch {
-				throw new PairingRateLimitError(undefined)
+		if (this.rateLimitCooldownMonoUntil > 0) {
+			// fix1342 (HB-721 addendum 9): the gate reads
+			// the monotonic deadline — a forward wall jump
+			// used to kill the cooldown instantly (the
+			// hammering addendum 6 exists to prevent) and
+			// a backward jump stretched it past the
+			// server's retryAfter. The reported
+			// retryAfterMs is the monotonic remainder. A
+			// wall reading landing just past the wall
+			// deadline is observed passage and expires
+			// the cooldown; landing far past it is a
+			// correction the monotonic deadline overrules.
+			const remainingMs = this.rateLimitCooldownMonoUntil - performance.now()
+			if (remainingMs > 0) {
+				let wallExpired = false
+				try {
+					const wallRemainingMs = this.rateLimitCooldownWallUntil - this.nowOrThrow()
+					wallExpired = this.rateLimitCooldownWallUntil > 0 && wallRemainingMs <= 0 && -wallRemainingMs <= CLOCK_CORRECTION_OVERSHOOT_MS
+				} catch {
+					// A clock that cannot answer expires
+					// nothing; the monotonic refusal stands.
+				}
+
+				if (!wallExpired) {
+					throw new PairingRateLimitError(Math.ceil(remainingMs))
+				}
 			}
 
-			if (nowMs < this.rateLimitCooldownUntil) {
-				throw new PairingRateLimitError(this.rateLimitCooldownUntil - nowMs)
-			}
-
-			this.rateLimitCooldownUntil = 0
+			this.rateLimitCooldownMonoUntil = 0
+			this.rateLimitCooldownWallUntil = 0
 		}
 
 		const request = this.performRequestPairingCode(phoneInput, customCode)
@@ -1369,7 +1398,9 @@ export class PairingCodeManager {
 		}
 
 		try {
-			this.rateLimitCooldownUntil = this.nowOrThrow() + classified.retryAfterMs
+			const wallNow = this.nowOrThrow()
+			this.rateLimitCooldownMonoUntil = performance.now() + classified.retryAfterMs
+			this.rateLimitCooldownWallUntil = wallNow + classified.retryAfterMs
 			this.rateLimitCooldownPendingMs = undefined
 		} catch {
 			this.rateLimitCooldownPendingMs = classified.retryAfterMs
@@ -1629,6 +1660,7 @@ export class PairingCodeManager {
 			code,
 			ref: Buffer.from(ref),
 			generatedAt,
+			generatedMonoAt: performance.now(),
 			snapshot,
 			timer: undefined,
 			finishAttempts: 0,
@@ -1780,8 +1812,15 @@ export class PairingCodeManager {
 		// is awaited with its own budget in turn (saves
 		// issued while the loop runs join the queue), so a
 		// store that never answers is still bounded per link.
+		// The budget windows chain on a monotonic timeline:
+		// a save's window opens when its predecessor's wait
+		// ended (settled, or its window expired), and the
+		// next window is anchored to the scheduled expiry,
+		// so timer latency inside one window is absorbed by
+		// the next instead of multiplying across the drain.
 		if (this.savesInFlight.size > 0) {
 			const waited = new Set<Promise<void>>()
+			let windowStartMonoAt = performance.now()
 			for (;;) {
 				const pending = [...this.savesInFlight.keys()].filter((save) => !waited.has(save))
 				if (pending.length === 0) {
@@ -1790,26 +1829,32 @@ export class PairingCodeManager {
 
 				for (const save of pending) {
 					waited.add(save)
+					const deadlineMonoAt = windowStartMonoAt + this.saveTimeoutMs
+					const remainingMs = deadlineMonoAt - performance.now()
 					let boundTimer: ReturnType<typeof setTimeout> | undefined
-					const bound = new Promise<void>((resolve) => {
-						// HB-496 addendum 2: ref'd, like the
-						// setTimer default above — dispose()
-						// awaiting this bound is pending work
-						// the process must not exit ahead of.
-						// The finally below clears it.
-						boundTimer = setTimeout(resolve, this.saveTimeoutMs)
-					})
+					const bound =
+						remainingMs <= 0
+							? Promise.resolve()
+							: new Promise<void>((resolve) => {
+									// HB-496 addendum 2: ref'd, like the
+									// setTimer default above — dispose()
+									// awaiting this bound is pending work
+									// the process must not exit ahead of.
+									// The finally below clears it.
+									boundTimer = setTimeout(resolve, remainingMs)
+								})
 					try {
 						// The save keeps the race's handlers, so a
 						// settlement after its bound can never
 						// surface as an orphan rejection.
-						await Promise.race([
+						const outcome = await Promise.race([
 							save.then(
-								() => undefined,
-								() => undefined
+								() => 'settled' as const,
+								() => 'settled' as const
 							),
-							bound
+							bound.then(() => 'bound' as const)
 						])
+						windowStartMonoAt = outcome === 'settled' ? performance.now() : deadlineMonoAt
 					} finally {
 						if (boundTimer !== undefined) {
 							clearTimeout(boundTimer)
@@ -1915,7 +1960,30 @@ export class PairingCodeManager {
 			return false
 		}
 
-		if (!isValidPairingRef(echoedRef, pending.ref, pending.generatedAt, this.nowForNotification())) {
+		// fix1343 (HB-721 addendum 10): the ref's age is
+		// measured on the monotonic companion stamp — the
+		// pending expiry timer already measures the same
+		// age monotonically, and the wall-clock arithmetic
+		// rejected a genuine primary_hello in both jump
+		// directions while the pending pairing was still
+		// alive (forward past TTL+grace, backward into a
+		// negative age). The byte comparison is unchanged.
+		// A wall reading landing just past TTL+grace is
+		// observed passage and expires the ref; landing
+		// far past it is a correction the monotonic age
+		// overrules. A clock that cannot answer expires
+		// nothing (HB-676 addendum 13).
+		const refAgeMs = performance.now() - pending.generatedMonoAt
+		let wallExpired = false
+		try {
+			const wallAgeMs = this.nowOrThrow() - pending.generatedAt
+			const wallOvershootMs = wallAgeMs - (PAIRING_REF_TTL_MS + PAIRING_REF_GRACE_MS)
+			wallExpired = wallOvershootMs > 0 && wallOvershootMs <= CLOCK_CORRECTION_OVERSHOOT_MS
+		} catch {
+			// The monotonic age below decides alone.
+		}
+
+		if (!pairingRefsEqual(echoedRef, pending.ref) || wallExpired || !(refAgeMs >= 0 && refAgeMs <= PAIRING_REF_TTL_MS + PAIRING_REF_GRACE_MS)) {
 			return false
 		}
 

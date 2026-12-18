@@ -828,7 +828,15 @@ const usableDescriptionBodyOf = (descNode: BinaryNode, budget: FieldScanBudget):
 }
 
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
-export const parseCommunityNode = (
+/**
+ * fix1325 (HB-897 addendum 15): the community parse
+ * reports whether the roster it read is truncated — an
+ * examined budget ran out mid-walk, or unique
+ * participants were seen past the storage cap — so the
+ * bulk pass never publishes a partial roster as a
+ * complete one (mirrors parseGroupNodeWithTruncation).
+ */
+const parseCommunityNodeWithTruncation = (
 	community: BinaryNode | undefined,
 	participantBudget = MAX_PARTICIPANTS,
 	pinnedId?: string,
@@ -836,7 +844,7 @@ export const parseCommunityNode = (
 	// containers hands one examined budget through —
 	// each container used to restart its own.
 	examinedBudget?: { remaining: number }
-): CommunityMetadata => {
+): { metadata: CommunityMetadata; rosterTruncated: boolean } => {
 	if (!community) {
 		throw new KernelError('communities/invalid-response', 'community response carried no community node', {})
 	}
@@ -930,15 +938,29 @@ export const parseCommunityNode = (
 	examinedBudget = bindExaminedBudget(examinedBudget, 'communities/invalid-response')
 	const fieldBudget: FieldScanBudget = examinedBudget ?? { remaining: MAX_PARTICIPANT_EXAMINE }
 	let childrenExamined = 0
+	// fix1325 (mirrors HB-897 addenda 8/14 in the group
+	// parser): a walk an examined budget stopped read a
+	// partial roster — unless the unique participants
+	// already seen equal the stated size and every one
+	// is stored, in which case the stop behind a
+	// provably complete roster truncates nothing. The
+	// stated size is pinned once here and reused by the
+	// size floor below.
+	const statedSize = strictGroupSize(attrOf(community, 'size'))
+	const rosterProvablyComplete = (): boolean =>
+		statedSize !== undefined && seenParticipantCount === statedSize && participants.length === seenParticipantCount
+	let rosterTruncated = false
 	for (const { tag, node: entry } of iterateChildren(community)) {
 		childrenExamined += 1
 		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			rosterTruncated = !rosterProvablyComplete()
 			break
 		}
 
 		if (examinedBudget !== undefined) {
 			examinedBudget.remaining -= 1
 			if (examinedBudget.remaining < 0) {
+				rosterTruncated = !rosterProvablyComplete()
 				break
 			}
 		}
@@ -1267,7 +1289,7 @@ export const parseCommunityNode = (
 	// at the unique participants seen under the examined
 	// budget, and a size beyond the membership ceiling is
 	// unstated.
-	const size = Math.max(strictGroupSize(attrOf(community, 'size')) ?? 0, seenParticipantCount)
+	const size = Math.max(statedSize ?? 0, seenParticipantCount)
 
 	// HB-1078 addendum 1: the stated subject is pinned
 	// once — the attribution below pairs with it, so a
@@ -1409,8 +1431,23 @@ export const parseCommunityNode = (
 		metadata.addressingMode = addressingWinner
 	}
 
-	return metadata
+	// fix1325: unique participants seen past the storage
+	// cap truncate the stored roster the same way an
+	// exhausted examined budget does (mirrors groups).
+	if (seenParticipantCount > participants.length) {
+		rosterTruncated = true
+	}
+
+	return { metadata, rosterTruncated }
 }
+
+/** Parse one <community> node into metadata; throws a structured error when malformed. */
+export const parseCommunityNode = (
+	community: BinaryNode | undefined,
+	participantBudget = MAX_PARTICIPANTS,
+	pinnedId?: string,
+	examinedBudget?: { remaining: number }
+): CommunityMetadata => parseCommunityNodeWithTruncation(community, participantBudget, pinnedId, examinedBudget).metadata
 
 /**
  * HB-1004 add. 49: the emitted object and the returned object used
@@ -1446,21 +1483,62 @@ const completeCommunityMetadataFrom = (target: CommunityMetadata, source: Commun
 		target.subject = source.subject
 	}
 
-	fill('subjectAuthor')
-	fill('subjectAuthorPn')
-	fill('subjectAuthorUsername')
-	fill('subjectSetAt')
+	// fix1306: the group completion's pairing discipline —
+	// paired fields complete only as their stated unit.
+	const pairedPn = (pnCandidate: string | undefined, author: string | undefined): string | undefined =>
+		pnCandidate !== undefined && author !== undefined && classifyAddress(author) === 'user-pn' && pnCandidate.split('@')[0] !== author.split('@')[0]
+			? undefined
+			: pnCandidate
+	if (source.subject === target.subject) {
+		fill('subjectAuthor')
+		fill('subjectSetAt')
+		if (target.subjectAuthorPn === undefined) {
+			const paired = pairedPn(source.subjectAuthorPn, target.subjectAuthor)
+			if (paired !== undefined) {
+				target.subjectAuthorPn = paired
+			}
+		}
+
+		if (source.subjectAuthor !== undefined && source.subjectAuthor === target.subjectAuthor) {
+			fill('subjectAuthorUsername')
+		}
+	}
+
 	fill('owner')
-	fill('ownerPn')
-	fill('ownerUsername')
+	if (target.ownerPn === undefined) {
+		const paired = pairedPn(source.ownerPn, target.owner)
+		if (paired !== undefined) {
+			target.ownerPn = paired
+		}
+	}
+
+	if (source.owner !== undefined && source.owner === target.owner) {
+		fill('ownerUsername')
+	}
+
 	fill('creation')
 	fill('linkedParent')
 	fill('description')
-	fill('descriptionId')
-	fill('descriptionAuthor')
-	fill('descriptionAuthorPn')
-	fill('descriptionAuthorUsername')
-	fill('descriptionSetAt')
+	const descriptionPaired = source.description !== undefined && source.description === target.description
+	if (target.descriptionId === undefined && source.descriptionId !== undefined && (target.description === undefined || descriptionPaired)) {
+		target.descriptionId = source.descriptionId
+	}
+
+	if (descriptionPaired) {
+		fill('descriptionAuthor')
+		fill('descriptionSetAt')
+		if (target.descriptionAuthorPn === undefined) {
+			const paired = pairedPn(source.descriptionAuthorPn, target.descriptionAuthor)
+			if (paired !== undefined) {
+				target.descriptionAuthorPn = paired
+			}
+		}
+
+		if (source.descriptionAuthor !== undefined && source.descriptionAuthor === target.descriptionAuthor) {
+			fill('descriptionAuthorUsername')
+		}
+	}
+
 	fill('ephemeralDuration')
 	fill('memberAddMode')
 	fill('addressingMode')
@@ -3159,6 +3237,16 @@ export class CommunitiesService implements DomainService {
 		// span the candidate loop, and completeness is the
 		// last scanned candidate's.
 		const seenIds = new Set<string>()
+		// fix1325 (HB-897 addendum 15): records whose
+		// roster any budget truncated stay in the return
+		// value — the caller asked for the scan's best
+		// answer — but are withheld from the bulk
+		// groups.update emit, where a host replacing its
+		// complete roster with the partial one (size
+		// stated, participants cut) loses the roster
+		// outright (mirrors the group bulk pass).
+		const truncatedIds = new Set<string>()
+		const rosterTruncatedById = new Map<string, boolean>()
 		let participantBudget = MAX_TOTAL_PARTICIPANTS
 		let communitiesParsed = 0
 		// HB-795 addendum 72: whether any community element
@@ -3224,7 +3312,7 @@ export class CommunitiesService implements DomainService {
 					// id to the parse — a flipping attrs.id
 					// getter must not key the record under
 					// a second id the pre-check never saw.
-					const metadata = parseCommunityNode(communityNode, participantBudget, rawId)
+					const { metadata, rosterTruncated } = parseCommunityNodeWithTruncation(communityNode, participantBudget, rawId)
 					// The dedup key must be the PARSED id — a
 					// getter-backed attrs.id answering one id to the
 					// pre-check and another to the parse would let a
@@ -3239,13 +3327,30 @@ export class CommunitiesService implements DomainService {
 					if (seenIds.has(metadata.id)) {
 						const existing = data[metadata.id]
 						if (existing !== undefined) {
-							participantBudget -= completeCommunityMetadataFrom(existing, metadata)
+							const addedParticipants = completeCommunityMetadataFrom(existing, metadata)
+							participantBudget -= addedParticipants
+							// fix1325: a duplicate copy that
+							// actually adds roster carries its
+							// own truncation verdict into the
+							// combined record (mirrors groups).
+							const combinedTruncated = rosterTruncatedById.get(metadata.id) === true || (addedParticipants > 0 && rosterTruncated)
+							rosterTruncatedById.set(metadata.id, combinedTruncated)
+							if (combinedTruncated) {
+								truncatedIds.add(metadata.id)
+							} else {
+								truncatedIds.delete(metadata.id)
+							}
 						}
 
 						continue
 					}
 
 					seenIds.add(metadata.id)
+					rosterTruncatedById.set(metadata.id, rosterTruncated)
+					if (rosterTruncated) {
+						truncatedIds.add(metadata.id)
+					}
+
 					participantBudget -= metadata.participants.length
 					communitiesParsed += 1
 					data[metadata.id] = metadata
@@ -3281,7 +3386,15 @@ export class CommunitiesService implements DomainService {
 
 		// HB-1004 add. 49: emit copies so a listener cannot poison
 		// the records this caller receives.
-		this.emitEvent('groups.update', { groups: Object.values(data).map(copyCommunityMetadata) }, epochAtSend)
+		// fix1325: roster-truncated records are withheld
+		// from the emit (they stay in the return value);
+		// the cache invalidation below still names them,
+		// so the next single read refetches them whole.
+		this.emitEvent(
+			'groups.update',
+			{ groups: Object.values(data).filter((meta) => !truncatedIds.has(meta.id)).map(copyCommunityMetadata) },
+			epochAtSend
+		)
 		// HB-865 addendum 5: the full records above never
 		// merge into the group cache (a participants-
 		// bearing update is owned by the cache-write
@@ -3313,7 +3426,17 @@ export class CommunitiesService implements DomainService {
 				}
 
 				this.seenCommunityIds.delete(seenId)
-				this.emitCacheInvalidation(seenId, epochAtSend)
+				// fix1350 (HB-795 addendum 75): the absence
+				// eviction named only a cache invalidation,
+				// so a bus-following host could not tell
+				// "left the community" from "re-read the
+				// roster" and kept the departed community
+				// forever. Name the departure with the
+				// recorded leave announcement, mirroring
+				// the group bulk eviction (addendum 69);
+				// the invalidation listener drops the
+				// cached entry on the same event.
+				this.emitEvent('group-participants.update', { id: seenId, action: 'remove' }, epochAtSend)
 			}
 
 			for (const presentId of bulkPresentIds) {

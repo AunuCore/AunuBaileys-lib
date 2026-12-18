@@ -41,8 +41,10 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
+import { hkdfSha256 } from '../kernel/session/crypto.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 import type { DomainService } from './host.js'
+import { isValidMediaDirectPathWithQuery } from './media.js'
 import { SERVER_JID, attrOf, childOf, childrenNamed, isCleanIdentifier, stanzaErrorOf } from './iq.js'
 
 // HB-1004 addenda 219/231/233: shape probes and catch-block
@@ -468,8 +470,16 @@ export interface AppStateSnapshotDownloader {
 	downloadMedia(request: ExternalSnapshotDownloadRequest): Promise<Uint8Array>
 }
 
-const isValidSnapshotDirectPath = (value: string): boolean =>
-	value.length > 0 && value.length <= 8192 && value.startsWith('/') && !/[\s\u0000-\u001f\u007f]/.test(value)
+// fix1311: the snapshot locator judges by the downloader's
+// own predicate — the looser local copy admitted paths
+// ('/v/../secret', '/v/%2e%2e/x', queries, C1 controls)
+// the media boundary then refused, and the refusal landed
+// as a snapshot failure with no retry instead of the
+// reference being judged unusable here.
+// HB-1035 addendum 50: server-issued snapshot directPaths carry
+// their auth query; the plain media predicate refused every
+// genuine external reference before any download (diag.15b).
+const isValidSnapshotDirectPath = (value: string): boolean => isValidMediaDirectPathWithQuery(value)
 
 /**
  * HB-1035 addendum 45: classify a snapshot node's bytes.
@@ -618,15 +628,17 @@ const parseSyncActionData = (
 	return { collection, index: index as string[], operation, actionField, timestampMs, actionInner }
 }
 
-/** Expand a 32-byte value MAC to the hash width with HMAC-SHA256 blocks. */
-const expandMac = (valueMac: Uint8Array): Uint8Array => {
-	const out = new Uint8Array(HASH_WIDTH)
-	for (let block = 0; block < HASH_WIDTH / 32; block++) {
-		out.set(hmacSha256(valueMac, new Uint8Array([block])), block * 32)
-	}
-
-	return out
-}
+/**
+ * HB-1035 addendum 49: expand a 32-byte value MAC to the
+ * hash width the way the wire LT hash does — HKDF-SHA256
+ * over the value MAC with the recorded info string. The
+ * previous HMAC-block expansion matched only this
+ * library's own test oracle, never the server fold: every
+ * real snapshot/patch MAC verification failed and seeded
+ * legacy state read as incoherent.
+ */
+const LT_EXPAND_INFO = new TextEncoder().encode('WhatsApp Patch Integrity')
+const expandMac = (valueMac: Uint8Array): Uint8Array => hkdfSha256(valueMac, new Uint8Array(0), LT_EXPAND_INFO, HASH_WIDTH)
 
 /** Add (sign=+1) or subtract (sign=-1) an expanded MAC from the hash, limb-wise. */
 const mixHash = (hash: Uint8Array, expanded: Uint8Array, sign: 1 | -1): Uint8Array => {
@@ -636,8 +648,8 @@ const mixHash = (hash: Uint8Array, expanded: Uint8Array, sign: 1 | -1): Uint8Arr
 	const expView = view(expanded)
 	const outView = view(out)
 	for (let limb = 0; limb < HASH_WIDTH / 2; limb++) {
-		const value = (hashView.getUint16(limb * 2, false) + sign * expView.getUint16(limb * 2, false)) & 0xffff
-		outView.setUint16(limb * 2, value, false)
+		const value = (hashView.getUint16(limb * 2, true) + sign * expView.getUint16(limb * 2, true)) & 0xffff
+		outView.setUint16(limb * 2, value, true)
 	}
 
 	return out
@@ -801,12 +813,29 @@ export class AppStatePatcher implements DomainService {
 	private readonly applyQueueDepth = new Map<string, number>()
 	/** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
 	private generation = 0
+	/** fix1310: resolvers of downloads waiting on dispose; dispose() settles every one. */
+	private readonly disposeWaiters = new Set<() => void>()
+	private readonly snapshotDownloadTimeoutMs: number
 
 	constructor(
 		port: SessionPort,
 		private readonly keysProvider?: AppStateKeysProvider,
-		snapshotDownloader?: AppStateSnapshotDownloader
+		snapshotDownloader?: AppStateSnapshotDownloader,
+		options?: { snapshotDownloadTimeoutMs?: number }
 	) {
+		// fix1310: the external-download bound, sanitised at
+		// the boundary like every other numeric option.
+		let timeoutOption: number | undefined
+		try {
+			timeoutOption = options?.snapshotDownloadTimeoutMs
+		} catch {
+			throw new KernelError('service/invalid-request', 'AppStatePatcher options could not be read', {})
+		}
+		if (timeoutOption !== undefined && (typeof timeoutOption !== 'number' || !Number.isFinite(timeoutOption) || timeoutOption <= 0)) {
+			throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloadTimeoutMs must be a positive finite number when supplied', {})
+		}
+
+		this.snapshotDownloadTimeoutMs = Math.min(Math.trunc(timeoutOption ?? 60_000), 2_147_483_647)
 		// HB-785: a null port used to be stored verbatim and surface
 		// as a raw TypeError on the first applyPatch (port.query), so
 		// refuse it at construction with a structured error instead
@@ -897,6 +926,17 @@ export class AppStatePatcher implements DomainService {
 		// computes; a call made after dispose captures the new
 		// generation and works as before.
 		this.generation += 1
+		// fix1310: an external snapshot download in flight
+		// settles now instead of whenever the port answers —
+		// the generation check alone only spoke after the
+		// download settled, so a download that never settles
+		// wedged the resync (and every coalesced caller)
+		// past dispose.
+		for (const settle of this.disposeWaiters) {
+			settle()
+		}
+
+		this.disposeWaiters.clear()
 	}
 
 	/** True when key material is available and patches can be sent. */
@@ -1452,9 +1492,19 @@ export class AppStatePatcher implements DomainService {
 			const snapshotNode = childOf(entry, 'snapshot')
 			if (snapshotNode !== undefined && isByteArray(snapshotNode.content)) {
 				const fields = readSyncFields(snapshotNode.content, 'regular_low', 'sync snapshot')
-				note(keyIdOfMessage(fieldBytesOne(fields, 4), 'regular_low', 'sync snapshot'))
-				for (const recordBytes of fieldsBytes(fields, 2)) {
-					note(parseSyncdRecord(recordBytes, 'regular_low').keyId)
+				// HB-1035 addendum 49 (secondary): an external
+				// blob reference is not an inline snapshot —
+				// its field 4 is fileSizeBytes, not a keyId
+				// message. Scanning it as one reported garbage
+				// missing keys and failed the collection on a
+				// phantom key request. The downloaded
+				// snapshot's keys surface through the fold
+				// error path instead.
+				if (parseExternalSnapshotRef(fields, 'regular_low') === undefined) {
+					note(keyIdOfMessage(fieldBytesOne(fields, 4), 'regular_low', 'sync snapshot'))
+					for (const recordBytes of fieldsBytes(fields, 2)) {
+						note(parseSyncdRecord(recordBytes, 'regular_low').keyId)
+					}
 				}
 			}
 
@@ -1506,22 +1556,48 @@ export class AppStatePatcher implements DomainService {
 		}
 
 		let downloaded: Uint8Array
+		// fix1310: the download races its bound and dispose —
+		// a port that never settles used to hold this await
+		// (and the coalesced resync behind it) forever.
+		let timer: ReturnType<typeof setTimeout> | undefined
+		let onDispose: (() => void) | undefined
 		try {
-			downloaded = await adoptThenable(
-				this.downloadSnapshotMedia({
-					directPath: ref.directPath,
-					mediaKey: ref.mediaKey,
-					mediaType: 'md-app-state',
-					fileSha256: ref.fileSha256,
-					...(ref.fileEncSha256 !== undefined ? { fileEncSha256: ref.fileEncSha256 } : {})
+			downloaded = await Promise.race([
+				adoptThenable(
+					this.downloadSnapshotMedia({
+						directPath: ref.directPath,
+						mediaKey: ref.mediaKey,
+						mediaType: 'md-app-state',
+						fileSha256: ref.fileSha256,
+						...(ref.fileEncSha256 !== undefined ? { fileEncSha256: ref.fileEncSha256 } : {})
+					})
+				),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(syncFailed(collection, 'the external snapshot download did not settle within its bound'))
+					}, this.snapshotDownloadTimeoutMs)
+				}),
+				new Promise<never>((_resolve, reject) => {
+					onDispose = () => {
+						reject(syncFailed(collection, 'the external snapshot download settled after dispose'))
+					}
+					this.disposeWaiters.add(onDispose)
 				})
-			)
+			])
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
 			}
 
 			throw syncFailed(collection, 'the external snapshot blob download failed')
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+
+			if (onDispose !== undefined) {
+				this.disposeWaiters.delete(onDispose)
+			}
 		}
 
 		if (generation !== this.generation) {

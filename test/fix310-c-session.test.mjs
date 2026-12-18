@@ -62,7 +62,7 @@
 // Every test fails when its fix is neutralized (toggle-verified).
 
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHmac, hkdfSync } from 'node:crypto'
 import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import { stubSignalProvider } from './helpers/signal-provider.mjs'
 import { createHash } from 'node:crypto'
@@ -1559,9 +1559,9 @@ const valueMac = (markers) => {
 const foldHash = (valueMacs) => {
 	const hash = Buffer.alloc(128)
 	for (const mac of valueMacs) {
-		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', mac).update(Buffer.from([block])).digest()))
+		const expanded = Buffer.from(hkdfSync('sha256', mac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 		for (let at = 0; at < 128; at += 2) {
-			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+			hash.writeUInt16LE((hash.readUInt16LE(at) + expanded.readUInt16LE(at)) & 0xffff, at)
 		}
 	}
 

@@ -41,7 +41,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createHmac } from 'node:crypto'
+import { hkdfSync } from 'node:crypto'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -59,21 +59,18 @@ import { UsernameService, buildUsernameQueryNode, parseUsernameList } from '../d
 
 // HB-593 add. 9 (3.0.28): resync adoption judges hash/index-map
 // coherence, so fixtures carrying entries must fold their hash
-// the way the patcher does (HMAC-expanded MACs, limb-wise sum).
+// the way the patcher does. HB-1035 add. 49 (3.0.29): the fold
+// is the donor construction — HKDF-SHA256 expansion (info
+// 'WhatsApp Patch Integrity') with little-endian limb sums.
 const foldHash = (macs) => {
-	const out = new Uint8Array(128)
+	const hash = Buffer.alloc(128)
 	for (const mac of macs) {
-		const expanded = new Uint8Array(128)
-		for (let block = 0; block < 4; block++) {
-			expanded.set(createHmac('sha256', mac).update(new Uint8Array([block])).digest(), block * 32)
-		}
-		for (let limb = 0; limb < 64; limb++) {
-			const value = (((out[limb * 2] << 8) | out[limb * 2 + 1]) + ((expanded[limb * 2] << 8) | expanded[limb * 2 + 1])) & 0xffff
-			out[limb * 2] = value >> 8
-			out[limb * 2 + 1] = value & 0xff
+		const expanded = Buffer.from(hkdfSync('sha256', mac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
+		for (let at = 0; at < 128; at += 2) {
+			hash.writeUInt16LE((hash.readUInt16LE(at) + expanded.readUInt16LE(at)) & 0xffff, at)
 		}
 	}
-	return out
+	return new Uint8Array(hash)
 }
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code

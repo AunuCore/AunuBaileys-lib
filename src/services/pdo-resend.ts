@@ -41,6 +41,7 @@ import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
+import { MAX_MESSAGE_PROTO_BYTES } from './message-proto.js'
 
 export interface PdoResendKey {
 	remoteJid?: string
@@ -118,6 +119,16 @@ const DIGIT_USER_PART = /^\d+$/
 const isCappedDigitSegment = (segment: string): boolean =>
 	DIGIT_USER_PART.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
+/**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the receive bindings took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * a ghost participant matching a ghost own identity
+ * computed a fabricated fromMe.
+ */
+const isNonZeroDigitSegment = (segment: string): boolean =>
+	isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0'
+
 const isDigitChatAddress = (jid: string): boolean => {
 	const parsed = parseJid(jid)
 	if (parsed === undefined) {
@@ -127,12 +138,26 @@ const isDigitChatAddress = (jid: string): boolean => {
 	switch (classifyAddress(jid)) {
 		case 'user-pn':
 		case 'user-lid':
+			// HB-953 addendum 8 (fix1295): the device
+			// arms join the segment verdict — an
+			// unkeyable suffix enumerated verbatim
+			// into keys no stored record can sit
+			// under (the receive pipeline's addendum
+			// 19/22 verdicts).
+			return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255)
 		case 'newsletter':
+			return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device === 0)
 		case 'broadcast':
-			return isCappedDigitSegment(parsed.user)
+			// fix1295: the status broadcast is a real
+			// remote a stored status message sits
+			// under (the correlation snapshot already
+			// names it so) — the enumeration refused
+			// it, so a status placeholder could
+			// correlate but never enumerate.
+			return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)
 		case 'group': {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && (parsed.device === undefined || parsed.device === 0)
 		}
 		default:
 			return false
@@ -145,7 +170,39 @@ const isDigitUserAddress = (jid: string): boolean => {
 	}
 
 	const parsed = parseJid(jid)
-	return parsed !== undefined && isCappedDigitSegment(parsed.user)
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255)
+}
+
+/**
+ * fix1295 (HB-953 addendum 8): a participant whose user
+ * segment binds but whose device suffix names no keyable
+ * device (past 255) is not a ghost — the receive
+ * pipeline's session derivation keeps the bare name for
+ * an unkeyable device, so the stored record sits under
+ * the bare participant. The enumeration normalises the
+ * suffix away instead of refusing the whole lookup or
+ * enumerating the verbatim suffix no record can sit
+ * under. A segment that does not bind (zero, over-cap,
+ * ghost domain) still refuses outright (addendum 6).
+ */
+const isUnkeyableDeviceUserAddress = (jid: string): boolean => {
+	const kind = classifyAddress(jid)
+	if (kind !== 'user-pn' && kind !== 'user-lid') {
+		return false
+	}
+
+	const parsed = parseJid(jid)
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && parsed.device !== undefined && parsed.device > 255
+}
+
+const normalizeParticipantJid = (jid: string): string => {
+	const canonical = canonicalPdoJid(jid)
+	if (!isUnkeyableDeviceUserAddress(jid)) {
+		return canonical
+	}
+
+	const parsed = parseJid(canonical)
+	return parsed === undefined ? canonical : `${parsed.user}@${parsed.server}`
 }
 
 /**
@@ -297,7 +354,11 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		// stored record can sit under.
 		if (typeof value === 'string') {
 			const isRemote = field === 'targetRemoteJid' || field === 'altRemoteJid'
-			if (isRemote ? !isDigitChatAddress(value) : !isDigitUserAddress(value)) {
+			// fix1295: a participant field also takes the
+			// unkeyable-device form — it normalises to the
+			// bare participant below, the spelling the
+			// stored record sits under.
+			if (isRemote ? !isDigitChatAddress(value) : !isDigitUserAddress(value) && !isUnkeyableDeviceUserAddress(value)) {
 				throw new KernelError('pdo-resend/invalid-input', `${field} must be a ${isRemote ? 'known chat address' : 'user address'} when present`, {})
 			}
 		}
@@ -370,11 +431,11 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 	const participant =
 		targetParticipant === undefined || targetParticipant === null
 			? undefined
-			: canonicalPdoJid(targetParticipant as string)
+			: normalizeParticipantJid(targetParticipant as string)
 	const fallback =
 		fallbackParticipant === undefined || fallbackParticipant === null
 			? undefined
-			: canonicalPdoJid(fallbackParticipant as string)
+			: normalizeParticipantJid(fallbackParticipant as string)
 	const resolveAlt = (jid: string | undefined, supplied: unknown, fits: (value: string) => boolean): string | undefined => {
 		// HB-806 addendum 2: an alternate form is the alternate
 		// form OF its base — supplied without the base JID it
@@ -391,7 +452,10 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		// a resolver used to enter the keys); degrade to "no
 		// alternate known", exactly like a failing resolver.
 		if (typeof supplied === 'string' && supplied.trim().length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(supplied)) {
-			return canonicalPdoJid(supplied)
+			// fix1295: a supplied alternate participant
+			// takes the same unkeyable-device
+			// normalisation as the base participant.
+			return fits === isDigitUserAddress ? normalizeParticipantJid(supplied) : canonicalPdoJid(supplied)
 		}
 
 		if (typeof resolveAltJid !== 'function') {
@@ -814,6 +878,16 @@ export const classifyPdoResponse = (input: PdoResponseInput): PdoResponseVerdict
 
 	if (payloadLength === 0) {
 		return { kind: 'unrecoverable', reason: 'empty-response', key }
+	}
+
+	// HB-982 addendum 168 (fix1297): bytes past the tree's
+	// own message proto cap cannot be a message this
+	// tree built or could parse — refuse before the
+	// copy instead of allocating an unbounded duplicate
+	// for an impossible payload (the addendum 163
+	// verdict on the broadcast-list retry surface).
+	if (payloadLength > MAX_MESSAGE_PROTO_BYTES) {
+		return { kind: 'unrecoverable', reason: 'decode-failed', key }
 	}
 
 	return { kind: 'accepted', key, payloadBytes: copyIntrinsicBytes(payloadBytes as Uint8Array) }

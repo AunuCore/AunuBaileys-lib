@@ -714,6 +714,20 @@ const DEFAULT_CREDS_LOAD_TIMEOUT_MS = 10_000
 /** Default bound on one tracked send's confirmed write (HB-891 addendum 1); see the ClientOptions field. */
 const DEFAULT_SEND_TIMEOUT_MS = 30_000
 const EARLY_FRAME_LIMIT = 64
+/**
+ * HB-899 add. 2 (3.0.29 regression): post-open receive-gap
+ * window. Ghost data refused by the detached-transport guard
+ * still consumed a peer send counter, so the next genuine
+ * frame authenticates ahead of the receive counter; frames
+ * inside this window are buffered in counter order until the
+ * missing counters arrive, instead of failure-closing the
+ * live session (and rejecting its pending queries) over a
+ * local drop. The window is also the bound: a gap that never
+ * fills grows past it frame by frame and takes the ordinary
+ * HB-813 failure close.
+ */
+const RECV_GAP_MAX_COUNTERS = 8
+const RECV_GAP_MAX_FRAMES = 8
 /** HB-1035 addendum 14: cap on ib stanzas queued before the session opens (see preOpenIbQueue). */
 const PRE_OPEN_IB_LIMIT = 16
 /** Total byte cap for queued pre-open ib stanzas (HB-734 addendum 1): a count cap alone lets 16 maximum-size stanzas park ~160 MiB until registration. Mirrors the early-frame byte budget. */
@@ -1014,6 +1028,33 @@ const isNonBlankAttr = (value: unknown): value is string =>
  * a digit user part — or the bare server address a server
  * notification carries. Participant/recipient name users.
  */
+// fix1315: the ack bindings take the receive bindings'
+// segment discipline — a non-zero capped digit segment
+// (user 0 is no account, an overlong segment names no
+// chat) and the per-class device rule (group/newsletter
+// carry no device suffix; a user device must be keyable).
+// The plain digit test acked ghost chats the receive
+// binding never bound, retiring their stanzas.
+const isAckDigitSegment = (segment: string): boolean =>
+	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, '')) && segment.replace(/^0+(?=\d)/, '') !== '0'
+
+const ackDeviceIndexOf = (jid: string): number | undefined => {
+	const at = jid.lastIndexOf('@')
+	const userPart = at > 0 ? jid.slice(0, at) : jid
+	const colon = userPart.lastIndexOf(':')
+	if (colon <= 0) {
+		return 0
+	}
+
+	const deviceText = userPart.slice(colon + 1)
+	if (!/^\d+$/.test(deviceText)) {
+		return undefined
+	}
+
+	const device = Number(deviceText)
+	return Number.isSafeInteger(device) && device <= 255 ? device : undefined
+}
+
 const isAckChatAddress = (value: string): boolean => {
 	// HB-1035 addendum 14: the server address binds in both
 	// decoded spellings — the JID-pair form ('@s.whatsapp.net')
@@ -1025,7 +1066,7 @@ const isAckChatAddress = (value: string): boolean => {
 
 	// The recorded interop form is a chat domain of its own.
 	const interop = parseInteropJid(value)
-	if (interop !== undefined && /^\d+$/.test(interop.user)) {
+	if (interop !== undefined && isAckDigitSegment(interop.user)) {
 		return true
 	}
 
@@ -1037,12 +1078,15 @@ const isAckChatAddress = (value: string): boolean => {
 	switch (classifyAddress(value)) {
 		case 'user-pn':
 		case 'user-lid':
+			return isAckDigitSegment(parsed.user) && ackDeviceIndexOf(value) !== undefined
 		case 'newsletter':
-			return /^\d+$/.test(parsed.user)
-		case 'group':
-			return /^\d+(-\d+)?$/.test(parsed.user)
+			return isAckDigitSegment(parsed.user) && ackDeviceIndexOf(value) === 0
+		case 'group': {
+			const segments = parsed.user.split('-')
+			return segments.length <= 2 && segments.every(isAckDigitSegment) && ackDeviceIndexOf(value) === 0
+		}
 		case 'broadcast':
-			return parsed.user === 'status' || /^\d+$/.test(parsed.user)
+			return parsed.user === 'status' || isAckDigitSegment(parsed.user)
 		default:
 			return false
 	}
@@ -1055,7 +1099,7 @@ const isAckUserAddress = (value: string): boolean => {
 	}
 
 	const parsed = parseJid(value)
-	return parsed !== undefined && /^\d+$/.test(parsed.user)
+	return parsed !== undefined && isAckDigitSegment(parsed.user) && ackDeviceIndexOf(value) !== undefined
 }
 
 /** Stanza types an ack may echo, per class (HB-1035 addendum 3): the recorded type sets, never a verbatim ghost type. */
@@ -1286,12 +1330,32 @@ const sanitizeBoundTimeoutMs = (value: number | undefined): number | undefined =
  * host object) falls back to a WeakMap keyed by the same
  * identity.
  */
+/**
+ * fix1358 (HB-1059 addendum 10): one coalesced batch of
+ * saves issued past the pending cap — they share one
+ * promise, settled by the flush write that persists a
+ * snapshot at or past coveredSeq.
+ */
+interface StoreSaveBatch {
+	coveredSeq: number
+	flushing: boolean
+	promise: Promise<void>
+	resolve: () => void
+	reject: (err: unknown) => void
+}
+
 interface StoreSaveState {
 	chain: Promise<void>
 	latestSeq: number
 	landedSeq: number
 	latestSnapshot: Credentials | undefined
+	/** fix1358: underlying writes started but not settled; optional so a state object minted by the other module copy (which predates the cap) still validates — issueStoreSave normalises it. */
+	pendingSaves?: number
+	batch?: StoreSaveBatch | undefined
 }
+
+/** fix1358 (HB-1059 addendum 10): ceiling on unsettled underlying credential-store writes per store; saves past it coalesce into one batch flushed with the newest snapshot, instead of each retaining its own chain node behind a wedged store. */
+const MAX_PENDING_STORE_SAVES = 16
 
 interface StoreWindowState {
 	latestSeq: number
@@ -1357,7 +1421,7 @@ const storeSaveStateOf = (store: CredsStore): StoreSaveState =>
 		store,
 		STORE_SAVE_STATE_KEY,
 		storeSaveStateFallback,
-		() => ({ chain: Promise.resolve(), latestSeq: 0, landedSeq: 0, latestSnapshot: undefined }),
+		() => ({ chain: Promise.resolve(), latestSeq: 0, landedSeq: 0, latestSnapshot: undefined, pendingSaves: 0, batch: undefined }),
 		(value): value is StoreSaveState =>
 			typeof value === 'object' &&
 			value !== null &&
@@ -1931,6 +1995,16 @@ class ClientFacade implements Client, SessionPort {
 	private earlyFramesBytes = 0
 	/** HB-535 addendum 1: pre-cipher frames the early queue refused this attempt — each one desyncs the transport cipher. */
 	private earlyFramesDropped = 0
+	/**
+	 * HB-899 add. 2 (3.0.29 regression): authenticated frames
+	 * held behind a receive-counter gap, in counter order.
+	 * Bound to the cipher that authenticated them — a buffer
+	 * minted by a dead session generation must never route
+	 * into its successor, so every detach clears it and the
+	 * drain re-checks the cipher identity per frame.
+	 */
+	private gapBuffer: { counter: number; node: BinaryNode }[] = []
+	private gapCipher: TransportCipher | undefined
 	private frameWaiter: { resolve: (frame: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | undefined
 	private currentCreds: Credentials | undefined
 	private credsLoaded = false
@@ -1966,7 +2040,7 @@ class ClientFacade implements Client, SessionPort {
 	 * cap five closes early.
 	 */
 	private restart515CountedTransport: Transport | undefined
-	/** When the current session opened (epoch ms); a 515 after a stable open starts a fresh burst. */
+	/** When the current session opened (monotonic ms, fix1301); a 515 after a stable open starts a fresh burst. */
 	private sessionOpenedAt = 0
 	/** HB-891 addendum 6: the query whose sendNode call is on the stack — its send failure settles it before the poison close can answer transport-closed. HB-891 addendum 7: a STACK, not a single slot — a re-entrant query sent from inside an outer send (a synchronously delivered stanza whose handler queries) cleared the single slot on its own finally, and the outer query's send failure then settled transport-closed from the poison close instead of send-failed. */
 	private readonly sendingQueryIds: string[] = []
@@ -2063,20 +2137,29 @@ class ClientFacade implements Client, SessionPort {
 	 */
 	private readonly dirtyMarkChains = new Map<string, Promise<void>>()
 	/**
-	 * HB-1035 addendum 11: wall-clock of the last dirty-groups
-	 * participating fetch; marks repeating inside the coalesce
-	 * window share that fetch and its clean instead of each
-	 * amplifying into a full fetch plus a clean. A failed
-	 * fetch re-arms it so the server's next mark retries.
+	 * HB-1035 addendum 11: monotonic time of the last
+	 * dirty-groups participating fetch; marks repeating
+	 * inside the coalesce window share that fetch and its
+	 * clean instead of each amplifying into a full fetch
+	 * plus a clean. A failed fetch re-arms it so the
+	 * server's next mark retries. fix1360 (HB-1035
+	 * addendum 48): the window is a duration, so it is
+	 * measured on the monotonic clock — a backward
+	 * wall-clock jump used to read a second dirty mark as
+	 * still inside the window and coalesce its sync away,
+	 * a forward jump split a legitimate coalesce. The
+	 * re-armed sentinel is -Infinity, never 0: a monotonic
+	 * 0 sits inside the window for the first 30 s of
+	 * process life.
 	 */
-	private dirtyGroupsFetchedAt = 0
+	private dirtyGroupsFetchedMonoAt = Number.NEGATIVE_INFINITY
 	/**
-	 * HB-1035 addendum 36: wall-clock of the last
+	 * HB-1035 addendum 36: monotonic time of the last
 	 * dirty-communities participating fetch; marks
 	 * repeating inside the groups coalesce window
 	 * fold into it, like the groups window.
 	 */
-	private dirtyCommunitiesFetchedAt = 0
+	private dirtyCommunitiesFetchedMonoAt = Number.NEGATIVE_INFINITY
 	/**
 	 * HB-1035 addendum 44: a groups/communities mark that
 	 * arrives while its participating fetch is still
@@ -2108,7 +2191,8 @@ class ClientFacade implements Client, SessionPort {
 	private dirtyAccountSyncLatestMark: number | undefined
 	/** HB-1035 addendum 14 (3.0.22): the newest account_sync mark a completed clean already vouched for, and when — an identical replay inside the coalesce window draws no second clean. */
 	private dirtyAccountSyncCleanedMark: number | undefined
-	private dirtyAccountSyncCleanedAt = 0
+	/** fix1360: monotonic twin of the groups window above. */
+	private dirtyAccountSyncCleanedMonoAt = Number.NEGATIVE_INFINITY
 	/**
 	 * HB-1035 addendum 14 (facet 5): ib stanzas that arrived
 	 * after the handshake cipher existed but before the session
@@ -2748,6 +2832,48 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	/**
+	 * HB-561 addendum 4 (fix1288): every handoff key one
+	 * (chat, participant, id) can stand under — the
+	 * participant's own spelling, the stanza's
+	 * participant_alt spelling, and each spelling's
+	 * linked LID/PN form from the identity map. A group
+	 * recovery receipt names the CANONICAL participant
+	 * while the stanza arrived under the raw form, so a
+	 * mark recorded under one form was invisible to an
+	 * ack decision keying on the other, and the ack
+	 * sealed the lost receipt exactly as the
+	 * participant-less key did before addendum 3. The
+	 * first key is the exact spelling's own.
+	 */
+	private receiptHandoffKeys(chat: string | undefined, participant: string | undefined, participantAlt: string | undefined, id: string): string[] {
+		const forms = new Set<string>()
+		const addForm = (jid: string | undefined): void => {
+			if (jid !== undefined && jid.length > 0) {
+				forms.add(jid)
+			}
+		}
+
+		addForm(participant)
+		addForm(participantAlt)
+		for (const form of [...forms]) {
+			try {
+				addForm(this.identity.lidFor(form))
+			} catch {
+				// An unreadable link answer contributes no form.
+			}
+
+			try {
+				addForm(this.identity.pnFor(form))
+			} catch {
+				// An unreadable link answer contributes no form.
+			}
+		}
+
+		const keys = [...forms].map((form) => this.receiptHandoffKey(chat, form, id))
+		return keys.length > 0 ? keys : [this.receiptHandoffKey(chat, participant, id)]
+	}
+
+	/**
 	 * HB-561 addendum 2: record one receipt handoff outcome
 	 * against its (chat, participant, id) key. A failure
 	 * stands until the stanza's ack decision consumes it
@@ -2755,14 +2881,22 @@ class ClientFacade implements Client, SessionPort {
 	 * receipt retries) or a successful handoff for the
 	 * same key clears it; the set is capped FIFO and
 	 * cleared with the session.
+	 * HB-561 addendum 4 (fix1288): a successful handoff
+	 * clears the mark under every linked participant
+	 * form, so a failure recorded under the canonical
+	 * spelling does not outlive the retry that landed
+	 * under the raw one.
 	 */
-	private noteReceiptHandoff(receiptKey: string | undefined, handedOff: boolean): void {
-		if (receiptKey === undefined) {
+	private noteReceiptHandoff(receiptKeys: string[] | undefined, handedOff: boolean): void {
+		if (receiptKeys === undefined || receiptKeys.length === 0) {
 			return
 		}
 
 		if (handedOff) {
-			this.receiptHandoffFailed.delete(receiptKey)
+			for (const key of receiptKeys) {
+				this.receiptHandoffFailed.delete(key)
+			}
+
 			return
 		}
 
@@ -2773,7 +2907,7 @@ class ClientFacade implements Client, SessionPort {
 			}
 		}
 
-		this.receiptHandoffFailed.add(receiptKey)
+		this.receiptHandoffFailed.add(receiptKeys[0] as string)
 	}
 
 	sendNode(node: BinaryNode): void {
@@ -2788,7 +2922,7 @@ class ClientFacade implements Client, SessionPort {
 			receiptId = undefined
 		}
 
-		let receiptKey: string | undefined
+		let receiptKey: string[] | undefined
 		if (receiptId !== undefined) {
 			let receiptChat: string | undefined
 			let receiptParticipant: string | undefined
@@ -2800,7 +2934,7 @@ class ClientFacade implements Client, SessionPort {
 				receiptParticipant = undefined
 			}
 
-			receiptKey = this.receiptHandoffKey(receiptChat, receiptParticipant, receiptId)
+			receiptKey = this.receiptHandoffKeys(receiptChat, receiptParticipant, undefined, receiptId)
 		}
 
 		if (!this.isOpen || !this.cipher || !this.transport) {
@@ -3865,7 +3999,14 @@ class ClientFacade implements Client, SessionPort {
 					this.ackOverflowTimer = undefined
 				}
 
-				const now = Date.now()
+				// fix1334 (HB-1035 addendum 47): overflow
+				// deadlines are monotonic — the wall-clock
+				// deadline acked overflow stanzas early on
+				// a forward jump (before their handlers
+				// committed, so no redelivery) and past
+				// their bound on a backward one. The main
+				// timer path already rides setTimeout.
+				const now = performance.now()
 				for (const entry of [...this.ackOverflowEntries]) {
 					if (entry.deadline <= now) {
 						this.ackOverflowEntries.delete(entry)
@@ -3875,7 +4016,7 @@ class ClientFacade implements Client, SessionPort {
 
 				this.armAckOverflowTimer()
 			},
-			Math.max(0, earliest.deadline - Date.now())
+			Math.max(0, earliest.deadline - performance.now())
 		)
 		timer.unref?.()
 		this.ackOverflowTimer = timer
@@ -5936,13 +6077,13 @@ class ClientFacade implements Client, SessionPort {
 			let again = true
 			while (again) {
 				again = false
-				const now = Date.now()
-				if (!this.dirtyGroupsRefetchPending && now - this.dirtyGroupsFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
+				const now = performance.now()
+				if (!this.dirtyGroupsRefetchPending && now - this.dirtyGroupsFetchedMonoAt < DIRTY_GROUPS_COALESCE_MS) {
 					return
 				}
 
 				this.dirtyGroupsRefetchPending = false
-				this.dirtyGroupsFetchedAt = now
+				this.dirtyGroupsFetchedMonoAt = now
 				this.dirtyGroupsFetchInFlight = true
 				try {
 					// HB-520 addendum 3: only a result reply means the fetch
@@ -5974,7 +6115,7 @@ class ClientFacade implements Client, SessionPort {
 					// A failed fetch re-arms the window: the
 					// server's next mark retries instead of being
 					// coalesced into a fetch that never happened.
-					this.dirtyGroupsFetchedAt = 0
+					this.dirtyGroupsFetchedMonoAt = Number.NEGATIVE_INFINITY
 					this.dirtyGroupsFetchInFlight = false
 					this.dirtyGroupsRefetchPending = false
 					throw err
@@ -6004,13 +6145,13 @@ class ClientFacade implements Client, SessionPort {
 			let again = true
 			while (again) {
 				again = false
-				const now = Date.now()
-				if (!this.dirtyCommunitiesRefetchPending && now - this.dirtyCommunitiesFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
+				const now = performance.now()
+				if (!this.dirtyCommunitiesRefetchPending && now - this.dirtyCommunitiesFetchedMonoAt < DIRTY_GROUPS_COALESCE_MS) {
 					return
 				}
 
 				this.dirtyCommunitiesRefetchPending = false
-				this.dirtyCommunitiesFetchedAt = now
+				this.dirtyCommunitiesFetchedMonoAt = now
 				this.dirtyCommunitiesFetchInFlight = true
 				try {
 					const participating = await this.query({
@@ -6031,7 +6172,7 @@ class ClientFacade implements Client, SessionPort {
 					this.emitParticipatingSync('communities', participating)
 					await this.sendDirtyClean('groups')
 				} catch (err) {
-					this.dirtyCommunitiesFetchedAt = 0
+					this.dirtyCommunitiesFetchedMonoAt = Number.NEGATIVE_INFINITY
 					this.dirtyCommunitiesFetchInFlight = false
 					this.dirtyCommunitiesRefetchPending = false
 					throw err
@@ -6066,7 +6207,7 @@ class ClientFacade implements Client, SessionPort {
 		if (
 			this.dirtyAccountSyncCleanedMark !== undefined &&
 			timestamp <= this.dirtyAccountSyncCleanedMark &&
-			Date.now() - this.dirtyAccountSyncCleanedAt < DIRTY_ACCOUNT_SYNC_COALESCE_MS
+			performance.now() - this.dirtyAccountSyncCleanedMonoAt < DIRTY_ACCOUNT_SYNC_COALESCE_MS
 		) {
 			return
 		}
@@ -6103,12 +6244,12 @@ class ClientFacade implements Client, SessionPort {
 			}
 
 			this.dirtyAccountSyncCleanedMark = Math.max(timestamp, previous ?? timestamp)
-			this.dirtyAccountSyncCleanedAt = Date.now()
+			this.dirtyAccountSyncCleanedMonoAt = performance.now()
 		} catch (err) {
 			// A failed clean re-arms the window: the server's
 			// next mark retries instead of being coalesced into
 			// a clean that never landed.
-			this.dirtyAccountSyncCleanedAt = 0
+			this.dirtyAccountSyncCleanedMonoAt = Number.NEGATIVE_INFINITY
 			throw err
 		}
 	}
@@ -6832,7 +6973,15 @@ class ClientFacade implements Client, SessionPort {
 			// repeated 515 frames for the same transport
 			// close do not count again.
 			if (this.transport === undefined || this.restart515CountedTransport !== this.transport) {
-				if (this.isOpen && Date.now() - this.sessionOpenedAt >= RESTART_515_STABLE_MS) {
+				// fix1301: the stability window is a duration, so it is
+				// measured on the monotonic clock — a forward wall-clock
+				// jump used to age a just-opened session past the window
+				// and reset the burst, bypassing the burst cap.
+				// fix1359 (HB-1053 addendum 7): the same monotonic
+				// measure closes the backward-jump twin — the burst
+				// used to stick at 1 because the stable window was
+				// never reached on the wall clock.
+				if (this.isOpen && performance.now() - this.sessionOpenedAt >= RESTART_515_STABLE_MS) {
 					this.restart515Burst = 0
 				}
 
@@ -7540,7 +7689,7 @@ class ClientFacade implements Client, SessionPort {
 			}
 
 			this.isOpen = true
-			this.sessionOpenedAt = Date.now()
+			this.sessionOpenedAt = performance.now() // fix1301
 			// HB-1053 addendum 2: a reconnect inside a 515
 			// burst keeps its backoff — resetting at every
 			// open held the restart loop at the base delay
@@ -7815,9 +7964,50 @@ class ClientFacade implements Client, SessionPort {
 	 */
 	private issueStoreSave(snapshot: Credentials): Promise<void> {
 		const state = storeSaveStateOf(this.credsStoreIdentity as CredsStore)
+		// fix1358: a state object minted by the other module
+		// copy may predate the cap fields — normalise before
+		// reading them.
+		if (typeof state.pendingSaves !== 'number' || !Number.isFinite(state.pendingSaves) || state.pendingSaves < 0) {
+			state.pendingSaves = 0
+		}
+
 		state.latestSeq += 1
 		const seq = state.latestSeq
 		state.latestSnapshot = snapshot
+		// fix1358 (HB-1059 addendum 10): past the pending
+		// cap the save coalesces — the newest snapshot is
+		// already recorded above, so one flush write when a
+		// slot frees persists everything the batch carried.
+		// Every save used to take its own chain node behind
+		// a never-settling store write: 600 saves retained
+		// 600 unsettled writes, snapshots and chain links.
+		if (state.pendingSaves >= MAX_PENDING_STORE_SAVES) {
+			if (state.batch === undefined) {
+				let resolveBatch: () => void = () => {}
+				let rejectBatch: (err: unknown) => void = () => {}
+				const promise = new Promise<void>((resolve, reject) => {
+					resolveBatch = resolve
+					rejectBatch = reject
+				})
+				// The batch settles through its callers' own
+				// races; this guard only keeps a dropped
+				// batch promise from surfacing as an orphan
+				// rejection.
+				void promise.catch(() => {})
+				state.batch = { coveredSeq: seq, flushing: false, promise, resolve: resolveBatch, reject: rejectBatch }
+			} else {
+				state.batch.coveredSeq = seq
+			}
+
+			return state.batch.promise
+		}
+
+		return this.startStoreSaveWrite(state, seq, snapshot)
+	}
+
+	/** Start one underlying store write on the chain and account it against the pending cap (fix1358). */
+	private startStoreSaveWrite(state: StoreSaveState, seq: number, snapshot: Credentials): Promise<void> {
+		state.pendingSaves = (state.pendingSaves ?? 0) + 1
 		// HB-948 addendum 6: the store receives its own copy —
 		// the canonical latestSnapshot never leaves this
 		// client, so a host store retaining (and later
@@ -7830,14 +8020,82 @@ class ClientFacade implements Client, SessionPort {
 		this.advanceStoreSaveChain(state, underlying)
 		underlying.then(
 			() => {
+				state.pendingSaves = Math.max(0, (state.pendingSaves ?? 1) - 1)
 				this.noteStoreSaveLanded(state, seq, snapshot)
+				this.settleStoreSaveBatch(state, seq)
+				this.maybeFlushStoreSaveBatch(state)
 			},
 			() => {
+				state.pendingSaves = Math.max(0, (state.pendingSaves ?? 1) - 1)
 				// A rejected save lands nothing; its caller
 				// surfaces the failure through its own race.
+				// A coalesced batch still gets its flush
+				// attempt below — the newest snapshot was
+				// never tried by this write.
+				this.maybeFlushStoreSaveBatch(state)
 			}
 		)
 		return underlying
+	}
+
+	/** A landed write at or past the batch's covered sequence persists everything the batch carried (snapshots are full credential sets, so a newer landing supersedes the batch's). */
+	private settleStoreSaveBatch(state: StoreSaveState, landedSeq: number): void {
+		const batch = state.batch
+		if (batch === undefined || batch.flushing || landedSeq < batch.coveredSeq) {
+			return
+		}
+
+		state.batch = undefined
+		batch.resolve()
+	}
+
+	/** Flush a coalesced batch with the newest snapshot once a pending slot frees (fix1358). */
+	private maybeFlushStoreSaveBatch(state: StoreSaveState): void {
+		const batch = state.batch
+		if (batch === undefined || batch.flushing || (state.pendingSaves ?? 0) >= MAX_PENDING_STORE_SAVES) {
+			return
+		}
+
+		const snapshot = state.latestSnapshot
+		if (snapshot === undefined) {
+			state.batch = undefined
+			batch.resolve()
+			return
+		}
+
+		const flushSeq = state.latestSeq
+		batch.flushing = true
+		const write = this.startStoreSaveWrite(state, flushSeq, snapshot)
+		write.then(
+			() => {
+				const current = state.batch
+				if (current === undefined) {
+					return
+				}
+
+				current.flushing = false
+				if (current.coveredSeq <= flushSeq) {
+					state.batch = undefined
+					current.resolve()
+				} else {
+					this.maybeFlushStoreSaveBatch(state)
+				}
+			},
+			(err: unknown) => {
+				const current = state.batch
+				if (current === undefined) {
+					return
+				}
+
+				current.flushing = false
+				if (current.coveredSeq <= flushSeq) {
+					state.batch = undefined
+					current.reject(err)
+				} else {
+					this.maybeFlushStoreSaveBatch(state)
+				}
+			}
+		)
 	}
 
 	private advanceStoreSaveChain(state: StoreSaveState, underlying: Promise<void>): void {
@@ -7876,6 +8134,10 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		const repairSeq = state.latestSeq
+		// fix1358: the repair write counts against the same
+		// pending cap, and its landing can settle a
+		// coalesced batch it covers.
+		state.pendingSaves = (state.pendingSaves ?? 0) + 1
 		const repair: Promise<void> = state.chain.then(() =>
 			this.hostCall(() => this.credsStore.save(snapshotCredentials(latest)), 'creds-save-failed', 'the credential store failed to save')
 		)
@@ -7883,13 +8145,18 @@ class ClientFacade implements Client, SessionPort {
 		this.credsSavesInFlight.add(repair)
 		repair.then(
 			() => {
+				state.pendingSaves = Math.max(0, (state.pendingSaves ?? 1) - 1)
 				this.credsSavesInFlight.delete(repair)
 				this.noteStoreSaveLanded(state, repairSeq, latest)
+				this.settleStoreSaveBatch(state, repairSeq)
+				this.maybeFlushStoreSaveBatch(state)
 			},
 			() => {
+				state.pendingSaves = Math.max(0, (state.pendingSaves ?? 1) - 1)
 				this.credsSavesInFlight.delete(repair)
 				// Best-effort repair: a failed repair leaves
 				// the divergence to the next save.
+				this.maybeFlushStoreSaveBatch(state)
 			}
 		)
 	}
@@ -8531,6 +8798,10 @@ class ClientFacade implements Client, SessionPort {
 		const finish = initiator.acceptServerHello(serverHello)
 		this.sendHandshakeFrame(transport, frameMessage(finish))
 		this.cipher = initiator.transport()
+		// A fresh cipher starts a fresh receive sequence: no
+		// gap stanza buffered under a previous cipher may
+		// drain into this session (HB-899 add. 2).
+		this.resetGapBuffer()
 
 		// Frames that arrived in the same chunk as the server hello are
 		// transport frames now that the cipher exists.
@@ -8787,6 +9058,19 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		for (const frame of frames) {
+			// HB-899 add. 2 (3.0.29 regression): re-check the
+			// attachment per frame, not only at chunk entry —
+			// a stanza handler routing an earlier frame of
+			// this chunk can detach the transport (its close
+			// path runs synchronously), and the remaining
+			// frames belong to the dead transport's session
+			// generation. Routing them on would feed a dead
+			// generation's frames into whatever session
+			// succeeds it.
+			if (transport !== this.transport) {
+				break
+			}
+
 			if (!this.cipher) {
 				if (this.frameWaiter) {
 					const waiter = this.frameWaiter
@@ -8829,39 +9113,154 @@ class ClientFacade implements Client, SessionPort {
 		}
 	}
 
-	/** Returns true when the frame decrypted, decoded and was routed; false when it failed and the session is being torn down. */
+	/** Returns true when the frame decrypted, decoded and was routed (or buffered behind a receive gap); false when it failed and the session is being torn down. */
 	private onEncryptedFrame(frame: Uint8Array): boolean {
-		if (!this.cipher) {
+		const cipher = this.cipher
+		if (!cipher) {
 			return false
+		}
+
+		let plaintext: Buffer
+		try {
+			plaintext = cipher.decrypt(frame)
+		} catch {
+			return this.handleDecryptFailure(cipher, frame)
 		}
 
 		let node: BinaryNode
 		try {
-			node = decodeNode(this.cipher.decrypt(frame))
+			node = decodeNode(plaintext)
 		} catch {
-			// A frame that does not decrypt or decode is a broken session,
-			// not a stanza: closing the transport lets the close path run
-			// the recovery/reconnect semantics instead of guessing here.
-			// Flag the close as a failure close — close() marks it
-			// expected, and without the flag the close path would
-			// early-return as if the host had called end() (HB-525).
-			// HB-813 add. 2: only the FIRST failure close is issued —
-			// the in-chunk break (HB-813) cannot stop the NEXT chunk,
-			// and every further garbage frame used to arm another
-			// close() (another listener + force-timer on a real
-			// transport) while the first close was still in flight.
-			const closeAlreadyArmed = this.failureClose
-			this.failureClose = true
-			const transport = this.transport
-			if (transport && !closeAlreadyArmed) {
-				this.closeTransportQuietly(transport)
-			}
-
-			return false
+			return this.failEncryptedFrame()
 		}
 
 		this.routeNode(node)
+		this.drainGapBuffer(cipher)
 		return true
+	}
+
+	/**
+	 * HB-899 add. 2 (3.0.29 regression): a post-open decrypt
+	 * failure is not always a broken session. Ghost data the
+	 * detached-transport guard refused still consumed a peer
+	 * send counter, so the next genuine frame authenticates
+	 * AHEAD of the receive counter; failure-closing here tore
+	 * down the live session and rejected its pending queries
+	 * over a frame the guard had correctly dropped. A frame
+	 * that authenticates inside the gap window is proven peer
+	 * output at that counter — buffer it in counter order and
+	 * route it once the missing counters arrive. A frame that
+	 * authenticates nowhere in the window is garbage and keeps
+	 * the HB-813 failure close. The handshake path stays
+	 * strict (HB-535 addendum 1): before the session opens a
+	 * counter gap fails the attempt, so the probe runs only
+	 * while the session is open.
+	 */
+	private handleDecryptFailure(cipher: TransportCipher, frame: Uint8Array): boolean {
+		if (this.isOpen && this.cipher === cipher) {
+			const ahead = cipher.decryptAhead(frame, RECV_GAP_MAX_COUNTERS)
+			if (ahead !== undefined) {
+				let node: BinaryNode
+				try {
+					node = decodeNode(ahead.plaintext)
+				} catch {
+					// Authenticated at its counter but not a
+					// stanza: a broken session, not a gap.
+					return this.failEncryptedFrame()
+				}
+
+				if (this.bufferGapFrame(cipher, ahead.counter, node)) {
+					return true
+				}
+			}
+		}
+
+		return this.failEncryptedFrame()
+	}
+
+	/**
+	 * Hold one gap-authenticated stanza until its counter is
+	 * reached. Answers false when the buffer cannot take it —
+	 * a duplicate counter (the same authenticated frame twice
+	 * is a replay) or a full buffer (the gap is not filling)
+	 * — and the caller failure-closes like any other broken
+	 * session.
+	 */
+	private bufferGapFrame(cipher: TransportCipher, counter: number, node: BinaryNode): boolean {
+		if (this.gapCipher !== cipher) {
+			this.gapBuffer = []
+			this.gapCipher = cipher
+		}
+
+		if (this.gapBuffer.length >= RECV_GAP_MAX_FRAMES) {
+			return false
+		}
+
+		if (this.gapBuffer.some((entry) => entry.counter === counter)) {
+			return false
+		}
+
+		this.gapBuffer.push({ counter, node })
+		return true
+	}
+
+	/**
+	 * Route buffered gap stanzas whose counter the receive
+	 * counter has now reached, in counter order. The cipher
+	 * identity is re-checked per stanza: routing one can run
+	 * a handler that detaches the transport, and a dead
+	 * generation's buffered stanzas must never route into
+	 * its successor session.
+	 */
+	private drainGapBuffer(cipher: TransportCipher): void {
+		while (this.cipher === cipher && this.gapCipher === cipher) {
+			const index = this.gapBuffer.findIndex((entry) => entry.counter === cipher.recvCounterValue())
+			if (index < 0) {
+				return
+			}
+
+			const [entry] = this.gapBuffer.splice(index, 1)
+			if (!entry) {
+				return
+			}
+
+			try {
+				cipher.advanceRecvCounter()
+			} catch {
+				this.failEncryptedFrame()
+				return
+			}
+
+			this.routeNode(entry.node)
+		}
+	}
+
+	/** Drop every buffered gap stanza: they belong to the cipher generation that authenticated them. */
+	private resetGapBuffer(): void {
+		this.gapBuffer = []
+		this.gapCipher = undefined
+	}
+
+	private failEncryptedFrame(): boolean {
+		// A frame that does not decrypt or decode is a broken session,
+		// not a stanza: closing the transport lets the close path run
+		// the recovery/reconnect semantics instead of guessing here.
+		// Flag the close as a failure close — close() marks it
+		// expected, and without the flag the close path would
+		// early-return as if the host had called end() (HB-525).
+		// HB-813 add. 2: only the FIRST failure close is issued —
+		// the in-chunk break (HB-813) cannot stop the NEXT chunk,
+		// and every further garbage frame used to arm another
+		// close() (another listener + force-timer on a real
+		// transport) while the first close was still in flight.
+		const closeAlreadyArmed = this.failureClose
+		this.failureClose = true
+		const transport = this.transport
+		if (transport && !closeAlreadyArmed) {
+			this.closeTransportQuietly(transport)
+		}
+
+		return false
 	}
 
 	/**
@@ -9080,6 +9479,12 @@ class ClientFacade implements Client, SessionPort {
 				// the fallback key for the same chat+id.
 				const stanzaChat = typeof node.attrs?.from === 'string' && node.attrs.from.length > 0 ? node.attrs.from : undefined
 				const stanzaParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined
+				// HB-561 addendum 4 (fix1288): the stanza's
+				// participant_alt names the participant's
+				// other address form — the form a canonical
+				// recovery receipt may have recorded its
+				// handoff mark under.
+				const stanzaParticipantAlt = typeof node.attrs?.participant_alt === 'string' && node.attrs.participant_alt.length > 0 ? node.attrs.participant_alt : undefined
 				const ackOnce = (): void => {
 					if (acked) {
 						return
@@ -9092,12 +9497,29 @@ class ClientFacade implements Client, SessionPort {
 						return
 					}
 
-					if (
-						stanzaId !== undefined &&
-						(this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, stanzaParticipant, stanzaId)) ||
-							this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId)))
-					) {
-						return
+					if (stanzaId !== undefined) {
+						// fix1288: consume the mark under
+						// every linked participant form —
+						// the recovery receipt recorded it
+						// under the canonical form while
+						// this stanza arrived under the
+						// raw one, and keying on the raw
+						// form alone acked the lost
+						// receipt away.
+						let handoffFailed = false
+						for (const key of this.receiptHandoffKeys(stanzaChat, stanzaParticipant, stanzaParticipantAlt, stanzaId)) {
+							if (this.receiptHandoffFailed.delete(key)) {
+								handoffFailed = true
+							}
+						}
+
+						if (this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId))) {
+							handoffFailed = true
+						}
+
+						if (handoffFailed) {
+							return
+						}
 					}
 
 					this.sendStanzaAck(target)
@@ -9172,7 +9594,7 @@ class ClientFacade implements Client, SessionPort {
 						bound.unref?.()
 						this.ackBoundTimers.add(bound)
 					} else if (this.ackOverflowEntries.size < MAX_ACK_OVERFLOW_ENTRIES) {
-						overflowEntry = { deadline: Date.now() + ackBoundMs, ackOnce }
+						overflowEntry = { deadline: performance.now() + ackBoundMs, ackOnce }
 						this.ackOverflowEntries.add(overflowEntry)
 						// HB-1035 addendum 41: always re-arm —
 						// the new entry may carry an earlier
@@ -9316,14 +9738,14 @@ class ClientFacade implements Client, SessionPort {
 		// HB-1035 addendum 11: the dirty-groups coalesce window
 		// belongs to the connection that just died — the next
 		// session's first groups mark fetches afresh.
-		this.dirtyGroupsFetchedAt = 0
+		this.dirtyGroupsFetchedMonoAt = Number.NEGATIVE_INFINITY
 		// HB-1035 addendum 44: the in-flight/refetch
 		// arms belong to the dead connection too.
 		this.dirtyGroupsFetchInFlight = false
 		this.dirtyGroupsRefetchPending = false
 		// HB-1035 addendum 36: the communities window
 		// belongs to the dead connection the same way.
-		this.dirtyCommunitiesFetchedAt = 0
+		this.dirtyCommunitiesFetchedMonoAt = Number.NEGATIVE_INFINITY
 		this.dirtyCommunitiesFetchInFlight = false
 		this.dirtyCommunitiesRefetchPending = false
 		// HB-1035 addendum 14 (3.0.22): the account_sync
@@ -9333,7 +9755,7 @@ class ClientFacade implements Client, SessionPort {
 		// session may never have delivered.
 		this.dirtyAccountSyncLatestMark = undefined
 		this.dirtyAccountSyncCleanedMark = undefined
-		this.dirtyAccountSyncCleanedAt = 0
+		this.dirtyAccountSyncCleanedMonoAt = Number.NEGATIVE_INFINITY
 		// HB-1035 addendum 14: the pre-open ib queue, the
 		// announced presence name and any in-flight resync all
 		// belong to the connection that just died — the next
@@ -9612,6 +10034,11 @@ class ClientFacade implements Client, SessionPort {
 		// re-throw on every later detach.
 		this.transportOffs = []
 		this.transport = undefined
+		// HB-899 add. 2 (3.0.29 regression): buffered gap
+		// stanzas die with their transport generation — the
+		// successor session starts from a fresh cipher and
+		// must never route them.
+		this.resetGapBuffer()
 		// HB-750 addendum 3: the per-connection registration
 		// announcement dies with its transport — the next
 		// connection announces afresh.

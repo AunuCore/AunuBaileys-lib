@@ -378,6 +378,19 @@ export class WsTransport implements Transport {
 	/** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
 	private closeNotified = false
 	/**
+	 * fix1321 (HB-813 addendum 6): the in-flight close of
+	 * the socket it names. Concurrent close() calls used
+	 * to each register a 'close' listener and a force
+	 * timer on the same socket — twenty concurrent calls
+	 * tripped MaxListenersExceededWarning and multiplied
+	 * the timers, against the transport contract's
+	 * idempotent close. Concurrent calls for one socket
+	 * now share this promise; a close for a newer socket
+	 * starts its own.
+	 */
+	private closeInFlight: Promise<void> | undefined
+	private closeInFlightSocket: WebSocket | undefined
+	/**
 	 * HB-994 addendum 1: every socket whose close has been
 	 * notified, by identity. A failed attempt whose error
 	 * handler reconnected synchronously installs a replacement
@@ -1017,7 +1030,31 @@ export class WsTransport implements Transport {
 		})
 	}
 
-	async close(): Promise<void> {
+	close(): Promise<void> {
+		// fix1321: coalesce concurrent closes of one socket
+		// onto the in-flight close (see closeInFlight).
+		const socket = this.socket
+		if (socket !== undefined && this.closeInFlightSocket === socket && this.closeInFlight !== undefined) {
+			return this.closeInFlight
+		}
+
+		const run = this.performClose()
+		if (socket !== undefined) {
+			this.closeInFlight = run
+			this.closeInFlightSocket = socket
+			const clear = (): void => {
+				if (this.closeInFlight === run) {
+					this.closeInFlight = undefined
+					this.closeInFlightSocket = undefined
+				}
+			}
+			void run.then(clear, clear)
+		}
+
+		return run
+	}
+
+	private async performClose(): Promise<void> {
 		this.closeExpected = true
 		this.reconnectTimer?.stop()
 		this.stopKeepAlive()

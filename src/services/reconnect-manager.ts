@@ -554,7 +554,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 	/** Consecutive pre-open 515 failures in the current burst (HB-1053 addendum 5); any other outcome resets it. */
 	private restart515Burst = 0
 	private readonly antiBan: AntiBanPolicy | undefined
-	/** Timestamps of recent dangerous closes, pruned to the policy window and capped at the threshold (HB-992 + addendum 2); cleared once a cooldown settles the streak. */
+	/** Monotonic stamps of recent dangerous closes, pruned to the policy window and capped at the threshold (HB-992 + addenda 2, 5); cleared once a cooldown settles the streak. */
 	private dangerousCloseTimes: number[] = []
 	private waitingInfo: ReconnectWaitingInfo | undefined
 	/** Consecutive injected-sleep waits that resolved without a macrotask passing (HB-676 addendum 33 spin guard). */
@@ -1254,18 +1254,21 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 
 		const now = this.safeNow()
-		// HB-992 addendum 2: an entry dated after `now` (the
-		// clock stepped backwards) can never age out under the
-		// plain window test — a frozen or rewound clock kept
-		// every entry forever and the array grew without
-		// bound, re-filtered quadratically. Future-dated
-		// entries are not inside any window ending now, so
-		// they prune with the expired ones; the push is then
-		// capped at the threshold (the streak only ever needs
-		// to prove it reached the threshold), keeping the
-		// collection bounded under every clock behaviour.
-		this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => at <= now && now - at < policy.windowMs)
-		this.dangerousCloseTimes.push(now)
+		// fix1341 (HB-992 addendum 5): the streak window is
+		// a duration, so its stamps are monotonic — a wall
+		// clock jump forward aged the whole streak out and
+		// a jump backward future-dated its entries into the
+		// addendum-2 prune, and either way the anti-ban
+		// cooldown never triggered for a real dangerous
+		// streak. resumesAt below stays epoch for the host
+		// surface; only the window arithmetic moves.
+		// HB-992 addendum 2: the push is capped at the
+		// threshold (the streak only ever needs to prove
+		// it reached the threshold), keeping the collection
+		// bounded under every clock behaviour.
+		const monoNow = performance.now()
+		this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => at <= monoNow && monoNow - at < policy.windowMs)
+		this.dangerousCloseTimes.push(monoNow)
 		if (this.dangerousCloseTimes.length > policy.threshold) {
 			this.dangerousCloseTimes.splice(0, this.dangerousCloseTimes.length - policy.threshold)
 		}

@@ -724,6 +724,19 @@ export class ChannelStatusReceiver implements DomainService {
 	readonly name = 'newsletter-status'
 	private unsubscribe: (() => void) | undefined
 	private readonly seenStatuses = new Map<string, true>()
+	/**
+	 * fix1327 (HB-1051 addendum 3): emits in flight per
+	 * dedupe key. The handler runs concurrently per node,
+	 * and the dedupe mark lands only after a successful
+	 * emit (addendum 2) — two concurrent deliveries of
+	 * one status both passed the seen check before
+	 * either marked it and emitted twice. A concurrent
+	 * delivery now waits for the in-flight emit, then
+	 * re-reads the mark: marked, it acks without
+	 * emitting; unmarked (the emit failed), it takes
+	 * over the emit itself.
+	 */
+	private readonly statusEmitsInFlight = new Map<string, Promise<void>>()
 	// HB-899 addendum 7: registration is its own flag — the
 	// port's return value used to double as the idempotence
 	// guard, so a port answering undefined (or a truthy
@@ -891,6 +904,13 @@ export class ChannelStatusReceiver implements DomainService {
 		this.unsubscribe = undefined
 		this.subscribed = false
 		this.seenStatuses.clear()
+		// fix1327: the in-flight markers clear with the
+		// dedupe window — a marker left standing made a
+		// restarted receiver's first delivery wait on the
+		// dead generation's emit and then ack without
+		// emitting, so the restarted receiver never
+		// emitted the status dispose was meant to free.
+		this.statusEmitsInFlight.clear()
 		if (unsubscribe !== undefined) {
 			try {
 				// HB-676 addendum 110: the unsubscribe result
@@ -931,10 +951,48 @@ export class ChannelStatusReceiver implements DomainService {
 			// (sync or async) withholds both mark and ack,
 			// so the redelivery retries the emit.
 			dedupeKey = JSON.stringify([received.channelJid, received.id])
-			if (!this.seenStatuses.has(dedupeKey)) {
+			// fix1327: one emit per dedupe key at a time —
+			// the in-flight marker is installed
+			// synchronously before the emit await, so a
+			// concurrent delivery waits on it instead of
+			// passing the seen check beside the first.
+			while (!this.seenStatuses.has(dedupeKey)) {
+				// A waiter whose subscription died while it
+				// waited must not take over the emit.
+				if (!this.subscribed || generation !== this.subscriptionGeneration) {
+					return
+				}
+
+				const inFlight = this.statusEmitsInFlight.get(dedupeKey)
+				if (inFlight !== undefined) {
+					await inFlight
+					continue
+				}
+
+				let release: () => void = () => undefined
+				const marker = new Promise<void>((resolve) => {
+					release = resolve
+				})
+				this.statusEmitsInFlight.set(dedupeKey, marker)
 				try {
 					await adoptThenable(this.busEmit?.('newsletter.channel-status', { status: received }) as unknown as PromiseLike<unknown>)
 				} catch {
+					return
+				} finally {
+					if (this.statusEmitsInFlight.get(dedupeKey) === marker) {
+						this.statusEmitsInFlight.delete(dedupeKey)
+					}
+
+					release()
+				}
+
+				// fix1327: the mark lands only for the
+				// generation that emitted — an emit settling
+				// across a dispose must not resurrect the
+				// dedupe mark dispose cleared, or the
+				// restarted receiver acks the redelivery
+				// without emitting it.
+				if (!this.subscribed || generation !== this.subscriptionGeneration) {
 					return
 				}
 

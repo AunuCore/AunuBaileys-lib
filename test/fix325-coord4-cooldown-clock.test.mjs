@@ -7,6 +7,12 @@
 // hammered a server that already said when to come back.
 // The gate fails closed, and a cooldown whose arming
 // clock failed arms at the first answering read.
+//
+// fix1342 (HB-1061 addendum 12) moved the cooldown
+// deadline to monotonic time, so expiry below waits out
+// a short real cooldown instead of advancing the
+// injected wall clock; the fail-closed legs are
+// unchanged.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -28,8 +34,10 @@ const NOISE_PRIV = Buffer.from(genuineNoise.privateKey).toString('base64')
 const rateLimitedResponse = () => ({
 	tag: 'iq',
 	attrs: { type: 'error' },
-	content: [{ tag: 'error', attrs: { code: '429', retry_after: '120' } }]
+	content: [{ tag: 'error', attrs: { code: '429', retry_after_ms: '400' } }]
 })
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const makeHarness = () => {
 	const store = new MemoryCredsStore()
@@ -88,7 +96,7 @@ test('item 308 / HB-721 add. 8: a throwing clock inside the cooldown refuses loc
 	await assert.rejects(() => harness.manager.requestPairingCode('628123456789'), isCode('session/rate-limited'))
 	assert.equal(harness.queried.length, 1, 'the gate failed closed instead of spending a server call')
 	harness.setClockThrows(false)
-	harness.advance(121_000)
+	await sleep(450)
 	await assert.rejects(() => harness.manager.requestPairingCode('628123456789'), isCode('session/rate-limited'))
 	assert.equal(harness.queried.length, 2, 'past the cooldown the server is asked again')
 })
@@ -138,7 +146,7 @@ test('item 308 / HB-721 add. 8: a cooldown whose arming clock threw arms at the 
 	clockThrows = false
 	await assert.rejects(() => manager.requestPairingCode('628123456789'), isCode('session/rate-limited'))
 	assert.equal(queried.length, 1, 'the deferred cooldown refuses locally once the clock answers')
-	nowMs += 121_000
+	await sleep(450)
 	await assert.rejects(() => manager.requestPairingCode('628123456789'), isCode('session/rate-limited'))
-	assert.equal(queried.length, 2, 'the armed cooldown expires on the recovered clock')
+	assert.equal(queried.length, 2, 'the armed cooldown expires after its real span')
 })

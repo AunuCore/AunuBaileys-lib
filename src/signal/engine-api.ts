@@ -100,6 +100,7 @@ interface EngineModuleShape {
 	}
 	curve: {
 		generateKeyPair(): EngineKeyPair
+		calculateAgreement(publicKey: Uint8Array, privateKey: Uint8Array): Buffer
 		calculateSignature(privateKey: Uint8Array, message: Uint8Array): Buffer
 		verifySignature(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean
 	}

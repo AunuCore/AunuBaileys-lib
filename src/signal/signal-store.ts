@@ -61,6 +61,51 @@ const LOW_ORDER_PROBE_PRIVATE_KEY: KeyObject = createPrivateKey({
 	type: 'pkcs8'
 })
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+/** The X25519 base point (u = 9) as an SPKI public key, for pair derivation below. */
+const X25519_BASE_POINT: KeyObject = createPublicKey({
+	key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from([9, ...new Array<number>(31).fill(0)])]),
+	format: 'der',
+	type: 'spki'
+})
+
+/**
+ * Whether `privateKey` derives `publicKey`: one native
+ * X25519 agreement of the private key against the base
+ * point, compared on the u-coordinate with bit 255 masked
+ * (X25519 decode masks it, and the engine's sign + verify
+ * pair proof accepted the same spellings). The public key
+ * may arrive prefixed (33 bytes) or bare (32); anything
+ * else is not a pair. Throws only on unmeasurable views —
+ * callers fold that into their inconsistent verdict.
+ */
+const pairDerivesPublicKey = (publicKey: Uint8Array, privateKey: Uint8Array): boolean => {
+	const publicLength = intrinsicByteLength(publicKey)
+	if (intrinsicByteLength(privateKey) !== 32 || (publicLength !== 33 && publicLength !== 32)) {
+		return false
+	}
+
+	const pub = new Uint8Array(publicKey)
+	if (publicLength === 33 && pub[0] !== 0x05) {
+		return false
+	}
+
+	const privateObject = createPrivateKey({
+		key: Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(new Uint8Array(privateKey))]),
+		format: 'der',
+		type: 'pkcs8'
+	})
+	const derived = diffieHellman({ privateKey: privateObject, publicKey: X25519_BASE_POINT })
+	const u = publicLength === 33 ? pub.subarray(1) : pub
+	for (let index = 0; index < 32; index += 1) {
+		const mask = index === 31 ? 0x7f : 0xff
+		if (((derived[index] as number) & mask) !== ((u[index] as number) & mask)) {
+			return false
+		}
+	}
+
+	return true
+}
 
 // HB-982 addendum 156: the low-order verdict is a pure
 // function of the 32 u bytes, but each verdict costs a DH.
@@ -811,13 +856,11 @@ export const assertSenderKeyStateConsistent = (
 
 		let pairWhole = false
 		try {
-			const probe = new TextEncoder().encode('sender-key signing pair probe')
-			const signature = engine.curve.calculateSignature(Buffer.from(state.signingPrivateKey), Buffer.from(probe))
-			pairWhole = engine.curve.verifySignature(
-				Buffer.from(state.signingPublicKey),
-				Buffer.from(probe),
-				Buffer.from(signature)
-			)
+			// Same derivation proof as isKeyPairConsistent
+			// below: the sender signing pair is the same
+			// X25519/XEdDSA pair relation, proved by one
+			// native agreement instead of a JS sign + verify.
+			pairWhole = pairDerivesPublicKey(state.signingPublicKey, state.signingPrivateKey)
 		} catch {
 			pairWhole = false
 		}
@@ -835,18 +878,19 @@ export const assertSenderKeyStateConsistent = (
  * Shape guards alone let a host save public A with private B:
  * the slot overwrote a healthy record and the provider then
  * refused it on every load (`signal/corrupt-identity`) with no
- * in-API recovery. Prove the pair by signing a fixed probe and
- * verifying it under the public key (the HB-936 probe shape).
- * Callers shape-validate first; this guard assumes well-formed
- * bytes and reports through the caller's structured error.
+ * in-API recovery. Prove the pair by deriving the public
+ * half from the private half (pairDerivesPublicKey; the
+ * HB-936 probe shape proved the same relation by sign +
+ * verify). Callers shape-validate first; this guard assumes
+ * well-formed bytes and reports through the caller's
+ * structured error.
  */
-// The probe proof is a pure function of the two byte strings,
-// and it is the most expensive guard in the store layer (a
-// sign + verify pair per record). Records cross the boundary
-// repeatedly — mint saves each key once, every load re-proves
-// it — so verdicts are memoised by content hash in a bounded
-// map: a repeated proof of the same bytes is a hash lookup,
-// never a second pair of curve operations. The cache holds
+// The proof is a pure function of the two byte strings.
+// Records cross the boundary repeatedly — mint saves each
+// key once, every load re-proves it — so verdicts are
+// memoised by content hash in a bounded map: a repeated
+// proof of the same bytes is a hash lookup, never a second
+// derivation. The cache holds
 // verdicts only, keyed by SHA-256 of the pair, so no key
 // material is retained beyond the hash.
 const PAIR_VERDICT_CACHE_MAX = 8192
@@ -894,9 +938,26 @@ export const isKeyPairConsistent = (publicKey: Uint8Array, privateKey: Uint8Arra
 
 	let pairWhole = false
 	try {
-		const probe = new TextEncoder().encode('stored key pair consistency probe')
-		const signature = engine.curve.calculateSignature(Buffer.from(privateKey), Buffer.from(probe))
-		pairWhole = engine.curve.verifySignature(Buffer.from(publicKey), Buffer.from(probe), Buffer.from(signature))
+		// Batch 3.0.29 regression repair: the proof derives
+		// the public half from the private half with one
+		// native X25519 agreement against the base point and
+		// compares u-coordinates, instead of a JS sign +
+		// verify pair. The verdicts are the same pair
+		// relation — the engine's signing scalar is the
+		// clamped private key itself, so a pair verifies
+		// exactly when the derived u matches (bit 255 is
+		// masked on both sides, as X25519 decode masks it;
+		// canonical spelling stays the separate
+		// isCanonicalCurvePoint refusal) — at a fraction of
+		// the cost. The sign + verify proof ran on every
+		// bootstrap mint save (identity, signed pre-key, 30
+		// one-time pre-keys), and under CPU contention its
+		// wall time alone pushed the identity bootstrap past
+		// the operation bound, so healthy verdicts
+		// (corrupt-signed-pre-key, store-failed) were
+		// swallowed by signal/lock-timeout (HB-799/HB-800,
+		// HB-702 addendum 4 regressions).
+		pairWhole = pairDerivesPublicKey(publicKey, privateKey)
 	} catch {
 		pairWhole = false
 	}

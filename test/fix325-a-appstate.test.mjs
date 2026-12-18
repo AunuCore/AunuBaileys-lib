@@ -51,19 +51,12 @@ const valueMacFor = (operationByte, encValue, keyId = KEY_ID) => {
 	return hmac512Trunc32(oracleKeys.valueMacKey, Buffer.concat([keyDataMac, encValue, trailer]))
 }
 
-const expandMac = (valueMac) => {
-	const out = Buffer.alloc(HASH_WIDTH)
-	for (let block = 0; block < HASH_WIDTH / 32; block += 1) {
-		hmac256(valueMac, Buffer.from([block])).copy(out, block * 32)
-	}
-
-	return out
-}
+const expandMac = (valueMac) => Buffer.from(hkdfSync('sha256', valueMac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), HASH_WIDTH))
 
 const mixHash = (hash, expanded, sign) => {
 	const out = Buffer.alloc(HASH_WIDTH)
 	for (let limb = 0; limb < HASH_WIDTH / 2; limb += 1) {
-		out.writeUInt16BE((hash.readUInt16BE(limb * 2) + sign * expanded.readUInt16BE(limb * 2)) & 0xffff, limb * 2)
+		out.writeUInt16LE((hash.readUInt16LE(limb * 2) + sign * expanded.readUInt16LE(limb * 2)) & 0xffff, limb * 2)
 	}
 
 	return out

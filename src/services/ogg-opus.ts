@@ -386,6 +386,240 @@ const opusMultistreamPacketSamples = (packet: Uint8Array, streams: number): numb
 	return last !== undefined && last === samples ? samples : undefined
 }
 
+/**
+ * Whether one audio packet is undecodable in the
+ * HB-1041 addendum 10 sense: no decoder can read a
+ * frame from it — a bare TOC, a zero-byte frame, or
+ * frame structure truncated before any frame data.
+ * A packet whose frames exist but break a bound
+ * (a frame past 1275 bytes, a packet past the
+ * 120 ms bound, uneven CBR division) proves no
+ * duration yet stays part of a page-well-formed
+ * stream, so it is not undecodable here.
+ */
+const opusPacketUndecodable = (packet: Uint8Array): boolean => {
+	if (packet.length < 1) {
+		return true
+	}
+
+	const toc = packet[0] as number
+	const code = toc & 0x03
+	const frameSamples = opusFrameSamples48k(toc >> 3)
+	if (code === 0) {
+		return packet.length - 1 === 0
+	}
+
+	if (code === 1) {
+		return packet.length - 1 < 2
+	}
+
+	if (code === 2) {
+		const decoded = decodeOpusFrameLength(packet, 1)
+		if (decoded === undefined || decoded.length === 0) {
+			return true
+		}
+
+		if (decoded.length > MAX_OPUS_FRAME_BYTES) {
+			return false
+		}
+
+		const second = packet.length - decoded.next - decoded.length
+		return second <= 0
+	}
+
+	if (packet.length < 2) {
+		return true
+	}
+
+	const countByte = packet[1] as number
+	const frames = countByte & 0x3f
+	if (frames < 1) {
+		return true
+	}
+
+	if (frames > 48 || frames * frameSamples > 5760) {
+		return false
+	}
+
+	let offset = 2
+	let paddingBytes = 0
+	if ((countByte & 0x40) !== 0) {
+		for (;;) {
+			if (offset >= packet.length) {
+				return true
+			}
+
+			const byte = packet[offset] as number
+			offset += 1
+			paddingBytes += byte === 255 ? 254 : byte
+			if (byte < 255) {
+				break
+			}
+		}
+	}
+
+	const dataEnd = packet.length - paddingBytes
+	if (dataEnd < offset) {
+		return true
+	}
+
+	if ((countByte & 0x80) !== 0) {
+		let lengthsSum = 0
+		for (let i = 0; i < frames - 1; i++) {
+			const decoded = decodeOpusFrameLength(packet, offset)
+			if (decoded === undefined || decoded.length === 0) {
+				return true
+			}
+
+			if (decoded.length > MAX_OPUS_FRAME_BYTES) {
+				return false
+			}
+
+			if (decoded.next > dataEnd) {
+				return true
+			}
+
+			lengthsSum += decoded.length
+			offset = decoded.next
+		}
+
+		const lastFrame = dataEnd - offset - lengthsSum
+		return lastFrame <= 0
+	}
+
+	const frameData = dataEnd - offset
+	return frameData < frames
+}
+
+/** The self-delimiting twin of opusPacketUndecodable: a zero or missing frame length is undecodable, an over-bound length is not. */
+const opusSelfDelimitingPacketUndecodable = (packet: Uint8Array, start: number): boolean => {
+	if (start >= packet.length) {
+		return true
+	}
+
+	const toc = packet[start] as number
+	const code = toc & 0x03
+	const frameSamples = opusFrameSamples48k(toc >> 3)
+	if (code === 0 || code === 1) {
+		const decoded = decodeOpusFrameLength(packet, start + 1)
+		if (decoded === undefined || decoded.length === 0) {
+			return true
+		}
+
+		if (decoded.length > MAX_OPUS_FRAME_BYTES) {
+			return false
+		}
+
+		return decoded.next + (code === 0 ? decoded.length : 2 * decoded.length) > packet.length
+	}
+
+	if (code === 2) {
+		const first = decodeOpusFrameLength(packet, start + 1)
+		if (first === undefined || first.length === 0) {
+			return true
+		}
+
+		if (first.length > MAX_OPUS_FRAME_BYTES) {
+			return false
+		}
+
+		const second = decodeOpusFrameLength(packet, first.next)
+		if (second === undefined || second.length === 0) {
+			return true
+		}
+
+		if (second.length > MAX_OPUS_FRAME_BYTES) {
+			return false
+		}
+
+		return second.next + first.length + second.length > packet.length
+	}
+
+	if (start + 1 >= packet.length) {
+		return true
+	}
+
+	const countByte = packet[start + 1] as number
+	const frames = countByte & 0x3f
+	if (frames < 1) {
+		return true
+	}
+
+	if (frames > 48 || frames * frameSamples > 5760) {
+		return false
+	}
+
+	let offset = start + 2
+	let paddingBytes = 0
+	if ((countByte & 0x40) !== 0) {
+		for (;;) {
+			if (offset >= packet.length) {
+				return true
+			}
+
+			const byte = packet[offset] as number
+			offset += 1
+			paddingBytes += byte === 255 ? 254 : byte
+			if (byte < 255) {
+				break
+			}
+		}
+	}
+
+	if ((countByte & 0x80) !== 0) {
+		let lengthsSum = 0
+		for (let i = 0; i < frames; i++) {
+			const decoded = decodeOpusFrameLength(packet, offset)
+			if (decoded === undefined || decoded.length === 0) {
+				return true
+			}
+
+			if (decoded.length > MAX_OPUS_FRAME_BYTES) {
+				return false
+			}
+
+			lengthsSum += decoded.length
+			offset = decoded.next
+		}
+
+		return offset + lengthsSum + paddingBytes > packet.length
+	}
+
+	const decoded = decodeOpusFrameLength(packet, offset)
+	if (decoded === undefined || decoded.length === 0) {
+		return true
+	}
+
+	if (decoded.length > MAX_OPUS_FRAME_BYTES) {
+		return false
+	}
+
+	return decoded.next + frames * decoded.length + paddingBytes > packet.length
+}
+
+/** Whether any stream of one Ogg packet is undecodable (opusPacketUndecodable under the head's stream count). */
+const opusMultistreamPacketUndecodable = (packet: Uint8Array, streams: number): boolean => {
+	if (streams <= 1) {
+		return opusPacketUndecodable(packet)
+	}
+
+	let offset = 0
+	for (let s = 0; s < streams - 1; s++) {
+		if (opusSelfDelimitingPacketUndecodable(packet, offset)) {
+			return true
+		}
+
+		const parsed = opusSelfDelimitingPacket(packet, offset)
+		if (parsed === undefined) {
+			return false
+		}
+
+		offset = parsed.next
+	}
+
+	return opusPacketUndecodable(packet.subarray(offset))
+}
+
 const concatBytes = (parts: readonly Uint8Array[]): Uint8Array => {
 	let total = 0
 	for (const part of parts) {
@@ -666,6 +900,17 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 		complete = false
 	}
 
+	// fix1271 (HB-801 addendum 13): pages that carry no
+	// packet at all hold no OpusHead — not an Opus stream
+	// (addendum 9), however clean the page walk was. The
+	// header-organization checks below are gated on
+	// packets existing, so a zero-packet page used to
+	// slip past every one of them. An empty input reads
+	// no page and keeps its established verdict.
+	if (pageCount > 0 && packets.length === 0) {
+		complete = false
+	}
+
 	// HB-801 addendum 9: the header organization is judged,
 	// not only the header contents — a stream whose first
 	// packet is not an OpusHead is not an Opus stream at
@@ -792,6 +1037,7 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 	// split cleanly and agree.
 	let audioSamplesTotal = 0
 	let audioStructureOk = true
+	let audioUndecodable = false
 	const audioGranuleChecks: { granule: bigint; cumulative: number; lastPacketSamples: number }[] = []
 	for (const record of pageAudioRecords) {
 		let lastPacketSamples = 0
@@ -799,6 +1045,9 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 			const samples = opusMultistreamPacketSamples(packets[index] as Uint8Array, streamCount)
 			if (samples === undefined) {
 				audioStructureOk = false
+				if (opusMultistreamPacketUndecodable(packets[index] as Uint8Array, streamCount)) {
+					audioUndecodable = true
+				}
 			} else {
 				audioSamplesTotal += samples
 				lastPacketSamples = samples
@@ -806,6 +1055,22 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 		}
 
 		audioGranuleChecks.push({ granule: record.granule, cumulative: audioSamplesTotal, lastPacketSamples })
+	}
+
+	// fix1269 (HB-1041 addendum 10): an audio packet no
+	// decoder can read (TOC-only, zero-byte frames) is
+	// not part of a whole verified stream — it fells
+	// `complete` itself. Gating the granule judgement
+	// on structure alone let an undecodable packet skip
+	// every granule check and still parse complete,
+	// while the same granule beside a decodable packet
+	// felled the verdict. A packet whose frames exist
+	// but break a bound (past 1275 bytes, past the
+	// 120 ms packet bound) proves no duration while
+	// its pages stay well-formed, so only the
+	// undecodable class fells the verdict.
+	if (audioUndecodable) {
+		complete = false
 	}
 
 	let durationSamples: number | undefined

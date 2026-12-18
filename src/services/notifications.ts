@@ -2044,7 +2044,16 @@ export class NotificationsService implements DomainService {
 		// parse attempts themselves are capped; a valid
 		// capping update behind a bounded run of
 		// unparseable candidates still wins.
-		let parseAttempts = 0
+		// fix1349 (HB-856 addendum 3): reachout and capping
+		// are two distinct facts sharing one envelope, not
+		// candidates for one fact — first-wins and the parse
+		// budget apply per operation. A stanza carrying both
+		// updates emits both, and one operation's junk run
+		// cannot spend the other operation's parse budget.
+		let reachoutParseAttempts = 0
+		let cappingParseAttempts = 0
+		let reachoutEmitted = false
+		let cappingEmitted = false
 		// HB-856 addendum 2: a quota-less candidate
 		// states no cap fact, so it must not end the
 		// scan while a quota-bearing candidate may
@@ -2053,6 +2062,10 @@ export class NotificationsService implements DomainService {
 		// quota at all.
 		let sawQuotaLessCandidate = false
 		for (const { tag, node: update } of iterateChildren(node)) {
+			if (reachoutEmitted && cappingEmitted) {
+				break
+			}
+
 			updatesExamined += 1
 			if (updatesExamined > MAX_ENTRY_EXAMINE) {
 				break
@@ -2067,13 +2080,17 @@ export class NotificationsService implements DomainService {
 			// payload parses through the reachout parser
 			// and emits the same event the fetch emits.
 			if (attrOf(update, 'op_name') === REACHOUT_TIMELOCK_NOTIFY_OPERATION) {
-				parseAttempts += 1
-				if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
-					break
+				if (reachoutEmitted) {
+					continue
+				}
+
+				reachoutParseAttempts += 1
+				if (reachoutParseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
+					continue
 				}
 
 				if (this.emitMexReachoutUpdate(update, generation)) {
-					return
+					reachoutEmitted = true
 				}
 
 				continue
@@ -2083,14 +2100,18 @@ export class NotificationsService implements DomainService {
 				continue
 			}
 
-			parseAttempts += 1
-			if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
-				break
+			if (cappingEmitted) {
+				continue
+			}
+
+			cappingParseAttempts += 1
+			if (cappingParseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
+				continue
 			}
 
 			const verdict = this.emitMexCappingUpdate(update, generation)
 			if (verdict === 'quota') {
-				return
+				cappingEmitted = true
 			}
 
 			if (verdict === 'quota-less') {
@@ -2098,7 +2119,7 @@ export class NotificationsService implements DomainService {
 			}
 		}
 
-		if (sawQuotaLessCandidate) {
+		if (sawQuotaLessCandidate && !cappingEmitted) {
 			this.emitEvent('message-capping.update', {}, generation)
 		}
 	}

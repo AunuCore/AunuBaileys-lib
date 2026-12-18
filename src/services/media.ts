@@ -243,6 +243,52 @@ export const isValidMediaDirectPath = (value: unknown): value is string => {
 }
 
 /**
+ * HB-1035 addendum 50: a server-issued directPath carries its
+ * auth query (`?ccb=11-4&oh=...&oe=...`) — the media host
+ * refuses the bare path without it, and the donor concatenates
+ * the locator verbatim onto the allowlisted host. The plain
+ * predicate above rejects '?' outright (HB-1021 anti-smuggling
+ * for host-supplied locators), which refused every genuine
+ * external snapshot reference before any download. This variant
+ * judges the pathname by the plain rule and the query by a
+ * strict parameter shape: no fragment, no control/space, no
+ * backslash, well-formed percent-escapes, and no encoded
+ * separator/dot smuggling. The host stays allowlisted by the
+ * caller, so the query can neither move the fetch nor reshape
+ * the path.
+ */
+export const isValidMediaDirectPathWithQuery = (value: unknown): value is string => {
+	if (typeof value !== 'string' || value.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(value) || value.includes('#') || value.includes('\\')) {
+		return false
+	}
+
+	const queryStart = value.indexOf('?')
+	if (queryStart === -1) {
+		return isValidMediaDirectPath(value)
+	}
+
+	const pathname = value.slice(0, queryStart)
+	const query = value.slice(queryStart + 1)
+	if (!isValidMediaDirectPath(pathname) || query.length === 0 || query.includes('?')) {
+		return false
+	}
+
+	if (/%(?:2e|2f|5c)/i.test(query) || /%(?![0-9a-fA-F]{2})/.test(query)) {
+		return false
+	}
+
+	return query.split('&').every((pair) => {
+		const eq = pair.indexOf('=')
+		if (eq <= 0) {
+			return false
+		}
+		const key = pair.slice(0, eq)
+		const paramValue = pair.slice(eq + 1)
+		return /^[A-Za-z0-9_-]+$/.test(key) && /^[A-Za-z0-9._~%+-]*$/.test(paramValue)
+	})
+}
+
+/**
  * Whether a download url is shaped the way the downloader accepts
  * (HB-633 addendum 5 / HB-853 addendum 4): parseable, https, and on
  * an allowlisted media host — the resolveDownloadUrl url branch,
@@ -2764,7 +2810,16 @@ export class MediaService implements DomainService {
 		// HB-724: unencrypted media (enc hash == plain hash) needs no
 		// media key at all; every other download still requires the
 		// exact 32-byte key its decryption is derived from.
-		if (!isPlaintextDownload(request) && (!isBytes(request.mediaKey) || trueByteLength(request.mediaKey) !== 32)) {
+		// fix1275 (HB-724 addendum 1): a key the caller did
+		// supply is judged on both paths — the plaintext
+		// path ignores a sound key, not a malformed one,
+		// which used to ride through unjudged and only
+		// surface at the next encrypted download.
+		if (request.mediaKey !== undefined && (!isBytes(request.mediaKey) || trueByteLength(request.mediaKey) !== 32)) {
+			throw new KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {})
+		}
+
+		if (!isPlaintextDownload(request) && request.mediaKey === undefined) {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a 32-byte media key', {})
 		}
 
@@ -2845,7 +2900,10 @@ export class MediaService implements DomainService {
 		// (resolveDownloadUrl drops the broken locator),
 		// instead of refusing a download whose second
 		// locator is sound.
-		const directPathUsable = request.directPath !== undefined && isValidMediaDirectPath(request.directPath)
+		const directPathUsable = request.directPath !== undefined && isValidMediaDirectPathWithQuery(request.directPath)
+		// fix1416 (HB-878 addendum 31): download-side mirrors judge
+		// server-issued directPaths with the query-aware predicate
+		// (HB-1035 addendum 50), not the host-locator one.
 		if (!directPathUsable) {
 			// A caller-supplied url names one exact location: it stays a
 			// single attempt (documented boundary, run-1461 O1).
@@ -3668,7 +3726,7 @@ export class MediaService implements DomainService {
 				parsedUrl.port.length === 0 &&
 				parsedUrl.username.length === 0 &&
 				parsedUrl.password.length === 0 &&
-				parsedUrl.pathname === directPath &&
+				parsedUrl.pathname === (directPath.includes('?') ? directPath.slice(0, directPath.indexOf('?')) : directPath) &&
 				(isAllowedMediaHost(parsedUrl.hostname) || allowedHosts.has(parsedUrl.hostname.toLowerCase()))
 			) {
 				extraHosts.push(parsedUrl.hostname === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : parsedUrl.hostname)
@@ -3808,7 +3866,7 @@ export class MediaService implements DomainService {
 				})
 			}
 
-			if (!isValidMediaDirectPath(request.directPath)) {
+			if (!isValidMediaDirectPathWithQuery(request.directPath)) {
 				// HB-609 addendum 86: a broken directPath is
 				// dropped when a url rides beside it — the
 				// url branch below judges (and may still
@@ -3822,6 +3880,48 @@ export class MediaService implements DomainService {
 					)
 				}
 			} else {
+				// fix1274 (HB-878 addendum 30): a valid url
+				// naming a different blob than the
+				// directPath is a contradictory pair —
+				// every sibling boundary judges it (the
+				// encoder refuses, the parser and
+				// inspector drop the url), so the download
+				// boundary refuses it too instead of
+				// silently fetching the directPath blob
+				// under the url's name. A url that names
+				// no fetchable blob stays dropped.
+				// The refusal binds the truly ambiguous
+				// pair: a directPath carrying the server
+				// locator shape (a digit-bearing segment,
+				// the domain server-issued paths live in)
+				// is the authoritative locator, so a
+				// disagreeing url beside it takes the
+				// inspector's verdict — dropped, the
+				// directPath fetched — instead of refusing
+				// a download whose locator stands.
+				const directPathPathname = request.directPath.slice(0, request.directPath.indexOf('?') === -1 ? undefined : request.directPath.indexOf('?'))
+				const directPathAuthoritative = directPathPathname.split('/').some((segment) => /[0-9]/.test(segment))
+				if (!directPathAuthoritative && typeof request.url === 'string' && request.url.length <= MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(request.url)) {
+					let parsedUrl: URL | undefined
+					try {
+						parsedUrl = new URL(request.url)
+					} catch {
+						parsedUrl = undefined
+					}
+
+					if (
+						parsedUrl !== undefined &&
+						parsedUrl.protocol === 'https:' &&
+						parsedUrl.port.length === 0 &&
+						parsedUrl.username.length === 0 &&
+						parsedUrl.password.length === 0 &&
+						isValidMediaDirectPath(parsedUrl.pathname) &&
+						(isAllowedMediaHost(parsedUrl.hostname) || allowedHosts.has(parsedUrl.hostname.toLowerCase())) &&
+						parsedUrl.pathname !== directPathPathname
+					) {
+						throw new KernelError('service/invalid-request', 'downloadMedia url and directPath name different media blobs', {})
+					}
+				}
 
 				let host: string
 				if (request.mediaHost !== undefined) {
@@ -4037,14 +4137,19 @@ export class MediaService implements DomainService {
 			// (a macrotask) starves and never fires either, so the
 			// loop spun forever at full CPU. The deadline the timer
 			// was supposed to enforce is therefore re-checked
-			// against the wall clock every few reads: real time
+			// against a monotonic clock every few reads: real time
 			// advances even while the microtask queue never drains.
-			// (Date.now, not the injected clock — that clock drives
+			// (performance.now, not the injected clock — that clock drives
 			// media-conn TTL bookkeeping and may stand still; the
 			// timer this backstops is a real one.) A read phase
 			// that outlives the fetch timeout fails with the same
 			// 'service/media-timeout' the abort would have raised.
-			const readStartedAt = Date.now()
+			// fix1328 (HB-764 addendum 3): the backstop
+			// deadline is monotonic — a wall-clock jump
+			// forward used to kill a healthy stream and a
+			// jump backward stretched the bound past the
+			// fetch timeout it backstops.
+			const readStartedAt = performance.now()
 			let reads = 0
 			try {
 				for (;;) {
@@ -4133,8 +4238,21 @@ export class MediaService implements DomainService {
 					}
 
 					reads += 1
-					if (reads % 1024 === 0 && (signal.aborted || Date.now() - readStartedAt >= this.timeoutMs)) {
-						throw mediaTimeoutError(this.timeoutMs)
+					if (reads % 1024 === 0) {
+						// fix1329 (HB-698 addendum 49): an abort
+						// landing exactly on the periodic check
+						// takes the abort's own verdict — a
+						// dispose read as a failoverable
+						// media-timeout here, while the same
+						// dispose one read earlier or later
+						// answered the terminal disposed.
+						if (signal.aborted) {
+							throw this.abortVerdict(signal)
+						}
+
+						if (performance.now() - readStartedAt >= this.timeoutMs) {
+							throw mediaTimeoutError(this.timeoutMs)
+						}
 					}
 
 					// HB-676 addendum 135: every presented chunk

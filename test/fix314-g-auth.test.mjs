@@ -134,6 +134,11 @@ const recordingTargets = (hooks = {}) => {
 		// HB-975 addendum 60: applyMigration proves the target
 		// empty before writing, so the recording targets carry
 		// the load surface of an empty store.
+		// fix1278 (HB-975 addendum 88): without enumeration the
+		// proof probes each migrated session / peer-identity /
+		// sender-key key through its per-key load, so the empty
+		// store answers those too — a save-only surface now
+		// refuses as unprovable instead of applying.
 		credsStore: { save: record('creds'), load: async () => undefined },
 		signalStore: {
 			saveIdentity: record('identity'),
@@ -147,7 +152,10 @@ const recordingTargets = (hooks = {}) => {
 			loadIdentity: async () => undefined,
 			loadRegistrationId: async () => undefined,
 			preKeyIds: async () => [],
-			loadSignedPreKey: async () => undefined
+			loadSignedPreKey: async () => undefined,
+			loadSession: async () => undefined,
+			loadPeerIdentity: async () => undefined,
+			loadSenderKeyState: async () => undefined
 		}
 	}
 }

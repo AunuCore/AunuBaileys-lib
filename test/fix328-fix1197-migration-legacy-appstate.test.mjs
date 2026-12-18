@@ -12,7 +12,7 @@
 // data-string and data-array forms) and unwrap valueMac.
 
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHmac, hkdfSync } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -61,9 +61,9 @@ const MAC_VALUE = Buffer.alloc(32, 0x22)
 const foldHash = (valueMacs) => {
 	const hash = Buffer.alloc(128)
 	for (const valueMac of valueMacs) {
-		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', valueMac).update(Buffer.from([block])).digest()))
+		const expanded = Buffer.from(hkdfSync('sha256', valueMac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 		for (let at = 0; at < 128; at += 2) {
-			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+			hash.writeUInt16LE((hash.readUInt16LE(at) + expanded.readUInt16LE(at)) & 0xffff, at)
 		}
 	}
 

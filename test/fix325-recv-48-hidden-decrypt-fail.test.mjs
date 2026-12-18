@@ -126,6 +126,10 @@ test('HB-1064 control: an ordinary failing enc carries no hidden mark', async ()
 	const s = makeService()
 	s.port.inject(nodeWithEnc('M1', { v: '2', type: 'msg' }))
 	await waitFor(() => s.ev.decryptFail.length === 1, 'failure surfaces')
-	assert.equal(s.ev.decryptFail[0].hidden, undefined)
+	// fix1285 (HB-1064 addendum 2): the verdict always
+	// carries its candidate's mark explicitly, so a
+	// public verdict reads hidden: false, not an absent
+	// field.
+	assert.equal(s.ev.decryptFail[0].hidden, false)
 	s.service.dispose()
 })

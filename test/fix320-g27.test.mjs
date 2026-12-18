@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createHmac } from 'node:crypto'
+import { hkdfSync } from 'node:crypto'
 
 import { AppStatePatcher } from '../dist/esm/services/appstate.js'
 import { ChatsService } from '../dist/esm/services/chats.js'
@@ -28,20 +28,22 @@ process.on('unhandledRejection', () => {
 
 // 3.0.28: resync adoption judges hash/index-map coherence, so
 // ceiling fixtures must fold their hash like the patcher does.
+// HB-1035 add. 49 (3.0.29): that fold is the wire LT
+// construction — HKDF-SHA256 expansion under the recorded info
+// string, summed limb-wise little-endian. The previous
+// HMAC-block/big-endian oracle folds a zero MAC to ZiCzHykk...
+// where the donor construction gives T6AN03Lb..., so adoption
+// rightly refused the stale ceiling hash before the cap could
+// bind.
 const foldHash = (macs) => {
-	const out = new Uint8Array(128)
+	const out = Buffer.alloc(128)
 	for (const mac of macs) {
-		const expanded = new Uint8Array(128)
-		for (let block = 0; block < 4; block++) {
-			expanded.set(createHmac('sha256', mac).update(new Uint8Array([block])).digest(), block * 32)
-		}
+		const expanded = Buffer.from(hkdfSync('sha256', mac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 		for (let limb = 0; limb < 64; limb++) {
-			const value = (((out[limb * 2] << 8) | out[limb * 2 + 1]) + ((expanded[limb * 2] << 8) | expanded[limb * 2 + 1])) & 0xffff
-			out[limb * 2] = value >> 8
-			out[limb * 2 + 1] = value & 0xff
+			out.writeUInt16LE((out.readUInt16LE(limb * 2) + expanded.readUInt16LE(limb * 2)) & 0xffff, limb * 2)
 		}
 	}
-	return out
+	return new Uint8Array(out)
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 40))

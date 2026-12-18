@@ -858,6 +858,71 @@ export class TransportCipher {
 		this.recvCounter += 1
 		return plaintext
 	}
+
+	/** The receive counter the next in-order frame must carry. */
+	recvCounterValue(): number {
+		return this.recvCounter
+	}
+
+	/**
+	 * Probe whether a frame that failed the in-order decrypt is
+	 * authenticated at a counter AHEAD of the receive counter
+	 * (HB-899 add. 2, 3.0.29 regression): a frame the client
+	 * dropped locally — ghost data refused by the detached-
+	 * transport guard — leaves the receive counter one step
+	 * behind the peer's send counter, so the next genuine frame
+	 * fails authentication although the session itself is
+	 * healthy. A frame that authenticates at counter+gap is
+	 * proven peer output at that counter; the caller buffers it
+	 * until the missing counters arrive instead of failure-
+	 * closing a live session over a local drop. A frame that
+	 * authenticates nowhere in the window is garbage and the
+	 * caller keeps the HB-813 failure close. The probe never
+	 * advances the counter and answers undefined for input the
+	 * in-order decrypt would refuse outright.
+	 */
+	decryptAhead(ciphertext: Uint8Array, maxGap: number): { counter: number; plaintext: Buffer } | undefined {
+		if (!isByteArray(ciphertext) || intrinsicByteLength(ciphertext) < 0) {
+			return undefined
+		}
+
+		if (!Number.isSafeInteger(maxGap) || maxGap < 1) {
+			return undefined
+		}
+
+		if (this.recvCounter > MAX_FRAME_COUNTER) {
+			return undefined
+		}
+
+		for (let gap = 1; gap <= maxGap; gap += 1) {
+			const counter = this.recvCounter + gap
+			if (counter > MAX_FRAME_COUNTER) {
+				return undefined
+			}
+
+			try {
+				return { counter, plaintext: aesGcmDecrypt(this.recvKey, counterIv(counter), ciphertext) }
+			} catch {
+				// Not authenticated at this counter; try the next.
+			}
+		}
+
+		return undefined
+	}
+
+	/**
+	 * Consume the current receive counter without decrypting:
+	 * the caller already holds plaintext authenticated at this
+	 * counter by decryptAhead and routes it now that every
+	 * earlier counter has been consumed in order.
+	 */
+	advanceRecvCounter(): void {
+		if (this.recvCounter > MAX_FRAME_COUNTER) {
+			throw new SessionError('counter-exhausted', 'transport receive counter is exhausted — negotiate a new session instead of reusing a nonce')
+		}
+
+		this.recvCounter += 1
+	}
 }
 
 class NoiseCore {

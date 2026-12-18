@@ -26,7 +26,7 @@
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { copyIntrinsicBytes, hasLoneSurrogate } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
-import { isValidMediaDirectPath, isValidMediaDownloadUrl, type DownloadRequest, type MediaType } from './media.js'
+import { isValidMediaDirectPathWithQuery, isValidMediaDownloadUrl, type DownloadRequest, type MediaType } from './media.js'
 import type { StoredMessage } from './messages.js'
 import { parseMessageProto, unwrapMessageRecord } from './message-proto.js'
 import type { ImageInput, VideoInput, ViewOnceVersion } from './message-proto.js'
@@ -1371,7 +1371,7 @@ export class ViewOnceDownloader {
 		// forwarded, so an invalid directPath cannot shadow a
 		// valid url through the downloader's directPath priority.
 		let hasUrl = isValidMediaDownloadUrl(urlInput)
-		const hasDirectPath = isValidMediaDirectPath(directPathInput)
+		const hasDirectPath = isValidMediaDirectPathWithQuery(directPathInput) // fix1416 (HB-878 addendum 31)
 		// HB-878 addendum 17: the two locators name ONE blob —
 		// a url whose pathname disagrees with the directPath
 		// used to ride to the download port beside it, so a
@@ -1572,7 +1572,7 @@ const snapshotMediaCredentials = (mediaInput: ImageInput | VideoInput): MediaCre
 			hashUsable(fileSha256) &&
 			hashUsable(fileEncSha256)) ||
 			isPlaintextHashPair(fileSha256, fileEncSha256)) &&
-		(isValidMediaDownloadUrl(url) || isValidMediaDirectPath(directPath))
+		(isValidMediaDownloadUrl(url) || isValidMediaDirectPathWithQuery(directPath))
 	return { mediaKey, fileSha256, fileEncSha256, url, directPath, caption, usable }
 }
 
@@ -1711,7 +1711,7 @@ const isRefetchNonRegressive = (original: StoredMessage, refetched: StoredMessag
 				key:
 					(isBytes(snapshot.mediaKey) && trueByteLength(snapshot.mediaKey) === 32) ||
 					isPlaintextHashPair(snapshot.fileSha256, snapshot.fileEncSha256),
-				locator: isValidMediaDownloadUrl(snapshot.url) || isValidMediaDirectPath(snapshot.directPath)
+				locator: isValidMediaDownloadUrl(snapshot.url) || isValidMediaDirectPathWithQuery(snapshot.directPath)
 			}
 		} catch {
 			return { key: false, locator: false }

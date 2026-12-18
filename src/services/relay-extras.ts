@@ -100,6 +100,17 @@ const isCappedDigitSegment = (segment: string): boolean =>
 	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
 /**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the send path's binding took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * the proto-sender relay framed to 0@s.whatsapp.net and
+ * resolved success with no downstream verdict to
+ * correct it.
+ */
+const isNonZeroDigitSegment = (segment: string): boolean =>
+	isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0'
+
+/**
  * The keyable device index a JID carries, mirroring the
  * send path's deviceIndexOf (HB-858 addendum 20): the bare
  * form is device 0, a decimal suffix names its device
@@ -126,7 +137,7 @@ const deviceIndexOf = (jid: string): number | undefined => {
 const isDigitChatAddress = (value: string): boolean => {
 	const interop = parseInteropJid(value)
 	if (interop !== undefined) {
-		return isCappedDigitSegment(interop.user)
+		return isNonZeroDigitSegment(interop.user)
 	}
 
 	const parsed = parseJid(value)
@@ -142,21 +153,21 @@ const isDigitChatAddress = (value: string): boolean => {
 			// suffix is unkeyable names no device the
 			// relay may frame to, exactly as the send
 			// path judges it.
-			return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
 		case 'newsletter':
 			// HB-858 addendum 22: a channel address
 			// carries no device suffix (the send path's
 			// verdict, mirrored).
-			return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) === 0
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) === 0
 		case 'group': {
 			const segments = parsed.user.split('-')
 			// HB-858 addendum 20: a group id carries no
 			// device suffix (addendum 19's group arm).
-			return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(value) === 0
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0
 		}
 
 		case 'broadcast':
-			return parsed.user === 'status' || isCappedDigitSegment(parsed.user)
+			return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)
 		default:
 			return false
 	}
@@ -445,7 +456,12 @@ const canonicalDeviceJid = (entry: string): string => {
 	}
 
 	const user = parsed.user.replace(/^0+(?=\d)/, '')
-	return parsed.device === undefined ? `${user}@${parsed.server}` : `${user}:${parsed.device}@${parsed.server}`
+	// fix1367 (HB-858 addendum 26): the hosted spellings fold
+	// onto their plain class twins — one device named in its
+	// hosted form and its plain form validated and
+	// distributed twice.
+	const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server
+	return parsed.device === undefined ? `${user}@${server}` : `${user}:${parsed.device}@${server}`
 }
 
 /**
@@ -541,7 +557,7 @@ const validateBroadcastJidListInner = (input: unknown): string[] => {
 		// path's 32-digit segment cap — a 40-digit ghost
 		// list the service refuses used to relay here.
 		const parsed = parseJid(entry)
-		if (parsed === undefined || !isCappedDigitSegment(parsed.user)) {
+		if (parsed === undefined || !isNonZeroDigitSegment(parsed.user)) {
 			return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast list address with a digit user part', { jid: entry })
 		}
 
@@ -829,7 +845,7 @@ const isDigitDeviceAddress = (value: string): boolean => {
 	const parsed = parseJid(value)
 	// HB-858 addendum 20: a member device past the keyable
 	// range names no device the distribution may address.
-	return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
 }
 
 /**
@@ -997,16 +1013,48 @@ export class BroadcastListRelay {
 			}
 		}
 
-		await sendViaPort(
-			'broadcast-list send',
-			() =>
-				sendSenderKey.call(sender, listJid as never, new Uint8Array(built.protoBytes) as never, {
-					legacyInteractive,
-					mentionFormat: 'keep',
-					...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
-				} as never),
-			timeoutMs
-		)
+		try {
+			await sendViaPort(
+				'broadcast-list send',
+				() =>
+					sendSenderKey.call(sender, listJid as never, new Uint8Array(built.protoBytes) as never, {
+						legacyInteractive,
+						mentionFormat: 'keep',
+						...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
+					} as never),
+				timeoutMs
+			)
+		} catch (error) {
+			// HB-1062 addendum 2 (fix1296): a send failure
+			// after the distribution phase must not throw
+			// the partial verdict away — the caller could
+			// not tell "distribution failed AND send
+			// failed" (the devices need a re-distribution
+			// before any retry can land) from a clean send
+			// failure. The structured error keeps the
+			// send verdict's own code and message and
+			// carries the distribution outcome beside it.
+			if (failures.length === 0 && distributedTo.length === 0) {
+				throw error
+			}
+
+			const code = safeErrorCode(error) ?? 'service/sender-failed'
+			let originalContext: Record<string, unknown> = {}
+			try {
+				if (isKernelErrorValue(error) && error.context !== undefined) {
+					originalContext = { ...error.context }
+				}
+			} catch {
+				originalContext = {}
+			}
+
+			throw new KernelError(code, safeErrorMessage(error), {
+				...originalContext,
+				listJid,
+				distributedTo: [...distributedTo],
+				failures: failures.map((failure) => ({ ...failure }))
+			})
+		}
 
 		const result: BroadcastListRelayResult = {
 			listJid,
@@ -1276,7 +1324,7 @@ export const normalizeAudioWith = async (
 const isKeepChatAddress = (jid: string): boolean => {
 	const interop = parseInteropJid(jid)
 	if (interop !== undefined) {
-		return isCappedDigitSegment(interop.user)
+		return isNonZeroDigitSegment(interop.user)
 	}
 
 	const parsed = parseJid(jid)
@@ -1287,16 +1335,21 @@ const isKeepChatAddress = (jid: string): boolean => {
 	switch (classifyAddress(jid)) {
 		case 'user-pn':
 		case 'user-lid':
-		case 'newsletter':
 			// HB-858 addendum 20: the keep bindings take
 			// addendum 19's device arms with the relay
 			// gate above — one target, one verdict.
-			return isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
+		case 'newsletter':
+			// fix1292: a channel address carries no
+			// device suffix (addendum 22's verdict) —
+			// the keep arm shared the user arm's
+			// keyable test.
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) === 0
 		case 'broadcast':
-			return isCappedDigitSegment(parsed.user)
+			return isNonZeroDigitSegment(parsed.user)
 		case 'group': {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(jid) === 0
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(jid) === 0
 		}
 
 		default:
@@ -1310,7 +1363,7 @@ const isKeepParticipantAddress = (jid: string): boolean => {
 	}
 
 	const parsed = parseJid(jid)
-	return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
+	return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined
 }
 
 export const validateKeepMessageKey = (input: unknown): MessageKeyInput => {

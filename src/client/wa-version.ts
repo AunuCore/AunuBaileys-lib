@@ -669,8 +669,13 @@ export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptio
 	// the body phase — each phase used to race its own full
 	// timeoutMs, so a slow-headers-then-stalled-body fetch
 	// took ~2x the per-fetch budget.
-	const deadline = Date.now() + timeoutMs
-	const remainingMs = (): number => Math.max(0, deadline - Date.now())
+	// fix1320 (HB-1012 addendum 9): the deadline is a
+	// duration, so it runs on the monotonic clock — a
+	// wall-clock jump forward used to zero the remaining
+	// bound and kill a healthy body, and a jump backward
+	// stretched the anti-parking bound by the jump.
+	const deadline = performance.now() + timeoutMs
+	const remainingMs = (): number => Math.max(0, deadline - performance.now())
 	try {
 		// HB-1004 add. 53: a fresh headers object per fetch — the
 		// module-level record handed live to fetchImpl let one
@@ -750,9 +755,9 @@ export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptio
 export const fetchLatestBaileysVersion = async (options: FetchLatestWaVersionOptions = {}): Promise<LatestWaVersion> => {
 	const { fetchImpl, timeoutMs } = resolveFetchOptions(options)
 	// HB-1012 addendum 4: one shared fetch+body deadline (see
-	// fetchLatestWaWebVersion).
-	const deadline = Date.now() + timeoutMs
-	const remainingMs = (): number => Math.max(0, deadline - Date.now())
+	// fetchLatestWaWebVersion). fix1320: monotonic, as there.
+	const deadline = performance.now() + timeoutMs
+	const remainingMs = (): number => Math.max(0, deadline - performance.now())
 	try {
 		const response = await raceBodyBound(fetchImpl(WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), remainingMs())
 		// HB-729 addendum 9: literal true only, as on the

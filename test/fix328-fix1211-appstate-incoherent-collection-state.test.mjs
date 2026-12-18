@@ -9,7 +9,7 @@
 // the fix; controls pin coherent states.
 
 import assert from 'node:assert/strict'
-import { createHmac, generateKeyPairSync } from 'node:crypto'
+import { createHmac, generateKeyPairSync, hkdfSync } from 'node:crypto'
 import test from 'node:test'
 
 import { normalizeCredentials, snapshotCredentials } from '../dist/esm/kernel/session/creds.js'
@@ -30,17 +30,13 @@ const baseCreds = () => ({
 })
 
 const hmacSha256 = (key, data) => createHmac('sha256', key).update(data).digest()
-const expandMac = (valueMac) => {
-	const out = new Uint8Array(128)
-	for (let block = 0; block < 4; block++) out.set(hmacSha256(valueMac, new Uint8Array([block])), block * 32)
-	return out
-}
+const expandMac = (valueMac) => Buffer.from(hkdfSync('sha256', valueMac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 const mixHash = (hash, expanded, sign) => {
 	const out = new Uint8Array(128)
 	const hv = new DataView(hash.buffer, hash.byteOffset, hash.byteLength)
 	const ev = new DataView(expanded.buffer, expanded.byteOffset, expanded.byteLength)
 	const ov = new DataView(out.buffer)
-	for (let limb = 0; limb < 64; limb++) ov.setUint16(limb * 2, (hv.getUint16(limb * 2, false) + sign * ev.getUint16(limb * 2, false)) & 0xffff, false)
+	for (let limb = 0; limb < 64; limb++) ov.setUint16(limb * 2, (hv.getUint16(limb * 2, true) + sign * ev.getUint16(limb * 2, true)) & 0xffff, true)
 	return out
 }
 const foldMap = (map) => {

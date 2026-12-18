@@ -36,7 +36,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createHmac } from 'node:crypto'
+import { hkdfSync } from 'node:crypto'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -49,21 +49,21 @@ import { GroupsService } from '../dist/esm/services/groups.js'
 
 // HB-593 add. 9 (3.0.28): resync adoption judges hash/index-map
 // coherence, so fixtures carrying entries must fold their hash
-// the way the patcher does (HMAC-expanded MACs, limb-wise sum).
+// the way the patcher does. HB-1035 add. 49 (3.0.29): that fold
+// is the wire LT construction — HKDF-SHA256 expansion under the
+// recorded info string, summed limb-wise little-endian. The
+// previous HMAC-block/big-endian oracle folds the fill-8 MAC to
+// jeWuAk/z... where the donor construction gives FS6VcYz7...,
+// so adoption rightly refused the stale fixture hash.
 const foldHash = (macs) => {
-	const out = new Uint8Array(128)
+	const out = Buffer.alloc(128)
 	for (const mac of macs) {
-		const expanded = new Uint8Array(128)
-		for (let block = 0; block < 4; block++) {
-			expanded.set(createHmac('sha256', mac).update(new Uint8Array([block])).digest(), block * 32)
-		}
+		const expanded = Buffer.from(hkdfSync('sha256', mac, new Uint8Array(0), Buffer.from('WhatsApp Patch Integrity', 'utf8'), 128))
 		for (let limb = 0; limb < 64; limb++) {
-			const value = (((out[limb * 2] << 8) | out[limb * 2 + 1]) + ((expanded[limb * 2] << 8) | expanded[limb * 2 + 1])) & 0xffff
-			out[limb * 2] = value >> 8
-			out[limb * 2 + 1] = value & 0xff
+			out.writeUInt16LE((out.readUInt16LE(limb * 2) + expanded.readUInt16LE(limb * 2)) & 0xffff, limb * 2)
 		}
 	}
-	return out
+	return new Uint8Array(out)
 }
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code

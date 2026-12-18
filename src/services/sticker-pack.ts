@@ -523,13 +523,24 @@ export const buildStickerPack = async (
 		)
 		for (const entry of settled) {
 			if (entry !== undefined) {
-				prepared.push(entry)
+				// fix1417 (HB-795 addendum 86): dedupe by fileName
+				// first-wins, matching the wire encoder, so the ZIP
+				// never carries two entries under one name.
+				if (!prepared.some((kept) => kept.fileName === entry.fileName)) {
+					prepared.push(entry)
+				}
 			}
 		}
 	}
 
 	if (prepared.length === 0) {
 		return fail('invalid-sticker', 'no sticker survived validation or conversion')
+	}
+
+	// fix1417 (HB-795 addendum 86): a tray icon named like a
+	// sticker would make the archive ambiguous on extraction.
+	if (prepared.some((entry) => entry.fileName === trayIconFileName)) {
+		return fail('invalid-sticker', 'sticker pack tray icon name collides with a sticker file name')
 	}
 
 	const zip = buildStoredZip([

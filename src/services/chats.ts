@@ -717,6 +717,13 @@ export class ChatsService implements DomainService {
 		if (deleteValue === true && clearValue === true) {
 			throw new KernelError('service/invalid-request', 'chatModify delete and clear cannot be combined in one modification', {})
 		}
+		// fix1308: delete+star is the addendum-48 combination
+		// one branch later — the star patch ran after the
+		// delete and announced an update on a chat the same
+		// call deleted. Refuse the combination up front.
+		if (deleteValue === true && starRaw !== undefined) {
+			throw new KernelError('service/invalid-request', 'chatModify delete and star cannot be combined in one modification', {})
+		}
 		let star: { messageId: string; starred: boolean; fromMe: boolean; participant?: string } | undefined
 		if (starRaw !== undefined) {
 			// HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
@@ -1249,6 +1256,8 @@ export const TC_TOKEN_BUCKET_SECONDS = 604_800
 export const TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = TC_TOKEN_BUCKET_SECONDS
 /** HB-1069 addendum 2: distinct peers with tc-token work in flight (locks and issuances). */
 export const MAX_TC_TOKEN_IN_FLIGHT_PEERS = 256
+/** HB-1069 addendum 9 (fix1347): operations queued behind one peer's tc-token lock, the running head included. */
+export const MAX_TC_TOKEN_PEER_QUEUE_DEPTH = 32
 /** HB-1069: longest token bytes stored or attached. */
 export const MAX_TC_TOKEN_BYTES = 8192
 /** HB-1069: token nodes one issuance result examines. */
@@ -1291,6 +1300,8 @@ export interface TcTokenManagerDeps {
 	resolveIssuanceJid?: (jid: string, issueToLid: boolean) => Promise<string | undefined> | string | undefined
 	/** Issue tokens to the LID form instead of the PN form (default false). */
 	issueToLid?: boolean
+	/** Bound for one store call (ms); a store that never settles refuses structured instead of wedging the lock chains (fix1309). */
+	storeTimeoutMs?: number
 }
 
 const TC_TOKEN_BOT_PHONE = /^1313555\d{4}$|^131655500\d{2}$/
@@ -1460,6 +1471,7 @@ export class TcTokenManager {
 	private readonly resolveStorageJid: TcTokenManagerDeps['resolveStorageJid']
 	private readonly resolveIssuanceJid: TcTokenManagerDeps['resolveIssuanceJid']
 	private readonly issueToLid: boolean
+	private readonly storeTimeoutMs: number
 	private readonly inFlight = new Map<string, Promise<boolean>>()
 	// HB-1069 addendum 2: the read-modify-write cycles
 	// (entry store, expiry clear, index update) serialize
@@ -1467,6 +1479,13 @@ export class TcTokenManager {
 	// used to lose index entries and let an older token
 	// overwrite a newer one.
 	private readonly peerLocks = new Map<string, Promise<void>>()
+	// fix1347 (HB-1069 addendum 9): depth of each peer's
+	// lock chain, the running head included. The peer-count
+	// cap alone left one peer's chain unbounded — a store
+	// operation that never settles parked every later
+	// same-peer call as a retained promise node with no
+	// structured refusal.
+	private readonly peerLockDepths = new Map<string, number>()
 	private indexLock: Promise<void> = Promise.resolve()
 
 	private async withPeerLock<T>(storageJid: string, run: () => Promise<T>): Promise<T> {
@@ -1476,6 +1495,14 @@ export class TcTokenManager {
 			})
 		}
 
+		const depth = this.peerLockDepths.get(storageJid) ?? 0
+		if (depth >= MAX_TC_TOKEN_PEER_QUEUE_DEPTH) {
+			throw new KernelError('service/send-failed', 'too many tc-token operations already queued for this peer', {
+				limit: MAX_TC_TOKEN_PEER_QUEUE_DEPTH
+			})
+		}
+
+		this.peerLockDepths.set(storageJid, depth + 1)
 		const previous = this.peerLocks.get(storageJid) ?? Promise.resolve()
 		const settled = previous.then(
 			() => run(),
@@ -1489,6 +1516,13 @@ export class TcTokenManager {
 		try {
 			return await settled
 		} finally {
+			const remaining = (this.peerLockDepths.get(storageJid) ?? 1) - 1
+			if (remaining <= 0) {
+				this.peerLockDepths.delete(storageJid)
+			} else {
+				this.peerLockDepths.set(storageJid, remaining)
+			}
+
 			if (this.peerLocks.get(storageJid) === tracked) {
 				this.peerLocks.delete(storageJid)
 			}
@@ -1526,6 +1560,7 @@ export class TcTokenManager {
 		let resolveStorageJid: unknown
 		let resolveIssuanceJid: unknown
 		let issueToLid: unknown
+		let storeTimeoutMs: unknown
 		try {
 			depKeys = Object.keys(deps)
 			const record = deps as Record<string, unknown>
@@ -1535,6 +1570,7 @@ export class TcTokenManager {
 			resolveStorageJid = record['resolveStorageJid']
 			resolveIssuanceJid = record['resolveIssuanceJid']
 			issueToLid = record['issueToLid']
+			storeTimeoutMs = record['storeTimeoutMs']
 		} catch {
 			throw new KernelError('service/invalid-request', 'TcTokenManager deps could not be read', {})
 		}
@@ -1546,7 +1582,8 @@ export class TcTokenManager {
 				key !== 'now' &&
 				key !== 'resolveStorageJid' &&
 				key !== 'resolveIssuanceJid' &&
-				key !== 'issueToLid'
+				key !== 'issueToLid' &&
+				key !== 'storeTimeoutMs'
 			) {
 				throw new KernelError('service/invalid-request', `TcTokenManager received an unrecognised deps key: ${key}`, { key })
 			}
@@ -1591,6 +1628,13 @@ export class TcTokenManager {
 			throw new KernelError('service/invalid-request', 'TcTokenManager issueToLid must be a boolean when supplied', {})
 		}
 
+		if (
+			storeTimeoutMs !== undefined &&
+			(typeof storeTimeoutMs !== 'number' || !Number.isFinite(storeTimeoutMs) || storeTimeoutMs <= 0)
+		) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager storeTimeoutMs must be a positive finite number when supplied', {})
+		}
+
 		// HB-1004 addendum 311: the validated snapshot is
 		// what the manager keeps — the slots are bound to
 		// the deps record so a later flip cannot retarget
@@ -1607,6 +1651,31 @@ export class TcTokenManager {
 		}
 
 		this.issueToLid = (issueToLid as boolean | undefined) ?? false
+		this.storeTimeoutMs = Math.min(Math.trunc((storeTimeoutMs as number | undefined) ?? 30_000), 2_147_483_647)
+	}
+
+	// fix1309: every store call races a bound — one store
+	// write that never settles used to hold the single index
+	// chain (and its peer lock) forever, wedging every peer
+	// behind it. The timeout refuses structured and frees
+	// both chains; the late write, if it ever lands, is the
+	// store's own idempotent entry/index write.
+	private async boundedStore<T>(call: () => Promise<T>): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			return await Promise.race([
+				adoptThenable(call()),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(new KernelError('service/send-failed', 'the tc-token store did not settle within its bound', {}))
+					}, this.storeTimeoutMs)
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
 	}
 
 	private nowSeconds(): number {
@@ -1670,7 +1739,7 @@ export class TcTokenManager {
 
 	private async readStoredEntry(storageJid: string): Promise<StoredTcTokenEntry | undefined> {
 		try {
-			return decodeTcTokenEntry(await adoptThenable(this.storeGet(this.storageKey(storageJid))), this.nowSeconds())
+			return decodeTcTokenEntry(await this.boundedStore(() => this.storeGet(this.storageKey(storageJid))), this.nowSeconds())
 		} catch {
 			return undefined
 		}
@@ -1691,7 +1760,7 @@ export class TcTokenManager {
 	private async readStoredEntryForWrite(storageJid: string): Promise<StoredTcTokenEntry | undefined> {
 		let raw: string | undefined
 		try {
-			raw = await adoptThenable(this.storeGet(this.storageKey(storageJid)))
+			raw = await this.boundedStore(() => this.storeGet(this.storageKey(storageJid)))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -1709,7 +1778,7 @@ export class TcTokenManager {
 
 	private async writeStoredEntry(storageJid: string, entry: StoredTcTokenEntry): Promise<void> {
 		try {
-			await adoptThenable(this.storeSet(this.storageKey(storageJid), encodeTcTokenEntry(entry)))
+			await this.boundedStore(() => this.storeSet(this.storageKey(storageJid), encodeTcTokenEntry(entry)))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -1736,7 +1805,7 @@ export class TcTokenManager {
 		// corrupt stored index still reads as absent.
 		let raw: unknown
 		try {
-			raw = await adoptThenable(this.storeGet(this.storageKey(TC_TOKEN_INDEX_KEY)))
+			raw = await this.boundedStore(() => this.storeGet(this.storageKey(TC_TOKEN_INDEX_KEY)))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -1777,7 +1846,7 @@ export class TcTokenManager {
 		}
 
 		try {
-			await adoptThenable(this.storeSet(this.storageKey(TC_TOKEN_INDEX_KEY), JSON.stringify(index)))
+			await this.boundedStore(() => this.storeSet(this.storageKey(TC_TOKEN_INDEX_KEY), JSON.stringify(index)))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
