@@ -71,7 +71,16 @@ export declare class SendQueue {
     private readonly now;
     private readonly sleep;
     private readonly entries;
-    /** Per-chat last send-start stamps, pruned as their gap window expires (HB-858 addendum 17). */
+    /**
+     * Per-chat last send-start stamps, pruned as their gap
+     * window expires (HB-858 addendum 17). Each stamp
+     * carries its origin chatId (HB-858 addendum 21): the
+     * canonicalizer's answer can change between sends (a
+     * LID<->PN link learned later), and a stamp keyed only
+     * by the old answer was invisible to the next send's
+     * lookup. Stored keys are re-canonicalised at lookup
+     * (rekeyPacingState).
+     */
     private readonly lastChatStartAt;
     private readonly recentStarts;
     private lastGlobalStartAt;
@@ -133,6 +142,23 @@ export declare class SendQueue {
      * — a broken identity shim must not break the queue.
      */
     private pacingKey;
+    /**
+     * Re-canonicalise the stored pacing state (HB-858
+     * addendum 21): stamps and zombies are written under
+     * the canonicalizer's answer at write time, and the
+     * addendum 15 revalidation only catches a key that
+     * flips during an entry's own wait. A link learned
+     * BETWEEN sends left the earlier stamp/zombie under
+     * the old key — the next send computed the new key,
+     * its stamp lookup missed (the per-chat gap did not
+     * apply) and its zombie lookup missed (two port calls
+     * for one peer overlapped). Every stored record
+     * carries its origin chatId, so lookups re-key the
+     * records under the canonicalizer's current answer
+     * first: stamps merge keeping the latest start, and
+     * zombies landing on one key settle together.
+     */
+    private rekeyPacingState;
     /**
      * One send-port call (HB-676 addendum 99). With a port
      * timeout bound, the call races a queue-owned timer: the

@@ -85,8 +85,8 @@ test('item 71: a pkmsg carrying our own identity key is refused and pins nothing
 	const bBundle = await bundleOf(b)
 	const selfPkmsg = await craftSelfPkmsg(b, bBundle)
 	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'pkmsg', selfPkmsg)), 'signal/invalid-ciphertext')
-	assert.equal(await bStore.loadPeerIdentity(`${A_PEER}.1`), undefined, 'no pin was committed')
-	assert.equal(await bStore.loadSession(`${A_PEER}.1`), undefined, 'no session was stored')
+	assert.equal(await bStore.loadPeerIdentity(`${A_PEER}.0`), undefined, 'no pin was committed')
+	assert.equal(await bStore.loadSession(`${A_PEER}.0`), undefined, 'no session was stored')
 })
 
 test('item 71 control: the genuine peer still onboards after the refusal', async () => {

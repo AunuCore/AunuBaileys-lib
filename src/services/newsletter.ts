@@ -47,7 +47,17 @@ const QUERY_IDS = {
 	create: '8823471724422422',
 	updateMetadata: '24250201037901610',
 	metadata: '6563316087068696',
-	subscribers: '9783111038412085',
+	// HB-888 addendum 4: the subscribers binding that used
+	// to sit here (id 9783111038412085, path
+	// xwa2_newsletter_subscribers) is stale — in the
+	// current Web bundle that id is the
+	// pending-admin-invites query and the path does not
+	// exist in its response. The followers query id
+	// 27472091235714801 is recorded in spec
+	// (content-catalog, HB-888 addendum 4) but its count
+	// shape is not, so getSubscribers reads the count
+	// through the metadata binding below instead of
+	// guessing one from the followers response.
 	follow: '24404358912487870',
 	unfollow: '9767147403369991',
 	mute: '29766401636284406',
@@ -74,7 +84,6 @@ const DATA_PATHS = {
 	create: 'xwa2_newsletter_create',
 	update: 'xwa2_newsletter_update',
 	metadata: 'xwa2_newsletter',
-	subscribers: 'xwa2_newsletter_subscribers',
 	follow: 'xwa2_newsletter_join_v2',
 	unfollow: 'xwa2_newsletter_leave_v2',
 	mute: 'xwa2_newsletter_mute_v2',
@@ -837,7 +846,14 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	// Each field resolves independently: a thread field that is present
 	// wins, and one that is absent falls back to the flat field, so a
 	// partial thread_metadata never discards flat data wholesale.
-	const picture = (isRecord(threadPictureRaw) ? threadPictureRaw : undefined) ?? (isRecord(rawPictureRaw) ? rawPictureRaw : undefined)
+	// HB-609 addendum 118: the picture candidates stay a list —
+	// the thread record used to win the whole slot by mere
+	// presence, so a thread picture with an unbound path/id
+	// discarded a valid flat picture wholesale. Each picture
+	// field now resolves per candidate below, thread first.
+	const pictureCandidates = [threadPictureRaw, rawPictureRaw].filter(
+		(candidate): candidate is Record<string, unknown> => isRecord(candidate)
+	)
 	const subscribersRaw = threadSubscribers ?? rawSubscribers
 	const creationRaw = threadCreation ?? rawCreation
 	const metadata: NewsletterMetadata = { id }
@@ -860,14 +876,22 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	// the resolver accepts (a code, or a link carrying one,
 	// within the invite length cap); anything else names no
 	// invite and is omitted.
-	const inviteCandidate = stringValue(threadInviteRaw) ?? stringValue(rawInviteRaw)
+	// HB-609 addendum 118: the invite resolves to the first
+	// candidate that BINDS — presence alone used to win the
+	// slot, so an unbound thread invite ('not a code!')
+	// shadowed the valid flat invite behind it.
 	let invite: string | undefined
-	if (inviteCandidate !== undefined) {
+	for (const inviteCandidate of [stringValue(threadInviteRaw), stringValue(rawInviteRaw)]) {
+		if (inviteCandidate === undefined) {
+			continue
+		}
+
 		try {
 			extractNewsletterInviteCode(inviteCandidate)
 			invite = inviteCandidate
+			break
 		} catch {
-			invite = undefined
+			// Unbound candidate: the next one answers.
 		}
 	}
 
@@ -900,7 +924,7 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		metadata.subscribers = subscribers
 	}
 
-	if (picture) {
+	if (pictureCandidates.length > 0) {
 		// HB-878 addendum 24: the picture locator surfaced
 		// verbatim — a traversal path ('/v/../../etc/passwd')
 		// and 100k locators reached the host with no
@@ -909,19 +933,22 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		// accepts it, and the picture id only as a clean
 		// identifier; anything else is omitted like every
 		// other unbound field in this parser. The reads are
-		// guarded like the snapshot above.
-		const directPathRaw = hostRead(() => picture.direct_path)
-		const directPathCamelRaw = hostRead(() => picture.directPath)
-		const directPath = [stringValue(directPathRaw), stringValue(directPathCamelRaw)].find(
-			(candidate): candidate is string => candidate !== undefined && isValidMediaDirectPath(candidate)
-		)
+		// guarded like the snapshot above. HB-609 addendum
+		// 118: each field is judged per candidate (thread,
+		// then flat), so an unbound thread path/id no longer
+		// discards the valid flat one.
+		const directPath = pictureCandidates
+			.flatMap((picture) => [stringValue(hostRead(() => picture.direct_path)), stringValue(hostRead(() => picture.directPath))])
+			.find((candidate): candidate is string => candidate !== undefined && isValidMediaDirectPath(candidate))
 		if (directPath !== undefined) {
 			metadata.pictureDirectPath = directPath
 		}
 
-		const pictureIdRaw = hostRead(() => picture.id)
-		if (isCleanIdentifier(pictureIdRaw)) {
-			metadata.pictureId = pictureIdRaw
+		const pictureId = pictureCandidates
+			.map((picture) => hostRead(() => picture.id))
+			.find((candidate): candidate is string => isCleanIdentifier(candidate))
+		if (pictureId !== undefined) {
+			metadata.pictureId = pictureId
 		}
 	}
 
@@ -929,8 +956,12 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	// not free text — it binds to the clean-identifier
 	// shape (bounded, no whitespace/control bytes) like
 	// every other token this parser surfaces.
-	const verificationCandidate = stringValue(threadVerificationRaw) ?? stringValue(rawVerificationRaw)
-	const verification = isCleanIdentifier(verificationCandidate) ? verificationCandidate : undefined
+	// HB-609 addendum 118: verification likewise resolves
+	// to the first candidate that binds — an unbound thread
+	// value shadowed a valid flat 'verified'.
+	const verification = [stringValue(threadVerificationRaw), stringValue(rawVerificationRaw)].find(
+		(candidate): candidate is string => isCleanIdentifier(candidate)
+	)
 	if (verification !== undefined) {
 		metadata.verification = verification
 	}
@@ -1116,7 +1147,19 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 	// raw list first let 1024 unbound entries shadow the
 	// one real invite behind them. A separate examined
 	// budget bounds the scan.
-	const seenInvites = new Set<string>()
+	// HB-795 addendum 67: the dedupe key stopped at the
+	// channel jid — two invites for one channel naming
+	// DIFFERENT users are two invites, and a sparse {jid}
+	// entry shadowed the rich {jid, user_id, state} copy
+	// behind it. Identity is the bound tuple: entries
+	// key by (jid, userId), a sparse entry completes from
+	// a later rich copy of the same invite (first stated
+	// per field wins, the addendum 66 discipline), and
+	// distinct users stay distinct entries.
+	const invitesByJidUser = new Map<string, NewsletterPendingInvite>()
+	const sparseInviteByJid = new Map<string, NewsletterPendingInvite>()
+	const inviteJidsPresent = new Set<string>()
+	const stateOnlyInvites = new Set<string>()
 	let examinedInvites = 0
 	// HB-1004 addendum 254: the walk itself ran outside
 	// any guard — a throwing iterator/element getter
@@ -1155,13 +1198,57 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 			}
 
 			if (invite.jid !== undefined || invite.userId !== undefined || invite.state !== undefined) {
-				const inviteKey = invite.jid ?? JSON.stringify([invite.userId ?? '', invite.state ?? ''])
-				if (!seenInvites.has(inviteKey)) {
-					seenInvites.add(inviteKey)
-					invites.push(invite)
-					if (invites.length >= MAX_PENDING_INVITES) {
-						break
+				let pushed = false
+				if (invite.userId !== undefined) {
+					const inviteKey = `${invite.jid ?? ''}|${invite.userId}`
+					const existing = invitesByJidUser.get(inviteKey)
+					if (existing !== undefined) {
+						if (existing.jid === undefined && invite.jid !== undefined) {
+							existing.jid = invite.jid
+							inviteJidsPresent.add(invite.jid)
+						}
+
+						if (existing.state === undefined && invite.state !== undefined) {
+							existing.state = invite.state
+						}
+					} else if (invite.jid !== undefined && sparseInviteByJid.has(invite.jid)) {
+						const sparse = sparseInviteByJid.get(invite.jid) as NewsletterPendingInvite
+						sparse.userId = invite.userId
+						if (sparse.state === undefined && invite.state !== undefined) {
+							sparse.state = invite.state
+						}
+
+						sparseInviteByJid.delete(invite.jid)
+						invitesByJidUser.set(inviteKey, sparse)
+					} else {
+						invitesByJidUser.set(inviteKey, invite)
+						if (invite.jid !== undefined) {
+							inviteJidsPresent.add(invite.jid)
+						}
+
+						invites.push(invite)
+						pushed = true
 					}
+				} else if (invite.jid !== undefined) {
+					if (inviteJidsPresent.has(invite.jid)) {
+						const sparse = sparseInviteByJid.get(invite.jid)
+						if (sparse !== undefined && sparse.state === undefined && invite.state !== undefined) {
+							sparse.state = invite.state
+						}
+					} else {
+						inviteJidsPresent.add(invite.jid)
+						sparseInviteByJid.set(invite.jid, invite)
+						invites.push(invite)
+						pushed = true
+					}
+				} else if (invite.state !== undefined && !stateOnlyInvites.has(invite.state)) {
+					stateOnlyInvites.add(invite.state)
+					invites.push(invite)
+					pushed = true
+				}
+
+				if (pushed && invites.length >= MAX_PENDING_INVITES) {
+					break
 				}
 			}
 		}
@@ -2522,21 +2609,20 @@ export class NewsletterService implements DomainService {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
 		const channelJid = canonicalNewsletterJid(jid, 'getSubscribers requires a channel JID')
 
-		const raw = await this.iq.queryMex<unknown>({ newsletter_id: channelJid }, QUERY_IDS.subscribers, DATA_PATHS.subscribers)
-		if (!isRecord(raw) || raw.subscribers === undefined) {
-			throw new KernelError('service/invalid-response', 'newsletter subscribers payload carried no count', {})
+		// HB-888 addendum 4: the dedicated subscribers
+		// binding is stale (its query id now names the
+		// pending-admin-invites query), so the count comes
+		// from the recorded metadata query, whose
+		// thread_metadata.subscribers_count the metadata
+		// parser already judges. HB-888's discipline is
+		// unchanged: a count the payload does not carry —
+		// or carries unusably, which the parser refuses —
+		// never surfaces as a fabricated zero.
+		const metadata = await this.getNewsletterMetadata(channelJid)
+		if (metadata.subscribers === undefined) {
+			throw new KernelError('service/invalid-response', 'newsletter metadata payload carried no subscribers count', {})
 		}
 
-		// HB-888: sanitizeInt collapsed a present-but-garbage count
-		// ("abc", -5, null) to its 0 fallback, surfacing a
-		// fabricated "this channel has 0 subscribers" fact. A
-		// count that is not a finite non-negative number refuses
-		// the payload instead.
-		const subscribers = strictNonNegativeInt(raw.subscribers)
-		if (subscribers === undefined) {
-			throw new KernelError('service/invalid-response', 'newsletter subscribers payload carried an unusable count', {})
-		}
-
-		return { subscribers }
+		return { subscribers: metadata.subscribers }
 	}
 }

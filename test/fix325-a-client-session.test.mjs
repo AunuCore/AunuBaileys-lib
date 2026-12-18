@@ -151,7 +151,7 @@ test('item 218 / HB-1035 add. 30: a peer-origin key share never enters the key s
 	const rig = await startFakeServer({ script: replyIq })
 	const store = makeStore()
 	const client = makeClient(rig, store, { initialCreds: registeredRaw() })
-	const share = [{ keyId: Buffer.from('peer-key', 'utf8'), keyData: new Uint8Array(32).fill(9), timestamp: 1765000000 }]
+	const share = [{ keyId: Buffer.from('peer-key', 'utf8'), keyData: Uint8Array.from({ length: 32 }, (_, i) => (9 + i * 7) & 0xff), timestamp: 1765000000 }]
 	try {
 		await client.connect()
 		await client.noteAppStateSyncKeyShare(share, { fromSelf: false })
@@ -172,8 +172,8 @@ test('item 216 / HB-1035 add. 29: a future-dated key record cannot outrank the g
 	const client = makeClient(rig, store, { initialCreds: registeredRaw() })
 	const futureId = Buffer.from('future-key', 'utf8')
 	const genuineId = Buffer.from('genuine-key', 'utf8')
-	const futureData = new Uint8Array(32).fill(0xaa)
-	const genuineData = new Uint8Array(32).fill(0xbb)
+	const futureData = Uint8Array.from({ length: 32 }, (_, i) => (0xaa + i * 13) & 0xff)
+	const genuineData = Uint8Array.from({ length: 32 }, (_, i) => (0xbb + i * 13) & 0xff)
 	try {
 		await client.connect()
 		await client.noteAppStateSyncKeyShare([{ keyId: futureId, keyData: futureData, timestamp: 4102444800 }], { fromSelf: true })
@@ -409,14 +409,14 @@ test('item 275 / HB-1035 add. 33: one out-of-domain share entry cannot kill the 
 	client.events.on('appstate-key-share', (payload) => intakes.push(payload))
 	try {
 		await client.connect()
-		const good = { keyId: Buffer.from('good-key', 'utf8'), keyData: new Uint8Array(32).fill(7), timestamp: 1765000000 }
-		await client.noteAppStateSyncKeyShare([good, { keyId: Buffer.from('future-key', 'utf8'), keyData: new Uint8Array(32).fill(8), timestamp: 4102444801 }], { fromSelf: true })
+		const good = { keyId: Buffer.from('good-key', 'utf8'), keyData: Uint8Array.from({ length: 32 }, (_, i) => (7 + i * 7) & 0xff), timestamp: 1765000000 }
+		await client.noteAppStateSyncKeyShare([good, { keyId: Buffer.from('future-key', 'utf8'), keyData: Uint8Array.from({ length: 32 }, (_, i) => (8 + i * 7) & 0xff), timestamp: 4102444801 }], { fromSelf: true })
 		assert.equal(store.saved?.appStateSyncKeys?.length, 1, 'the valid key lands beside the out-of-domain entry')
 		assert.equal(store.saved?.appStateSyncKeys?.[0]?.keyId, good.keyId.toString('base64'))
 		assert.deepEqual(intakes.at(-1), { accepted: 1, skipped: 1 })
 		await client.noteAppStateSyncKeyShare(
 			[
-				{ keyId: Buffer.from('good-key-2', 'utf8'), keyData: new Uint8Array(32).fill(9), timestamp: 1765000001 },
+				{ keyId: Buffer.from('good-key-2', 'utf8'), keyData: Uint8Array.from({ length: 32 }, (_, i) => (9 + i * 11) & 0xff), timestamp: 1765000001 },
 				{ keyId: Buffer.from('short-key', 'utf8'), keyData: new Uint8Array(16).fill(9), timestamp: 1765000001 }
 			],
 			{ fromSelf: true }
@@ -441,14 +441,14 @@ test('item 276 / HB-1035 add. 34: cap eviction follows selection rank, not arriv
 	const client = makeClient(rig, store, { initialCreds: registeredRaw() })
 	try {
 		await client.connect()
-		const active = { keyId: Buffer.from('active-key', 'utf8'), keyData: new Uint8Array(32).fill(3), timestamp: 1765001000 }
+		const active = { keyId: Buffer.from('active-key', 'utf8'), keyData: Uint8Array.from({ length: 32 }, (_, i) => (3 + i * 7) & 0xff), timestamp: 1765001000 }
 		await client.noteAppStateSyncKeyShare([active], { fromSelf: true })
 		const historical = []
 		for (let index = 0; index < 16; index += 1) {
 			// Batch 3.0.25 amendment (HB-974 add. 58): fill(index)
 		// made hist-0's keyData all-zero, which the creds
 		// boundary now refuses as public-constant material.
-		historical.push({ keyId: Buffer.from(`hist-${index}`, 'utf8'), keyData: new Uint8Array(32).fill(index + 1), timestamp: 1765000000 - index })
+		historical.push({ keyId: Buffer.from(`hist-${index}`, 'utf8'), keyData: Uint8Array.from({ length: 32 }, (_, i) => (index + 1 + i * 7) & 0xff), timestamp: 1765000000 - index })
 		}
 
 		await client.noteAppStateSyncKeyShare(historical, { fromSelf: true })

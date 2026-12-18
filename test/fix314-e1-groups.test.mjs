@@ -36,6 +36,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHmac } from 'node:crypto'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -44,6 +45,26 @@ import { ChatsService } from '../dist/esm/services/chats.js'
 import { CommunitiesService, parseCommunityNode } from '../dist/esm/services/communities.js'
 import { ContactsService } from '../dist/esm/services/contacts.js'
 import { GroupsService } from '../dist/esm/services/groups.js'
+
+
+// HB-593 add. 9 (3.0.28): resync adoption judges hash/index-map
+// coherence, so fixtures carrying entries must fold their hash
+// the way the patcher does (HMAC-expanded MACs, limb-wise sum).
+const foldHash = (macs) => {
+	const out = new Uint8Array(128)
+	for (const mac of macs) {
+		const expanded = new Uint8Array(128)
+		for (let block = 0; block < 4; block++) {
+			expanded.set(createHmac('sha256', mac).update(new Uint8Array([block])).digest(), block * 32)
+		}
+		for (let limb = 0; limb < 64; limb++) {
+			const value = (((out[limb * 2] << 8) | out[limb * 2 + 1]) + ((expanded[limb * 2] << 8) | expanded[limb * 2 + 1])) & 0xffff
+			out[limb * 2] = value >> 8
+			out[limb * 2 + 1] = value & 0xff
+		}
+	}
+	return out
+}
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
 
@@ -540,7 +561,7 @@ test('HB-1004 add. 44: appstate spec and resync snapshot flipping getters once',
 
 	const snapshot = getterObject({
 		version: flipping(5, -9),
-		hash: flipping(new Uint8Array(128).fill(7), new Uint8Array(4)),
+		hash: flipping(foldHash([new Uint8Array(32).fill(8)]), new Uint8Array(4)),
 		indexValueMap: flipping(new Map([['a', new Uint8Array(32).fill(8)]]), 'bogus')
 	})
 	patcher.resyncCollection('regular_low', snapshot)

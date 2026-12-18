@@ -34,7 +34,7 @@ import { EngineSignalProvider } from '../dist/esm/signal/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
 const KEY_ID = Buffer.from('appstate-key-1', 'utf8')
-const KEY_DATA = Buffer.alloc(32, 0x2a)
+const KEY_DATA = Buffer.from(Array.from({ length: 32 }, (_, i) => (0x2a + i * 13) & 0xff))
 const HASH_WIDTH = 128
 
 // ---- oracle (same recorded constructions as fix322) --------------------------

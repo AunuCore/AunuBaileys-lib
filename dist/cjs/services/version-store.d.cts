@@ -27,6 +27,14 @@ export interface VersionStore {
 export declare const compareVersions: (a: number[], b: number[]) => number;
 /** The newer of two versions (the first wins ties). */
 export declare const newerVersion: (a: number[], b: number[]) => number[];
-/** Create a version memory store (recorded surface, entry J). */
+/**
+ * Create a version memory store (recorded surface, entry J).
+ * Instances over one storage or file in this process —
+ * including instances from the package's other module copy
+ * (dual ESM+CJS) — share one commit chain (HB-1000 addendum
+ * 11), so concurrent resolves never regress the remembered
+ * floor. Separate processes over one file are NOT
+ * coordinated: run one writer process per memory file.
+ */
 export declare const createVersionStore: (options: VersionStoreOptions) => VersionStore;
 //# sourceMappingURL=version-store.d.ts.map

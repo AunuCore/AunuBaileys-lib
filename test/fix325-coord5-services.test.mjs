@@ -187,8 +187,8 @@ class SlowStore {
 	}
 }
 
-const issuanceResult = (t, byte = 1) =>
-	node('iq', { type: 'result' }, [node('tokens', {}, [node('token', { type: 'trusted_contact', t: String(t), jid: '628999@s.whatsapp.net' }, new Uint8Array([byte]))])])
+const issuanceResult = (t, byte = 1, jid = PEER_A) =>
+	node('iq', { type: 'result' }, [node('tokens', {}, [node('token', { type: 'trusted_contact', t: String(t), jid }, new Uint8Array([byte]))])])
 
 test('item 314: a far-future tc-token timestamp is not stored and issuance stays due', async () => {
 	const store = new SlowStore()
@@ -245,7 +245,7 @@ test('item 315: concurrent stores for different peers both land in the index', a
 	const manager = new TcTokenManager({ store, now: () => NOW_MS, query: async () => issuanceResult(NOW_S) })
 	const [a, b] = await Promise.all([
 		manager.storeTcTokenFromResult(issuanceResult(NOW_S, 1), PEER_A),
-		manager.storeTcTokenFromResult(issuanceResult(NOW_S, 2), PEER_B)
+		manager.storeTcTokenFromResult(issuanceResult(NOW_S, 2, PEER_B), PEER_B)
 	])
 	assert.equal(a, true)
 	assert.equal(b, true)

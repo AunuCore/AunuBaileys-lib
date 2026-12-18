@@ -564,12 +564,12 @@ test('HB-614 add. 12: a bare <registration> that mismatches the stored session r
 	seedOutbound(store, B_JID, 'm1')
 	// The stored session was established under registration 1111;
 	// the reinstalled peer now stamps 9999.
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
+	signal.sessionInfoByPeer.set(`${B_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
 
 	port.inject(retryReceipt(B_JID, 'm1', regOnlyChildren(9999)))
 	await waitFor(() => events.retryUnresolvable.length === 1, 'the first receipt answered with the no-session diagnosis')
 	// HB-1045: one reset event deletes both session candidates.
-	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, B_PEER], 'the stale session was reset exactly once')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, `${B_PEER}.1`], 'the stale session was reset exactly once')
 	assert.equal(port.messagesTo(B_JID).length, 0, 'no re-send left under the stale session')
 
 	// A second identical receipt: the session is already gone, so
@@ -577,7 +577,7 @@ test('HB-614 add. 12: a bare <registration> that mismatches the stored session r
 	// (the pre-send failure rolls the charge back).
 	port.inject(retryReceipt(B_JID, 'm1', regOnlyChildren(9999)))
 	await waitFor(() => events.retryUnresolvable.length === 2, 'the second receipt answered the same way')
-	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, B_PEER], 'no second reset: no stored session remains to reset')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, `${B_PEER}.1`], 'no second reset: no stored session remains to reset')
 	assert.equal(port.messagesTo(B_JID).length, 0)
 
 	// The peer's next receipt carries its fresh bundle: it is
@@ -586,7 +586,7 @@ test('HB-614 add. 12: a bare <registration> that mismatches the stored session r
 	port.inject(retryReceipt(B_JID, 'm1', bundleChildrenWithReg(9999)))
 	await waitFor(() => port.messagesTo(B_JID).length === 1, 'the bundle-carrying receipt was answered with a re-send')
 	assert.deepEqual(signal.bundlePeerIds, [`${B_PEER}.0`], 'the fresh bundle was injected')
-	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, B_PEER], 'the bundle path never resets')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`, `${B_PEER}.1`], 'the bundle path never resets')
 	service.dispose()
 })
 
@@ -597,19 +597,19 @@ test('HB-614 add. 12 controls: a matching registration, a stored registration of
 	seedOutbound(store, B_JID, 'm3')
 
 	// Matching registration: ordinary re-send, no reset.
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-1' })
+	signal.sessionInfoByPeer.set(`${B_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-B-1' })
 	port.inject(retryReceipt(B_JID, 'm1', regOnlyChildren(1111)))
 	await waitFor(() => port.messagesTo(B_JID).length === 1, 'matching registration re-sent')
 	assert.deepEqual(signal.resetPeerIds, [])
 
 	// Stored registration 0 is "unknown", not a mismatch.
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 0, baseKey: 'BASE-B-1' })
+	signal.sessionInfoByPeer.set(`${B_PEER}.0`, { registrationId: 0, baseKey: 'BASE-B-1' })
 	port.inject(retryReceipt(B_JID, 'm2', regOnlyChildren(9999)))
 	await waitFor(() => port.messagesTo(B_JID).length === 2, 'zero stored registration re-sent')
 	assert.deepEqual(signal.resetPeerIds, [])
 
 	// A receipt WITH a bundle rebuilds through the bundle path.
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-1' })
+	signal.sessionInfoByPeer.set(`${B_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-B-1' })
 	port.inject(retryReceipt(B_JID, 'm3', bundleChildrenWithReg(9999)))
 	await waitFor(() => port.messagesTo(B_JID).length === 3, 'bundle receipt re-sent')
 	assert.deepEqual(signal.resetPeerIds, [])
@@ -622,7 +622,7 @@ test('HB-614 add. 12 controls: a matching registration, a stored registration of
 test('HB-905: an unchanged base key across the retry loop resets the session when the cap is reached', async () => {
 	const { events, port, signal, store, service } = makeService()
 	seedOutbound(store, B_JID, 'm4')
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-1' })
+	signal.sessionInfoByPeer.set(`${B_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-B-1' })
 
 	// All five re-sends leave under the same base key — the reset
 	// must NOT fire mid-loop: v3 never fetches a bundle on the
@@ -642,19 +642,19 @@ test('HB-905: an unchanged base key across the retry loop resets the session whe
 	port.inject(retryReceipt(B_JID, 'm4'))
 	await waitFor(() => events.retryNotFound.some((event) => event.reason === 'retry-limit'), 'the sixth receipt hit the cap')
 	assert.equal(port.messagesTo(B_JID).length, 5)
-	assert.deepEqual(signal.resetPeerIds, [B_PEER], 'exactly one reset, at the cap')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`], 'exactly one reset, at the cap')
 	// A seventh receipt is still refused, but the reset does not
 	// re-arm inside the same series.
 	port.inject(retryReceipt(B_JID, 'm4'))
 	await settle(50)
-	assert.deepEqual(signal.resetPeerIds, [B_PEER], 'the reset did not re-arm inside the same series')
+	assert.deepEqual(signal.resetPeerIds, [`${B_PEER}.0`], 'the reset did not re-arm inside the same series')
 	service.dispose()
 })
 
 test('HB-905 control: a base key that CHANGES between retries (a genuine rebuild) never resets', async () => {
 	const { events, port, signal, store, service } = makeService()
 	seedOutbound(store, C_JID, 'mc')
-	signal.sessionInfoByPeer.set(C_PEER, { registrationId: 1111, baseKey: 'BASE-C-1' })
+	signal.sessionInfoByPeer.set(`${C_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-C-1' })
 	port.inject(retryReceipt(C_JID, 'mc'))
 	await waitFor(() => port.messagesTo(C_JID).length === 1, 'first re-send left')
 	port.inject(retryReceipt(C_JID, 'mc'))
@@ -662,7 +662,7 @@ test('HB-905 control: a base key that CHANGES between retries (a genuine rebuild
 	// The peer genuinely rebuilt before the third receipt: the
 	// stored base key is new, so the cap-exhaustion reset must
 	// not fire.
-	signal.sessionInfoByPeer.set(C_PEER, { registrationId: 1111, baseKey: 'BASE-C-2' })
+	signal.sessionInfoByPeer.set(`${C_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-C-2' })
 	for (let i = 3; i <= 5; i++) {
 		port.inject(retryReceipt(C_JID, 'mc'))
 		await waitFor(() => port.messagesTo(C_JID).length === i, `re-send ${i} left`)
@@ -965,7 +965,7 @@ test('HB-910 add. 1 control: a clean re-send with identical content still resolv
 
 test('HB-910 add. 1: a retry receipt for a colliding id is still answered with a re-send of OUR message (HB-694)', async () => {
 	const { events, port, signal, store, service } = makeService()
-	signal.sessionInfoByPeer.set(B_PEER, { registrationId: 1111, baseKey: 'BASE-B-1' })
+	signal.sessionInfoByPeer.set(`${B_PEER}.0`, { registrationId: 1111, baseKey: 'BASE-B-1' })
 	await service.send(B_JID, text('outbound-collide'), { messageId: 'COLLIDE-1' })
 	seedInbound(store, B_JID, 'COLLIDE-1', 'inbound-collide')
 	port.inject(retryReceipt(B_JID, 'COLLIDE-1'))

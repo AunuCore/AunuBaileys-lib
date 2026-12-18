@@ -116,14 +116,6 @@ export interface GroupInviteMessageInput {
     inviteCode: string;
     inviteExpiration?: number;
 }
-/**
- * HB-1081: the per-participant outcome and approval-request
- * parsers shared by the group and community surfaces — the
- * membership_requests_action / membership_approval_requests
- * wire is one shape for both, so one parser serves both
- * (moved here from the community service when the group
- * join-request surface was allocated).
- */
 /** Cap on membership-approval requests read from one response. */
 export declare const MAX_APPROVAL_REQUESTS = 1024;
 /** Read the per-participant outcomes under one named response node. */
@@ -151,12 +143,6 @@ export declare const fillMissingOutcomes: (outcomes: ParticipantOutcome[], parti
 export declare const parseApprovalRequestRecords: (node: BinaryNode, examinedBudget?: {
     remaining: number;
 }, errorCode?: string) => Record<string, string>[];
-/**
- * HB-794: callers never receive the cached object itself — a host that
- * mutates a returned metadata would otherwise poison the cache for
- * every later fetch. GroupMetadata is a flat record plus a flat
- * participant list, so a two-level copy is a complete copy.
- */
 export declare const copyGroupMetadata: (metadata: GroupMetadata) => GroupMetadata;
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number, pinnedId?: string, examinedBudget?: {

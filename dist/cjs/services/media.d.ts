@@ -2,7 +2,7 @@ import type { TypedBus } from '../bus/bus.js';
 import type { SessionPort } from '../client/client.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
-export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video' | 'group-history' | 'md-msg-hist';
+export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'gif' | 'ptt' | 'product' | 'thumbnail-image' | 'thumbnail-video' | 'group-history' | 'md-msg-hist' | 'md-app-state' | 'sticker-pack' | 'thumbnail-sticker-pack';
 /**
  * D-1703-B: newsletter (channel) upload paths, recorded apart from
  * the regular /mms/ paths. The four recorded media kinds have a

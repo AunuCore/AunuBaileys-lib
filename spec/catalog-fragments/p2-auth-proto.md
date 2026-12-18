@@ -41,6 +41,20 @@ atasnya dengan awalan namespace (`<namespace>:`), sehingga:
 | `use-mongo-auth-state` | `useMongoAuthState(collection, options?)` | Dokumen `{_id: kunci, value: string}`; upsert `updateOne(..., {upsert:true})` | Host menyuntikkan koleksi minimal (`MongoAuthCollection`: `findOne`/`updateOne`/`deleteOne`/`find`) |
 | `use-redis-auth-state` | `useRedisAuthState(client, options?)` | Satu kunci redis per entri, diawali awalan backend yang dapat dikonfigurasi (`keyPrefix`, bawaan `auth:`); daftar via `keys(<prefix>*)` | Host menyuntikkan klien minimal (`RedisAuthClient`: `get`/`set`/`del`/`keys`) |
 | `auth-store` | `makeAuthStateFromStore(store, options?)` | Adapter generik di atas `AuthKeyValueStore` mana pun (termasuk backend di atas dan `MemoryAuthKeyValueStore` in-tree) | — |
+| `use-object-storage-auth-state` | `useObjectStorageAuthState(client, options?)` | Satu objek per entri, kunci objek berawalan `keyPrefix` (bawaan `auth:`); daftar via `listObjects(<prefix>)` | Host menyuntikkan klien objek minimal (`ObjectStorageClient`: `getObject`/`putObject`/`deleteObject`/`listObjects`); klien referensi in-tree `InMemoryObjectStorageClient` membuktikan kontraknya offline |
+
+Alokasi object-storage (HB-1089): backend S3/R2-class
+teralokasi di atas port klien objek minimal itu; D1/SQL-shaped
+sudah tercakup backend SQL dan tidak memakai port ini.
+Semantik konsistensi yang tercatat: put satu objek adalah
+unit atomiknya (S3/R2 menjawab read-after-write untuknya),
+tidak ada transaksi multi-kunci, dan tidak ada lock
+antar-proses — antrean adapter menserialkan tulis satu
+proses; proses kedua yang menulis namespace sama memerlukan
+lock eksternal milik host (residu tercatat, bukan dijanjikan
+backend). Kegagalan driver diteruskan lewat funnel backend
+yang sama dengan backend lain; jawaban non-string dari klien
+ditolak `auth-state/corrupt-record`.
 
 Aturan bersama:
 

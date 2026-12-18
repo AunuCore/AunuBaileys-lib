@@ -105,7 +105,7 @@ test('HB-873: a reseed at the top of the signed pre-key id space stores no out-o
 	assert.equal(top.keyId, 2_147_483_647)
 
 	const seed = await freshSeed()
-	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/invalid-argument'))
+	await assert.rejects(() => b.reseedIdentity(seed), hasCode('signal/signed-pre-key-id-exhausted'))
 	await assert.rejects(() => store.loadSignedPreKey(2_147_483_648), hasCode('signal/invalid-record'), 'no record is reachable under 2^31')
 
 	// The failed reseed rolled back (HB-863): the original identity
@@ -172,12 +172,12 @@ test('HB-890: a reseed to a different identity drops the stored 1:1 sessions and
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, hello.kind, hello.body)), 'hello')
 	const back = await b.encryptForPeer(A_ID, enc.encode('hi'))
 	assert.equal(dec.decode(await a.decryptFromPeer(B_ID, back.kind, back.body)), 'hi')
-	assert.ok(await storeB.loadSession('628111.1'), 'session exists before the reseed')
-	assert.ok(await storeB.loadPeerIdentity('628111.1'), 'pin exists before the reseed')
+	assert.ok(await storeB.loadSession('628111.0'), 'session exists before the reseed')
+	assert.ok(await storeB.loadPeerIdentity('628111.0'), 'pin exists before the reseed')
 
 	await b.reseedIdentity(await freshSeed())
-	assert.equal(await storeB.loadSession('628111.1'), undefined, 'the reseed dropped the session record')
-	assert.equal(await storeB.loadPeerIdentity('628111.1'), undefined, 'the reseed dropped the peer pin')
+	assert.equal(await storeB.loadSession('628111.0'), undefined, 'the reseed dropped the session record')
+	assert.equal(await storeB.loadPeerIdentity('628111.0'), undefined, 'the reseed dropped the peer pin')
 
 	// Recovery: the peer resets its side (the documented HB-570
 	// recovery) and a fresh bundle under the new identity
@@ -198,11 +198,11 @@ test('HB-890 control: a reseed to the SAME identity keeps the stored sessions un
 	await pairFromBundle(a, b, await bundleFor(b))
 	const hello = await a.encryptForPeer(B_ID, enc.encode('hello'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, hello.kind, hello.body)), 'hello')
-	const sessionBefore = await storeB.loadSession('628111.1')
+	const sessionBefore = await storeB.loadSession('628111.0')
 	assert.ok(sessionBefore)
 
 	await b.reseedIdentity({ identity: await b.identityKeyPair(), registrationId: await b.registrationId() })
-	assert.equal(await storeB.loadSession('628111.1'), sessionBefore, 'the no-op reseed left the record byte-identical')
+	assert.equal(await storeB.loadSession('628111.0'), sessionBefore, 'the no-op reseed left the record byte-identical')
 	const next = await a.encryptForPeer(B_ID, enc.encode('still alive'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, next.kind, next.body)), 'still alive')
 })
@@ -410,7 +410,7 @@ test('HB-695 add.5: a retired-id list evicted from the provider map is re-read f
 	// and the store's delete+set moves K to the end of its own
 	// retired map, so the store cap will not evict K either.
 	await r.processGroupDistribution(GK, S_ID, await dist(3, GK))
-	const kStateKey = `peer:${GK}:${S_ID}.1`
+	const kStateKey = `peer:${GK}:${S_ID}.0`
 	const kSlot = await storeR.loadRetiredSenderKeyIds(kStateKey)
 	assert.equal(kSlot.length, 2, 'the durable slot holds both retired ids for K')
 

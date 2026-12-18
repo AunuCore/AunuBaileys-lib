@@ -137,7 +137,7 @@ test('HB-880 control: a fully valid multi-key modification still applies every k
 		{ name: 'chats.update', payload: { chats: [{ id: CHAT, pinned: true }] } },
 		{ name: 'chats.update', payload: { chats: [{ id: CHAT, muteEnd: null }] } },
 		{ name: 'chats.update', payload: { chats: [{ id: CHAT, markRead: true }] } },
-		{ name: 'chats.update', payload: { chats: [{ id: CHAT }] } }
+		{ name: 'chats.update', payload: { chats: [{ id: CHAT, star: { messageId: 'M1', starred: true, fromMe: false } }] } }
 	])
 })
 

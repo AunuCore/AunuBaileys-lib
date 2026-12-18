@@ -705,6 +705,18 @@ export class ChatsService implements DomainService {
 		const markRead = markReadRaw !== undefined ? requireBoolean(markReadRaw, 'markRead') : undefined
 		const deleteValue = deleteRaw !== undefined ? requireBoolean(deleteRaw, 'delete') : undefined
 		const clearValue = clearRaw !== undefined ? requireBoolean(clearRaw, 'clear') : undefined
+		// HB-729 addendum 48: delete and clear in one
+		// modification contradict each other — the
+		// fixed apply order sent the clear patch and
+		// its chats.update {cleared:true} after the
+		// chats.delete for the same chat, announcing
+		// a change on a chat the same call deleted.
+		// The combination refuses up front, like the
+		// other boundary judgements; delete:false or
+		// clear:false beside the other stays legal.
+		if (deleteValue === true && clearValue === true) {
+			throw new KernelError('service/invalid-request', 'chatModify delete and clear cannot be combined in one modification', {})
+		}
 		let star: { messageId: string; starred: boolean; fromMe: boolean; participant?: string } | undefined
 		if (starRaw !== undefined) {
 			// HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
@@ -895,7 +907,21 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.star,
 				actionInner: boolAction(star.starred)
 			}, epochAtSend)
-			this.emitEvent('chats.update', { chats: [{ id: chatId }] }, epochAtSend)
+			// HB-672 addendum 10 (fix1239): the emit carries
+			// the star fact that landed — message, direction,
+			// authorship — like every sibling branch above,
+			// so a bus follower can apply it without refetch.
+			this.emitEvent('chats.update', {
+				chats: [{
+					id: chatId,
+					star: {
+						messageId: star.messageId,
+						starred: star.starred,
+						fromMe: star.fromMe,
+						...(star.participant !== undefined ? { participant: star.participant } : {})
+					}
+				}]
+			}, epochAtSend)
 			applied = true
 		}
 
@@ -1102,7 +1128,10 @@ export class ChatsService implements DomainService {
 				actionField: SYNC_ACTION_FIELD.favorites,
 				actionInner: writer.finish()
 			}, epochAtSend)
-			this.emitEvent('chats.update', { chats: batch.map((id) => ({ id })) }, epochAtSend)
+			// HB-672 addendum 10 (fix1239): SET and REMOVE
+			// emit the direction that landed per chat —
+			// favorites has no read API to refetch from.
+			this.emitEvent('chats.update', { chats: batch.map((id) => ({ id, favorite: operation === 'SET' })) }, epochAtSend)
 		}
 	}
 
@@ -1721,8 +1750,16 @@ export class TcTokenManager {
 				const parsed: unknown = JSON.parse(raw)
 				if (isArrayValue(parsed)) {
 					for (const entry of parsed as unknown[]) {
-						if (typeof entry === 'string' && canonicalTcUserAddressOf(entry) !== undefined && !index.includes(entry)) {
-							index.push(entry)
+						// HB-1069 addendum 7 (fix1240): the
+						// index stores the canonical form —
+						// pushing the raw entry kept a
+						// non-canonical spelling beside its
+						// canonical twin, two slots for one
+						// peer, and canonical-matching sweeps
+						// skipped the raw entry.
+						const canonical = typeof entry === 'string' ? canonicalTcUserAddressOf(entry) : undefined
+						if (canonical !== undefined && !index.includes(canonical)) {
+							index.push(canonical)
 						}
 					}
 				}
@@ -1842,7 +1879,10 @@ export class TcTokenManager {
 	/**
 	 * Store the token an issuance result carried. The
 	 * fallback JID (the storage JID the issuance was for)
-	 * wins over the token node's own jid attribute; the
+	 * wins over the token node's own jid attribute when
+	 * both name the same peer (LID-vs-PN form); a token
+	 * node naming a DIFFERENT peer is never stored under
+	 * the fallback (HB-1069 addendum 6, fix1238). The
 	 * incoming timestamp is required and a newer timestamp
 	 * wins over the stored one. Answers whether a token
 	 * was stored.
@@ -1873,6 +1913,23 @@ export class TcTokenManager {
 			const timestamp = strictTcTimestamp(attrOf(tokenNode, 't'), this.nowSeconds())
 			if (timestamp === undefined) {
 				continue
+			}
+
+			// HB-1069 addendum 6 (fix1238): bind the token
+			// to the peer its node names. A present jid is
+			// canonicalised and resolved through the same
+			// storage resolution as the fallback; only a
+			// resolution landing on the destination
+			// storage JID may store. An absent jid keeps
+			// the fallback; a present-but-unbindable jid
+			// (non-canonical, or another peer) stores
+			// nothing.
+			const nodeJid = attrOf(tokenNode, 'jid')
+			if (nodeJid !== undefined) {
+				const canonicalNodeJid = canonicalTcUserAddressOf(nodeJid)
+				if (canonicalNodeJid === undefined || (await this.storageJidOf(canonicalNodeJid)) !== storageJid) {
+					continue
+				}
 			}
 
 			let bytes: Uint8Array | undefined

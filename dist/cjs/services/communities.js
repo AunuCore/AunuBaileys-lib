@@ -231,7 +231,11 @@ const normalizeId = (id, errorCode = 'service/invalid-request') => {
     // hyphen-joined decimal segments, each canonical.
     // HB-849 addendum 10: each segment also caps at 32
     // digits, mirroring the group choke point.
-    if (!/^(?:0|[1-9][0-9]{0,31})(?:-(?:0|[1-9][0-9]{0,31}))?$/.test(userPart)) {
+    // HB-849 addendum 34: a segment of exactly "0" names
+    // no community either (the ghost group segment and
+    // the dead creator segment) — each segment must
+    // carry a non-zero leading digit.
+    if (!/^[1-9][0-9]{0,31}(?:-[1-9][0-9]{0,31})?$/.test(userPart)) {
         throw new errors_js_1.KernelError(errorCode, 'a community id must carry a canonical decimal userpart', {});
     }
     return id.includes('@') ? id : `${id}@g.us`;
@@ -561,6 +565,49 @@ const strictGroupSize = (value) => {
  * one candidate's children is bounded.
  */
 const MAX_FIELD_CANDIDATE_CHILDREN = 1024;
+/**
+ * HB-1004 addendum 322: the examined budget an exported
+ * parser receives is caller input — its remaining field
+ * was read and written unguarded, so a throwing getter,
+ * a hostile valueOf, or a throwing setter escaped raw
+ * without a code, and a NaN budget never exhausted.
+ * The budget is snapshotted once under a guard and
+ * sanitised to a finite count (NaN is the exhausted
+ * budget); the parse spends the snapshot, and each
+ * spend writes through to the caller's object
+ * best-effort (mirrors the group parser).
+ */
+const bindExaminedBudget = (examinedBudget, errorCode) => {
+    if (examinedBudget === undefined) {
+        return undefined;
+    }
+    let raw;
+    try {
+        raw = examinedBudget.remaining;
+    }
+    catch {
+        throw new errors_js_1.KernelError(errorCode, 'the examined budget could not be read', {});
+    }
+    if (typeof raw !== 'number') {
+        throw new errors_js_1.KernelError(errorCode, 'the examined budget must be a number', {});
+    }
+    let remaining = Number.isFinite(raw) ? Math.trunc(raw) : raw === Number.POSITIVE_INFINITY ? MAX_PARTICIPANT_EXAMINE : 0;
+    return {
+        get remaining() {
+            return remaining;
+        },
+        set remaining(value) {
+            remaining = value;
+            try {
+                examinedBudget.remaining = value;
+            }
+            catch {
+                // The budget is a bound, not data — a hostile
+                // setter must not replace the parse verdict.
+            }
+        }
+    };
+};
 const fieldChildrenNamed = (node, tag, budget) => {
     const children = [];
     for (const entry of (0, iq_js_1.iterateChildren)(node)) {
@@ -665,6 +712,12 @@ examinedBudget) => {
     // and unique participants past the storage cap still
     // count toward the size fallback.
     const seenIdentities = new Map();
+    // HB-795 addendum 71 (mirrors groups): the PN/LID claims
+    // each roster slot stands on, keyed by every identity
+    // the slot is known under (counted-not-stored slots
+    // included), for the cross-entry pairing-conflict
+    // check at the match below.
+    const slotClaims = new Map();
     let seenParticipantCount = 0;
     // HB-982 addendum 108: the examined budget counted only
     // participant children, so junk-tag children never spent
@@ -673,6 +726,7 @@ examinedBudget) => {
     // long. Every child examined spends the budget now.
     // HB-982 addendum 149: one inner-scan budget for every
     // field candidate in this parse (see fieldChildrenNamed).
+    examinedBudget = bindExaminedBudget(examinedBudget, 'communities/invalid-response');
     const fieldBudget = examinedBudget ?? { remaining: MAX_PARTICIPANT_EXAMINE };
     let childrenExamined = 0;
     for (const { tag, node: entry } of (0, iq_js_1.iterateChildren)(community)) {
@@ -760,16 +814,36 @@ examinedBudget) => {
                     }
                 }
             }
+            else if (tag === 'not_ephemeral') {
+                // HB-897 addendum 12: the recorded off form
+                // states duration 0 here too (mirrors the
+                // group parser) — ignoring it read
+                // ephemeral-off as unstated.
+                if (ephemeralWinner === undefined) {
+                    ephemeralWinner = 0;
+                }
+            }
             else if (tag === 'linked_parent') {
                 if (linkedParentWinner === undefined) {
                     // HB-914 addendum 2: a linked parent is
                     // a community (group-domain) address —
                     // a user jid or bare name there is not
                     // surfaced as one.
+                    // HB-865 addendum 9: a community naming
+                    // ITSELF as its parent states a relation
+                    // that cannot exist — the self candidate
+                    // used to win and settle the field,
+                    // hiding the real parent behind it
+                    // (mirrors the group parser). A self
+                    // candidate states nothing; a later one
+                    // may.
                     const raw = nonBlankId((0, iq_js_1.attrOf)(entry, 'jid'));
                     if (raw !== undefined) {
                         try {
-                            linkedParentWinner = normalizeId(raw, 'communities/invalid-response');
+                            const candidate = normalizeId(raw, 'communities/invalid-response');
+                            if (candidate !== id) {
+                                linkedParentWinner = candidate;
+                            }
                         }
                         catch {
                             // An unusable candidate; a later one may state the parent.
@@ -811,9 +885,9 @@ examinedBudget) => {
                 // rostered twice. pnAddressOf binds both
                 // forms itself.
                 const phoneCandidate = pnAddressOf((0, iq_js_1.attrOf)(entry, 'phone_number'));
-                const phoneNumber = phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate;
+                let phoneNumber = phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate;
                 const lidCandidate = lidAddressOf(nonBlankId((0, iq_js_1.attrOf)(entry, 'lid')));
-                const lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate;
+                let lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate;
                 const adminCandidate = nonBlankId((0, iq_js_1.attrOf)(entry, 'type'));
                 const admin = adminCandidate !== undefined && RECORDED_PARTICIPANT_ADMIN.has(adminCandidate) ? adminCandidate : undefined;
                 // HB-914 addendum 10: the community roster
@@ -824,16 +898,62 @@ examinedBudget) => {
                 const botCandidate = (0, iq_js_1.attrOf)(entry, 'bot_product');
                 const botProduct = botCandidate !== undefined && GROUP_BOT_PRODUCT_SET.has(botCandidate) ? botCandidate : undefined;
                 const identities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
+                // HB-795 addendum 71 (mirrors groups): this
+                // entry's pairing claims, one per identity
+                // class. PN<->LID pairing is bijective per
+                // account, so a same-class claim differing
+                // from the matched slot's claim is a
+                // contradiction between entries — not
+                // evidence of one person.
+                const entryPn = idIsLid ? phoneNumber?.split('@')[0] : idUser;
+                const entryLid = idIsLid ? idUser : lid?.split('@')[0];
                 let matched = false;
+                let matchedIdentity;
                 let existing;
                 for (const identity of identities) {
                     if (seenIdentities.has(identity)) {
                         matched = true;
+                        matchedIdentity = identity;
                         existing = seenIdentities.get(identity);
                         break;
                     }
                 }
+                let standAlone = false;
                 if (matched) {
+                    const claims = slotClaims.get(matchedIdentity);
+                    const pnConflict = claims?.pn !== undefined && entryPn !== undefined && claims.pn !== entryPn;
+                    const lidConflict = claims?.lid !== undefined && entryLid !== undefined && claims.lid !== entryLid;
+                    if (pnConflict || lidConflict) {
+                        if (matchedIdentity === participantId) {
+                            // Same person, contradictory
+                            // pairing field: omit the field
+                            // of the conflicting class and
+                            // merge the rest.
+                            if (pnConflict) {
+                                phoneNumber = undefined;
+                            }
+                            if (lidConflict) {
+                                lid = undefined;
+                            }
+                        }
+                        else {
+                            // A different person claiming the
+                            // slot's pairing identity: the
+                            // entry stands alone, the
+                            // contradictory pairing field is
+                            // omitted, the matched slot is
+                            // left untouched.
+                            standAlone = true;
+                            if (matchedIdentity === lid) {
+                                lid = undefined;
+                            }
+                            if (matchedIdentity === phoneNumber) {
+                                phoneNumber = undefined;
+                            }
+                        }
+                    }
+                }
+                if (matched && !standAlone) {
                     if (existing !== undefined) {
                         // HB-795 addendum 44 (mirrors groups):
                         // an exact same-id duplicate keeps the
@@ -857,8 +977,23 @@ examinedBudget) => {
                             existing.botProduct = botProduct;
                         }
                     }
-                    for (const identity of identities) {
+                    const keptIdentities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
+                    const claims = slotClaims.get(matchedIdentity) ?? {};
+                    if (claims.pn === undefined && phoneNumber !== undefined) {
+                        claims.pn = phoneNumber.split('@')[0];
+                    }
+                    if (claims.lid === undefined && lid !== undefined) {
+                        claims.lid = lid.split('@')[0];
+                    }
+                    if (claims.pn === undefined && !idIsLid) {
+                        claims.pn = idUser;
+                    }
+                    if (claims.lid === undefined && idIsLid) {
+                        claims.lid = idUser;
+                    }
+                    for (const identity of keptIdentities) {
                         seenIdentities.set(identity, existing);
+                        slotClaims.set(identity, claims);
                     }
                 }
                 else {
@@ -880,8 +1015,14 @@ examinedBudget) => {
                         }
                         participants.push(stored);
                     }
-                    for (const identity of identities) {
+                    const keptIdentities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
+                    const claims = {
+                        ...(!idIsLid ? { pn: idUser } : phoneNumber !== undefined ? { pn: phoneNumber.split('@')[0] } : {}),
+                        ...(idIsLid ? { lid: idUser } : lid !== undefined ? { lid: lid.split('@')[0] } : {})
+                    };
+                    for (const identity of keptIdentities) {
                         seenIdentities.set(identity, stored);
+                        slotClaims.set(identity, claims);
                     }
                 }
             }
@@ -1043,6 +1184,50 @@ const copyCommunityMetadata = (metadata) => ({
     ...metadata,
     participants: metadata.participants.map((participant) => ({ ...participant }))
 });
+/**
+ * Complete a bulk community record from a duplicate copy
+ * (HB-795 addendum 68, mirroring the group bulk pass):
+ * the first copy wins every field it stated, fields it
+ * left unstated complete from the later copy. Boolean
+ * settings and the numeric size carry defaults
+ * indistinguishable from stated values, so they stay
+ * first-stated. Returns the participants added, so the
+ * caller spends the shared budget only on roster
+ * actually completed.
+ */
+const completeCommunityMetadataFrom = (target, source) => {
+    const fill = (field) => {
+        if (target[field] === undefined && source[field] !== undefined) {
+            target[field] = source[field];
+        }
+    };
+    if (target.subject === '' && source.subject !== '') {
+        target.subject = source.subject;
+    }
+    fill('subjectAuthor');
+    fill('subjectAuthorPn');
+    fill('subjectAuthorUsername');
+    fill('subjectSetAt');
+    fill('owner');
+    fill('ownerPn');
+    fill('ownerUsername');
+    fill('creation');
+    fill('linkedParent');
+    fill('description');
+    fill('descriptionId');
+    fill('descriptionAuthor');
+    fill('descriptionAuthorPn');
+    fill('descriptionAuthorUsername');
+    fill('descriptionSetAt');
+    fill('ephemeralDuration');
+    fill('memberAddMode');
+    fill('addressingMode');
+    if (target.participants.length === 0 && source.participants.length > 0) {
+        target.participants = source.participants.map((participant) => ({ ...participant }));
+        return target.participants.length;
+    }
+    return 0;
+};
 /**
  * HB-609 addendum 58: the first <community> child used to
  * decide the verdict — a broken or foreign first child
@@ -1595,6 +1780,15 @@ class CommunitiesService {
         assertNonBlankId(communityJid, 'communityLinkGroup communityJid');
         const groupId = normalizeId(groupJid);
         const communityId = normalizeId(communityJid);
+        // HB-865 addendum 8: a group linking to itself
+        // names the same id as parent and sub-group — a
+        // structurally impossible relation that departed
+        // as a query and resolved as a change. The
+        // normalised equality (bare and qualified
+        // spellings alike) refuses before any query.
+        if (groupId === communityId) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'communityLinkGroup cannot link a group to itself', {});
+        }
         try {
             await this.communityQuery(communityId, 'set', [
                 { tag: 'links', attrs: {}, content: [{ tag: 'link', attrs: { link_type: 'sub_group', jid: groupId } }] }
@@ -1618,6 +1812,12 @@ class CommunitiesService {
         assertNonBlankId(communityJid, 'communityUnlinkGroup communityJid');
         const groupId = normalizeId(groupJid);
         const communityId = normalizeId(communityJid);
+        // HB-865 addendum 8: the self-link refusal above,
+        // mirrored — unlinking a group from itself is the
+        // same impossible relation.
+        if (groupId === communityId) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'communityUnlinkGroup cannot unlink a group from itself', {});
+        }
         try {
             await this.communityQuery(communityId, 'set', [
                 { tag: 'unlink', attrs: { unlink_type: 'sub_group', jid: groupId } }
@@ -1664,6 +1864,12 @@ class CommunitiesService {
         // are a genuine empty listing.
         let linkedGroups = [];
         let sawSubGroups = false;
+        // HB-795 addendum 73: group elements seen vs records
+        // that parsed — the zero-parse verdict below
+        // distinguishes an unreadable listing from a
+        // genuine empty one.
+        let sawGroupElement = false;
+        let linkedParsed = 0;
         // HB-609 addendum 70: candidates MERGE — a first
         // container listing one group used to shadow the
         // fuller listing behind it and the remaining groups
@@ -1675,7 +1881,12 @@ class CommunitiesService {
         // (the later copy's subject riding along as a second
         // fact). The first copy of an id wins; a duplicate does
         // not spend the listing cap either.
-        const seenLinkedIds = new Set();
+        // HB-795 addendum 66: first-copy-wins per id let a
+        // sparse first entry ({id} alone) swallow the rich
+        // fields its twin stated. A duplicate now completes
+        // the fields the first entry left unstated — the
+        // first stated value wins per field.
+        const linkedById = new Map();
         let candidatesExamined = 0;
         // HB-982 addendum 111: the linked examined budget
         // spans every sub_groups container — it used to
@@ -1706,6 +1917,7 @@ class CommunitiesService {
                 if (groupTag !== 'group') {
                     continue;
                 }
+                sawGroupElement = true;
                 const rawId = (0, iq_js_1.attrOf)(groupNode, 'id');
                 if (!rawId) {
                     continue;
@@ -1721,11 +1933,15 @@ class CommunitiesService {
                 catch {
                     continue;
                 }
-                if (seenLinkedIds.has(linkedId)) {
+                linkedParsed += 1;
+                // HB-865 addendum 9: the community itself is
+                // not one of its own sub-groups — an entry
+                // naming the community returned it as its
+                // own sub-group, a self-cycle for any
+                // hierarchy walk.
+                if (linkedId === communityJid) {
                     continue;
                 }
-                seenLinkedIds.add(linkedId);
-                const entry = { id: linkedId, subject: nonBlankText((0, iq_js_1.attrOf)(groupNode, 'subject')) ?? '' };
                 // HB-964: parse strictly like the metadata parsers —
                 // Number() with only a NaN guard surfaced Infinity,
                 // negatives, fractions, hex and rounded unsafe values
@@ -1734,18 +1950,37 @@ class CommunitiesService {
                 // HB-897 addendum 5: the range ceilings apply
                 // here too — an out-of-range stamp or size is
                 // omitted like a garbage one.
+                const subject = nonBlankText((0, iq_js_1.attrOf)(groupNode, 'subject'));
                 const creation = strictEpochSeconds((0, iq_js_1.attrOf)(groupNode, 'creation'));
+                const owner = userAddressOf(nonBlankId((0, iq_js_1.attrOf)(groupNode, 'creator')));
+                const size = strictGroupSize((0, iq_js_1.attrOf)(groupNode, 'size'));
+                const existing = linkedById.get(linkedId);
+                if (existing !== undefined) {
+                    if (existing.subject === '' && subject !== undefined) {
+                        existing.subject = subject;
+                    }
+                    if (existing.creation === undefined && creation !== undefined) {
+                        existing.creation = creation;
+                    }
+                    if (existing.owner === undefined && owner !== undefined) {
+                        existing.owner = owner;
+                    }
+                    if (existing.size === undefined && size !== undefined) {
+                        existing.size = size;
+                    }
+                    continue;
+                }
+                const entry = { id: linkedId, subject: subject ?? '' };
                 if (creation !== undefined) {
                     entry.creation = creation;
                 }
-                const owner = userAddressOf(nonBlankId((0, iq_js_1.attrOf)(groupNode, 'creator')));
                 if (owner !== undefined) {
                     entry.owner = owner;
                 }
-                const size = strictGroupSize((0, iq_js_1.attrOf)(groupNode, 'size'));
                 if (size !== undefined) {
                     entry.size = size;
                 }
+                linkedById.set(linkedId, entry);
                 linkedGroups.push(entry);
             }
             if (linkedGroups.length >= MAX_COMMUNITIES) {
@@ -1754,6 +1989,14 @@ class CommunitiesService {
         }
         if (!sawSubGroups) {
             throw new errors_js_1.KernelError('communities/invalid-response', 'linked groups response carried no sub_groups node', {});
+        }
+        // HB-795 addendum 73: group elements were seen but
+        // not one record parsed — resolving an empty
+        // listing would fabricate a community with no
+        // sub-groups. A container with no group elements
+        // stays the genuine empty listing.
+        if (sawGroupElement && linkedParsed === 0) {
+            throw new errors_js_1.KernelError('communities/invalid-response', 'linked groups response carried group records but none could be parsed', {});
         }
         // HB-983: the group parser already answered whether the
         // caller's node is a community — use its answer instead
@@ -2055,7 +2298,7 @@ class CommunitiesService {
     }
     async communityUpdateDescription(jid, description) {
         this.assertLive();
-        const epochAtSend = this.lifecycleEpoch;
+        let epochAtSend = this.lifecycleEpoch;
         assertNonBlankId(jid, 'communityUpdateDescription jid');
         // HB-1018 addendum 79: the length cap stood alone —
         // a lone-surrogate description encoded to U+FFFD on
@@ -2089,6 +2332,14 @@ class CommunitiesService {
         }
         const communityId = normalizeId(jid);
         const id = newDescriptionId();
+        // HB-631 addendum 24: re-pin immediately before
+        // the write — a dispose -> start cycle landing
+        // during the metadata read moved the head pin,
+        // so the write departed into the new lifecycle
+        // while its emit stayed gated on the old epoch
+        // and the landed write published nothing there
+        // (mirrors the group updateDescription).
+        epochAtSend = this.lifecycleEpoch;
         try {
             if (description) {
                 await this.communityQuery(jid, 'set', [
@@ -2475,6 +2726,24 @@ class CommunitiesService {
         // (the group addendum 54, mirrored).
         let bulkComplete = true;
         let bulkPresentIds = new Set();
+        // HB-609 addendum 115: a truncated first container
+        // won as soon as it parsed one community, discarding
+        // the fuller container behind it. Candidates merge
+        // with id dedupe until a complete container ends
+        // the answer (mirrors the group bulk pass); the
+        // dedupe set, parsed cap, and participant budget
+        // span the candidate loop, and completeness is the
+        // last scanned candidate's.
+        const seenIds = new Set();
+        let participantBudget = MAX_TOTAL_PARTICIPANTS;
+        let communitiesParsed = 0;
+        // HB-795 addendum 72: whether any community element
+        // was seen at all — the zero-parse verdict below
+        // distinguishes an unreadable list from a lawful
+        // empty one.
+        let sawCommunityElement = false;
+        let lastCandidateComplete = false;
+        let candidateScanTruncated = false;
         // HB-982 addendum 108: the candidate scan counts
         // every child examined — junk children ahead of
         // the container used to walk without bound.
@@ -2482,30 +2751,26 @@ class CommunitiesService {
         for (const { tag: candidateTag, node: communitiesNode } of (0, iq_js_1.iterateChildren)(result)) {
             candidatesExamined += 1;
             if (candidatesExamined > MAX_PARTICIPANT_EXAMINE) {
-                bulkComplete = false;
+                candidateScanTruncated = true;
                 break;
             }
             if (candidateTag !== 'communities') {
                 continue;
             }
             sawCommunitiesNode = true;
-            data = {};
             // HB-795 add. 8: a duplicated id inside one bulk response
             // used to win later-wins — the second copy overwrote the
             // first in the return value and spent the shared
             // participant budget a second time. The first copy of an
             // id wins everywhere (mirrors groups add. 7); later
             // duplicates are skipped before they can touch either.
-            const seenIds = new Set();
             // HB-982 addendum 10: one total participant budget for the
             // bulk pass.
-            let participantBudget = MAX_TOTAL_PARTICIPANTS;
             // HB-982 addendum 56: the cap counts successfully parsed
             // communities — capping the raw scan first let 2048
             // malformed entries shadow a valid community behind
             // them. A separate examined budget bounds the scan.
             let communitiesExamined = 0;
-            let communitiesParsed = 0;
             let candidateComplete = true;
             for (const { tag: communityTag, node: communityNode } of (0, iq_js_1.iterateChildren)(communitiesNode)) {
                 // HB-982 addendum 108: junk-tag children
@@ -2521,11 +2786,10 @@ class CommunitiesService {
                 if (communityTag !== 'community') {
                     continue;
                 }
+                sawCommunityElement = true;
                 try {
-                    // A duplicate id is skipped before parsing, so it
-                    // cannot spend the shared budget either.
                     const rawId = (0, iq_js_1.attrOf)(communityNode, 'id');
-                    if (!rawId || seenIds.has(normalizeId(rawId, 'communities/invalid-response'))) {
+                    if (!rawId) {
                         continue;
                     }
                     // HB-1004 addendum 202: hand the pinned
@@ -2537,7 +2801,18 @@ class CommunitiesService {
                     // getter-backed attrs.id answering one id to the
                     // pre-check and another to the parse would let a
                     // duplicate through under the second id.
+                    // HB-795 addendum 68: a duplicate copy
+                    // completes the fields the first copy left
+                    // unstated (first stated per field wins),
+                    // spending the shared budget only on
+                    // roster it actually adds — a sparse first
+                    // copy no longer shadows the rich copy
+                    // (mirrors the group bulk pass).
                     if (seenIds.has(metadata.id)) {
+                        const existing = data[metadata.id];
+                        if (existing !== undefined) {
+                            participantBudget -= completeCommunityMetadataFrom(existing, metadata);
+                        }
                         continue;
                     }
                     seenIds.add(metadata.id);
@@ -2551,17 +2826,24 @@ class CommunitiesService {
                 }
             }
             bulkPresentIds = seenIds;
-            if (communitiesParsed > 0) {
-                // The winning candidate's own completeness
-                // decides — an earlier discarded container
-                // proves nothing either way.
-                bulkComplete = candidateComplete;
+            lastCandidateComplete = candidateComplete;
+            if (candidateComplete && communitiesParsed > 0) {
                 break;
             }
-            bulkComplete = bulkComplete && candidateComplete;
         }
+        bulkComplete = !candidateScanTruncated && lastCandidateComplete;
         if (!sawCommunitiesNode) {
             throw new errors_js_1.KernelError('communities/invalid-response', 'participating response carried no communities node', {});
+        }
+        // HB-795 addendum 72: community elements were seen
+        // but not one record parsed — no participating list
+        // is proven, so the empty success (and the absence
+        // eviction it would drive over an empty present
+        // set) is refused. A container with no community
+        // elements stays the lawful empty answer (the
+        // group bulk addendum 70, mirrored).
+        if (sawCommunityElement && communitiesParsed === 0) {
+            throw new errors_js_1.KernelError('communities/invalid-response', 'participating response carried community records but none could be parsed', {});
         }
         // HB-1004 add. 49: emit copies so a listener cannot poison
         // the records this caller receives.

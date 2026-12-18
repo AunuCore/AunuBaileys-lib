@@ -27,6 +27,7 @@ import { APP_STATE_COLLECTIONS } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
 import { copyGroupMetadata, parseGroupNode } from './groups.js'
 import { parseInteropJid } from './interop.js'
+import { REACHOUT_TIMELOCK_NOTIFY_OPERATION, REACHOUT_TIMELOCK_NOTIFY_PATH, parseReachoutTimelockPayload } from './reachout.js'
 import type { DomainService } from './host.js'
 import { SERVER_JID, barePhonePnAddressOf, isCleanIdentifier, isServerJid, attrOf, iterateChildren, participantIdOf, textOf } from './iq.js'
 
@@ -100,34 +101,12 @@ const spendExamined = (budget: ExaminedBudget): boolean => {
  * HB-982 addendum 73: the stanza-level child cap counted raw
  * children before the tag filter, so 1024 junk children shadowed
  * a valid one at the tail (the addendum-41 pattern one level
- * up). The cap now counts children passing the branch tag
- * filter; MAX_ENTRY_EXAMINE bounds the raw scan.
+ * up). Addendum 164 moved the cap behind dedupe in every
+ * branch (it counts statements that survive dedupe), so the
+ * branch tag sets that fed the old pre-dedupe cap are gone;
+ * MAX_ENTRY_EXAMINE bounds the raw scan.
  */
-const GROUP_NOTIFICATION_CHILD_TAGS: ReadonlySet<string> = new Set([
-	'modify',
-	'create',
-	'subject',
-	'description',
-	'request',
-	'membership_approval_request',
-	'created_membership_requests',
-	'revoked_membership_requests',
-	'invite',
-	'announcement',
-	'not_announcement',
-	'locked',
-	'unlocked',
-	'ephemeral',
-	'not_ephemeral',
-	'member_add_mode',
-	'membership_approval_mode',
-	// HB-1052 addendum 2: the fan-out child name is the
-	// appdata value the send meta carries — one source
-	// (tokens.ts) for both sides of the member-tag flow.
-	MEMBER_TAG_APPDATA_VALUE
-])
 const ACCOUNT_SYNC_CHILD_TAGS: ReadonlySet<string> = new Set(['collection', 'disappearing_mode', 'blocklist'])
-const NEWSLETTER_CHILD_TAGS: ReadonlySet<string> = new Set(['reaction', 'view', 'participant', 'update'])
 
 /**
  * HB-795 addendum 29: one user identity, several spellings
@@ -1083,8 +1062,32 @@ export class NotificationsService implements DomainService {
 		// (including a return to an earlier value) emits.
 		const lastParticipantAction = new Map<string, string>()
 		const lastGroupStatement = new Map<string, string>()
+		// HB-982 addendum 164: the child cap counts
+		// statements that survive dedupe, not children
+		// passing the tag filter — 1025 identical
+		// children spent the cap on statements the
+		// dedupe suppressed and shadowed a distinct
+		// statement at the tail (the addendum 80
+		// collection judgement, applied to this
+		// branch). The examined budget still bounds
+		// the raw scan.
+		let childrenHandled = 0
+		let capExhausted = false
+		const spendStatementCap = (): boolean => {
+			if (childrenHandled >= MAX_CHILDREN) {
+				capExhausted = true
+				return false
+			}
+
+			childrenHandled += 1
+			return true
+		}
 		const statementOnce = (slot: string, value: string): boolean => {
 			if (lastGroupStatement.get(slot) === value) {
+				return false
+			}
+
+			if (!spendStatementCap()) {
 				return false
 			}
 
@@ -1097,9 +1100,8 @@ export class NotificationsService implements DomainService {
 		// check and every emitted action below — re-reading the
 		// tag let a flipping getter validate one action and
 		// emit the opposite.
-		let childrenHandled = 0
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
-			if (!spendExamined(budget)) {
+			if (!spendExamined(budget) || capExhausted) {
 				break
 			}
 			// HB-1007 addendum 5: a server-sent w:gp2 names no group
@@ -1109,14 +1111,6 @@ export class NotificationsService implements DomainService {
 			// group); skip them when the sender is the server.
 			if (isServerJid(from) && childTag !== 'create') {
 				continue
-			}
-			// HB-982 addendum 73: only a child passing the
-			// branch tag filter spends the child cap.
-			if (isParticipantAction(childTag) || GROUP_NOTIFICATION_CHILD_TAGS.has(childTag)) {
-				childrenHandled += 1
-				if (childrenHandled > MAX_CHILDREN) {
-					break
-				}
 			}
 			if (isParticipantAction(childTag)) {
 				// HB-982 addendum 41: the cap counts valid UNIQUE
@@ -1151,7 +1145,10 @@ export class NotificationsService implements DomainService {
 				// participant change — emitting an empty list would report
 				// a change with nobody in it (same guard as HB-682).
 				participantBudget -= participants.length
-				if (participants.length > 0) {
+				// HB-982 addendum 164: the cap spends
+				// only when the dedupe above left a
+				// statement to emit.
+				if (participants.length > 0 && spendStatementCap()) {
 					this.emitEvent('group-participants.update', { id: from, participants, action: childTag, ...actorFields }, generation)
 				}
 			} else if (childTag === 'modify') {
@@ -1182,7 +1179,7 @@ export class NotificationsService implements DomainService {
 				// HB-682 add. 1: same empty-participants guard as the
 				// participant-action branch above.
 				participantBudget -= participants.length
-				if (participants.length > 0) {
+				if (participants.length > 0 && spendStatementCap()) {
 					this.emitEvent('group-participants.update', { id: from, participants, action: 'modify', ...actorFields }, generation)
 				}
 			} else if (childTag === 'create') {
@@ -1325,17 +1322,29 @@ export class NotificationsService implements DomainService {
 				// deleted id. The delete states
 				// description: null, the merge's delete
 				// form, and wins over any body beside it.
-				if (attrOf(child, 'delete') === 'true' && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, 'delete')) {
-					this.emitEvent('groups.update', {
-						groups: [
-							{
-								id: from,
-								description: null,
-								...(isNonBlankId(descriptionId) ? { descriptionId } : {}),
-								...actorFields
-							}
-						]
-					}, generation)
+				// HB-912 addendum 13: the branch splits on the
+				// delete ATTRIBUTE, not on statementOnce's
+				// answer — a second identical delete statement
+				// was deduped by statementOnce, the failed
+				// condition fell through to the set branch, and
+				// the set branch emitted the very body the
+				// delete had just declared gone, resurrecting
+				// it in the merge cache. A delete statement is
+				// terminal for its child: deduped or not, it
+				// never reads as a set.
+				if (attrOf(child, 'delete') === 'true') {
+					if (statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, 'delete')) {
+						this.emitEvent('groups.update', {
+							groups: [
+								{
+									id: from,
+									description: null,
+									...(isNonBlankId(descriptionId) ? { descriptionId } : {}),
+									...actorFields
+								}
+							]
+						}, generation)
+					}
 				} else if (description !== undefined && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, `set:${description}`)) {
 					this.emitEvent('groups.update', {
 						groups: [
@@ -1548,8 +1557,24 @@ export class NotificationsService implements DomainService {
 		// scans spend it together.
 		const budget: ExaminedBudget = { remaining: MAX_ENTRY_EXAMINE }
 		let childrenHandled = 0
+		// HB-982 addendum 164: like the collection
+		// judgement below, the disappearing/blocklist
+		// branches spend the cap only on a statement
+		// that survives dedupe — 1025 identical
+		// disappearing_mode children spent it before
+		// the dedupe and shadowed a tail blocklist.
+		let capExhausted = false
+		const spendStatementCap = (): boolean => {
+			if (childrenHandled >= MAX_CHILDREN) {
+				capExhausted = true
+				return false
+			}
+
+			childrenHandled += 1
+			return true
+		}
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
-			if (!spendExamined(budget)) {
+			if (!spendExamined(budget) || capExhausted) {
 				break
 			}
 			// HB-982 addendum 80: the handled cap counted
@@ -1559,12 +1584,6 @@ export class NotificationsService implements DomainService {
 			// A collection spends the cap only when it
 			// names a new dirty collection; the examined
 			// budget bounds the raw scan.
-			if (childTag === 'disappearing_mode' || childTag === 'blocklist') {
-				childrenHandled += 1
-				if (childrenHandled > MAX_CHILDREN) {
-					break
-				}
-			}
 			if (childTag === 'collection') {
 				if (attrOf(child, 'type') !== 'dirty') {
 					continue
@@ -1621,6 +1640,10 @@ export class NotificationsService implements DomainService {
 						continue
 					}
 
+					if (!spendStatementCap()) {
+						break
+					}
+
 					lastDisappearingKey = disappearingKey
 					this.emitEvent('creds.update', { changed: ['defaultDisappearingMode'] }, generation)
 					this.invokeCallback(this.options.onDisappearingMode, generation, duration, t)
@@ -1634,6 +1657,11 @@ export class NotificationsService implements DomainService {
 				// ahead of a valid one. A separate examined
 				// budget bounds the scan.
 				let itemsEmitted = 0
+				// HB-982 addendum 164: the child cap
+				// spends once per blocklist child that
+				// states a new delta — a child whose
+				// items all dedupe away spends nothing.
+				let capSpentForChild = false
 				for (const { tag: itemTag, node: item } of iterateChildren(child)) {
 					if (!spendExamined(budget) || itemBudget <= 0 || itemsEmitted >= MAX_PARTICIPANTS) {
 						break
@@ -1682,6 +1710,14 @@ export class NotificationsService implements DomainService {
 					// above produced.
 					if (lastBlocklistAction.get(canonicalJid) === action) {
 						continue
+					}
+
+					if (!capSpentForChild) {
+						if (!spendStatementCap()) {
+							break
+						}
+
+						capSpentForChild = true
 					}
 
 					lastBlocklistAction.set(canonicalJid, action)
@@ -1798,24 +1834,29 @@ export class NotificationsService implements DomainService {
 		// HB-795 addendum 62: last statement per slot, like
 		// the group branch — a toggle back emits.
 		const lastNewsletterStatement = new Map<string, string>()
+		// HB-982 addendum 164: the child cap counts
+		// statements that survive dedupe — 1025
+		// identical views spent it on suppressed
+		// statements and shadowed a tail reaction.
+		let childrenHandled = 0
+		let capExhausted = false
 		const statementOnce = (slot: string, value: string): boolean => {
 			if (lastNewsletterStatement.get(slot) === value) {
 				return false
 			}
 
+			if (childrenHandled >= MAX_CHILDREN) {
+				capExhausted = true
+				return false
+			}
+
+			childrenHandled += 1
 			lastNewsletterStatement.set(slot, value)
 			return true
 		}
-		let childrenHandled = 0
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
-			if (!spendExamined(budget)) {
+			if (!spendExamined(budget) || capExhausted) {
 				break
-			}
-			if (NEWSLETTER_CHILD_TAGS.has(childTag)) {
-				childrenHandled += 1
-				if (childrenHandled > MAX_CHILDREN) {
-					break
-				}
 			}
 			if (childTag === 'reaction') {
 				// HB-609 addendum 63: the first inner
@@ -2004,13 +2045,41 @@ export class NotificationsService implements DomainService {
 		// capping update behind a bounded run of
 		// unparseable candidates still wins.
 		let parseAttempts = 0
+		// HB-856 addendum 2: a quota-less candidate
+		// states no cap fact, so it must not end the
+		// scan while a quota-bearing candidate may
+		// still follow — its recorded empty emit
+		// stands only when the scan finds no stated
+		// quota at all.
+		let sawQuotaLessCandidate = false
 		for (const { tag, node: update } of iterateChildren(node)) {
 			updatesExamined += 1
 			if (updatesExamined > MAX_ENTRY_EXAMINE) {
 				break
 			}
 
-			if (tag !== 'update' || attrOf(update, 'op_name') !== 'MessageCappingInfoNotification') {
+			if (tag !== 'update') {
+				continue
+			}
+
+			// HB-1088 allocation: the reachout-timelock push
+			// shares the Mex notification envelope; its
+			// payload parses through the reachout parser
+			// and emits the same event the fetch emits.
+			if (attrOf(update, 'op_name') === REACHOUT_TIMELOCK_NOTIFY_OPERATION) {
+				parseAttempts += 1
+				if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
+					break
+				}
+
+				if (this.emitMexReachoutUpdate(update, generation)) {
+					return
+				}
+
+				continue
+			}
+
+			if (attrOf(update, 'op_name') !== 'MessageCappingInfoNotification') {
 				continue
 			}
 
@@ -2019,23 +2088,38 @@ export class NotificationsService implements DomainService {
 				break
 			}
 
-			if (this.emitMexCappingUpdate(update, generation)) {
+			const verdict = this.emitMexCappingUpdate(update, generation)
+			if (verdict === 'quota') {
 				return
 			}
+
+			if (verdict === 'quota-less') {
+				sawQuotaLessCandidate = true
+			}
+		}
+
+		if (sawQuotaLessCandidate) {
+			this.emitEvent('message-capping.update', {}, generation)
 		}
 	}
 
-	/** One capping update attempt; true when it emitted. */
-	private emitMexCappingUpdate(update: BinaryNode, generation: number): boolean {
+	/**
+	 * One capping update attempt: 'quota' when it emitted
+	 * a stated cap, 'quota-less' when it parsed as a
+	 * capping update stating no quota (the caller emits
+	 * the recorded empty update only if no quota wins),
+	 * undefined when the candidate is unusable.
+	 */
+	/**
+	 * One reachout-timelock push attempt: true when it
+	 * emitted the parsed state. The payload sits under
+	 * data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the same
+	 * envelope the capping push uses; an unusable payload
+	 * emits nothing (never a fabricated state).
+	 */
+	private emitMexReachoutUpdate(update: BinaryNode, generation: number): boolean {
 		const raw = textOf(update)
-		if (!raw) {
-			return false
-		}
-
-		// HB-982 addendum 24: cap the payload before JSON.parse —
-		// the only field this layer reads is a quota number, so a
-		// multi-megabyte pad used to be parsed in full for nothing.
-		if (raw.length > MAX_MEX_NOTIFICATION_CHARS) {
+		if (!raw || raw.length > MAX_MEX_NOTIFICATION_CHARS) {
 			return false
 		}
 
@@ -2055,9 +2139,54 @@ export class NotificationsService implements DomainService {
 			return false
 		}
 
-		const payload = (data as Record<string, unknown>)['xwa2_notify_new_chat_messages_capping_info_update']
+		const payload = (data as Record<string, unknown>)[REACHOUT_TIMELOCK_NOTIFY_PATH]
 		if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
 			return false
+		}
+
+		let state: ReturnType<typeof parseReachoutTimelockPayload>
+		try {
+			state = parseReachoutTimelockPayload(payload)
+		} catch {
+			return false
+		}
+
+		this.emitEvent('reachout-timelock.update', state, generation)
+		return true
+	}
+
+	private emitMexCappingUpdate(update: BinaryNode, generation: number): 'quota' | 'quota-less' | undefined {
+		const raw = textOf(update)
+		if (!raw) {
+			return undefined
+		}
+
+		// HB-982 addendum 24: cap the payload before JSON.parse —
+		// the only field this layer reads is a quota number, so a
+		// multi-megabyte pad used to be parsed in full for nothing.
+		if (raw.length > MAX_MEX_NOTIFICATION_CHARS) {
+			return undefined
+		}
+
+		let parsed: unknown
+		try {
+			parsed = JSON.parse(raw)
+		} catch {
+			return undefined
+		}
+
+		if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+			return undefined
+		}
+
+		const data = (parsed as Record<string, unknown>)['data']
+		if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+			return undefined
+		}
+
+		const payload = (data as Record<string, unknown>)['xwa2_notify_new_chat_messages_capping_info_update']
+		if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+			return undefined
 		}
 
 		const quota = (payload as Record<string, unknown>)['total_quota']
@@ -2073,21 +2202,25 @@ export class NotificationsService implements DomainService {
 		// present-but-wrong-typed quota is an unusable update,
 		// like an unparseable number/string one.
 		if (quota !== undefined && typeof quota !== 'number' && typeof quota !== 'string') {
-			return false
+			return undefined
 		}
 
 		if (typeof quota === 'number' || typeof quota === 'string') {
 			const cap = strictNonNegativeInt(quota)
 			if (cap === undefined) {
-				return false
+				return undefined
 			}
 
 			this.emitEvent('message-capping.update', { cap }, generation)
-			return true
+			return 'quota'
 		}
 
-		this.emitEvent('message-capping.update', {}, generation)
-		return true
+		// HB-856 addendum 2: an absent quota states
+		// no cap fact — the candidate is usable
+		// but must not shadow a quota-bearing
+		// update behind it, so the empty emit is
+		// the caller's fallback, not this verdict.
+		return 'quota-less'
 	}
 
 	/** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */

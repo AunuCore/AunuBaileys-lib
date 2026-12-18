@@ -320,7 +320,7 @@ test('HB-636 addendum 36: a corrupt legacy distribution slot resets and recovers
 		signal.established = false
 		signal.encryptForPeer = async (slot, pt) => {
 			signal.encryptCalls += 1
-			if (slot === '628222') {
+			if (slot === '628222.1') {
 				if (legacyMode === 'corrupt') throw new SignalError('corrupt-session', 'stored session record is corrupt')
 				throw new SignalError('encrypt-failed', 'No session record')
 			}

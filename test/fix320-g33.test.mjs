@@ -138,7 +138,7 @@ test('HB-660 addendum 8 (fix320-encrypt-pin-failure-counter-burn): a bundle whos
 	const bob = new EngineSignalProvider(store)
 	// The pin-commit failure surfaces as the store verdict.
 	await assert.rejects(() => bob.processPeerBundle('alice', bundle), hasCode('store-failed'))
-	assert.equal(await inner.loadSession('alice.1'), undefined, 'a failed init commits no session')
+	assert.equal(await inner.loadSession('alice.0'), undefined, 'a failed init commits no session')
 	state.pinFails = false
 	await bob.processPeerBundle('alice', bundle)
 	const delivered = await bob.encryptForPeer('alice', text('hi'))
@@ -230,7 +230,7 @@ test('HB-636 addendum 29 (fix320-pin-bind-suspension-peer-scope): a concurrent p
 	const state = { delayDave: false }
 	const store = wrapStore(inner, {
 		loadSession: (t) => async (id) => {
-			if (state.delayDave && id === 'dave.1') await new Promise((r) => setTimeout(r, 600))
+			if (state.delayDave && id === 'dave.0') await new Promise((r) => setTimeout(r, 600))
 			return t.loadSession(id)
 		}
 	})
@@ -238,7 +238,7 @@ test('HB-636 addendum 29 (fix320-pin-bind-suspension-peer-scope): a concurrent p
 	const carol = new EngineSignalProvider(new InMemorySignalStore())
 	await bob.processPeerBundle('carol', await peerBundleOf(carol))
 	const stranger = new EngineSignalProvider(new InMemorySignalStore())
-	await inner.savePeerIdentity('carol.1', (await stranger.identityKeyPair()).publicKey)
+	await inner.savePeerIdentity('carol.0', (await stranger.identityKeyPair()).publicKey)
 	await assert.rejects(() => bob.encryptForPeer('carol', text('hi')), hasCode('corrupt-session'))
 	const dave = new EngineSignalProvider(new InMemorySignalStore())
 	await dave.processPeerBundle('bob', await peerBundleOf(bob))
@@ -272,7 +272,7 @@ test('HB-636 addendum 30 (fix320-skipped-slot-counter-invariant): a slot at the 
 		return { alice, aliceStore, m0, m1 }
 	}
 	const craft = async (aliceStore, withSlot) => {
-		const rec = JSON.parse(await aliceStore.loadSession('bob.1'))
+		const rec = JSON.parse(await aliceStore.loadSession('bob.0'))
 		for (const entry of Object.values(rec._sessions)) {
 			for (const chain of Object.values(entry._chains)) {
 				if (chain.chainType !== 2) continue

@@ -41,7 +41,7 @@ import type { DomainService } from './host.js'
 import { SERVER_JID, assertIqOk, attrOf, childOf, isCleanIdentifier, iterateChildren, stanzaErrorOf, textOf } from './iq.js'
 import { buildMessageProto, contentKindOf, parseMessageProto, type ContentInput } from './message-proto.js'
 import { assertSendableMedia, generateMessageId } from './messages.js'
-import type { NewsletterMetadata } from './newsletter.js'
+import { NewsletterService, type NewsletterMetadata } from './newsletter.js'
 
 // ---- guards -----------------------------------------------------------------
 
@@ -1435,6 +1435,45 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 			const node = buildChannelStatusPublishNode(input)
 			await handoff(() => port.sendNode(node) as unknown)
 			return node
+		}
+	}
+}
+
+/** The wired channel-status composite: post + receive behind one lifecycle. */
+export interface ChannelStatusHandle extends DomainService {
+	readonly service: ChannelStatusService
+	readonly receiver: ChannelStatusReceiver
+}
+
+/**
+ * Wire the channel-status send and receive surfaces in one
+ * call (batch 3.0.28 feature allocation): the status
+ * service's metadata gate is fed by a NewsletterService
+ * over the same session port, and the receiver subscribes
+ * to inbound channel-status stanzas. start()/dispose()
+ * drive both halves; the two halves stay reachable for
+ * hosts that want only one direction.
+ */
+export const makeChannelStatus = (
+	port: SessionPort,
+	options: { bus?: TypedBus<ServiceEventMap>; receiverBus?: TypedBus<ChannelStatusEventMap> } = {}
+): ChannelStatusHandle => {
+	const newsletters = new NewsletterService(port)
+	const service = new ChannelStatusService(port, (jid) => newsletters.getNewsletterMetadata(jid), options.bus)
+	const receiver = new ChannelStatusReceiver(port, options.receiverBus)
+	return {
+		name: 'channel-status',
+		service,
+		receiver,
+		start: (): void => {
+			newsletters.start()
+			service.start()
+			receiver.start()
+		},
+		dispose: (): void => {
+			receiver.dispose()
+			service.dispose()
+			newsletters.dispose()
 		}
 	}
 }

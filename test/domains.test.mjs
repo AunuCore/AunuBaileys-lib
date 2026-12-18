@@ -319,7 +319,7 @@ test('fix: resyncCollection replaces local state; the next patch builds on the r
 	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(patcher.collectionState('regular_low').version, 1)
 
-	patcher.resyncCollection('regular_low', { version: 7, hash: new Uint8Array(128).fill(3), indexValueMap: new Map() })
+	patcher.resyncCollection('regular_low', { version: 7, hash: new Uint8Array(128), indexValueMap: new Map() })
 	assert.equal(patcher.collectionState('regular_low').version, 7)
 	await chats.addToFavorites(['628333@s.whatsapp.net'])
 	assert.equal(patchFromQuery(port.queries[1]).collection.attrs.version, '7')
@@ -915,9 +915,12 @@ test('unsupported: one method per family throws service/unsupported', async () =
 // landed this batch — broadcast-lists.upsert/delete
 // (HB-1062) and group.member-tag.update (item 148) — so
 // the recorded count moves 39 → 42.
-test('events-config: SERVICE_EVENT_NAMES has exactly 42 unique entries and exclusions are recorded', () => {
-	assert.equal(SERVICE_EVENT_NAMES.length, 42)
-	assert.equal(new Set(SERVICE_EVENT_NAMES).size, 42)
+// Batch 3.0.28 feature amendment: reachout-timelock.update
+// landed with the reachout-timelock allocation, so the
+// recorded count moves 42 → 43.
+test('events-config: SERVICE_EVENT_NAMES has exactly 43 unique entries and exclusions are recorded', () => {
+	assert.equal(SERVICE_EVENT_NAMES.length, 43)
+	assert.equal(new Set(SERVICE_EVENT_NAMES).size, 43)
 	assert.ok(SERVICE_EVENT_NAMES.includes('interop'))
 	assert.ok(SERVICE_EVENT_NAMES.includes('session.watchdog'))
 	assert.ok(EXCLUDED_CONFIG_OPTIONS.some((entry) => entry.name === 'mobile'))

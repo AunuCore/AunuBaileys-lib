@@ -928,27 +928,27 @@ const flipB64 = (value) => {
 	return bytes.toString('base64')
 }
 const mutateRecord = async (store, mutate) => {
-	const raw = await store.loadSession('a.1')
+	const raw = await store.loadSession('a.0')
 	assert.equal(typeof raw, 'string', 'a session record is stored')
 	const record = JSON.parse(raw)
 	mutate(record)
 	const next = JSON.stringify(record)
 	assert.notEqual(next, raw, 'the mutation must change the record')
-	await store.saveSession('a.1', next)
+	await store.saveSession('a.0', next)
 }
 // HB-625 addendum 19: the save guard refuses deep-shape
 // mutations at save, so load-refusal tests inject the
 // mutated record through a loadSession override on a
 // fresh provider instead.
 const providerWithMutatedRecord = async (store, mutate) => {
-	const raw = await store.loadSession('a.1')
+	const raw = await store.loadSession('a.0')
 	assert.equal(typeof raw, 'string', 'a session record is stored')
 	const record = JSON.parse(raw)
 	mutate(record)
 	const next = JSON.stringify(record)
 	assert.notEqual(next, raw, 'the mutation must change the record')
 	const wrapped = Object.create(store)
-	wrapped.loadSession = async (address) => (address === 'a.1' ? next : store.loadSession(address))
+	wrapped.loadSession = async (address) => (address === 'a.0' ? next : store.loadSession(address))
 	return new EngineSignalProvider(wrapped)
 }
 const entriesOf = (record) => Object.values(record._sessions)

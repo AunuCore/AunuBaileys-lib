@@ -52,7 +52,7 @@ const genuineSessionText = async () => {
 	const b = new EngineSignalProvider(new InMemorySignalStore())
 	await a.processPeerBundle('628222', await bundleOf(b))
 	await a.encryptForPeer('628222', enc.encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 
 class SpeciesBoom extends Uint8Array {
@@ -87,8 +87,8 @@ test('HB-1004 add. 263: a species-throwing public key is judged by its bytes, no
 	// intrinsic bytes instead of escaping raw.
 	const store = new InMemorySignalStore()
 	const pin = new SpeciesBoom((await b.identityKeyPair()).publicKey)
-	await store.savePeerIdentity('628222.1', pin)
-	assert.deepEqual([...(await store.loadPeerIdentity('628222.1'))], [...(await b.identityKeyPair()).publicKey])
+	await store.savePeerIdentity('628222.0', pin)
+	assert.deepEqual([...(await store.loadPeerIdentity('628222.0'))], [...(await b.identityKeyPair()).publicKey])
 })
 
 test('HB-1004 add. 271: a lying subarray cannot smuggle a small-order pin past the store', async () => {
@@ -102,8 +102,8 @@ test('HB-1004 add. 271: a lying subarray cannot smuggle a small-order pin past t
 	const lying = new LyingSubarray(smallOrder, genuineU)
 
 	const store = new InMemorySignalStore()
-	assert.equal(await codeOf(() => store.savePeerIdentity('628222.1', lying)), 'signal/invalid-record')
-	assert.equal(await store.loadPeerIdentity('628222.1'), undefined)
+	assert.equal(await codeOf(() => store.savePeerIdentity('628222.0', lying)), 'signal/invalid-record')
+	assert.equal(await store.loadPeerIdentity('628222.0'), undefined)
 
 	// The provider bundle guard judges the same material by
 	// its intrinsic bytes: a structured invalid-bundle, and
@@ -126,8 +126,8 @@ test('HB-636 add. 35: the session save guard refuses a small-order public key li
 	const tampered = JSON.stringify(record)
 
 	const store = new InMemorySignalStore()
-	await store.saveSession('628222.1', genuine)
-	assert.equal(await codeOf(() => store.saveSession('628222.1', tampered)), 'signal/invalid-record')
+	await store.saveSession('628222.0', genuine)
+	assert.equal(await codeOf(() => store.saveSession('628222.0', tampered)), 'signal/invalid-record')
 	// The healthy record is untouched by the refused save.
-	assert.equal(await store.loadSession('628222.1'), genuine)
+	assert.equal(await store.loadSession('628222.0'), genuine)
 })

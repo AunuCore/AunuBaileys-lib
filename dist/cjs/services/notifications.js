@@ -25,6 +25,7 @@ const thenable_js_1 = require("../kernel/thenable.js");
 const appstate_js_1 = require("./appstate.js");
 const groups_js_1 = require("./groups.js");
 const interop_js_1 = require("./interop.js");
+const reachout_js_1 = require("./reachout.js");
 const iq_js_1 = require("./iq.js");
 /** Bounded fan-out: one stanza never produces unbounded work. */
 const MAX_CHILDREN = 1024;
@@ -58,34 +59,12 @@ const spendExamined = (budget) => {
  * HB-982 addendum 73: the stanza-level child cap counted raw
  * children before the tag filter, so 1024 junk children shadowed
  * a valid one at the tail (the addendum-41 pattern one level
- * up). The cap now counts children passing the branch tag
- * filter; MAX_ENTRY_EXAMINE bounds the raw scan.
+ * up). Addendum 164 moved the cap behind dedupe in every
+ * branch (it counts statements that survive dedupe), so the
+ * branch tag sets that fed the old pre-dedupe cap are gone;
+ * MAX_ENTRY_EXAMINE bounds the raw scan.
  */
-const GROUP_NOTIFICATION_CHILD_TAGS = new Set([
-    'modify',
-    'create',
-    'subject',
-    'description',
-    'request',
-    'membership_approval_request',
-    'created_membership_requests',
-    'revoked_membership_requests',
-    'invite',
-    'announcement',
-    'not_announcement',
-    'locked',
-    'unlocked',
-    'ephemeral',
-    'not_ephemeral',
-    'member_add_mode',
-    'membership_approval_mode',
-    // HB-1052 addendum 2: the fan-out child name is the
-    // appdata value the send meta carries — one source
-    // (tokens.ts) for both sides of the member-tag flow.
-    tokens_js_1.MEMBER_TAG_APPDATA_VALUE
-]);
 const ACCOUNT_SYNC_CHILD_TAGS = new Set(['collection', 'disappearing_mode', 'blocklist']);
-const NEWSLETTER_CHILD_TAGS = new Set(['reaction', 'view', 'participant', 'update']);
 /**
  * HB-795 addendum 29: one user identity, several spellings
  * (device suffix, leading zeros) — dedupe keys and emitted ids
@@ -260,7 +239,10 @@ const canonicalGroupAddressOf = (value) => {
         return undefined;
     }
     const segments = parsed.user.split('-');
-    if (segments.length > 2 || segments.some((segment) => !CANONICAL_SENDER_SEGMENT.test(segment))) {
+    // HB-849 addendum 34: a group segment of "0" names
+    // no group — a w:gp2 stanza from 0@g.us passed this
+    // authority gate and emitted updates for the ghost.
+    if (segments.length > 2 || segments.some((segment) => !CANONICAL_SENDER_SEGMENT.test(segment) || segment === '0')) {
         return undefined;
     }
     return `${parsed.user}@g.us`;
@@ -965,8 +947,30 @@ class NotificationsService {
         // (including a return to an earlier value) emits.
         const lastParticipantAction = new Map();
         const lastGroupStatement = new Map();
+        // HB-982 addendum 164: the child cap counts
+        // statements that survive dedupe, not children
+        // passing the tag filter — 1025 identical
+        // children spent the cap on statements the
+        // dedupe suppressed and shadowed a distinct
+        // statement at the tail (the addendum 80
+        // collection judgement, applied to this
+        // branch). The examined budget still bounds
+        // the raw scan.
+        let childrenHandled = 0;
+        let capExhausted = false;
+        const spendStatementCap = () => {
+            if (childrenHandled >= MAX_CHILDREN) {
+                capExhausted = true;
+                return false;
+            }
+            childrenHandled += 1;
+            return true;
+        };
         const statementOnce = (slot, value) => {
             if (lastGroupStatement.get(slot) === value) {
+                return false;
+            }
+            if (!spendStatementCap()) {
                 return false;
             }
             lastGroupStatement.set(slot, value);
@@ -978,9 +982,8 @@ class NotificationsService {
         // check and every emitted action below — re-reading the
         // tag let a flipping getter validate one action and
         // emit the opposite.
-        let childrenHandled = 0;
         for (const { tag: childTag, node: child } of (0, iq_js_1.iterateChildren)(node)) {
-            if (!spendExamined(budget)) {
+            if (!spendExamined(budget) || capExhausted) {
                 break;
             }
             // HB-1007 addendum 5: a server-sent w:gp2 names no group
@@ -990,14 +993,6 @@ class NotificationsService {
             // group); skip them when the sender is the server.
             if ((0, iq_js_1.isServerJid)(from) && childTag !== 'create') {
                 continue;
-            }
-            // HB-982 addendum 73: only a child passing the
-            // branch tag filter spends the child cap.
-            if (isParticipantAction(childTag) || GROUP_NOTIFICATION_CHILD_TAGS.has(childTag)) {
-                childrenHandled += 1;
-                if (childrenHandled > MAX_CHILDREN) {
-                    break;
-                }
             }
             if (isParticipantAction(childTag)) {
                 // HB-982 addendum 41: the cap counts valid UNIQUE
@@ -1029,7 +1024,10 @@ class NotificationsService {
                 // participant change — emitting an empty list would report
                 // a change with nobody in it (same guard as HB-682).
                 participantBudget -= participants.length;
-                if (participants.length > 0) {
+                // HB-982 addendum 164: the cap spends
+                // only when the dedupe above left a
+                // statement to emit.
+                if (participants.length > 0 && spendStatementCap()) {
                     this.emitEvent('group-participants.update', { id: from, participants, action: childTag, ...actorFields }, generation);
                 }
             }
@@ -1058,7 +1056,7 @@ class NotificationsService {
                 // HB-682 add. 1: same empty-participants guard as the
                 // participant-action branch above.
                 participantBudget -= participants.length;
-                if (participants.length > 0) {
+                if (participants.length > 0 && spendStatementCap()) {
                     this.emitEvent('group-participants.update', { id: from, participants, action: 'modify', ...actorFields }, generation);
                 }
             }
@@ -1108,7 +1106,16 @@ class NotificationsService {
                         const chatId = metadata.id;
                         const chatName = metadata.subject;
                         const chatCreation = metadata.creation;
-                        if (!statementOnce('create', chatId)) {
+                        // HB-795 addendum 65: the dedupe keyed on
+                        // the group id alone, so a second create
+                        // in one stanza carrying different
+                        // metadata was swallowed as a duplicate
+                        // of the first. The statement is the
+                        // metadata the upsert carries — an exact
+                        // repeat still dedupes, a restated group
+                        // emits its own upsert.
+                        const createStatement = JSON.stringify(metadata, (_key, value) => value instanceof Uint8Array ? [...value] : value);
+                        if (!statementOnce('create', createStatement)) {
                             break;
                         }
                         this.emitEvent('groups.upsert', { groups: [(0, groups_js_1.copyGroupMetadata)(metadata)] }, generation);
@@ -1186,17 +1193,29 @@ class NotificationsService {
                 // deleted id. The delete states
                 // description: null, the merge's delete
                 // form, and wins over any body beside it.
-                if ((0, iq_js_1.attrOf)(child, 'delete') === 'true' && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, 'delete')) {
-                    this.emitEvent('groups.update', {
-                        groups: [
-                            {
-                                id: from,
-                                description: null,
-                                ...(isNonBlankId(descriptionId) ? { descriptionId } : {}),
-                                ...actorFields
-                            }
-                        ]
-                    }, generation);
+                // HB-912 addendum 13: the branch splits on the
+                // delete ATTRIBUTE, not on statementOnce's
+                // answer — a second identical delete statement
+                // was deduped by statementOnce, the failed
+                // condition fell through to the set branch, and
+                // the set branch emitted the very body the
+                // delete had just declared gone, resurrecting
+                // it in the merge cache. A delete statement is
+                // terminal for its child: deduped or not, it
+                // never reads as a set.
+                if ((0, iq_js_1.attrOf)(child, 'delete') === 'true') {
+                    if (statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, 'delete')) {
+                        this.emitEvent('groups.update', {
+                            groups: [
+                                {
+                                    id: from,
+                                    description: null,
+                                    ...(isNonBlankId(descriptionId) ? { descriptionId } : {}),
+                                    ...actorFields
+                                }
+                            ]
+                        }, generation);
+                    }
                 }
                 else if (description !== undefined && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, `set:${description}`)) {
                     this.emitEvent('groups.update', {
@@ -1409,8 +1428,23 @@ class NotificationsService {
         // scans spend it together.
         const budget = { remaining: MAX_ENTRY_EXAMINE };
         let childrenHandled = 0;
+        // HB-982 addendum 164: like the collection
+        // judgement below, the disappearing/blocklist
+        // branches spend the cap only on a statement
+        // that survives dedupe — 1025 identical
+        // disappearing_mode children spent it before
+        // the dedupe and shadowed a tail blocklist.
+        let capExhausted = false;
+        const spendStatementCap = () => {
+            if (childrenHandled >= MAX_CHILDREN) {
+                capExhausted = true;
+                return false;
+            }
+            childrenHandled += 1;
+            return true;
+        };
         for (const { tag: childTag, node: child } of (0, iq_js_1.iterateChildren)(node)) {
-            if (!spendExamined(budget)) {
+            if (!spendExamined(budget) || capExhausted) {
                 break;
             }
             // HB-982 addendum 80: the handled cap counted
@@ -1420,12 +1454,6 @@ class NotificationsService {
             // A collection spends the cap only when it
             // names a new dirty collection; the examined
             // budget bounds the raw scan.
-            if (childTag === 'disappearing_mode' || childTag === 'blocklist') {
-                childrenHandled += 1;
-                if (childrenHandled > MAX_CHILDREN) {
-                    break;
-                }
-            }
             if (childTag === 'collection') {
                 if ((0, iq_js_1.attrOf)(child, 'type') !== 'dirty') {
                     continue;
@@ -1480,6 +1508,9 @@ class NotificationsService {
                     if (lastDisappearingKey === disappearingKey) {
                         continue;
                     }
+                    if (!spendStatementCap()) {
+                        break;
+                    }
                     lastDisappearingKey = disappearingKey;
                     this.emitEvent('creds.update', { changed: ['defaultDisappearingMode'] }, generation);
                     this.invokeCallback(this.options.onDisappearingMode, generation, duration, t);
@@ -1494,6 +1525,11 @@ class NotificationsService {
                 // ahead of a valid one. A separate examined
                 // budget bounds the scan.
                 let itemsEmitted = 0;
+                // HB-982 addendum 164: the child cap
+                // spends once per blocklist child that
+                // states a new delta — a child whose
+                // items all dedupe away spends nothing.
+                let capSpentForChild = false;
                 for (const { tag: itemTag, node: item } of (0, iq_js_1.iterateChildren)(child)) {
                     if (!spendExamined(budget) || itemBudget <= 0 || itemsEmitted >= MAX_PARTICIPANTS) {
                         break;
@@ -1539,6 +1575,12 @@ class NotificationsService {
                     // above produced.
                     if (lastBlocklistAction.get(canonicalJid) === action) {
                         continue;
+                    }
+                    if (!capSpentForChild) {
+                        if (!spendStatementCap()) {
+                            break;
+                        }
+                        capSpentForChild = true;
                     }
                     lastBlocklistAction.set(canonicalJid, action);
                     itemBudget -= 1;
@@ -1647,23 +1689,27 @@ class NotificationsService {
         // HB-795 addendum 62: last statement per slot, like
         // the group branch — a toggle back emits.
         const lastNewsletterStatement = new Map();
+        // HB-982 addendum 164: the child cap counts
+        // statements that survive dedupe — 1025
+        // identical views spent it on suppressed
+        // statements and shadowed a tail reaction.
+        let childrenHandled = 0;
+        let capExhausted = false;
         const statementOnce = (slot, value) => {
             if (lastNewsletterStatement.get(slot) === value) {
                 return false;
             }
+            if (childrenHandled >= MAX_CHILDREN) {
+                capExhausted = true;
+                return false;
+            }
+            childrenHandled += 1;
             lastNewsletterStatement.set(slot, value);
             return true;
         };
-        let childrenHandled = 0;
         for (const { tag: childTag, node: child } of (0, iq_js_1.iterateChildren)(node)) {
-            if (!spendExamined(budget)) {
+            if (!spendExamined(budget) || capExhausted) {
                 break;
-            }
-            if (NEWSLETTER_CHILD_TAGS.has(childTag)) {
-                childrenHandled += 1;
-                if (childrenHandled > MAX_CHILDREN) {
-                    break;
-                }
             }
             if (childTag === 'reaction') {
                 // HB-609 addendum 63: the first inner
@@ -1783,8 +1829,16 @@ class NotificationsService {
                 // first container or a blank first field
                 // shadowed the stated settings behind it.
                 // Each field takes the first usable text
-                // across the settings candidates in order.
-                const settings = {};
+                // inside its own container.
+                // HB-609 addendum 116: the first-usable fill
+                // ran across containers, pairing the first
+                // container's name with the second's
+                // description — a statement the server never
+                // made — and losing the second name. Two
+                // <settings> in one update are two sequential
+                // statements; each container emits its own
+                // fields, and only an exact repeat of the
+                // preceding statement dedupes.
                 for (const { tag: settingsTag, node: settingsNode } of (0, iq_js_1.iterateChildren)(child)) {
                     if (!spendExamined(budget)) {
                         break;
@@ -1792,32 +1846,26 @@ class NotificationsService {
                     if (settingsTag !== 'settings') {
                         continue;
                     }
+                    const settings = {};
                     // HB-1018 add. 14: blank settings text states
                     // nothing — it used to be stored as the name /
                     // description fact ' '.
-                    if (settings['name'] === undefined) {
-                        const name = firstUsableFieldText(settingsNode, 'name', budget);
-                        if (name !== undefined) {
-                            settings['name'] = name;
-                        }
+                    const name = firstUsableFieldText(settingsNode, 'name', budget);
+                    if (name !== undefined) {
+                        settings['name'] = name;
                     }
-                    if (settings['description'] === undefined) {
-                        const description = firstUsableFieldText(settingsNode, 'description', budget);
-                        if (description !== undefined) {
-                            settings['description'] = description;
-                        }
+                    const description = firstUsableFieldText(settingsNode, 'description', budget);
+                    if (description !== undefined) {
+                        settings['description'] = description;
                     }
-                    if (settings['name'] !== undefined && settings['description'] !== undefined) {
-                        break;
+                    // HB-672 add. 2: a <settings/> that parsed
+                    // no fields is not a settings change —
+                    // emitting an empty settings object would
+                    // report a change that never happened.
+                    if (Object.keys(settings).length > 0 &&
+                        statementOnce('settings', JSON.stringify([settings['name'] ?? '', settings['description'] ?? '']))) {
+                        this.emitEvent('newsletter-settings.update', { jid: from, settings }, generation);
                     }
-                }
-                // HB-672 add. 2: an <update> whose <settings/> parsed
-                // no fields is not a settings change — emitting an
-                // empty settings object would report a change that
-                // never happened.
-                if (Object.keys(settings).length > 0 &&
-                    statementOnce('settings', JSON.stringify([settings['name'] ?? '', settings['description'] ?? '']))) {
-                    this.emitEvent('newsletter-settings.update', { jid: from, settings }, generation);
                 }
             }
             // A <message> child carries proto-encoded channel content:
@@ -1844,33 +1892,71 @@ class NotificationsService {
         // capping update behind a bounded run of
         // unparseable candidates still wins.
         let parseAttempts = 0;
+        // HB-856 addendum 2: a quota-less candidate
+        // states no cap fact, so it must not end the
+        // scan while a quota-bearing candidate may
+        // still follow — its recorded empty emit
+        // stands only when the scan finds no stated
+        // quota at all.
+        let sawQuotaLessCandidate = false;
         for (const { tag, node: update } of (0, iq_js_1.iterateChildren)(node)) {
             updatesExamined += 1;
             if (updatesExamined > MAX_ENTRY_EXAMINE) {
                 break;
             }
-            if (tag !== 'update' || (0, iq_js_1.attrOf)(update, 'op_name') !== 'MessageCappingInfoNotification') {
+            if (tag !== 'update') {
+                continue;
+            }
+            // HB-1088 allocation: the reachout-timelock push
+            // shares the Mex notification envelope; its
+            // payload parses through the reachout parser
+            // and emits the same event the fetch emits.
+            if ((0, iq_js_1.attrOf)(update, 'op_name') === reachout_js_1.REACHOUT_TIMELOCK_NOTIFY_OPERATION) {
+                parseAttempts += 1;
+                if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
+                    break;
+                }
+                if (this.emitMexReachoutUpdate(update, generation)) {
+                    return;
+                }
+                continue;
+            }
+            if ((0, iq_js_1.attrOf)(update, 'op_name') !== 'MessageCappingInfoNotification') {
                 continue;
             }
             parseAttempts += 1;
             if (parseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
                 break;
             }
-            if (this.emitMexCappingUpdate(update, generation)) {
+            const verdict = this.emitMexCappingUpdate(update, generation);
+            if (verdict === 'quota') {
                 return;
             }
+            if (verdict === 'quota-less') {
+                sawQuotaLessCandidate = true;
+            }
+        }
+        if (sawQuotaLessCandidate) {
+            this.emitEvent('message-capping.update', {}, generation);
         }
     }
-    /** One capping update attempt; true when it emitted. */
-    emitMexCappingUpdate(update, generation) {
+    /**
+     * One capping update attempt: 'quota' when it emitted
+     * a stated cap, 'quota-less' when it parsed as a
+     * capping update stating no quota (the caller emits
+     * the recorded empty update only if no quota wins),
+     * undefined when the candidate is unusable.
+     */
+    /**
+     * One reachout-timelock push attempt: true when it
+     * emitted the parsed state. The payload sits under
+     * data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the same
+     * envelope the capping push uses; an unusable payload
+     * emits nothing (never a fabricated state).
+     */
+    emitMexReachoutUpdate(update, generation) {
         const raw = (0, iq_js_1.textOf)(update);
-        if (!raw) {
-            return false;
-        }
-        // HB-982 addendum 24: cap the payload before JSON.parse —
-        // the only field this layer reads is a quota number, so a
-        // multi-megabyte pad used to be parsed in full for nothing.
-        if (raw.length > MAX_MEX_NOTIFICATION_CHARS) {
+        if (!raw || raw.length > MAX_MEX_NOTIFICATION_CHARS) {
             return false;
         }
         let parsed;
@@ -1887,9 +1973,48 @@ class NotificationsService {
         if (typeof data !== 'object' || data === null || Array.isArray(data)) {
             return false;
         }
-        const payload = data['xwa2_notify_new_chat_messages_capping_info_update'];
+        const payload = data[reachout_js_1.REACHOUT_TIMELOCK_NOTIFY_PATH];
         if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
             return false;
+        }
+        let state;
+        try {
+            state = (0, reachout_js_1.parseReachoutTimelockPayload)(payload);
+        }
+        catch {
+            return false;
+        }
+        this.emitEvent('reachout-timelock.update', state, generation);
+        return true;
+    }
+    emitMexCappingUpdate(update, generation) {
+        const raw = (0, iq_js_1.textOf)(update);
+        if (!raw) {
+            return undefined;
+        }
+        // HB-982 addendum 24: cap the payload before JSON.parse —
+        // the only field this layer reads is a quota number, so a
+        // multi-megabyte pad used to be parsed in full for nothing.
+        if (raw.length > MAX_MEX_NOTIFICATION_CHARS) {
+            return undefined;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            return undefined;
+        }
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            return undefined;
+        }
+        const data = parsed['data'];
+        if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+            return undefined;
+        }
+        const payload = data['xwa2_notify_new_chat_messages_capping_info_update'];
+        if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+            return undefined;
         }
         const quota = payload['total_quota'];
         // HB-856: a quota present as a number or string that does
@@ -1904,18 +2029,22 @@ class NotificationsService {
         // present-but-wrong-typed quota is an unusable update,
         // like an unparseable number/string one.
         if (quota !== undefined && typeof quota !== 'number' && typeof quota !== 'string') {
-            return false;
+            return undefined;
         }
         if (typeof quota === 'number' || typeof quota === 'string') {
             const cap = strictNonNegativeInt(quota);
             if (cap === undefined) {
-                return false;
+                return undefined;
             }
             this.emitEvent('message-capping.update', { cap }, generation);
-            return true;
+            return 'quota';
         }
-        this.emitEvent('message-capping.update', {}, generation);
-        return true;
+        // HB-856 addendum 2: an absent quota states
+        // no cap fact — the candidate is usable
+        // but must not shadow a quota-bearing
+        // update behind it, so the empty emit is
+        // the caller's fallback, not this verdict.
+        return 'quota-less';
     }
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
     parseDevicesNotification(node, from, generation) {
@@ -1944,8 +2073,8 @@ class NotificationsService {
         // HB-609 addendum 61: reading only the first child let
         // an unrecorded first child shadow the recorded change
         // behind it and the callback never fired. Recorded
-        // candidates are tried in order until one yields
-        // devices (the addendum 58 shape); each candidate's
+        // candidates are read in order (the addendum 58
+        // shape); each candidate's
         // tag is pinned at its single read (HB-1004 addendum
         // 97), so the action check and the callback payload
         // name the same tag.
@@ -1954,6 +2083,15 @@ class NotificationsService {
         // scan spend it together (the device budget used
         // to restart per candidate).
         const budget = { remaining: MAX_ENTRY_EXAMINE };
+        // HB-609 addendum 110: the walk returned after the
+        // first change that yielded devices, so a second
+        // device change in the same stanza (an add beside
+        // a remove, a second add naming other devices) was
+        // lost once the stanza was acked. Every recorded
+        // change now reaches the callback in stanza order;
+        // only an exact repeat of the immediately preceding
+        // statement dedupes (the addendum 62 shape).
+        let lastDevicesStatement;
         for (const { tag: changeTag, node: change } of (0, iq_js_1.iterateChildren)(node)) {
             if (!spendExamined(budget)) {
                 break;
@@ -2002,8 +2140,11 @@ class NotificationsService {
                 }
             }
             if (devices.length > 0 && callbackUser !== undefined) {
-                this.invokeCallback(this.options.onDevicesUpdate, generation, { user: callbackUser, action: changeTag, devices });
-                return;
+                const statement = JSON.stringify([changeTag, devices]);
+                if (statement !== lastDevicesStatement) {
+                    lastDevicesStatement = statement;
+                    this.invokeCallback(this.options.onDevicesUpdate, generation, { user: callbackUser, action: changeTag, devices });
+                }
             }
         }
     }

@@ -240,7 +240,10 @@ export declare class TcTokenManager {
     /**
      * Store the token an issuance result carried. The
      * fallback JID (the storage JID the issuance was for)
-     * wins over the token node's own jid attribute; the
+     * wins over the token node's own jid attribute when
+     * both name the same peer (LID-vs-PN form); a token
+     * node naming a DIFFERENT peer is never stored under
+     * the fallback (HB-1069 addendum 6, fix1238). The
      * incoming timestamp is required and a newer timestamp
      * wins over the stored one. Answers whether a token
      * was stored.

@@ -105,7 +105,7 @@ const makeRig = async () => {
 	let a = new EngineSignalProvider(aStore)
 	const b = new EngineSignalProvider(bStore)
 	const rekey = async (label) => {
-		await aStore.removeSession(`${B_PEER}.1`)
+		await aStore.removeSession(`${B_PEER}.0`)
 		a = new EngineSignalProvider(aStore)
 		await a.processPeerBundle(B_PEER, await bundleOf(b))
 		const first = await a.encryptForPeer(B_PEER, enc.encode(`first-${label}`))
@@ -117,7 +117,7 @@ const makeRig = async () => {
 		return first
 	}
 	const entryCount = async () => {
-		const raw = await bStore.loadSession(`${A_PEER}.1`)
+		const raw = await bStore.loadSession(`${A_PEER}.0`)
 		return raw === undefined ? 0 : Object.keys(JSON.parse(raw)._sessions).length
 	}
 	return { aStore, bStore, b, rekey, entryCount, getA: () => a }
@@ -305,7 +305,7 @@ test('item 406: an engine-evicted entry leaves whole-chain tombstones for its ch
 	}
 
 	assert.equal(await rig.entryCount(), 40, 'the engine cap holds 40 entries')
-	const tombstones = await rig.bStore.loadSessionPruneTombstones(`${A_PEER}.1`)
+	const tombstones = await rig.bStore.loadSessionPruneTombstones(`${A_PEER}.0`)
 	const tombstone = (tombstones ?? []).find((entry) => entry.chainId === chainId)
 	assert.ok(tombstone !== undefined, 'the evicted S1 chain left a tombstone')
 	assert.equal(tombstone.wholeChain, true)

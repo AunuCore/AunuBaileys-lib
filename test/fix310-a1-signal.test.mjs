@@ -300,7 +300,7 @@ test('HB-609 add. 31: delayed msg decrypted under a closed session after the pin
 	const newIdentity = await aNew.identityKeyPair()
 	// The pin moves to the new key (host-side pin management, the
 	// in-tree path that leaves the old session archived in place).
-	await bStore.savePeerIdentity(`${A_PEER}.1`, newIdentity.publicKey)
+	await bStore.savePeerIdentity(`${A_PEER}.0`, newIdentity.publicKey)
 	await aNew.processPeerBundle(B_PEER, await bundleFor(b))
 	const pkNew = await aNew.encryptForPeer(B_PEER, enc.encode('fresh start'))
 	assert.equal(pkNew.kind, 'pkmsg')
@@ -325,7 +325,7 @@ test('HB-609 add. 31 control: trust refusal against an OPEN session is the corru
 	// classification for this state.
 	const third = new EngineSignalProvider(new InMemorySignalStore())
 	const thirdIdentity = await third.identityKeyPair()
-	await bStore.savePeerIdentity(`${A_PEER}.1`, thirdIdentity.publicKey)
+	await bStore.savePeerIdentity(`${A_PEER}.0`, thirdIdentity.publicKey)
 	const msg = await a.encryptForPeer(B_PEER, enc.encode('second'))
 	assert.equal(await codeOf(() => b.decryptFromPeer(A_PEER, 'msg', msg.body)), 'signal/corrupt-session')
 })
@@ -422,7 +422,7 @@ test('HB-609 add. 28 B2: validly-signed group ciphertext that does not decrypt i
 	// key): the signature still verifies, but the derived message
 	// key is wrong, so the AES step fails — a sender/relay content
 	// failure, not a state failure.
-	const stateKey = `peer:${GROUP}:${A_PEER}.1`
+	const stateKey = `peer:${GROUP}:${A_PEER}.0`
 	const state = await gbStore.loadSenderKeyState(stateKey)
 	assert.ok(state)
 	const damaged = { ...state, chainKey: Uint8Array.from(state.chainKey) }

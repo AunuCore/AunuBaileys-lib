@@ -296,6 +296,7 @@ const tkhdPayload = (width, height, truncate = false) => {
 	// payload, width/height at 76/80).
 	const payload = new Uint8Array(truncate ? 40 : 84)
 	payload[0] = 0
+	payload[3] = 1 // track_enabled (HB-1073 add. 17)
 	const view = new DataView(payload.buffer)
 	if (!truncate) {
 		view.setUint32(76, width << 16)

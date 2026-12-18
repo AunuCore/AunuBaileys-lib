@@ -151,12 +151,12 @@ test('HB-660 add. 5: trust-check read failure after a successful ratchet decrypt
 	const { a, b } = await establishedPair(store)
 	const msg = await a.encryptForPeer(B_ID, enc.encode('pesan penting'))
 	assert.equal(msg.kind, 'msg')
-	const sessionBefore = await store.loadSession(`${A_ID}.1`)
+	const sessionBefore = await store.loadSession(`${A_ID}.0`)
 	store.failPeerIdentityReads = 1
 	await assert.rejects(b.decryptFromPeer(A_ID, msg.kind, msg.body), hasCode('signal/store-failed'))
 	// The session record was never stored past the failed check, so
 	// the delivery is recoverable rather than lost.
-	assert.equal(await store.loadSession(`${A_ID}.1`), sessionBefore)
+	assert.equal(await store.loadSession(`${A_ID}.0`), sessionBefore)
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, msg.kind, msg.body)), 'pesan penting')
 	const next = await a.encryptForPeer(B_ID, enc.encode('berikut'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, next.kind, next.body)), 'berikut')
@@ -173,7 +173,7 @@ test('HB-660 add. 5: trust-check read failure inside the pre-key session build i
 	store.failPeerIdentityReads = 1
 	await assert.rejects(b.decryptFromPeer(C_ID, first.kind, first.body), hasCode('signal/store-failed'))
 	// Nothing was consumed or stored by the aborted build.
-	assert.equal(await store.loadSession(`${C_ID}.1`), undefined)
+	assert.equal(await store.loadSession(`${C_ID}.0`), undefined)
 	assert.ok((await store.preKeyIds()).includes(1))
 	assert.equal(dec.decode(await b.decryptFromPeer(C_ID, first.kind, first.body)), 'dari C')
 })
@@ -183,7 +183,7 @@ test('HB-660 add. 6: session read failure inside the ratchet decrypt is signal/s
 	const { a, b } = await establishedPair(store)
 	const msg = await a.encryptForPeer(B_ID, enc.encode('msg-p1'))
 	assert.equal(msg.kind, 'msg')
-	const sessionBefore = await store.loadSession(`${A_ID}.1`)
+	const sessionBefore = await store.loadSession(`${A_ID}.0`)
 	// Call 1 of the decrypt is the provider's best-effort snapshot;
 	// call 2 is the engine's record load — the one that must be
 	// reported as a store failure.
@@ -191,7 +191,7 @@ test('HB-660 add. 6: session read failure inside the ratchet decrypt is signal/s
 	store.failSessionAtCall = 2
 	await assert.rejects(b.decryptFromPeer(A_ID, msg.kind, msg.body), hasCode('signal/store-failed'))
 	store.failSessionAtCall = 0
-	assert.equal(await store.loadSession(`${A_ID}.1`), sessionBefore)
+	assert.equal(await store.loadSession(`${A_ID}.0`), sessionBefore)
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, msg.kind, msg.body)), 'msg-p1')
 	const next = await a.encryptForPeer(B_ID, enc.encode('msg-p1b'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, next.kind, next.body)), 'msg-p1b')
@@ -209,7 +209,7 @@ test('HB-660 add. 6: pre-key read failure inside the pre-key decrypt is signal/s
 	await assert.rejects(b.decryptFromPeer(C_ID, first.kind, first.body), hasCode('signal/store-failed'))
 	store.failPreKeyReads = false
 	assert.ok((await store.preKeyIds()).includes(1))
-	assert.equal(await store.loadSession(`${C_ID}.1`), undefined)
+	assert.equal(await store.loadSession(`${C_ID}.0`), undefined)
 	assert.equal(dec.decode(await b.decryptFromPeer(C_ID, first.kind, first.body)), 'hello-p2')
 })
 

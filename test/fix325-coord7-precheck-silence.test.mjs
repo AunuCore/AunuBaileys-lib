@@ -191,7 +191,7 @@ const rig = async (mutate) => {
 	await a.decryptFromPeer(B_PEER, reply2.kind, reply2.body)
 	const m4 = await a.encryptForPeer(B_PEER, enc.encode('m4'))
 	assert.equal(m4.kind, 'msg')
-	const genuine = await bBase.loadSession(`${A_PEER}.1`)
+	const genuine = await bBase.loadSession(`${A_PEER}.0`)
 	assert.ok(genuine)
 	const record = JSON.parse(genuine)
 	const chain = currentChainOf(record)

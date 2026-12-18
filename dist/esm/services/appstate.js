@@ -291,6 +291,54 @@ const versionOfMessage = (bytes, collection, what) => {
     }
     return version;
 };
+const isValidSnapshotDirectPath = (value) => value.length > 0 && value.length <= 8192 && value.startsWith('/') && !/[\s\u0000-\u001f\u007f]/.test(value);
+/**
+ * HB-1035 addendum 45: classify a snapshot node's bytes.
+ * An inline SyncdSnapshot carries version(1) + records(2)
+ * + MAC(3) + keyId(4) and no field 5; an
+ * ExternalBlobReference carries mediaKey(1) +
+ * directPath(2) + fileSha256(5). Field 5 is the
+ * discriminator the two shapes never share. Returns the
+ * parsed reference for the external shape, undefined for
+ * anything else (the inline fold then judges it, and
+ * refuses malformed bytes structured).
+ */
+const parseExternalSnapshotRef = (fields, collection) => {
+    const fileSha256 = fieldBytesOne(fields, 5);
+    if (fileSha256 === undefined) {
+        return undefined;
+    }
+    const mediaKey = fieldBytesOne(fields, 1);
+    const directPathBytes = fieldBytesOne(fields, 2);
+    const fileEncSha256 = fieldBytesOne(fields, 6);
+    const fileSizeBytes = fieldVarintNum(fields, 4);
+    if (mediaKey === undefined || mediaKey.length !== 32 || fileSha256.length !== 32 || directPathBytes === undefined) {
+        throw syncFailed(collection, 'the external snapshot reference is malformed');
+    }
+    if (fileEncSha256 !== undefined && fileEncSha256.length !== 32) {
+        throw syncFailed(collection, 'the external snapshot reference carries an unusable encrypted-blob hash');
+    }
+    if (fileSizeBytes !== undefined && fileSizeBytes > MAX_SYNC_PAYLOAD_BYTES) {
+        throw syncFailed(collection, 'the external snapshot reference names a blob past the payload cap');
+    }
+    let directPath;
+    try {
+        directPath = new TextDecoder('utf-8', { fatal: true }).decode(directPathBytes);
+    }
+    catch {
+        throw syncFailed(collection, 'the external snapshot reference directPath is not UTF-8');
+    }
+    if (!isValidSnapshotDirectPath(directPath)) {
+        throw syncFailed(collection, 'the external snapshot reference carries an unusable directPath');
+    }
+    return {
+        mediaKey: new Uint8Array(mediaKey),
+        directPath,
+        ...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
+        fileSha256: new Uint8Array(fileSha256),
+        ...(fileEncSha256 !== undefined ? { fileEncSha256: new Uint8Array(fileEncSha256) } : {})
+    };
+};
 /** HB-1035 addendum 14: parse one SyncdRecord (index/value/keyId messages) without trusting any of it. */
 const parseSyncdRecord = (bytes, collection) => {
     const fields = readSyncFields(bytes, collection, 'sync record');
@@ -478,9 +526,26 @@ const assertValidCollectionState = (collection, state) => {
         }
         throw new KernelError('service/invalid-request', 'app-state collection state index map could not be read (an accessor threw)', { collection });
     }
+    // HB-593 addendum 8: shape is not coherence. The LT
+    // hash is the unkeyed fold of the indexValueMap alone,
+    // so a state whose hash is not that fold — or a
+    // version-0 state carrying entries, which only exist
+    // after a patch — is corrupt, however well-shaped:
+    // adopting it seeded patches over a poisoned hash and
+    // fork-refused the same-version server snapshot that
+    // could heal it. Refuse it here so every adoption
+    // path (provider seeding, resync) judges coherence.
+    let folded = new Uint8Array(HASH_WIDTH);
+    for (const [, valueMac] of entries) {
+        folded = mixHash(folded, expandMac(valueMac), 1);
+    }
+    const hashBytes = copyIntrinsicBytes(hash);
+    if ((version === 0 && entries.length > 0) || !timingSafeEqual(folded, hashBytes)) {
+        throw new KernelError('service/invalid-request', 'app-state collection state hash does not fold from its index map', { collection });
+    }
     return {
         version: version,
-        hash: copyIntrinsicBytes(hash),
+        hash: hashBytes,
         indexValueMap: new Map(entries)
     };
 };
@@ -497,6 +562,8 @@ export class AppStatePatcher {
      * of applyPatch/fetchCollections.
      */
     queryPort;
+    /** HB-1035 addendum 45: the external-snapshot download slot, snapshotted and bound at construction like queryPort. */
+    downloadSnapshotMedia;
     states = new Map();
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     applyQueue = new Map();
@@ -504,7 +571,7 @@ export class AppStatePatcher {
     applyQueueDepth = new Map();
     /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
     generation = 0;
-    constructor(port, keysProvider) {
+    constructor(port, keysProvider, snapshotDownloader) {
         this.keysProvider = keysProvider;
         // HB-785: a null port used to be stored verbatim and surface
         // as a raw TypeError on the first applyPatch (port.query), so
@@ -551,6 +618,27 @@ export class AppStatePatcher {
             if (typeof keysSlot !== 'function' || !isLiveCallable(keysSlot)) {
                 throw new KernelError('service/invalid-request', 'AppStatePatcher keysProvider must be an object with a keys() method', {});
             }
+        }
+        // HB-1035 addendum 45: the snapshot downloader is
+        // optional, but a supplied one takes the same
+        // construction verdicts as the other slots — a
+        // dead downloadMedia must not surface as a raw
+        // throw at the first external snapshot.
+        if (snapshotDownloader !== undefined) {
+            if (typeof snapshotDownloader !== 'object' || snapshotDownloader === null || isArrayValue(snapshotDownloader)) {
+                throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloader must be an object with a downloadMedia() method', {});
+            }
+            let downloadSlot;
+            try {
+                downloadSlot = snapshotDownloader.downloadMedia;
+            }
+            catch {
+                throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloader.downloadMedia could not be read', {});
+            }
+            if (typeof downloadSlot !== 'function' || !isLiveCallable(downloadSlot)) {
+                throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloader must be an object with a downloadMedia() method', {});
+            }
+            this.downloadSnapshotMedia = downloadSlot.bind(snapshotDownloader);
         }
     }
     start() { }
@@ -932,7 +1020,7 @@ export class AppStatePatcher {
                 for (const candidate of tryList) {
                     entry = candidate;
                     try {
-                        outcome = this.applyFetchedCollection(name, candidate);
+                        outcome = await this.applyFetchedCollection(name, candidate);
                         break;
                     }
                     catch (error) {
@@ -1097,7 +1185,54 @@ export class AppStatePatcher {
         }
         return missing;
     }
-    applyFetchedCollection(collection, entry) {
+    /**
+     * HB-1035 addendum 45: resolve a snapshot node's bytes
+     * to the SyncdSnapshot bytes to fold. An inline
+     * snapshot resolves to itself; an
+     * ExternalBlobReference downloads its blob through
+     * the media port ('md-app-state' decryption and hash
+     * verification live there) and resolves to the
+     * downloaded bytes, size-checked against the
+     * reference. A dispose landing mid-download refuses
+     * the fold — the generation moved, and adopting into
+     * a disposed patcher would resurrect cleared state.
+     */
+    async resolveSnapshotBytes(collection, snapshotBytes, generation) {
+        const ref = parseExternalSnapshotRef(readSyncFields(snapshotBytes, collection, 'sync snapshot'), collection);
+        if (ref === undefined) {
+            return snapshotBytes;
+        }
+        if (this.downloadSnapshotMedia === undefined) {
+            throw syncFailed(collection, 'the snapshot is an external blob reference but no media downloader is wired');
+        }
+        let downloaded;
+        try {
+            downloaded = await adoptThenable(this.downloadSnapshotMedia({
+                directPath: ref.directPath,
+                mediaKey: ref.mediaKey,
+                mediaType: 'md-app-state',
+                fileSha256: ref.fileSha256,
+                ...(ref.fileEncSha256 !== undefined ? { fileEncSha256: ref.fileEncSha256 } : {})
+            }));
+        }
+        catch (error) {
+            if (isKernelError(error)) {
+                throw error;
+            }
+            throw syncFailed(collection, 'the external snapshot blob download failed');
+        }
+        if (generation !== this.generation) {
+            throw syncFailed(collection, 'the external snapshot download settled after dispose');
+        }
+        if (!isByteArray(downloaded) || downloaded.length === 0 || downloaded.length > MAX_SYNC_PAYLOAD_BYTES) {
+            throw syncFailed(collection, 'the external snapshot blob is not usable snapshot bytes');
+        }
+        if (ref.fileSizeBytes !== undefined && downloaded.length !== ref.fileSizeBytes) {
+            throw syncFailed(collection, 'the external snapshot blob size does not match its reference');
+        }
+        return new Uint8Array(downloaded);
+    }
+    async applyFetchedCollection(collection, entry) {
         if (childOf(entry, 'error') !== undefined) {
             throw syncFailed(collection, 'the server answered the collection with an error');
         }
@@ -1114,7 +1249,12 @@ export class AppStatePatcher {
             if (!isByteArray(snapshotBytes)) {
                 throw syncFailed(collection, 'the snapshot payload is not bytes');
             }
-            const folded = this.foldSnapshot(collection, snapshotBytes);
+            // HB-1035 addendum 45: an external reference
+            // resolves to its downloaded SyncdSnapshot
+            // bytes first; the fold judges those, never the
+            // reference.
+            const resolvedSnapshot = await this.resolveSnapshotBytes(collection, snapshotBytes, this.generation);
+            const folded = this.foldSnapshot(collection, resolvedSnapshot);
             // HB-593 addendum 7: adoption is monotonic. A
             // snapshot older than live state refuses instead
             // of regressing the collection, and a snapshot

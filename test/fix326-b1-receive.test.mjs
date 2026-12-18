@@ -263,12 +263,16 @@ test('HB-540 add. 4 (item 147): a group load-phase failure declines below the th
 		content: [{ tag: 'enc', attrs: { v: '2', type: 'skmsg' }, content: new Uint8Array([9, 9, 9]) }]
 	})
 	try {
-		const [first] = s.port.inject(groupNode('B1-147A'))
+		// HB-540 add. 5 / HB-609 add. 121 (3.0.28): the
+		// decline budget is per message — the same stanza
+		// redelivered declines twice, then acks away at
+		// its own budget while the per-peer run escalates.
+		const [first] = s.port.inject(groupNode('B1-147'))
 		assert.equal(await first, ACK_DECLINED, 'the first load-phase failure declines for the distribution')
-		const [second] = s.port.inject(groupNode('B1-147B'))
+		const [second] = s.port.inject(groupNode('B1-147'))
 		assert.equal(await second, ACK_DECLINED)
-		const [third] = s.port.inject(groupNode('B1-147C'))
-		assert.equal(await third, undefined, 'at the escalation threshold the stanza acks away')
+		const [third] = s.port.inject(groupNode('B1-147'))
+		assert.equal(await third, undefined, 'at the decline budget the stanza acks away')
 		assert.equal(s.ev.escalations.length, 1)
 	} finally {
 		s.service.dispose()

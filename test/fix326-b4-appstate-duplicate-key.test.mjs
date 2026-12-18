@@ -3,6 +3,7 @@
 // rebuilt away unknown keys. Both now refuse as bad-result.
 
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import test from 'node:test'
 
 import { MemoryCredsStore } from '../dist/esm/kernel/session/index.js'
@@ -47,9 +48,24 @@ const aliasOf = (public32) => {
 
 const prefixed = (public32) => new Uint8Array([0x05, ...public32])
 
-const hash = Buffer.from(Array.from({ length: 128 }, (_, i) => (i * 11 + 4) % 256)).toString('base64')
-const macKey = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 13 + 6) % 256)).toString('base64')
-const macValue = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 17 + 8) % 256)).toString('base64')
+const macKeyBytes = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 13 + 6) % 256))
+const macValueBytes = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 17 + 8) % 256))
+const macKey = macKeyBytes.toString('base64')
+const macValue = macValueBytes.toString('base64')
+// HB-593 add. 9 (3.0.28): the collection hash must fold
+// from its index map or the creds boundary heals it away.
+const foldHash = (valueMacs) => {
+	const hash = Buffer.alloc(128)
+	for (const valueMac of valueMacs) {
+		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', valueMac).update(Buffer.from([block])).digest()))
+		for (let at = 0; at < 128; at += 2) {
+			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+		}
+	}
+
+	return hash
+}
+const hash = foldHash([macValueBytes]).toString('base64')
 const clean = JSON.stringify({ version: 3, hash, indexValueMap: { [macKey]: macValue } })
 
 test('item 34: a duplicated version key refuses instead of landing last-wins', async () => {

@@ -53,7 +53,7 @@ const genuineSessionText = async () => {
 		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 
 const freshState = async () => {

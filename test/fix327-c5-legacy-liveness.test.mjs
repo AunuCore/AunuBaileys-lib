@@ -33,7 +33,9 @@ const makeService = (legacyError) => {
 		processPeerBundle: async () => {},
 		decryptFromPeer: async (slot) => {
 			attempts.push(slot)
-			if (slot === '628222') {
+			// The legacy slot is named explicitly (`name.1`)
+			// since the bare spelling resolves to device 0.
+			if (slot === '628222.1') {
 				throw legacyError
 			}
 			throw new SignalError('no-session', 'no session for slot')
@@ -96,7 +98,7 @@ test('HB-549 add.18: a legacy lock-timeout is the verdict, not the canonical no-
 		const [settled] = s.port.inject(lidNode('LEGACY1'))
 		await settled
 		await sleep(30)
-		assert.ok(s.attempts.includes('628222'), `the legacy slot was consulted, saw ${s.attempts.join(',')}`)
+		assert.ok(s.attempts.includes('628222.1'), `the legacy slot was consulted, saw ${s.attempts.join(',')}`)
 		assert.deepEqual(
 			s.ev.decryptFail.map((event) => event.code),
 			['signal/lock-timeout'],

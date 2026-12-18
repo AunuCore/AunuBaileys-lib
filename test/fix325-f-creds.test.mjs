@@ -40,7 +40,7 @@ const validRaw = (extra = {}) => ({
 
 const syncKey = (index) => ({
 	keyId: Buffer.from([index]).toString('base64'),
-	keyData: Buffer.alloc(32, index).toString('base64')
+	keyData: Buffer.from(Array.from({ length: 32 }, (_, i) => (index * 37 + i * 13 + 7) & 0xff)).toString('base64')
 })
 
 test('HB-974 add.47: a far-future sync mark heals at the boundary; a real mark persists', async () => {

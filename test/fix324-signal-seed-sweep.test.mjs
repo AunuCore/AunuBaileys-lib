@@ -113,7 +113,7 @@ test('HB-967 add. 5: seed fill-empty sweeps old-era sessions when the SPK witnes
 	const seedMessage = await era.encryptForPeer('628222', enc.encode('era-seed'))
 	assert.equal(dec.decode(await b.decryptFromPeer('628111', seedMessage.kind, seedMessage.body)), 'era-seed')
 	const eraReply = await b.encryptForPeer('628111', enc.encode('era-reply'))
-	assert.deepEqual(await inner.sessionAddresses(), ['628222.1'])
+	assert.deepEqual(await inner.sessionAddresses(), ['628222.0'])
 
 	// Partial restore: identity + SPK slots lost, the
 	// old-era session and pin survive.

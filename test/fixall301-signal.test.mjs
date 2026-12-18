@@ -155,7 +155,7 @@ test('HB-550: outgoing and incoming paths pin ONE canonical peer identity', asyn
 
 	const bobIdentity = (await bob.identityKeyPair()).publicKey
 	const barePin = await aliceStore.loadPeerIdentity(B_ID)
-	const canonicalPin = await aliceStore.loadPeerIdentity(`${B_ID}.1`)
+	const canonicalPin = await aliceStore.loadPeerIdentity(`${B_ID}.0`)
 	assert.equal(barePin, undefined, 'no pin may be stored under the bare peer name')
 	assert.ok(eq(canonicalPin, bobIdentity), 'the single pin lives under the canonical name.device identifier')
 })

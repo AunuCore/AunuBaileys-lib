@@ -22,6 +22,36 @@ export declare const isLowOrderCurvePoint: (uCoordinate: Uint8Array) => boolean;
  * top byte 0x7f), most significant byte first.
  */
 export declare const isCanonicalCurvePoint: (uCoordinate: Uint8Array) => boolean;
+/**
+ * HB-974 addendum 68: symmetric key material filled with one
+ * corruption byte derives every message key from public
+ * constants, exactly like the all-zero material addendum 57
+ * refuses. The two fills corruption actually produces are
+ * 0x00 (zero-filled memory, file holes) and 0xff (erased
+ * flash); both are publicly derivable, so every boundary
+ * that refused all-zero material refuses these fills too.
+ */
+export declare const isZeroOrErasedFillBytes: (bytes: Uint8Array) => boolean;
+/**
+ * HB-974 addendum 67: a private key whose X25519 clamp lands
+ * on the publicly known scalar 2^254 — the all-zero key and
+ * its clamp twins (low three bits of byte 0 and every bit
+ * but 254 clear) — derives a public key anyone can compute,
+ * so its pair proof proves nothing: anyone can sign as this
+ * identity, forge group messages, or derive its DH secrets.
+ * Zero-filled store corruption must read as corruption, not
+ * as a publicly derivable identity.
+ *
+ * HB-974 addendum 72: the same holds for a uniform-fill
+ * private key (one corruption byte repeated 32 times) —
+ * its clamped scalar is just as public, and the pair
+ * proof passed because the stored public key was the
+ * fill's own derivation. The verdict is the kernel's one
+ * publicly-derivable predicate, shared with the creds
+ * boundary (addendum 70) so every boundary refuses the
+ * same family.
+ */
+export declare const isPubliclyDerivablePrivateKey: (privateKey: Uint8Array) => boolean;
 export interface StoredIdentityKeyPair {
     publicKey: Uint8Array;
     privateKey: Uint8Array;
@@ -51,10 +81,44 @@ export interface EvictedIterationRange {
 }
 export declare const MAX_EVICTED_RANGES = 256;
 export declare const mergeEvictedRanges: (ranges: EvictedIterationRange[]) => EvictedIterationRange[];
+/**
+ * HB-982 addendum 155: membership is a bounded scan.
+ * Ranges are written under MAX_EVICTED_RANGES, so an
+ * over-cap list is a corrupt host value, never a
+ * verdict source — examining past the cap only burns
+ * CPU on the decrypt path (a 200.000-entry list was
+ * scanned whole per message). The scan reads by index
+ * under the same count-while-iterating budget, so a
+ * hostile iterator is never consulted either.
+ */
 export declare const evictedRangesContain: (ranges: EvictedIterationRange[], iteration: number) => boolean;
 export declare const noteEvictedRange: (ranges: EvictedIterationRange[] | undefined, from: number, through: number) => EvictedIterationRange[];
 /** The ranges a legacy scalar-only record stands for. */
 export declare const legacyEvictedRanges: (evictedThrough: number | undefined) => EvictedIterationRange[];
+/**
+ * HB-627 addendum 26: the sender-key watermark and its
+ * ranges are one record written two ways — production keeps
+ * the scalar at the largest range end behind the oldest
+ * retained skipped entry (syncSkippedEvictionScalar), and
+ * classification reads the ranges when present. A foreign
+ * state whose two spellings disagree (watermark 50 over
+ * ranges [0..10], or empty ranges under a watermark)
+ * inverts replay-vs-evicted classification for the
+ * iterations between them, so the guards cross-check them:
+ * empty ranges carry no watermark, and a present watermark
+ * is exactly that largest range end.
+ */
+export declare const senderEvictionCoherent: (ranges: EvictedIterationRange[] | undefined, watermark: number | undefined, oldestRetainedIteration: number | undefined) => boolean;
+/**
+ * HB-627 addendum 26: the tombstone mirror of the sender
+ * rule. A partial prune's ranges name exactly the counters
+ * it shed, so their largest end is the watermark; a
+ * whole-chain prune's ranges name only the slots the chain
+ * still held, below its final counter, so any end at or
+ * below the watermark coheres (the through bound itself is
+ * checked beside this).
+ */
+export declare const tombstoneEvictionCoherent: (ranges: EvictedIterationRange[] | undefined, watermark: number, wholeChain: boolean) => boolean;
 export interface SenderKeyState {
     keyId: number;
     iteration: number;

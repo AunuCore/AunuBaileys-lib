@@ -127,21 +127,34 @@ test('HB-887: fetchMessages refuses a non-channel jid before any query is sent',
 
 // ---- HB-888: getSubscribers strict count -----------------------------------------
 
-const mexPort = (payload) => {
+// HB-888 addendum 4 (fix1194): the count rides the
+// metadata binding — the old subscribers query id is the
+// pending-admin-invites query in the current bundle.
+const mexPort = (count) => {
 	const port = new FakePort()
 	port.responder = () =>
-		iqResult([node('result', {}, Buffer.from(JSON.stringify({ data: { xwa2_newsletter_subscribers: payload } })))])
+		iqResult([
+			node(
+				'result',
+				{},
+				Buffer.from(
+					JSON.stringify({
+						data: { xwa2_newsletter: { id: CHANNEL, thread_metadata: { subscribers_count: count } } }
+					})
+				)
+			)
+		])
 	return port
 }
 
 test('HB-888: getSubscribers refuses a garbage count instead of fabricating 0', async () => {
 	for (const garbage of ['abc', -5, null, true, Number.NaN, {}]) {
-		const newsletter = new NewsletterService(mexPort({ subscribers: garbage }))
+		const newsletter = new NewsletterService(mexPort(garbage))
 		await assert.rejects(() => newsletter.getSubscribers(CHANNEL), isInvalidResponse, `count ${String(garbage)} must be refused`)
 	}
 
 	// Control: a real count resolves as the fact it is.
-	const newsletter = new NewsletterService(mexPort({ subscribers: 42 }))
+	const newsletter = new NewsletterService(mexPort('42'))
 	assert.deepEqual(await newsletter.getSubscribers(CHANNEL), { subscribers: 42 })
 })
 

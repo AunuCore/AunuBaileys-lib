@@ -75,40 +75,40 @@ const bundleOf = async (provider) => {
 test('HB-1046: a pin loaded during churn past the cap survives eviction', async () => {
 	const store = new InMemorySignalStore()
 	const victimKey = pinKey(4242)
-	await store.savePeerIdentity('628111.1', victimKey)
+	await store.savePeerIdentity('628111.0', victimKey)
 
 	let loads = 0
 	await churnPins(store, PIN_CAP + 1, async () => {
-		if (await store.loadPeerIdentity('628111.1')) loads += 1
+		if (await store.loadPeerIdentity('628111.0')) loads += 1
 	})
 
 	assert.ok(loads > 0, 'the victim pin was loaded during churn')
-	const after = await store.loadPeerIdentity('628111.1')
+	const after = await store.loadPeerIdentity('628111.0')
 	assert.ok(after !== undefined, 'an actively loaded pin must not be evicted')
 	assert.deepEqual([...after], [...victimKey], 'the surviving pin keeps its key bytes')
 })
 
 test('HB-1046: a pin never loaded is evicted before an actively loaded one', async () => {
 	const store = new InMemorySignalStore()
-	await store.savePeerIdentity('628111.1', pinKey(111))
-	await store.savePeerIdentity('628222.1', pinKey(222))
+	await store.savePeerIdentity('628111.0', pinKey(111))
+	await store.savePeerIdentity('628222.0', pinKey(222))
 
 	await churnPins(store, PIN_CAP + 1, async () => {
-		await store.loadPeerIdentity('628222.1')
+		await store.loadPeerIdentity('628222.0')
 	})
 
-	assert.equal(await store.loadPeerIdentity('628111.1'), undefined, 'the idle pin is evicted')
-	assert.ok((await store.loadPeerIdentity('628222.1')) !== undefined, 'the active pin survives')
+	assert.equal(await store.loadPeerIdentity('628111.0'), undefined, 'the idle pin is evicted')
+	assert.ok((await store.loadPeerIdentity('628222.0')) !== undefined, 'the active pin survives')
 })
 
 test('HB-1046: an active peer keeps identity-change protection after churn', async () => {
 	const store = new InMemorySignalStore()
 	const provider = new EngineSignalProvider(store)
 	await provider.processPeerBundle('628111', await bundleOf(new EngineSignalProvider(new InMemorySignalStore())))
-	assert.ok((await store.loadPeerIdentity('628111.1')) !== undefined, 'pin installed at first contact')
+	assert.ok((await store.loadPeerIdentity('628111.0')) !== undefined, 'pin installed at first contact')
 
 	await churnPins(store, PIN_CAP + 1, async () => {
-		await store.loadPeerIdentity('628111.1')
+		await store.loadPeerIdentity('628111.0')
 	})
 
 	let swapCode = 'ok'
@@ -130,7 +130,7 @@ test('HB-1046 control: after a legitimate eviction, first contact runs again', a
 
 	// No loads for the victim: the pin ages out like any idle entry.
 	await churnPins(store, PIN_CAP + 1)
-	assert.equal(await store.loadPeerIdentity('628111.1'), undefined, 'the idle pin was evicted')
+	assert.equal(await store.loadPeerIdentity('628111.0'), undefined, 'the idle pin was evicted')
 
 	let swapCode = 'ok'
 	try {
@@ -139,7 +139,7 @@ test('HB-1046 control: after a legitimate eviction, first contact runs again', a
 		swapCode = codeOf(err)
 	}
 	assert.equal(swapCode, 'ok', 'an evicted idle peer re-pins as first contact')
-	assert.ok((await store.loadPeerIdentity('628111.1')) !== undefined, 'the new pin is installed')
+	assert.ok((await store.loadPeerIdentity('628111.0')) !== undefined, 'the new pin is installed')
 })
 
 test('no unhandled rejections', async () => {

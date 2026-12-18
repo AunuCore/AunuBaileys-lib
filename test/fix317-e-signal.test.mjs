@@ -74,9 +74,9 @@ test('HB-1025: alternating traffic keeps the stored receiving chains at the cap'
 	let atCap
 	for (let round = 1; round <= 90; round++) {
 		await alternatingRound(a, b, round)
-		if (round === 70) atCap = await recordStats(storeA, 'bob.1')
+		if (round === 70) atCap = await recordStats(storeA, 'bob.0')
 	}
-	const stats = await recordStats(storeA, 'bob.1')
+	const stats = await recordStats(storeA, 'bob.0')
 	// Pre-fix this was receiving=90 and still growing ~105
 	// bytes/round; now it plateaus at the cap.
 	assert.equal(atCap.receiving, RECEIVING_CAP)
@@ -93,7 +93,7 @@ test('HB-1025 control: same-direction traffic adds no receiving chains', async (
 		const m1 = await a.encryptForPeer('bob', enc.encode('a' + round))
 		assert.equal(dec.decode(await b.decryptFromPeer('alice', m1.kind, m1.body)), 'a' + round)
 	}
-	const stats = await recordStats(storeA, 'bob.1')
+	const stats = await recordStats(storeA, 'bob.0')
 	assert.equal(stats.chains, 1)
 	assert.equal(stats.receiving, 0)
 	assert.equal(stats.sending, 1)
@@ -116,7 +116,7 @@ test('HB-1025: a delayed message whose skipped key is inside the cap window stil
 	for (let round = 2; round <= 81; round++) {
 		await alternatingRound(a, b, round)
 	}
-	const stats = await recordStats(storeA, 'bob.1')
+	const stats = await recordStats(storeA, 'bob.0')
 	assert.equal(stats.receiving, RECEIVING_CAP)
 	assert.equal(dec.decode(await a.decryptFromPeer('bob', delayed.kind, delayed.body)), 'delayed')
 	// And the live session is unharmed afterwards.

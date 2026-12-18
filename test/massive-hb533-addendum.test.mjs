@@ -59,7 +59,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const SESSION_TEXT = await sessionSa.loadSession('628222.0')
 const genuinePreKeyPair = (await sessionB.generatePreKeys(1000, 1))[0].keyPair
 
 const A_JID = '628111@s.whatsapp.net'
@@ -389,7 +389,7 @@ test('signal store: an evicted session fails the next encrypt, and a fresh peer 
 	}
 	assert.deepEqual(
 		evicted,
-		[{ kind: 'session', key: '628222.1' }],
+		[{ kind: 'session', key: '628222.0' }],
 		'the eviction of the live session must be reported, not silent'
 	)
 	assert.equal(await storeA.loadSession('628222.1'), undefined, 'the evicted session must be gone from the store')

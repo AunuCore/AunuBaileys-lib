@@ -75,7 +75,7 @@ test('HB-627 add. 7: a MAC failure on a present skipped slot is corrupt-skipped-
 	assert.equal(dec.decode(await a.decryptFromPeer('628222', m1.kind, m1.body)), 'm1')
 	// Corrupt the remaining slot's stored key: the message was
 	// never committed, its slot is present, and its MAC now fails.
-	await corruptSlot(storeA, '628222.1', 0)
+	await corruptSlot(storeA, '628222.0', 0)
 	await assert.rejects(a.decryptFromPeer('628222', m0.kind, m0.body), (err) => {
 		assert.equal(err.code, 'signal/corrupt-skipped-key')
 		return true

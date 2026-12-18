@@ -161,16 +161,16 @@ test('HB-618: an inbound pre-key message from device 2 does not lock out device 
 	assert.equal(dec.decode(await bob1.decryptFromPeer(`${A_ID}.1`, ct1.kind, ct1.body)), 'for one')
 })
 
-test('HB-612/618 control: device 1 behaviour is unchanged (bare name pins under name.1)', async () => {
+test('HB-612/618 control: bare name pins under name.0 (fix1260)', async () => {
 	const aliceStore = new InMemorySignalStore()
 	const alice = new EngineSignalProvider(aliceStore)
 	const carol = new EngineSignalProvider(new InMemorySignalStore())
 
 	await alice.processPeerBundle('carol', await freshBundle(carol))
 	const carolIdentity = (await carol.identityKeyPair()).publicKey
-	assert.ok(eq(await aliceStore.loadPeerIdentity('carol.1'), carolIdentity))
+	assert.ok(eq(await aliceStore.loadPeerIdentity('carol.0'), carolIdentity))
 	const ct = await alice.encryptForPeer('carol', enc.encode('hi carol'))
-	assert.equal(dec.decode(await carol.decryptFromPeer(`${A_ID}.1`, ct.kind, ct.body)), 'hi carol')
+	assert.equal(dec.decode(await carol.decryptFromPeer(`${A_ID}.0`, ct.kind, ct.body)), 'hi carol')
 })
 
 // ------------------------------------------------------------ HB-619

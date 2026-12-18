@@ -226,6 +226,15 @@ const adoptSignalStore = (store, pinned) => {
             : {}),
         ...(typeof pinned.saveSessionPruneTombstones === 'function'
             ? { saveSessionPruneTombstones: (address, tombstones) => callSlot('saveSessionPruneTombstones', () => pinned.saveSessionPruneTombstones, (fn) => fn.call(store, address, tombstones)) }
+            : {}),
+        // HB-975 addendum 87: senderKeyStateKeys rides the
+        // pinned optional slots like its siblings — adoption
+        // used to drop it, so the constructor never judged
+        // a misconfigured slot and the adopted store lost
+        // the enumeration the migration emptiness proof
+        // reads through the raw store.
+        ...(typeof pinned.senderKeyStateKeys === 'function'
+            ? { senderKeyStateKeys: () => callSlot('senderKeyStateKeys', () => pinned.senderKeyStateKeys, (fn) => fn.call(store)) }
             : {})
     };
 };
@@ -502,7 +511,8 @@ function invalidGroupCiphertext(reason) {
 /**
  * Peer address format for this layer: `<name>` or `<name>.<device>`,
  * where name is 1–64 chars of [A-Za-z0-9_-] and device is an integer
- * 0–255. A missing device means device 1 (the primary device). The
+ * 0–255. A missing device means device 0 (the primary device — the
+ * same device an explicit `.0` names, HB-1027 addendum 10). The
  * normalized form handed to the engine is always `name.device`.
  */
 const PEER_ID_PATTERN = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/;
@@ -540,7 +550,31 @@ const parsePeerId = (peerId) => {
     // through parseInt; the name now does too.
     const rawName = match[1];
     const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
-    const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+    // HB-1027 addendum 9: a purely numeric name is a
+    // decimal user part with a bounded domain — user
+    // "0" names no subscriber (a bundle built for it
+    // minted a ghost session to a dead address), and a
+    // user part past 32 digits is outside every
+    // numbering plan the wire carries. The bound reads
+    // the normalised name, so leading zeros neither
+    // smuggle a 33-digit user past it nor condemn a
+    // short one.
+    if (/^[0-9]+$/.test(name) && (name === '0' || name.length > 32)) {
+        throw new errors_js_1.SignalError('invalid-peer-id', `peerId "${truncateIdentifier(peerId)}" has a numeric user part outside the valid domain`, { peerId: truncateIdentifier(peerId) });
+    }
+    // HB-1027 addendum 10: the bare spelling and an explicit
+    // `.0` name the same primary device (the messages layer
+    // derives `name.0` for a bare JID, HB-1045). Mapping the
+    // bare form to device 1 split one device into two
+    // provider addresses: a session built under `.0` was
+    // invisible to the bare encrypt, the TOFU pin keyed per
+    // spelling, and resetPeer(bare) left the `.0` session
+    // and pin alive. One canonical spelling for the
+    // primary device: bare completes to device 0. The
+    // pre-HB-1045 legacy slot (`name.1`, where bare-form
+    // sessions were stored) stays reachable through the
+    // messages candidate walk's explicit legacy candidate.
+    const deviceId = match[2] === undefined ? 0 : Number.parseInt(match[2], 10);
     if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255) {
         throw new errors_js_1.SignalError('invalid-peer-id', `peerId "${truncateIdentifier(peerId)}" has an out-of-range device id`, {
             peerId: truncateIdentifier(peerId)
@@ -566,7 +600,8 @@ exports.parsePeerId = parsePeerId;
  * device 1's key, check device 1's pin against device 2's key, and
  * stage pins the commit sites (which key by the operation's full
  * `name.device` address) never find. With no hint set, a bare name
- * defaults to device 1, as in parsePeerId. Identifiers that are not
+ * defaults to device 0, as in parsePeerId (HB-1027 addendum 10).
+ * Identifiers that are not
  * protocol addresses at all keep their verbatim form — the engine
  * never produces those, and rejecting them here would break its flow
  * instead of the caller's.
@@ -588,7 +623,7 @@ const canonicalPeerIdentifier = (identifier, deviceHint) => {
     // pin never keys under the leading-zero ghost spelling.
     const rawName = match[1];
     const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
-    return `${name}.${deviceHint ?? 1}`;
+    return `${name}.${deviceHint ?? 0}`;
 };
 const validateGroupId = (groupId) => {
     // HB-1018 addendum 8: a whitespace-only (or whitespace-bearing)
@@ -615,7 +650,17 @@ const validateGroupId = (groupId) => {
         groupId.length > MAX_GROUP_ID_LENGTH ||
         groupId.trim().length === 0 ||
         /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(groupId) ||
-        (groupId.includes('@') && !/^(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*))?@g\.us$/.test(groupId))) {
+        // HB-849 addendum 33: each decimal segment is
+        // bounded at 32 digits — a 33-digit segment
+        // opened sender-key state under a group id no
+        // wire address can carry. HB-849 addendum 35:
+        // a segment of exactly "0" is equally a ghost —
+        // the groups/communities choke points refuse it
+        // (addendum 34), but this mirror still accepted
+        // '0@g.us', '0-<ts>@g.us' and '<creator>-0@g.us',
+        // installing fully working sender-key state
+        // under a spelling no canonical lookup can name.
+        (groupId.includes('@') && !/^[1-9][0-9]{0,31}(?:-[1-9][0-9]{0,31})?@g\.us$/.test(groupId))) {
         throw new errors_js_1.SignalError('invalid-group-id', 'groupId must be a non-empty string of at most 256 characters', {
             groupId: truncateIdentifier(safeStringify(groupId))
         });
@@ -1342,7 +1387,7 @@ class EngineStorageAdapter {
     }
     async isTrustedIdentity(identifier, identityKey) {
         // Direct calls carry no operation device, so a bare name
-        // defaults to device 1 (canonicalPeerIdentifier). Engine
+        // defaults to device 0 (canonicalPeerIdentifier). Engine
         // paths always go through DeviceHintStorageView (HB-719),
         // which binds the operation's device explicitly.
         return this.isTrustedIdentityWithHint(identifier, identityKey, undefined);
@@ -1705,9 +1750,12 @@ const encodeBase64 = (bytes) => Buffer.from(bytes).toString('base64');
  * so an all-zero key is not key material at all — it
  * is a corrupt or forged state wearing the right
  * length. Every boundary that accepts chain/root
- * material refuses it.
+ * material refuses it. HB-974 addendum 68: erased-flash
+ * 0xff fill is the same publicly derivable material —
+ * isZeroOrErasedFillBytes (signal-store) is the shared
+ * predicate both guard families judge by.
  */
-const isAllZeroBytes = (bytes) => bytes.every((byte) => byte === 0);
+const isAllZeroBytes = signal_store_js_1.isZeroOrErasedFillBytes;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 const decodeBase64Field = (value, expectedLength, field) => {
     // HB-982 addendum 7: the exact decoded length is known, so the
@@ -2135,7 +2183,7 @@ const assertSessionRecordShape = (record, id) => {
         // HB-974 addendum 57: an all-zero root key is
         // corrupt material, not a usable ratchet root.
         if (isAllZeroBytes(ratchet['rootKey'])) {
-            fail('a session entry rootKey is all zero');
+            fail('a session entry rootKey is zero or erased-flash fill');
         }
         const ephemeral = rec(ratchet['ephemeralKeyPair'], 'a session entry ephemeralKeyPair is missing');
         if (!isPublicKey(ephemeral['pubKey']))
@@ -2283,7 +2331,7 @@ const assertSessionRecordShape = (record, id) => {
                 // content failure on a publicly
                 // derivable chain.
                 if (isBytes(keyMaterial) && byteLengthOf(keyMaterial) === 32 && isAllZeroBytes(keyMaterial)) {
-                    fail('a chain key is all zero');
+                    fail('a chain key is zero or erased-flash fill');
                 }
                 if (!isBytes(keyMaterial) || byteLengthOf(keyMaterial) !== 32) {
                     fail('a chain key is not 32 bytes');
@@ -2320,9 +2368,24 @@ const assertSessionRecordShape = (record, id) => {
             // slot == counter can only come from a crafted or
             // rolled-back record, and accepting it replays the
             // message that key already decrypted.
+            // HB-982 addendum 157: one honest slot == counter
+            // exists — a ratchet step fills the previous
+            // receiving chain up to the message's
+            // previousCounter and then closes it (key material
+            // deleted), leaving the buffered key for exactly
+            // that counter on a chain that can no longer
+            // advance. That slot was never consumed; refusing
+            // it made the save guard reject the record the
+            // step produced. The strict bound therefore
+            // binds chains still holding key material; a
+            // material-less receiving chain may hold the
+            // slot at its counter, never past it.
             const chainCounter = chainKey['counter'];
+            const chainHasMaterial = keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false;
             for (const [slot, messageKey] of Object.entries(messageKeys)) {
-                if (!/^(0|[1-9]\d*)$/.test(slot) || Number(slot) >= chainCounter) {
+                if (!/^(0|[1-9]\d*)$/.test(slot) ||
+                    Number(slot) > chainCounter ||
+                    (Number(slot) === chainCounter && !(chainType === 2 && !chainHasMaterial))) {
                     fail('a stored message key slot is not a canonical counter within the chain');
                 }
                 if (!isBytes(messageKey) || byteLengthOf(messageKey) !== 32) {
@@ -2335,7 +2398,7 @@ const assertSessionRecordShape = (record, id) => {
                 // MAC decrypted as genuine. Refuse it like
                 // the zero chain material above.
                 if (isAllZeroBytes(messageKey)) {
-                    fail('a stored message key is all zero');
+                    fail('a stored message key is zero or erased-flash fill');
                 }
             }
         }
@@ -2380,6 +2443,199 @@ const assertSessionRecordShape = (record, id) => {
     if (openEntries > 1) {
         fail('a session record must hold at most one open entry');
     }
+};
+/**
+ * HB-636 addenda 52–56: the load guard's domain in its
+ * stored (JSON) spelling, as one predicate every
+ * pre-check shares. The decrypt silence domain, the
+ * encrypt closed-only scan and peerSessionInfo each
+ * re-implemented a subset of assertSessionRecordShape
+ * and drifted: facets the guard refuses drew an
+ * ack-drop, a no-session rebuild or a healthy INFO
+ * from the cheaper copy. The predicate mirrors the
+ * guard refusal-for-refusal on the stored spelling.
+ *
+ * Lookup keys (the session map key, the chain map
+ * keys) must round-trip canonically, exactly as the
+ * guard requires after deserialisation. Non-lookup
+ * material fields decode the way deserialisation
+ * decodes them — Buffer.from is lenient, so a
+ * surplus-padding spelling of the same bytes is a
+ * record the guard accepts, and this predicate must
+ * accept it too (addendum 55); bindings between
+ * fields compare decoded bytes, never spellings.
+ */
+const storedSessionRecordInLoadDomain = (sessionsRaw) => {
+    const decodedBytes = (value, exactLength) => {
+        if (typeof value !== 'string')
+            return undefined;
+        const bytes = Buffer.from(value, 'base64');
+        return bytes.length === exactLength ? new Uint8Array(bytes) : undefined;
+    };
+    const decodedPublicKey = (value) => {
+        const bytes = decodedBytes(value, 33);
+        return bytes !== undefined && isPublicKey(bytes) ? bytes : undefined;
+    };
+    const canonicalKeyBytes = (keyText) => {
+        const bytes = decodedPublicKey(keyText);
+        return bytes !== undefined && Buffer.from(bytes).toString('base64') === keyText ? bytes : undefined;
+    };
+    let entryCount = 0;
+    let openEntries = 0;
+    for (const sessionKey in sessionsRaw) {
+        entryCount += 1;
+        if (entryCount > MAX_SESSION_ENTRIES_PER_RECORD)
+            return false;
+        const entry = sessionsRaw[sessionKey];
+        if (!isRecord(entry) || !isRecord(entry['indexInfo']))
+            return false;
+        if (!isIntegerInRange(entry['registrationId'], 1, MAX_REGISTRATION_ID))
+            return false;
+        const indexInfo = entry['indexInfo'];
+        const baseKeyType = indexInfo['baseKeyType'];
+        if (baseKeyType !== 1 && baseKeyType !== 2)
+            return false;
+        if (entry['pendingPreKey'] !== undefined && baseKeyType !== 1)
+            return false;
+        const baseKey = decodedPublicKey(indexInfo['baseKey']);
+        if (baseKey === undefined || Buffer.from(baseKey).toString('base64') !== sessionKey)
+            return false;
+        const closed = indexInfo['closed'];
+        if (!isValidClosedFlag(closed))
+            return false;
+        if (decodedPublicKey(indexInfo['remoteIdentityKey']) === undefined)
+            return false;
+        if (!isRecord(entry['currentRatchet']))
+            return false;
+        const ratchet = entry['currentRatchet'];
+        const rootKey = decodedBytes(ratchet['rootKey'], 32);
+        if (rootKey === undefined || isAllZeroBytes(rootKey))
+            return false;
+        if (!isRecord(ratchet['ephemeralKeyPair']))
+            return false;
+        const ephemeral = ratchet['ephemeralKeyPair'];
+        const ephemeralPub = decodedPublicKey(ephemeral['pubKey']);
+        const ephemeralPriv = decodedBytes(ephemeral['privKey'], 32);
+        if (ephemeralPub === undefined || ephemeralPriv === undefined)
+            return false;
+        if (!(0, signal_store_js_1.isKeyPairConsistent)(ephemeralPub, ephemeralPriv))
+            return false;
+        if (!isWireCounter(ratchet['previousCounter']))
+            return false;
+        const pendingPreKey = entry['pendingPreKey'];
+        if (pendingPreKey !== undefined) {
+            if (!isRecord(pendingPreKey))
+                return false;
+            const pendingBaseKey = decodedPublicKey(pendingPreKey['baseKey']);
+            if (pendingBaseKey === undefined ||
+                !Buffer.from(pendingBaseKey).equals(Buffer.from(baseKey)) ||
+                !isIntegerInRange(pendingPreKey['signedKeyId'], 1, MAX_KEY_ID) ||
+                (pendingPreKey['preKeyId'] !== undefined && !isIntegerInRange(pendingPreKey['preKeyId'], 1, MAX_KEY_ID))) {
+                return false;
+            }
+        }
+        const chainsRaw = entry['_chains'];
+        if (!isRecord(chainsRaw))
+            return false;
+        let chainCount = 0;
+        for (const chainKeyText in chainsRaw) {
+            void chainKeyText;
+            chainCount += 1;
+            if (chainCount > MAX_CHAINS_PER_SESSION_ENTRY)
+                return false;
+        }
+        if (closed === -1 && chainCount === 0)
+            return false;
+        const lastRemote = ratchet['lastRemoteEphemeralKey'];
+        const lastRemoteBytes = lastRemote === undefined || lastRemote === null ? undefined : decodedPublicKey(lastRemote);
+        if (lastRemote !== undefined && lastRemote !== null && lastRemoteBytes === undefined)
+            return false;
+        let hasSendingChain = false;
+        let hasAnySendingChain = false;
+        let sendingChainKeyedByEphemeral = false;
+        let hasCurrentReceivingChain = false;
+        let currentReceivingChainHasMaterial = false;
+        for (const chainKeyText in chainsRaw) {
+            const chain = chainsRaw[chainKeyText];
+            if (!isRecord(chain) || !isRecord(chain['chainKey']))
+                return false;
+            const chainType = chain['chainType'];
+            if (chainType !== 1 && chainType !== 2)
+                return false;
+            const chainKeyBytes = canonicalKeyBytes(chainKeyText);
+            if (chainKeyBytes === undefined)
+                return false;
+            const keyedByEphemeral = Buffer.from(chainKeyBytes).equals(Buffer.from(ephemeralPub));
+            const keyedByLastRemote = lastRemoteBytes !== undefined && Buffer.from(chainKeyBytes).equals(Buffer.from(lastRemoteBytes));
+            if (keyedByEphemeral && chainType !== 1)
+                return false;
+            if (keyedByLastRemote && chainType !== 2)
+                return false;
+            if (!isWireCounter(chain['chainKey']['counter']))
+                return false;
+            const chainCounter = chain['chainKey']['counter'];
+            if (chainType === 1 && closed === -1 && chainCounter >= MAX_WIRE_COUNTER)
+                return false;
+            const keyMaterial = chain['chainKey']['key'];
+            let materialBytes;
+            if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
+                materialBytes = decodedBytes(keyMaterial, 32);
+                if (materialBytes === undefined || isAllZeroBytes(materialBytes))
+                    return false;
+            }
+            if (keyedByLastRemote) {
+                hasCurrentReceivingChain = true;
+                currentReceivingChainHasMaterial = materialBytes !== undefined;
+            }
+            if (chainType === 1) {
+                hasAnySendingChain = true;
+                if (keyedByEphemeral) {
+                    sendingChainKeyedByEphemeral = true;
+                    if (materialBytes !== undefined)
+                        hasSendingChain = true;
+                }
+            }
+            if (!isRecord(chain['messageKeys']))
+                return false;
+            let slotCount = 0;
+            for (const slotKey in chain['messageKeys']) {
+                slotCount += 1;
+                if (slotCount > MAX_MESSAGE_KEYS_PER_CHAIN_LOAD)
+                    return false;
+                if (!/^(0|[1-9]\d*)$/.test(slotKey))
+                    return false;
+                const slotCounter = Number(slotKey);
+                // HB-982 addendum 157: a slot AT the counter of
+                // a receiving chain whose key material is gone
+                // is the honest residue of a ratchet-step fill
+                // (the buffered key for that counter on a chain
+                // the step closed), not a resurrected consumed
+                // key; the load and save guards draw the same
+                // line.
+                if (slotCounter > chainCounter)
+                    return false;
+                if (slotCounter === chainCounter && !(chainType === 2 && materialBytes === undefined))
+                    return false;
+                const slotBytes = decodedBytes(chain['messageKeys'][slotKey], 32);
+                if (slotBytes === undefined || isAllZeroBytes(slotBytes))
+                    return false;
+            }
+        }
+        if (hasAnySendingChain && !sendingChainKeyedByEphemeral)
+            return false;
+        if (lastRemote !== undefined && lastRemote !== null && closed === -1) {
+            if (!hasCurrentReceivingChain && pendingPreKey === undefined)
+                return false;
+            if (hasCurrentReceivingChain && !currentReceivingChainHasMaterial)
+                return false;
+        }
+        if (closed === -1) {
+            openEntries += 1;
+            if (!hasSendingChain)
+                return false;
+        }
+    }
+    return entryCount > 0 && openEntries <= 1;
 };
 /**
  * Parse a sender-key distribution envelope (the wire/store shape
@@ -2435,7 +2691,7 @@ const parseDistributionEnvelope = (bytes) => {
     // a group chain anyone can derive message keys for
     // from public constants — refuse the distribution.
     if (isAllZeroBytes(chainKey)) {
-        throw new errors_js_1.SignalError('invalid-distribution', 'group distribution chainKey is all zero');
+        throw new errors_js_1.SignalError('invalid-distribution', 'group distribution chainKey is zero or erased-flash fill');
     }
     const signingField = parsed['signingPublicKey'];
     // HB-982 addendum 7: 33 bytes encode to at most 44 chars.
@@ -2558,6 +2814,32 @@ const assertSenderKeyState = (state, stateKey) => {
             return fail('state could not be read (an accessor threw)');
         }
     };
+    // HB-729 addendum 50: the load guard read named fields
+    // without closing the key set, so a typo'd key
+    // (signingPrivatekey, skippedEvictedRange) was silently
+    // dropped by the snapshot rebuild — an own state lost
+    // its signing key and createGroupSession minted over
+    // the live chain with no corrupt verdict. Close the
+    // set at load, mirroring the save guard: an unknown
+    // key is a corrupt state, never a dropped field.
+    const assertClosedKeys = (record, allowed, what) => {
+        for (const recordKey of readState(() => Object.keys(record))) {
+            if (!allowed.has(recordKey)) {
+                fail(`${what} carries an unknown key`);
+            }
+        }
+    };
+    assertClosedKeys(state, new Set([
+        'keyId',
+        'iteration',
+        'chainKey',
+        'signingPublicKey',
+        'skippedMessageKeys',
+        'skippedEvictedThrough',
+        'skippedEvictedRanges',
+        'signingPrivateKey',
+        'distributionMessage'
+    ]), 'state');
     const keyId = readState(() => state.keyId);
     const iteration = readState(() => state.iteration);
     const chainKey = readState(() => state.chainKey);
@@ -2586,7 +2868,7 @@ const assertSenderKeyState = (state, stateKey) => {
     // redistribution heals), not a content failure
     // against a publicly derivable chain.
     if (isAllZeroBytes(chainKey))
-        fail('chainKey is all zero');
+        fail('chainKey is zero or erased-flash fill');
     if (!isPublicKey(signingPublicKey))
         fail('signingPublicKey must be a 33-byte prefixed curve public key');
     if (signingPrivateKey !== undefined && (!isBytes(signingPrivateKey) || byteLengthOf(signingPrivateKey) !== 32)) {
@@ -2627,6 +2909,9 @@ const assertSenderKeyState = (state, stateKey) => {
         if (skippedMessageKeys.length >= MAX_SKIPPED_MESSAGE_KEYS) {
             fail(`skippedMessageKeys must be an array of at most ${MAX_SKIPPED_MESSAGE_KEYS} entries`);
         }
+        if (isRecord(entry)) {
+            assertClosedKeys(entry, new Set(['iteration', 'messageKey']), 'a skipped message key entry');
+        }
         const entryIteration = readState(() => (isRecord(entry) ? entry.iteration : undefined));
         const entryMessageKey = readState(() => (isRecord(entry) ? entry.messageKey : undefined));
         if (!isIntegerInRange(entryIteration, 0, MAX_KEY_ID) || !isBytes(entryMessageKey) || byteLengthOf(entryMessageKey) !== 32) {
@@ -2644,7 +2929,7 @@ const assertSenderKeyState = (state, stateKey) => {
         // binds the sender, but the slot's own key must not
         // be a constant anyone can derive).
         if (isAllZeroBytes(validEntryMessageKey)) {
-            fail('a skipped message key is all zero');
+            fail('a skipped message key is zero or erased-flash fill');
         }
         if (skippedIterations.has(validEntryIteration)) {
             fail('skippedMessageKeys holds two entries for one iteration');
@@ -2709,6 +2994,9 @@ const assertSenderKeyState = (state, stateKey) => {
                 fail('skippedEvictedRanges exceeds the written range cap');
             }
             const entry = readState(() => stepRecord['value']);
+            if (isRecord(entry)) {
+                assertClosedKeys(entry, new Set(['from', 'through']), 'a skipped-key eviction range');
+            }
             const rangeFrom = readState(() => (isRecord(entry) ? entry['from'] : undefined));
             const rangeThrough = readState(() => (isRecord(entry) ? entry['through'] : undefined));
             if (!isIntegerInRange(rangeFrom, 0, MAX_KEY_ID) ||
@@ -2725,6 +3013,13 @@ const assertSenderKeyState = (state, stateKey) => {
             if ((0, signal_store_js_1.evictedRangesContain)(skippedEvictedRanges, entry.iteration)) {
                 fail('a skipped-key eviction range covers a retained skipped entry');
             }
+        }
+        // HB-627 addendum 26: the watermark must cohere with
+        // the ranges (see senderEvictionCoherent) — an
+        // incoherent pair inverts replay-vs-evicted
+        // classification for the iterations between them.
+        if (!(0, signal_store_js_1.senderEvictionCoherent)(skippedEvictedRanges, skippedEvictedThrough, oldestSkippedEntry?.iteration)) {
+            fail('skippedEvictedThrough does not cohere with skippedEvictedRanges');
         }
     }
     if (validDistributionMessage !== undefined) {
@@ -2787,6 +3082,18 @@ const assertSenderKeyState = (state, stateKey) => {
         }
     }
     if (validSigningPrivateKey !== undefined) {
+        // HB-974 addendum 75: the pair probe below proves
+        // consistency, not secrecy — a publicly derivable
+        // signing private key (zero-derived, clamp twin,
+        // uniform fill) signs and verifies perfectly under
+        // its own derived public key, so a permissive host
+        // store could hand this guard a state anyone can
+        // forge group signatures for. The store boundary
+        // refuses the family at save (addenda 67/72); the
+        // load guard refuses it here too, before the probe.
+        if ((0, signal_store_js_1.isPubliclyDerivablePrivateKey)(validSigningPrivateKey)) {
+            fail('signingPrivateKey is publicly derivable key material, not a private key');
+        }
         // HB-936 addendum 1: a 32-byte private key that is not the
         // pair of signingPublicKey passed the shape check, encrypted
         // happily, and produced group ciphertext every peer rejected
@@ -3200,7 +3507,12 @@ class EngineSignalProvider {
             'loadGroupSenderKeyHolders',
             'saveGroupSenderKeyHolders',
             'loadSessionPruneTombstones',
-            'saveSessionPruneTombstones'
+            'saveSessionPruneTombstones',
+            // HB-975 addendum 87: the fourteenth optional slot
+            // joins the validated+ pinned set — it was the one
+            // slot a non-function, revoked callable, or
+            // throwing getter could occupy silently.
+            'senderKeyStateKeys'
         ]) {
             let slotValue;
             try {
@@ -3421,7 +3733,11 @@ class EngineSignalProvider {
         catch (err) {
             if (isSignalError(err))
                 throw err;
-            throw new errors_js_1.SignalError('prekey-failed', `failed to read the stored pre-key ids: ${describe(err)}`);
+            // HB-1004 addendum 332: store failures on the
+            // pre-key slots classify as store-failed, like
+            // every sibling store path — prekey-failed hid
+            // the store outage from retry logic.
+            throw new errors_js_1.SignalError('store-failed', `failed to read the stored pre-key ids: ${describe(err)}`);
         }
         if (!isArrayValue(raw)) {
             throw new errors_js_1.SignalError('corrupt-pre-key', 'the store returned a non-array pre-key id list');
@@ -3481,7 +3797,7 @@ class EngineSignalProvider {
             loadMark = this.store.loadPreKeyHighWater;
         }
         catch (err) {
-            throw new errors_js_1.SignalError('prekey-failed', `failed to load the pre-key high-water mark: ${describe(err)}`);
+            throw new errors_js_1.SignalError('store-failed', `failed to load the pre-key high-water mark: ${describe(err)}`);
         }
         if (typeof loadMark !== 'function')
             return undefined;
@@ -3507,7 +3823,7 @@ class EngineSignalProvider {
             // other load failure keeps the HB-702 wrap.
             if (isCorruptRecordError(err))
                 return undefined;
-            throw new errors_js_1.SignalError('prekey-failed', `failed to load the pre-key high-water mark: ${describe(err)}`);
+            throw new errors_js_1.SignalError('store-failed', `failed to load the pre-key high-water mark: ${describe(err)}`);
         }
         if (raw === undefined)
             return undefined;
@@ -3536,7 +3852,7 @@ class EngineSignalProvider {
         catch (err) {
             if (isSignalError(err))
                 throw err;
-            throw new errors_js_1.SignalError('prekey-failed', `failed to read the stored signed pre-key ids: ${describe(err)}`);
+            throw new errors_js_1.SignalError('store-failed', `failed to read the stored signed pre-key ids: ${describe(err)}`);
         }
         if (!isArrayValue(raw)) {
             throw new errors_js_1.SignalError('corrupt-signed-pre-key', 'the store returned a non-array signed pre-key id list');
@@ -3611,7 +3927,11 @@ class EngineSignalProvider {
         let sawCorruptOccupant = false;
         for (;;) {
             if (!isIntegerInRange(candidate, 1, MAX_KEY_ID)) {
-                throw new errors_js_1.SignalError('invalid-argument', 'signed pre-key id cannot advance past the maximum key id', {
+                // HB-870 addendum 3: id-space exhaustion is the
+                // provider's own state, not a caller error —
+                // answer the exhaustion code the probe budget
+                // below already uses, not invalid-argument.
+                throw new errors_js_1.SignalError('signed-pre-key-id-exhausted', 'signed pre-key id cannot advance past the maximum key id', {
                     keyId: floorKeyId
                 });
             }
@@ -3632,7 +3952,7 @@ class EngineSignalProvider {
                 if (!isHealableSignedPreKeyLoadThrow(err)) {
                     if (isSignalError(err))
                         throw err;
-                    throw new errors_js_1.SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`);
+                    throw new errors_js_1.SignalError('store-failed', `failed to load the signed pre-key: ${describe(err)}`);
                 }
                 occupantLoadFailed = true;
             }
@@ -3687,7 +4007,7 @@ class EngineSignalProvider {
         catch (err) {
             if (isSignalError(err))
                 throw err;
-            throw new errors_js_1.SignalError('prekey-failed', `failed to persist the pre-key high-water mark: ${describe(err)}`);
+            throw new errors_js_1.SignalError('store-failed', `failed to persist the pre-key high-water mark: ${describe(err)}`);
         }
     }
     /**
@@ -3825,7 +4145,18 @@ class EngineSignalProvider {
                 },
                 signature: new Uint8Array(generated.signature)
             };
-            await this.store.saveSignedPreKey(record);
+            // HB-1004 addendum 332: a store failure on the
+            // save is store-failed, not prekey-failed — the
+            // generation succeeded and only the store is
+            // down, which is what retry logic keys on.
+            try {
+                await this.store.saveSignedPreKey(record);
+            }
+            catch (err) {
+                if (isSignalError(err))
+                    throw err;
+                throw new errors_js_1.SignalError('store-failed', `failed to persist the signed pre-key: ${describe(err)}`);
+            }
             // HB-976 addendum 1: a replacement mint is unpublished
             // until a publication bundle hands it out.
             if (replacesExisting) {
@@ -3873,7 +4204,17 @@ class EngineSignalProvider {
                         privateKey: new Uint8Array(generated.keyPair.privKey)
                     }
                 };
-                await this.store.savePreKey(record);
+                // HB-1004 addendum 332: a store failure on
+                // the save is store-failed, not
+                // prekey-failed (see the signed mint).
+                try {
+                    await this.store.savePreKey(record);
+                }
+                catch (err) {
+                    if (isSignalError(err))
+                        throw err;
+                    throw new errors_js_1.SignalError('store-failed', `failed to persist the pre-key: ${describe(err)}`);
+                }
                 // The caller gets a copy, never the saved object itself
                 // (HB-559 facet): with a live-reference store the two
                 // would otherwise be the same record.
@@ -4947,19 +5288,35 @@ class EngineSignalProvider {
             // instead — the reseed must not fail over this scan.
             enumerated = undefined;
         }
-        const candidateIds = [];
+        let candidateIds;
         if (enumerated !== undefined) {
+            const enumeratedIds = [];
             for (const keyId of enumerated) {
                 if (keyId >= INITIAL_SIGNED_PRE_KEY_ID && keyId <= highestOldId) {
-                    candidateIds.push(keyId);
+                    enumeratedIds.push(keyId);
                 }
             }
-            candidateIds.sort((a, b) => a - b);
+            enumeratedIds.sort((a, b) => a - b);
+            candidateIds = enumeratedIds;
         }
         else {
-            for (let keyId = INITIAL_SIGNED_PRE_KEY_ID; keyId <= highestOldId; keyId += 1) {
-                candidateIds.push(keyId);
-            }
+            // HB-864 addendum 2: the probing fallback used to
+            // materialise the whole 1..highestOldId range and
+            // then pay one store load per id — O(maxId) memory
+            // and reads while the identity chain stayed
+            // blocked. Probe newest-first instead (surviving
+            // records cluster at the newest ids under
+            // id-ordered store eviction, the sibling sweep's
+            // discipline), under the same
+            // MAX_SIGNED_PRE_KEY_ID_ENUMERATION load budget,
+            // iterating lazily so no range array is built.
+            candidateIds = (function* () {
+                let probed = 0;
+                for (let keyId = highestOldId; keyId >= INITIAL_SIGNED_PRE_KEY_ID && probed < MAX_SIGNED_PRE_KEY_ID_ENUMERATION; keyId -= 1) {
+                    probed += 1;
+                    yield keyId;
+                }
+            })();
         }
         let sinceYield = 0;
         for (const keyId of candidateIds) {
@@ -5435,7 +5792,7 @@ class EngineSignalProvider {
         catch (err) {
             if (isSignalError(err))
                 throw err;
-            throw new errors_js_1.SignalError('prekey-failed', `failed to load the signed pre-key: ${describe(err)}`);
+            throw new errors_js_1.SignalError('store-failed', `failed to load the signed pre-key: ${describe(err)}`);
         }
         if (existing) {
             // One-read snapshot (HB-1004 addendum 43): validation,
@@ -5469,6 +5826,23 @@ class EngineSignalProvider {
             // signed pre-key every peer will reject.
             assertStoredSignedPreKeySignature(existing, identity);
             return copySignedPreKeyRecord(existing);
+        }
+        // HB-966 addendum 4: a load MISS is not proof the
+        // slot is empty — a store whose load reads past a
+        // live record (a torn read, a lagging replica)
+        // answered undefined here and the mint below
+        // overwrote the live private key, silently
+        // replacing the public key bundles already
+        // publish. Cross-check the enumeration when the
+        // store offers one: an enumerated id with a
+        // missed load is an occupied slot this call
+        // cannot read, refused like the HB-1017 mismatch
+        // instead of minted over. Without enumeration the
+        // miss stands (the addendum 3 residue: no probe
+        // can tell an empty slot from a missed read).
+        const storedIds = await this.loadValidatedSignedPreKeyIds();
+        if (storedIds !== undefined && storedIds.includes(keyId)) {
+            throw new errors_js_1.SignalError('corrupt-signed-pre-key', 'stored signed pre-key slot is enumerated but its record could not be loaded; refusing to mint over it', { keyId });
         }
         return this.createSignedPreKeyRaw(identity, keyId, true);
     }
@@ -5743,19 +6117,29 @@ class EngineSignalProvider {
             }
             if (preKeys.length === 0) {
                 const startId = this.oneTimePreKeyHighWater + 1;
-                // Same range guard as the public generator: minting past
-                // MAX_KEY_ID would produce an id the provider's own
+                // HB-870 addendum 3: a partial range at MAX is
+                // still servable — clip the mint to the ids
+                // that remain, mirroring the bootstrap seed
+                // batch, instead of refusing the whole bundle
+                // while valid ids sit unused. Only a fully
+                // exhausted range refuses, and it answers a
+                // structured exhaustion code: the id space is
+                // the provider's own state, not a caller
+                // argument error. Minting past MAX_KEY_ID
+                // would produce an id the provider's own
                 // bundle validation rejects.
-                if (startId + oneTimeCount - 1 > MAX_KEY_ID) {
-                    throw new errors_js_1.SignalError('invalid-argument', 'ownPreKeyBundle: one-time pre-key id range overflows the maximum key id', {
+                const remainingIds = MAX_KEY_ID - startId + 1;
+                if (remainingIds <= 0) {
+                    throw new errors_js_1.SignalError('pre-key-id-exhausted', 'ownPreKeyBundle: no one-time pre-key ids remain below the maximum key id', {
                         startId,
                         oneTimeCount
                     });
                 }
+                const mintCount = Math.min(oneTimeCount, remainingIds);
                 // Raw helper, not the public generator: this body already
                 // runs inside the 'prekeys' chain, and re-entering the
                 // chain for the same key would wait on itself forever.
-                preKeys = await this.createPreKeysRaw(startId, oneTimeCount);
+                preKeys = await this.createPreKeysRaw(startId, mintCount);
                 // These ids are about to be published in the returned
                 // bundle, so they join the issued set the public generator
                 // must never re-mint while they are live (HB-619).
@@ -5766,8 +6150,8 @@ class EngineSignalProvider {
                 // mark and its persistence wait for a bundle the
                 // caller receives.
                 if (!this.operationAbandoned()) {
-                    if (startId + oneTimeCount - 1 > this.publishedPreKeyHighWater) {
-                        this.publishedPreKeyHighWater = startId + oneTimeCount - 1;
+                    if (startId + mintCount - 1 > this.publishedPreKeyHighWater) {
+                        this.publishedPreKeyHighWater = startId + mintCount - 1;
                     }
                     await this.persistPreKeyHighWater();
                 }
@@ -6082,6 +6466,21 @@ class EngineSignalProvider {
             if (!isRecord(parsed) || !isRecord(parsed['_sessions'])) {
                 return undefined;
             }
+            // HB-636 addenda 54/56: the reported session must
+            // be one encrypt/decrypt can actually speak for —
+            // a record outside the load guard's full domain
+            // (zeroed material, an over-cap chain map, a
+            // small-order remote identity, a mismatched
+            // ephemeral pair, a string counter, a slot at
+            // the chain counter, …) answers corrupt-session
+            // at load, and reporting its open entry here
+            // spoke for a healthy session that does not
+            // exist. The shared predicate draws the guard's
+            // line; the scan below only extracts the one
+            // open entry it vouches for.
+            if (!storedSessionRecordInLoadDomain(parsed['_sessions'])) {
+                return undefined;
+            }
             // HB-905 addendum 2: only the engine's open session
             // speaks for the peer, and only when there is
             // exactly one of it and it is shape-valid. Picking
@@ -6349,8 +6748,19 @@ class EngineSignalProvider {
                     // entries), inverting the classification. Past
                     // the budget the pre-check stays silent and the
                     // engine load below classifies the record.
+                    // HB-636 addenda 53/56: the closed-only verdict
+                    // answers to the load guard's FULL domain (the
+                    // shared storedSessionRecordInLoadDomain
+                    // predicate), not the cheap subset addendum 48
+                    // checked — an all-closed record with zeroed
+                    // material, an over-cap chain map, a
+                    // small-order remote identity or a string
+                    // counter is corrupt-session at load, and
+                    // answering no-session here sent the host down
+                    // the rebuild path instead of the purge path,
+                    // covering the corruption silently.
                     let examinedEntries = 0;
-                    let closedOnly = true;
+                    let closedOnly = storedSessionRecordInLoadDomain(parsed['_sessions']);
                     for (const entryKey in parsed['_sessions']) {
                         examinedEntries += 1;
                         if (examinedEntries > MAX_SESSION_ENTRIES_PER_RECORD) {
@@ -6359,23 +6769,6 @@ class EngineSignalProvider {
                         }
                         const entry = parsed['_sessions'][entryKey];
                         if (!isRecord(entry) || !isRecord(entry['indexInfo'])) {
-                            closedOnly = false;
-                            break;
-                        }
-                        // HB-636 addendum 48: the closed-only
-                        // verdict also answers to the load
-                        // guard's cheap domain — a record whose
-                        // entries carry a registrationId outside
-                        // [1, MAX], a baseKeyType outside {1, 2},
-                        // or an indexInfo.baseKey that is not
-                        // its map key is corrupt-session at
-                        // load, and answering no-session here
-                        // sent the host down the rebuild path
-                        // instead of the purge path.
-                        const scanBaseKeyType = entry['indexInfo']['baseKeyType'];
-                        if (!isIntegerInRange(entry['registrationId'], 1, MAX_REGISTRATION_ID) ||
-                            (scanBaseKeyType !== 1 && scanBaseKeyType !== 2) ||
-                            entry['indexInfo']['baseKey'] !== entryKey) {
                             closedOnly = false;
                             break;
                         }
@@ -6792,13 +7185,24 @@ class EngineSignalProvider {
                         return false;
                     if (tag.value >> 3n > 0x1fffffffn)
                         return false;
-                    const tailField = tag.value >> 3n;
                     if (wire === 0) {
                         const value = readVarintPrefix();
                         if (value === undefined)
                             return false;
+                        // HB-609 addendum 112: a scalar value
+                        // varint dangling on its continuation
+                        // bit is undecodable by the engine
+                        // (its varint reader throws at the
+                        // body end) — the addendum-97 retained
+                        // shape was the one tail that still
+                        // landed as a strike. The trim
+                        // already requires fields 5 and 6
+                        // complete in the surviving walk, so
+                        // a dangling tail value is never the
+                        // genuine trailing id byte the
+                        // HB-660 controls protect.
                         if (!value.complete)
-                            return tailField !== 0n && value.bytes >= 1;
+                            return false;
                         if (value.bytes > 5)
                             return false;
                     }
@@ -6862,7 +7266,17 @@ class EngineSignalProvider {
                     // fallback below keeps it optional (the trim
                     // may have cut it) but still refuses a 0.
                     { field: 5, kind: 'varint-registration', required: true },
-                    { field: 6, kind: 'varint-key-id', required: true }
+                    { field: 6, kind: 'varint-key-id', required: true },
+                    // HB-1088 allocation: the recorded Kyber
+                    // pre-key fields (7 = kyber pre-key id,
+                    // 8 = kyber ciphertext) are shape-checked
+                    // when present; the pair rule below
+                    // refuses a half pair. The PQ ratchet
+                    // itself stays a product decision
+                    // (D-2937-A) — the mirror only judges
+                    // the envelope shape the engine reads.
+                    { field: 7, kind: 'varint-key-id', required: false },
+                    { field: 8, kind: 'bytes', required: false }
                 ]);
                 if (violation !== undefined) {
                     throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId });
@@ -6891,12 +7305,22 @@ class EngineSignalProvider {
                     { field: 3, kind: 'key', required: true },
                     { field: 4, kind: 'bytes', required: true },
                     { field: 5, kind: 'varint-registration', required: false },
-                    { field: 6, kind: 'varint-key-id', required: false }
+                    { field: 6, kind: 'varint-key-id', required: false },
+                    { field: 7, kind: 'varint-key-id', required: false },
+                    { field: 8, kind: 'bytes', required: false }
                 ]);
                 if (violation !== undefined) {
                     throw new errors_js_1.SignalError('invalid-ciphertext', `decryptFromPeer: pre-key envelope ${violation}`, { peerId });
                 }
             }
+            // HB-1088 allocation: no kyber pair rule — the
+            // engine tolerates a lone field 7 as a complete
+            // unknown field and decrypts (HB-609 addendum
+            // 97 control), so refusing a half pair would
+            // ack-drop a message the engine decrypts. The
+            // mirror judges each kyber field's shape only
+            // (the rule sets above); pairing is the PQ
+            // ratchet's own concern (D-2937-A).
             const messageField = fields.filter((field) => field.field === 4).at(-1);
             if (messageField?.bytes !== undefined) {
                 const violation = innerViolation(messageField.bytes);
@@ -7141,246 +7565,26 @@ class EngineSignalProvider {
             // pre-check; the engine load classifies the record.
             // HB-636 addenda 47/50/51 + HB-974 addendum 66: the
             // silence domain is the load guard's domain in its
-            // stored spelling. Every unconditional refusal of
-            // assertSessionRecordShape — registrationId,
-            // baseKeyType, baseKey/map-key equality, closed
-            // flag, remote identity, root/ephemeral material
-            // (zero material included), ephemeral pair
-            // consistency, previousCounter, the pending block,
-            // chain typing/keying/counters/material, skipped
-            // slots (zero slots included), the current-chain
-            // binding, the sending-chain binding, and at most
-            // one open entry — silences the whole pre-check,
-            // so a record the load guard calls corrupt-session
-            // can never draw a throwing verdict here first.
-            // Stored key material is canonical base64; a value
-            // in any other spelling is a record the guard
-            // refuses, never one this pre-check may judge.
-            let closedDomainValid = true;
-            if (sessionsRaw !== undefined && sessionEntryCount <= MAX_SESSION_ENTRIES_PER_RECORD) {
-                const storedKeyBytes = (value, exactLength) => {
-                    if (typeof value !== 'string')
-                        return undefined;
-                    const bytes = Buffer.from(value, 'base64');
-                    return bytes.length === exactLength && bytes.toString('base64') === value ? new Uint8Array(bytes) : undefined;
-                };
-                const storedPublicKey = (value) => {
-                    const bytes = storedKeyBytes(value, 33);
-                    return bytes !== undefined && isPublicKey(bytes) ? bytes : undefined;
-                };
-                let silenceOpenEntries = 0;
-                for (const sessionKey in sessionsRaw) {
-                    const entry = sessionsRaw[sessionKey];
-                    if (!isRecord(entry) || !isRecord(entry['indexInfo'])) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const indexInfo = entry['indexInfo'];
-                    const closed = indexInfo['closed'];
-                    if (!isValidClosedFlag(closed)) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (!isIntegerInRange(entry['registrationId'], 1, MAX_REGISTRATION_ID)) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const baseKeyType = indexInfo['baseKeyType'];
-                    if (baseKeyType !== 1 && baseKeyType !== 2) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (entry['pendingPreKey'] !== undefined && baseKeyType !== 1) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const baseKey = storedPublicKey(indexInfo['baseKey']);
-                    if (baseKey === undefined || indexInfo['baseKey'] !== sessionKey) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (storedPublicKey(indexInfo['remoteIdentityKey']) === undefined) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (!isRecord(entry['currentRatchet'])) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const ratchet = entry['currentRatchet'];
-                    const rootKey = storedKeyBytes(ratchet['rootKey'], 32);
-                    if (rootKey === undefined || isAllZeroBytes(rootKey)) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (!isRecord(ratchet['ephemeralKeyPair'])) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const ephemeral = ratchet['ephemeralKeyPair'];
-                    const ephemeralPub = storedPublicKey(ephemeral['pubKey']);
-                    const ephemeralPriv = storedKeyBytes(ephemeral['privKey'], 32);
-                    if (ephemeralPub === undefined ||
-                        ephemeralPriv === undefined ||
-                        !(0, signal_store_js_1.isKeyPairConsistent)(ephemeralPub, ephemeralPriv)) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (!isWireCounter(ratchet['previousCounter'])) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const pendingPreKey = entry['pendingPreKey'];
-                    if (pendingPreKey !== undefined) {
-                        if (!isRecord(pendingPreKey) ||
-                            storedPublicKey(pendingPreKey['baseKey']) === undefined ||
-                            pendingPreKey['baseKey'] !== indexInfo['baseKey'] ||
-                            !isIntegerInRange(pendingPreKey['signedKeyId'], 1, MAX_KEY_ID) ||
-                            (pendingPreKey['preKeyId'] !== undefined &&
-                                !isIntegerInRange(pendingPreKey['preKeyId'], 1, MAX_KEY_ID))) {
-                            closedDomainValid = false;
-                            break;
-                        }
-                    }
-                    const chainsRaw = entry['_chains'];
-                    if (!isRecord(chainsRaw)) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    let chainCount = 0;
-                    for (const chainKeyText in chainsRaw) {
-                        void chainKeyText;
-                        chainCount += 1;
-                        if (chainCount > MAX_CHAINS_PER_SESSION_ENTRY)
-                            break;
-                    }
-                    if (chainCount > MAX_CHAINS_PER_SESSION_ENTRY || (closed === -1 && chainCount === 0)) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    const lastRemote = ratchet['lastRemoteEphemeralKey'];
-                    const lastRemoteBytes = lastRemote === undefined || lastRemote === null ? undefined : storedPublicKey(lastRemote);
-                    if (lastRemote !== undefined && lastRemote !== null && lastRemoteBytes === undefined) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    let hasSendingChain = false;
-                    let hasAnySendingChain = false;
-                    let sendingChainKeyedByEphemeral = false;
-                    let hasCurrentReceivingChain = false;
-                    let currentReceivingChainHasMaterial = false;
-                    let chainDomainValid = true;
-                    for (const chainKeyText in chainsRaw) {
-                        const chain = chainsRaw[chainKeyText];
-                        if (!isRecord(chain) || !isRecord(chain['chainKey'])) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        const chainType = chain['chainType'];
-                        if (chainType !== 1 && chainType !== 2) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        const chainKeyBytes = storedPublicKey(chainKeyText);
-                        if (chainKeyBytes === undefined) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        if (chainKeyText === ephemeral['pubKey'] && chainType !== 1) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        if (lastRemoteBytes !== undefined && chainKeyText === lastRemote && chainType !== 2) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        if (!isWireCounter(chain['chainKey']['counter'])) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        const chainCounter = chain['chainKey']['counter'];
-                        if (chainType === 1 && closed === -1 && chainCounter >= MAX_WIRE_COUNTER) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        const keyMaterial = chain['chainKey']['key'];
-                        let materialBytes;
-                        if (keyMaterial !== undefined && keyMaterial !== null && keyMaterial !== false) {
-                            materialBytes = storedKeyBytes(keyMaterial, 32);
-                            if (materialBytes === undefined || isAllZeroBytes(materialBytes)) {
-                                chainDomainValid = false;
-                                break;
-                            }
-                        }
-                        if (lastRemoteBytes !== undefined && chainKeyText === lastRemote) {
-                            hasCurrentReceivingChain = true;
-                            currentReceivingChainHasMaterial = materialBytes !== undefined;
-                        }
-                        if (chainType === 1) {
-                            hasAnySendingChain = true;
-                            if (chainKeyText === ephemeral['pubKey']) {
-                                sendingChainKeyedByEphemeral = true;
-                                if (materialBytes !== undefined) {
-                                    hasSendingChain = true;
-                                }
-                            }
-                        }
-                        if (!isRecord(chain['messageKeys'])) {
-                            chainDomainValid = false;
-                            break;
-                        }
-                        const slotsRaw = chain['messageKeys'];
-                        let slotCount = 0;
-                        for (const slotKey in slotsRaw) {
-                            slotCount += 1;
-                            if (slotCount > MAX_MESSAGE_KEYS_PER_CHAIN_LOAD) {
-                                chainDomainValid = false;
-                                break;
-                            }
-                            if (!/^(0|[1-9]\d*)$/.test(slotKey) || Number(slotKey) >= chainCounter) {
-                                chainDomainValid = false;
-                                break;
-                            }
-                            const slotBytes = storedKeyBytes(slotsRaw[slotKey], 32);
-                            if (slotBytes === undefined || isAllZeroBytes(slotBytes)) {
-                                chainDomainValid = false;
-                                break;
-                            }
-                        }
-                        if (!chainDomainValid)
-                            break;
-                    }
-                    if (!chainDomainValid) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (hasAnySendingChain && !sendingChainKeyedByEphemeral) {
-                        closedDomainValid = false;
-                        break;
-                    }
-                    if (lastRemote !== undefined && lastRemote !== null && closed === -1) {
-                        if (!hasCurrentReceivingChain && pendingPreKey === undefined) {
-                            closedDomainValid = false;
-                            break;
-                        }
-                        if (hasCurrentReceivingChain && !currentReceivingChainHasMaterial) {
-                            closedDomainValid = false;
-                            break;
-                        }
-                    }
-                    if (closed === -1) {
-                        silenceOpenEntries += 1;
-                        if (!hasSendingChain) {
-                            closedDomainValid = false;
-                            break;
-                        }
-                    }
-                }
-                if (silenceOpenEntries > 1) {
-                    closedDomainValid = false;
-                }
-            }
-            const sessions = sessionEntryCount > MAX_SESSION_ENTRIES_PER_RECORD || !closedDomainValid ? undefined : sessionsRaw;
+            // stored spelling — every unconditional refusal of
+            // assertSessionRecordShape silences the whole
+            // pre-check, so a record the load guard calls
+            // corrupt-session can never draw a throwing
+            // verdict here first. Addenda 52–56 fold the
+            // remaining facets into the one shared predicate
+            // (storedSessionRecordInLoadDomain) the encrypt
+            // pre-check and peerSessionInfo also answer to,
+            // and addendum 55 aligns its material decoding
+            // with deserialisation: a non-canonical spelling
+            // of a non-lookup field is a record the guard
+            // accepts, so it must not silence this pre-check.
+            // An empty session map keeps its own verdict
+            // below (addendum 16), so it bypasses the
+            // predicate, which refuses it like the guard.
+            const sessions = sessionsRaw === undefined || sessionEntryCount > MAX_SESSION_ENTRIES_PER_RECORD
+                ? undefined
+                : sessionEntryCount === 0 || storedSessionRecordInLoadDomain(sessionsRaw)
+                    ? sessionsRaw
+                    : undefined;
             if (sessions !== undefined) {
                 // HB-636 addendum 16 / HB-609 addendum 33: an
                 // empty session map is corrupt-session on the
@@ -7524,7 +7728,12 @@ class EngineSignalProvider {
                             !(isRecord(chain) && chain['chainType'] === 2) &&
                             isRecord(session['currentRatchet']) &&
                             typeof session['currentRatchet']['lastRemoteEphemeralKey'] === 'string') {
-                            const previousId = session['currentRatchet']['lastRemoteEphemeralKey'];
+                            // HB-636 addendum 55: the stored spelling may be
+                            // non-canonical (deserialisation decodes it
+                            // leniently); the chain map is keyed canonically,
+                            // so the lookup name is the canonical encoding
+                            // of the decoded key, never the raw spelling.
+                            const previousId = Buffer.from(session['currentRatchet']['lastRemoteEphemeralKey'], 'base64').toString('base64');
                             const previousChain = session['_chains'][previousId];
                             if (isRecord(previousChain) && previousChain['chainType'] === 2 && isRecord(previousChain['chainKey'])) {
                                 const previousCounterStored = previousChain['chainKey']['counter'];
@@ -7552,7 +7761,7 @@ class EngineSignalProvider {
                             !(isRecord(chain) && chain['chainType'] === 2) &&
                             isRecord(session['currentRatchet']) &&
                             typeof session['currentRatchet']['lastRemoteEphemeralKey'] === 'string') {
-                            const archivedPreviousId = session['currentRatchet']['lastRemoteEphemeralKey'];
+                            const archivedPreviousId = Buffer.from(session['currentRatchet']['lastRemoteEphemeralKey'], 'base64').toString('base64');
                             const archivedPreviousChain = session['_chains'][archivedPreviousId];
                             if (isRecord(archivedPreviousChain) && archivedPreviousChain['chainType'] === 2 && isRecord(archivedPreviousChain['chainKey'])) {
                                 const archivedPreviousStored = archivedPreviousChain['chainKey']['counter'];
@@ -7665,7 +7874,18 @@ class EngineSignalProvider {
                             throw new errors_js_1.SignalError('invalid-ciphertext', 'decryptFromPeer: ratchet counter runs past a closed receiving chain', { peerId });
                         }
                     }
-                    if (matchedCounter === undefined && !sendingChainSeen && msgCounter === 0n && freshPreviousMatches) {
+                    // HB-609 addendum 111: the fresh-chain
+                    // window is the whole skip window, not
+                    // counter 0 alone — a genuine reordered
+                    // chain opening at counter 1..1999 with
+                    // an exactly-matching previousCounter
+                    // can only fail at its MAC (the
+                    // previous-chain fill is a no-op at
+                    // exact equality), so its MAC failure
+                    // is the addendum-40 content verdict,
+                    // not a strike. Counters past the
+                    // window take the >2000 refusal below.
+                    if (matchedCounter === undefined && !sendingChainSeen && msgCounter <= 1999n && freshPreviousMatches) {
                         msgChainFresh = true;
                     }
                     // HB-609 addendum 103: the archived
@@ -7677,7 +7897,7 @@ class EngineSignalProvider {
                         !sendingChainSeen &&
                         archivedMatchedCounter === undefined &&
                         !archivedSendingSeen &&
-                        msgCounter === 0n &&
+                        msgCounter <= 1999n &&
                         archivedFreshPreviousMatches) {
                         msgArchivedFresh = true;
                     }
@@ -7776,7 +7996,12 @@ class EngineSignalProvider {
                             !(isRecord(chain) && chain['chainType'] === 2) &&
                             isRecord(session['currentRatchet']) &&
                             typeof session['currentRatchet']['lastRemoteEphemeralKey'] === 'string') {
-                            const previousId = session['currentRatchet']['lastRemoteEphemeralKey'];
+                            // HB-636 addendum 55: the stored spelling may be
+                            // non-canonical (deserialisation decodes it
+                            // leniently); the chain map is keyed canonically,
+                            // so the lookup name is the canonical encoding
+                            // of the decoded key, never the raw spelling.
+                            const previousId = Buffer.from(session['currentRatchet']['lastRemoteEphemeralKey'], 'base64').toString('base64');
                             const previousChain = session['_chains'][previousId];
                             if (isRecord(previousChain) && previousChain['chainType'] === 2 && isRecord(previousChain['chainKey'])) {
                                 const previousCounterStored = previousChain['chainKey']['counter'];
@@ -8972,19 +9197,31 @@ class EngineSignalProvider {
         let holdersRaw;
         let previousRaw;
         let accountsRaw;
+        let recordKeys = [];
         try {
             keyIdRaw = record['keyId'];
             holdersRaw = record['holders'];
             previousRaw = record['previousHolders'];
             accountsRaw = record['holderAccounts'];
+            recordKeys = Object.keys(record);
         }
         catch {
             fail('could not be read');
         }
+        // HB-729 addendum 49 (fix1235): the holders key set is
+        // closed — a typo'd `holderAccount` used to read as an
+        // absent baseline, silently dropping the unpruned
+        // departure baseline. An unknown key is refused with
+        // this call's failure verdict, never dropped.
+        for (const key of recordKeys) {
+            if (key !== 'keyId' && key !== 'holders' && key !== 'previousHolders' && key !== 'holderAccounts') {
+                fail('carries an unknown key');
+            }
+        }
         if (!isIntegerInRange(keyIdRaw, 0, 0xffffffff)) {
             fail('keyId is out of range');
         }
-        const list = (value, what) => {
+        const list = (value, what, accounts = false) => {
             if (!isArrayValue(value)) {
                 fail(`${what} must be an array`);
             }
@@ -9007,6 +9244,26 @@ class EngineSignalProvider {
                         /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(holder)) {
                         fail('a holder id is not a valid peer id string');
                     }
+                    // HB-729 addendum 47: a holder id is a
+                    // session peer id in canonical spelling —
+                    // a channel JID, a leading-zero ghost
+                    // spelling beside its canonical twin, or
+                    // user "0" used to save verbatim and
+                    // shadow the departure baseline the list
+                    // exists to record. Holders name devices
+                    // (the canonical address); accounts name
+                    // the bare user part.
+                    let canonical = '';
+                    try {
+                        const parsed = (0, exports.parsePeerId)(holder);
+                        canonical = accounts ? parsed.name : parsed.address;
+                    }
+                    catch {
+                        fail('a holder id is not a valid peer id string');
+                    }
+                    if (canonical !== holder) {
+                        fail('a holder id is not a valid peer id string');
+                    }
                     if (seen.has(holder)) {
                         continue;
                     }
@@ -9024,12 +9281,26 @@ class EngineSignalProvider {
             }
             return out;
         };
-        return {
+        const validated = {
             keyId: keyIdRaw,
             holders: list(holdersRaw, 'holders'),
             ...(previousRaw !== undefined ? { previousHolders: list(previousRaw, 'previousHolders') } : {}),
-            ...(accountsRaw !== undefined ? { holderAccounts: list(accountsRaw, 'holderAccounts') } : {})
+            ...(accountsRaw !== undefined ? { holderAccounts: list(accountsRaw, 'holderAccounts', true) } : {})
         };
+        // HB-1044 addendum 15: the departure baseline must
+        // cover every holder account — a baseline missing an
+        // account blinds departure detection for it, so the
+        // account keeps decrypting the unrotated chain after
+        // leaving.
+        if (validated.holderAccounts !== undefined) {
+            const baseline = new Set(validated.holderAccounts);
+            for (const holder of validated.holders) {
+                if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+                    fail('holderAccounts does not cover every holder account');
+                }
+            }
+        }
+        return validated;
     }
     /**
      * Load a sender-key state with the HB-702 wrapping: the group
@@ -9149,12 +9420,13 @@ class EngineSignalProvider {
      * demotion just healed. Copies are chain-consistent:
      * stepping the earlier chain key to the later iteration
      * lands on the later chain key. The stepping is bounded
-     * by one decrypt advance; a copy lagging further is
-     * left unsynchronised, the same residue a failed sync
-     * already leaves.
+     * by one decrypt advance; a copy lagging further used
+     * to stay unsynchronised forever (addendum 5 below
+     * advances it in bounded chunks until this check can
+     * prove it).
      */
     senderKeyChainsConsistent(a, b) {
-        if (a.keyId !== b.keyId)
+        if (!this.senderKeySameIdentity(a, b))
             return false;
         const [earlier, later] = a.iteration <= b.iteration ? [a, b] : [b, a];
         if (later.iteration - earlier.iteration > MAX_CHAIN_JUMP + 1)
@@ -9165,6 +9437,114 @@ class EngineSignalProvider {
         }
         return (byteLengthOf(chainKey) === byteLengthOf(later.chainKey) &&
             chainKey.every((byte, index) => byte === later.chainKey[index]));
+    }
+    /** HB-1048 addendum 4: one key id, one signing identity — the identity gate every duplicate synchronisation shares. */
+    senderKeySameIdentity(a, b) {
+        return (a.keyId === b.keyId &&
+            byteLengthOf(a.signingPublicKey) === byteLengthOf(b.signingPublicKey) &&
+            a.signingPublicKey.every((byte, index) => byte === b.signingPublicKey[index]));
+    }
+    /**
+     * HB-1048 addendum 5: advance a lagging duplicate
+     * copy toward the live chain by at most one decrypt
+     * advance of chain steps, deriving the skipped keys
+     * for the stepped iterations exactly as a decrypt
+     * advance does (bounded store, evictions noted).
+     * Keys the live chain already consumed are pruned
+     * from the copy's skipped set instead of buffered:
+     * every iteration behind the live chain is either
+     * still buffered there, evicted there, or consumed
+     * there, and only the consumed ones would resurrect
+     * a delivered message if the live slot were lost
+     * before the next sync completes. Stepping the
+     * copy's own chain key is chain-local, so a genuine
+     * chain sharing the key id (the addendum 2 fork
+     * case) advances as itself, never overwritten.
+     */
+    advanceSenderKeyCopyToward(copy, target) {
+        const targetSkipped = new Set(target.skippedMessageKeys.map((entry) => entry.iteration));
+        const targetEvicted = (iteration) => target.skippedEvictedRanges !== undefined
+            ? (0, signal_store_js_1.evictedRangesContain)(target.skippedEvictedRanges, iteration)
+            : target.skippedEvictedThrough !== undefined && iteration <= target.skippedEvictedThrough;
+        const steps = Math.min(target.iteration - copy.iteration, MAX_CHAIN_JUMP + 1);
+        let chainKey = copy.chainKey;
+        for (let step = 0; step < steps; step += 1) {
+            const at = copy.iteration + step;
+            const derived = this.stepChain(chainKey);
+            if (targetSkipped.has(at) || targetEvicted(at)) {
+                copy.skippedMessageKeys.push({ iteration: at, messageKey: new Uint8Array(derived.messageKey) });
+                while (copy.skippedMessageKeys.length > MAX_SKIPPED_MESSAGE_KEYS) {
+                    const evicted = copy.skippedMessageKeys.shift();
+                    if (evicted !== undefined)
+                        noteSkippedEviction(copy, evicted.iteration);
+                }
+            }
+            chainKey = new Uint8Array(derived.nextChainKey);
+        }
+        copy.chainKey = chainKey;
+        copy.iteration += steps;
+        // Prune buffered keys the live chain consumed
+        // (including ones the copy buffered before this
+        // advance): a consumed key left in the copy
+        // resurrects its message the moment the live
+        // slot is lost.
+        copy.skippedMessageKeys = copy.skippedMessageKeys.filter((entry) => entry.iteration >= target.iteration || targetSkipped.has(entry.iteration) || targetEvicted(entry.iteration));
+        syncSkippedEvictionScalar(copy);
+    }
+    /**
+     * HB-1048 addendum 5: judge one duplicate-slot
+     * synchronisation. 'synced' — the copy is proven
+     * the same chain; the caller overwrites its slot
+     * with the live state. 'advanced' — the copy lagged
+     * past the consistency bound and was stepped toward
+     * the live chain (mutated in place); the caller
+     * persists the advanced copy so the next sync
+     * resumes closer instead of re-proving from the
+     * frozen position forever. 'left' — a different
+     * identity, or a copy not behind the live chain:
+     * nothing may overwrite it.
+     */
+    async synchroniseSenderKeyCopy(copy, target) {
+        if (!this.senderKeySameIdentity(copy, target)) {
+            return 'left';
+        }
+        if (this.senderKeyChainsConsistent(copy, target)) {
+            return 'synced';
+        }
+        if (copy.iteration >= target.iteration) {
+            return 'left';
+        }
+        // HB-1048 addendum 7: the chunk advance (addendum 5)
+        // stepped the copy toward the live chain and persisted
+        // the progress without ever proving the two are one
+        // chain. Against a resync fork (addendum 2) that
+        // advance walked the demoted genuine chain past the
+        // iterations its promotion needed, discarding the
+        // message keys the fork never consumed — the genuine
+        // re-distribution then drew distribution-stale and
+        // the healed chain could no longer open its own
+        // traffic. Same-chain is now proven before anything
+        // moves: walk the copy's chain key the whole gap
+        // (bounded by the distribution resync budget, yielding
+        // like the resync walk) and synchronise only when the
+        // walk lands exactly on the live chain key. A copy
+        // that cannot prove itself within the budget is left
+        // exactly as stored.
+        const gap = target.iteration - copy.iteration;
+        if (gap > MAX_DISTRIBUTION_RESYNC_STEPS) {
+            return 'left';
+        }
+        let walked = copy.chainKey;
+        for (let at = copy.iteration; at < target.iteration; at += 1) {
+            walked = new Uint8Array(this.stepChain(walked).nextChainKey);
+            if (gap > MAX_CHAIN_JUMP && at % 4096 === 4095) {
+                await yieldToEventLoop();
+            }
+        }
+        return byteLengthOf(walked) === byteLengthOf(target.chainKey) &&
+            walked.every((byte, index) => byte === target.chainKey[index])
+            ? 'synced'
+            : 'left';
     }
     /**
      * HB-695 addenda 7/8: retire a sender-key id whose chain has
@@ -9222,6 +9602,60 @@ class EngineSignalProvider {
         // rotation — rotations carry a fresh key id.
         if (byteLengthOf(existing.signingPublicKey) !== byteLengthOf(state.signingPublicKey) ||
             !existing.signingPublicKey.every((byte, index) => byte === state.signingPublicKey[index])) {
+            // HB-609 addendum 117: the stored signing key can
+            // itself be the diverged side — a well-formed but
+            // wrong stored key fails every genuine message's
+            // signature, and the sender's genuine
+            // re-distribution (the healing artefact every
+            // other sender-key failure draws) was refused
+            // here as a forgery, wedging the channel until a
+            // rotation nobody requested. The chain keys
+            // arbitrate: a distribution whose (iteration,
+            // chainKey) pair steps consistently to (or from)
+            // the stored chain provably belongs to this same
+            // chain — forging that proof needs the chain key
+            // itself — so the stored signing key is the
+            // diverged field and the distribution's key heals
+            // it, keeping the stored chain position, skipped
+            // keys and eviction watermark. A distribution
+            // that cannot prove chain consistency keeps the
+            // forgery verdict below.
+            const [earlier, later] = state.iteration <= existing.iteration ? [state, existing] : [existing, state];
+            const healJump = later.iteration - earlier.iteration;
+            let chainConsistent = false;
+            if (healJump <= MAX_DISTRIBUTION_RESYNC_STEPS) {
+                let walked = earlier.chainKey;
+                for (let at = earlier.iteration; at < later.iteration; at += 1) {
+                    walked = new Uint8Array(this.stepChain(walked).nextChainKey);
+                    if (healJump > MAX_CHAIN_JUMP && at % 4096 === 4095) {
+                        await yieldToEventLoop();
+                    }
+                }
+                chainConsistent =
+                    byteLengthOf(walked) === byteLengthOf(later.chainKey) &&
+                        walked.every((byte, index) => byte === later.chainKey[index]);
+            }
+            if (chainConsistent) {
+                state.iteration = existing.iteration;
+                state.chainKey = new Uint8Array(existing.chainKey);
+                state.skippedMessageKeys = existing.skippedMessageKeys.map((entry) => ({
+                    iteration: entry.iteration,
+                    messageKey: new Uint8Array(entry.messageKey)
+                }));
+                if (existing.skippedEvictedThrough === undefined) {
+                    delete state.skippedEvictedThrough;
+                }
+                else {
+                    state.skippedEvictedThrough = existing.skippedEvictedThrough;
+                }
+                if (existing.skippedEvictedRanges === undefined) {
+                    delete state.skippedEvictedRanges;
+                }
+                else {
+                    state.skippedEvictedRanges = existing.skippedEvictedRanges.map((range) => ({ from: range.from, through: range.through }));
+                }
+                return;
+            }
             throw new errors_js_1.SignalError('distribution-mismatch', 'group distribution reuses an existing sender key id with a different signing key', { groupId: group, senderId });
         }
         // A distribution older than the stored chain is a
@@ -9516,11 +9950,64 @@ class EngineSignalProvider {
                         if (promoted.iteration - fallback.state.iteration > MAX_DISTRIBUTION_RESYNC_STEPS) {
                             throw mergeError;
                         }
-                        try {
-                            await this.mergeRedeliveredDistribution(promoted, fallback.state, group, senderId);
+                        if (promoted.iteration < fallback.state.iteration) {
+                            // HB-1048 addendum 6: duplicate synchronisation
+                            // (addendum 5) may have stepped the demoted
+                            // genuine chain forward along its own chain
+                            // while the fork held the current slot, so
+                            // the genuine re-distribution now arrives
+                            // BEHIND the fallback position and the merge
+                            // judged it a rollback. An ancestor
+                            // distribution whose chain key steps
+                            // exactly onto the fallback chain key is a
+                            // verified match of the same chain (forging
+                            // the walk needs the chain key itself): it
+                            // promotes the fallback position as stored.
+                            // Anything else keeps the current chain's
+                            // refusal.
+                            const gap = fallback.state.iteration - promoted.iteration;
+                            let ancestorConsistent = false;
+                            if (gap <= MAX_DISTRIBUTION_RESYNC_STEPS && this.senderKeySameIdentity(promoted, fallback.state)) {
+                                let walked = promoted.chainKey;
+                                for (let at = promoted.iteration; at < fallback.state.iteration; at += 1) {
+                                    walked = new Uint8Array(this.stepChain(walked).nextChainKey);
+                                    if (gap > MAX_CHAIN_JUMP && at % 4096 === 4095) {
+                                        await yieldToEventLoop();
+                                    }
+                                }
+                                ancestorConsistent =
+                                    byteLengthOf(walked) === byteLengthOf(fallback.state.chainKey) &&
+                                        walked.every((byte, index) => byte === fallback.state?.chainKey[index]);
+                            }
+                            if (!ancestorConsistent) {
+                                throw mergeError;
+                            }
+                            promoted.iteration = fallback.state.iteration;
+                            promoted.chainKey = new Uint8Array(fallback.state.chainKey);
+                            promoted.skippedMessageKeys = fallback.state.skippedMessageKeys.map((entry) => ({
+                                iteration: entry.iteration,
+                                messageKey: new Uint8Array(entry.messageKey)
+                            }));
+                            if (fallback.state.skippedEvictedThrough === undefined) {
+                                delete promoted.skippedEvictedThrough;
+                            }
+                            else {
+                                promoted.skippedEvictedThrough = fallback.state.skippedEvictedThrough;
+                            }
+                            if (fallback.state.skippedEvictedRanges === undefined) {
+                                delete promoted.skippedEvictedRanges;
+                            }
+                            else {
+                                promoted.skippedEvictedRanges = fallback.state.skippedEvictedRanges.map((range) => ({ from: range.from, through: range.through }));
+                            }
                         }
-                        catch {
-                            throw mergeError;
+                        else {
+                            try {
+                                await this.mergeRedeliveredDistribution(promoted, fallback.state, group, senderId);
+                            }
+                            catch {
+                                throw mergeError;
+                            }
                         }
                         await this.saveSenderKeyStateWrapped(stateKey, promoted);
                         // The fork this promotion displaced
@@ -9579,13 +10066,19 @@ class EngineSignalProvider {
             // key id but is not a copy, and overwriting it
             // with the merged fork state would re-wedge the
             // chain.
-            if (duplicate.state && this.senderKeyChainsConsistent(duplicate.state, state)) {
+            // HB-1048 addendum 5: a copy diverged past
+            // the consistency bound advances toward the
+            // merged state in bounded chunks instead of
+            // staying frozen.
+            const syncVerdict = duplicate.state ? await this.synchroniseSenderKeyCopy(duplicate.state, state) : 'left';
+            if (syncVerdict !== 'left') {
+                const syncState = syncVerdict === 'synced' ? state : duplicate.state;
                 try {
-                    await this.saveSenderKeyStateWrapped(duplicateKey, state);
+                    await this.saveSenderKeyStateWrapped(duplicateKey, syncState);
                 }
                 catch (firstError) {
                     try {
-                        await this.saveSenderKeyStateWrapped(duplicateKey, state);
+                        await this.saveSenderKeyStateWrapped(duplicateKey, syncState);
                     }
                     catch {
                         this.noteStoreFailure(new errors_js_1.SignalError('store-failed', `failed to synchronise the duplicate sender-key slot after a re-delivery: ${describe(firstError)}`, { stateKey, groupId: group, senderId }));
@@ -9677,6 +10170,21 @@ class EngineSignalProvider {
                 }
             }
             await this.healRetiredSlotIfOwed(stateKey);
+            // HB-695 addendum 16: a promotion over a corrupt
+            // CURRENT slot retires the corrupt chain's id
+            // once the promoted chain is durable — the
+            // corrupt slot vouched for nothing, and its id
+            // left both slots with it. Leaving it unretired
+            // let its delayed distribution re-enter as a
+            // rotation and roll the receiver back onto the
+            // abandoned chain (the corrupt-slot heal arm
+            // below already retires on the same terms).
+            if (!existing &&
+                current.corruptKeyId !== undefined &&
+                current.corruptKeyId !== state.keyId &&
+                previous.state?.keyId !== current.corruptKeyId) {
+                await this.retireReplacedSenderKeyId(stateKey, current.corruptKeyId, group, senderId);
+            }
             return;
         }
         let overwrittenPreviousKeyId;
@@ -9920,6 +10428,16 @@ class EngineSignalProvider {
                     // state save lands.
                     const validatedIds = [];
                     let shapeValid = isArrayValue(raw);
+                    // HB-695 addendum 17 (fix1236): a readable
+                    // array is salvaged entry by entry — valid
+                    // ids survive (deduped, newest cap kept),
+                    // invalid entries are dropped — instead of
+                    // the whole list being discarded for one
+                    // bad entry or an over-cap length, which
+                    // reopened retired-chain rollback. The
+                    // whole-drop heal below remains for a
+                    // non-array or unreadable slot only.
+                    let salvaged = false;
                     if (shapeValid) {
                         const seenRetired = new Set();
                         let examinedRetired = 0;
@@ -9930,16 +10448,12 @@ class EngineSignalProvider {
                                     shapeValid = false;
                                     break;
                                 }
-                                if (isIntegerInRange(id, 0, 0xffffffff) && seenRetired.has(id)) {
+                                if (!isIntegerInRange(id, 0, 0xffffffff)) {
+                                    salvaged = true;
                                     continue;
                                 }
-                                if (validatedIds.length >= MAX_RETIRED_SENDER_KEY_IDS) {
-                                    shapeValid = false;
-                                    break;
-                                }
-                                if (!isIntegerInRange(id, 0, 0xffffffff)) {
-                                    shapeValid = false;
-                                    break;
+                                if (seenRetired.has(id)) {
+                                    continue;
                                 }
                                 seenRetired.add(id);
                                 validatedIds.push(id);
@@ -9947,6 +10461,10 @@ class EngineSignalProvider {
                         }
                         catch {
                             shapeValid = false;
+                        }
+                        if (shapeValid && validatedIds.length > MAX_RETIRED_SENDER_KEY_IDS) {
+                            validatedIds.splice(0, validatedIds.length - MAX_RETIRED_SENDER_KEY_IDS);
+                            salvaged = true;
                         }
                     }
                     if (!shapeValid) {
@@ -9963,6 +10481,10 @@ class EngineSignalProvider {
                             merged.shift();
                         }
                         this.retiredSenderKeyIds.set(stateKey, merged);
+                        if (salvaged) {
+                            this.noteStoreFailure(new errors_js_1.SignalError('corrupt-sender-key-state', 'the store returned a retired sender-key id list with invalid or excess entries; the valid ids were salvaged and the slot is overwritten after the next state save', { stateKey }));
+                            this.noteRetiredSlotHealOwed(stateKey);
+                        }
                         // HB-695 addendum 6: the hydration path grows
                         // the map by one entry per (group, sender)
                         // whose store answers the retired slot at
@@ -10233,13 +10755,26 @@ class EngineSignalProvider {
                     // (the HB-695 addendum 9/12 heal pattern).
                     const validated = [];
                     let shapeValid = isArrayValue(raw);
+                    // HB-627 addendum 31: one corrupt entry (or a
+                    // list past the examined cap) used to drop
+                    // the whole validated list, and the heal
+                    // persist then overwrote the durable slot
+                    // without the valid tombstones — a late
+                    // message on a pruned chain read as a replay
+                    // instead of a corrupt skipped key, and the
+                    // message was lost. Salvage per entry: a
+                    // bad entry drops alone, the examined cap
+                    // stops the walk, and the merge below caps
+                    // the result at 64. Whole-drop remains only
+                    // for a slot that is not a readable array.
+                    let droppedEntries = false;
                     if (shapeValid) {
                         let examined = 0;
                         try {
                             for (const entry of raw) {
                                 examined += 1;
                                 if (examined > MAX_PRUNE_TOMBSTONES_PER_ADDRESS * 64) {
-                                    shapeValid = false;
+                                    droppedEntries = true;
                                     break;
                                 }
                                 if (!isRecord(entry) ||
@@ -10248,8 +10783,8 @@ class EngineSignalProvider {
                                     entry['chainId'].length > 256 ||
                                     !isIntegerInRange(entry['evictedThrough'], 0, MAX_WIRE_COUNTER) ||
                                     typeof entry['wholeChain'] !== 'boolean') {
-                                    shapeValid = false;
-                                    break;
+                                    droppedEntries = true;
+                                    continue;
                                 }
                                 // HB-627 addendum 17: the chainId is a
                                 // receiving chain's ratchet public
@@ -10260,8 +10795,8 @@ class EngineSignalProvider {
                                 const chainId = entry['chainId'];
                                 const chainKeyBytes = Buffer.from(chainId, 'base64');
                                 if (chainKeyBytes.toString('base64') !== chainId || !isPublicKey(new Uint8Array(chainKeyBytes))) {
-                                    shapeValid = false;
-                                    break;
+                                    droppedEntries = true;
+                                    continue;
                                 }
                                 // HB-627 addendum 20: recorded
                                 // ranges validate like the rest
@@ -10271,14 +10806,22 @@ class EngineSignalProvider {
                                 let evictedRanges;
                                 const rangesRaw = entry['evictedRanges'];
                                 if (rangesRaw !== undefined) {
-                                    if (!isArrayValue(rangesRaw) || rangesRaw.length > signal_store_js_1.MAX_EVICTED_RANGES) {
-                                        shapeValid = false;
-                                        break;
+                                    if (!isArrayValue(rangesRaw)) {
+                                        droppedEntries = true;
+                                        continue;
                                     }
                                     evictedRanges = [];
                                     let previousThrough = -1;
                                     let rangesValid = true;
+                                    // HB-982 addendum 155: count while
+                                    // iterating — the length check alone
+                                    // let a hostile iterator yield past
+                                    // the cap unbounded.
                                     for (const rangeEntry of rangesRaw) {
+                                        if (evictedRanges.length >= signal_store_js_1.MAX_EVICTED_RANGES) {
+                                            rangesValid = false;
+                                            break;
+                                        }
                                         if (!isRecord(rangeEntry) ||
                                             !isIntegerInRange(rangeEntry['from'], 0, MAX_WIRE_COUNTER) ||
                                             !isIntegerInRange(rangeEntry['through'], 0, MAX_WIRE_COUNTER) ||
@@ -10291,9 +10834,19 @@ class EngineSignalProvider {
                                         previousThrough = rangeEntry['through'];
                                         evictedRanges.push({ from: rangeEntry['from'], through: rangeEntry['through'] });
                                     }
+                                    // HB-627 addendum 26: a partial
+                                    // prune's ranges must reach its
+                                    // watermark, or classification by
+                                    // range membership answers replay
+                                    // for counters the watermark says
+                                    // were pruned unused.
+                                    if (rangesValid &&
+                                        !(0, signal_store_js_1.tombstoneEvictionCoherent)(evictedRanges, entry['evictedThrough'], entry['wholeChain'])) {
+                                        rangesValid = false;
+                                    }
                                     if (!rangesValid) {
-                                        shapeValid = false;
-                                        break;
+                                        droppedEntries = true;
+                                        continue;
                                     }
                                 }
                                 validated.push({
@@ -10305,13 +10858,22 @@ class EngineSignalProvider {
                             }
                         }
                         catch {
-                            shapeValid = false;
+                            // The walk itself became unreadable:
+                            // keep the entries already validated
+                            // and drop the unreadable remainder.
+                            droppedEntries = true;
                         }
                     }
                     if (shapeValid) {
                         const map = this.tombstoneMapFor(address);
                         for (const tombstone of validated) {
                             this.mergePruneTombstone(map, tombstone);
+                        }
+                        if (droppedEntries) {
+                            this.noteStoreFailure(new errors_js_1.SignalError('corrupt-session', 'the store returned invalid session prune tombstone entries; salvaging the valid entries and overwriting the slot', { address }));
+                            this.markTombstonesHydrated(address);
+                            void this.persistSessionPruneTombstones(address).catch(() => undefined);
+                            return map;
                         }
                     }
                     else {
@@ -10521,7 +11083,102 @@ class EngineSignalProvider {
         const validated = current.state;
         const previousKey = this.previousPeerSenderKeyId(group, sender.address);
         if (validated && envelope.keyId === validated.keyId) {
-            return this.decryptWithSenderKeyState(validated, stateKey, previousKey, envelope, group, senderId);
+            // HB-1048 addendum 6: a same-keyId fork resync
+            // demotes the genuine chain to the fallback
+            // slot (addendum 2), but the decrypt path only
+            // consulted that slot when the current slot was
+            // absent, corrupt, or named another keyId — so
+            // genuine traffic under the fork's keyId failed
+            // against the fork chain and acked away while
+            // the chain that could open it sat retained.
+            // On a verdict another chain could heal, try
+            // the fallback slot too; its success promotes
+            // it exactly like the distribution heal, and
+            // failure on both keeps the current verdict.
+            const pristineCurrent = {
+                keyId: validated.keyId,
+                iteration: validated.iteration,
+                chainKey: new Uint8Array(validated.chainKey),
+                signingPublicKey: new Uint8Array(validated.signingPublicKey),
+                ...(validated.signingPrivateKey === undefined ? {} : { signingPrivateKey: new Uint8Array(validated.signingPrivateKey) }),
+                skippedMessageKeys: validated.skippedMessageKeys.map((entry) => ({
+                    iteration: entry.iteration,
+                    messageKey: new Uint8Array(entry.messageKey)
+                })),
+                ...(validated.skippedEvictedThrough === undefined ? {} : { skippedEvictedThrough: validated.skippedEvictedThrough }),
+                ...(validated.skippedEvictedRanges === undefined
+                    ? {}
+                    : { skippedEvictedRanges: validated.skippedEvictedRanges.map((range) => ({ from: range.from, through: range.through })) }),
+                ...(validated.distributionMessage === undefined ? {} : { distributionMessage: new Uint8Array(validated.distributionMessage) })
+            };
+            try {
+                return await this.decryptWithSenderKeyState(validated, stateKey, previousKey, envelope, group, senderId);
+            }
+            catch (currentErr) {
+                const code = currentErr instanceof errors_js_1.SignalError ? currentErr.code : undefined;
+                if (code !== 'signal/no-sender-key' && code !== 'signal/replayed-message' && code !== 'signal/invalid-ciphertext' && code !== 'signal/corrupt-skipped-key') {
+                    throw currentErr;
+                }
+                const fallback = await this.loadPreviousSenderKeyState(previousKey);
+                if (!fallback.state || envelope.keyId !== fallback.state.keyId || this.senderKeyChainsConsistent(fallback.state, pristineCurrent)) {
+                    throw currentErr;
+                }
+                const fallbackState = fallback.state;
+                const pristineFallback = {
+                    keyId: fallbackState.keyId,
+                    iteration: fallbackState.iteration,
+                    chainKey: new Uint8Array(fallbackState.chainKey),
+                    signingPublicKey: new Uint8Array(fallbackState.signingPublicKey),
+                    ...(fallbackState.signingPrivateKey === undefined ? {} : { signingPrivateKey: new Uint8Array(fallbackState.signingPrivateKey) }),
+                    skippedMessageKeys: fallbackState.skippedMessageKeys.map((entry) => ({
+                        iteration: entry.iteration,
+                        messageKey: new Uint8Array(entry.messageKey)
+                    })),
+                    ...(fallbackState.skippedEvictedThrough === undefined ? {} : { skippedEvictedThrough: fallbackState.skippedEvictedThrough }),
+                    ...(fallbackState.skippedEvictedRanges === undefined
+                        ? {}
+                        : { skippedEvictedRanges: fallbackState.skippedEvictedRanges.map((range) => ({ from: range.from, through: range.through })) }),
+                    ...(fallbackState.distributionMessage === undefined ? {} : { distributionMessage: new Uint8Array(fallbackState.distributionMessage) })
+                };
+                let plaintext;
+                try {
+                    plaintext = await this.decryptWithSenderKeyState(fallbackState, previousKey, stateKey, envelope, group, senderId);
+                }
+                catch {
+                    throw currentErr;
+                }
+                // The fallback chain opened genuine traffic
+                // the current slot could not: promote it,
+                // demoting the displaced current chain to
+                // the fallback slot first (the addendum 2
+                // order, so a failing promotion save never
+                // loses either chain). The plaintext is
+                // already won; a failing promotion save
+                // retries once and then surfaces through
+                // the store-write path, never discarding it.
+                // HB-1059 addendum 7, promotion leg: an
+                // abandoned decrypt discards the plaintext,
+                // so the promotion must roll back with it —
+                // both slots restore to their pre-decrypt
+                // chains and the redelivery decrypts fresh.
+                this.chainContext.getStore()?.abandonRollbacks.push(async () => {
+                    await this.store.saveSenderKeyState(stateKey, pristineCurrent);
+                    await this.store.saveSenderKeyState(previousKey, pristineFallback);
+                });
+                if (!this.operationAbandoned()) {
+                    try {
+                        await this.store.saveSenderKeyState(previousKey, pristineCurrent);
+                        await this.store.saveSenderKeyState(stateKey, fallbackState);
+                    }
+                    catch (storeErr) {
+                        await this.retryStoreWrite(async () => {
+                            await this.store.saveSenderKeyState(previousKey, pristineCurrent);
+                            await this.store.saveSenderKeyState(stateKey, fallbackState);
+                        }, storeErr, { groupId: group, senderId });
+                    }
+                }
+                return plaintext;
+            }
         }
         // HB-695 addendum 8: the fallback chain retained beside
         // the current one decrypts too — a ciphertext made under
@@ -10605,7 +11262,12 @@ class EngineSignalProvider {
         let otherSnapshot;
         try {
             const otherPeek = await this.loadSenderKeyStatePeeked(otherSlotKey);
-            if (otherPeek.state && this.senderKeyChainsConsistent(otherPeek.state, state)) {
+            // HB-1048 addendum 5: the snapshot gate is
+            // the identity, not the bounded consistency
+            // proof — the duplicate sync below may now
+            // advance a far-apart copy, and the abandon
+            // rollback must be able to restore it.
+            if (otherPeek.state && this.senderKeySameIdentity(otherPeek.state, state)) {
                 otherSnapshot = copySenderKeyStateSnapshot(otherPeek.state);
             }
         }
@@ -10632,9 +11294,18 @@ class EngineSignalProvider {
                 // says nothing about the peer's session health and
                 // takes the non-strike validation class, mirroring
                 // addendum 20's load-phase classification.
+                // HB-609 addendum 117: the verdict carries the
+                // structured signatureFailure marker (the
+                // macFailure pattern) — a stored signing key
+                // diverged from the sender's fails EVERY genuine
+                // message with this same verdict, and without a
+                // named class the service could not tell that
+                // persistent run from one corrupted stanza, so
+                // the channel wedged forever with no escalation.
                 throw new errors_js_1.SignalError('invalid-ciphertext', 'group ciphertext signature does not verify', {
                     groupId: group,
-                    senderId
+                    senderId,
+                    signatureFailure: true
                 });
             }
             let messageKey;
@@ -10809,7 +11480,14 @@ class EngineSignalProvider {
                     // id, and a decrypt under the fork
                     // (through a carried skipped key) must
                     // not overwrite it with the fork state.
-                    if (other.state && this.senderKeyChainsConsistent(other.state, state)) {
+                    // HB-1048 addendum 5: a copy diverged
+                    // past the consistency bound advances
+                    // toward this chain in bounded chunks
+                    // (persisted), so the sync completes
+                    // over the next decrypts instead of
+                    // never.
+                    const syncVerdict = other.state ? await this.synchroniseSenderKeyCopy(other.state, state) : 'left';
+                    if (syncVerdict === 'synced') {
                         try {
                             await this.store.saveSenderKeyState(otherSlotKey, state);
                         }
@@ -10818,6 +11496,47 @@ class EngineSignalProvider {
                                 groupId: group,
                                 senderId
                             });
+                        }
+                    }
+                    else if (syncVerdict === 'advanced' && other.state) {
+                        const advanced = other.state;
+                        try {
+                            await this.store.saveSenderKeyState(otherSlotKey, advanced);
+                        }
+                        catch (syncErr) {
+                            await this.retryStoreWrite(() => this.store.saveSenderKeyState(otherSlotKey, advanced), syncErr, {
+                                groupId: group,
+                                senderId
+                            });
+                        }
+                    }
+                    else if (other.state && fromSkippedSlot && other.state.keyId === state.keyId) {
+                        // HB-627 addendum 27: the other slot is
+                        // not a copy this decrypt may overwrite
+                        // (a genuine chain demoted by a resync
+                        // fork), but the skipped slot this
+                        // decrypt just consumed was CARRIED
+                        // from that chain — the fork state
+                        // inherited its buffered keys. Leaving
+                        // the identical slot in the genuine
+                        // copy resurrects the consumed key the
+                        // moment that chain is promoted back,
+                        // and the replay decrypts a second
+                        // time. Retire the identical slot
+                        // (same iteration, same key bytes) from
+                        // the other copy; its chain position
+                        // and remaining slots stay its own.
+                        const twinIndex = other.state.skippedMessageKeys.findIndex((entry) => entry.iteration === envelope.iteration &&
+                            byteLengthOf(entry.messageKey) === byteLengthOf(messageKey) &&
+                            entry.messageKey.every((byte, index) => byte === messageKey[index]));
+                        if (twinIndex >= 0) {
+                            other.state.skippedMessageKeys.splice(twinIndex, 1);
+                            try {
+                                await this.store.saveSenderKeyState(otherSlotKey, other.state);
+                            }
+                            catch (syncErr) {
+                                await this.retryStoreWrite(() => this.store.saveSenderKeyState(otherSlotKey, other.state), syncErr, { groupId: group, senderId });
+                            }
                         }
                     }
                 }

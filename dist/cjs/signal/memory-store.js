@@ -1188,7 +1188,27 @@ class InMemorySignalStore {
         // Dedupe during the walk and cap the UNIQUE holders (the
         // HB-982 addendum 38 discipline), with a separate examined
         // budget for a lying iterator.
-        const validateList = (raw, what) => {
+        // HB-729 addendum 47: the holder domain is the
+        // provider's canonical peer-id domain (mirrored
+        // here like the length cap) — a channel JID, a
+        // leading-zero ghost spelling or user "0" is a
+        // record the provider refuses on every load.
+        const isCanonicalHolderId = (holder, accounts) => {
+            const match = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/.exec(holder);
+            if (!match)
+                return false;
+            const rawName = match[1];
+            const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
+            if (/^[0-9]+$/.test(name) && (name === '0' || name.length > 32))
+                return false;
+            if (accounts)
+                return holder === name;
+            const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+            if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255)
+                return false;
+            return holder === `${name}.${deviceId}`;
+        };
+        const validateList = (raw, what, accounts = false) => {
             if (!isArrayValue(raw)) {
                 throw new errors_js_1.SignalError('invalid-record', `${what} must be an array`);
             }
@@ -1212,6 +1232,9 @@ class InMemorySignalStore {
                         throw new errors_js_1.SignalError('invalid-record', `a group sender-key holder must be a non-empty string of at most ${MAX_GROUP_HOLDER_ID_LENGTH} characters`);
                     }
                     const holder = entry;
+                    if (!isCanonicalHolderId(holder, accounts)) {
+                        throw new errors_js_1.SignalError('invalid-record', 'a group sender-key holder is not a canonical peer id');
+                    }
                     if (seen.has(holder)) {
                         continue;
                     }
@@ -1236,9 +1259,22 @@ class InMemorySignalStore {
                 ? { previousHolders: validateList(previousRaw, 'group sender-key previous holders') }
                 : {}),
             ...(accountsRaw !== undefined
-                ? { holderAccounts: validateList(accountsRaw, 'group sender-key holder accounts') }
+                ? { holderAccounts: validateList(accountsRaw, 'group sender-key holder accounts', true) }
                 : {})
         };
+        // HB-1044 addendum 15: the departure baseline must
+        // cover every account holding the chain — a baseline
+        // missing an account never re-adds it, so that
+        // account's later departure rotates nothing and it
+        // keeps decrypting the unrotated chain.
+        if (copied.holderAccounts !== undefined) {
+            const baseline = new Set(copied.holderAccounts);
+            for (const holder of copied.holders) {
+                if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+                    throw new errors_js_1.SignalError('invalid-record', 'group sender-key holder accounts do not cover every holder account');
+                }
+            }
+        }
         this.noteEvictions('senderKey', validGroupId, copied, setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied));
     }
     async loadSessionPruneTombstones(address) {
@@ -1309,6 +1345,14 @@ class InMemorySignalStore {
                     : copyEvictedRanges(evictedRangesRaw, 'session prune tombstone evicted ranges', 0xffffffff);
                 if (validRanges !== undefined && validRanges.some((range) => range.through > validCounter)) {
                     throw new errors_js_1.SignalError('invalid-record', 'a session prune tombstone evicted range runs past its eviction watermark');
+                }
+                // HB-627 addendum 26: a partial prune's ranges
+                // must reach its watermark — classification
+                // reads the ranges, so ranges ending below the
+                // watermark answer replay for counters the
+                // watermark says were pruned unused.
+                if (!(0, signal_store_js_1.tombstoneEvictionCoherent)(validRanges, validCounter, wholeChain)) {
+                    throw new errors_js_1.SignalError('invalid-record', 'a session prune tombstone evicted ranges do not reach its eviction watermark');
                 }
                 // HB-627 addendum 12: a duplicate chainId merges
                 // (max watermark, OR whole-chain) exactly like

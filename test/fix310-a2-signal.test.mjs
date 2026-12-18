@@ -108,7 +108,7 @@ const genuineBodies = async () => {
 // ---- HB-636 addenda 2-13: the combined load-time shape guard ---------------------
 
 const corruptBSession = async (bStore, mutate) => {
-	const raw = await bStore.loadSession(`${A_PEER}.1`)
+	const raw = await bStore.loadSession(`${A_PEER}.0`)
 	assert.ok(raw, 'a stored session record exists')
 	const parsed = JSON.parse(raw)
 	const open = Object.values(parsed._sessions).find((entry) => entry.indexInfo.closed === -1)
@@ -119,7 +119,7 @@ const corruptBSession = async (bStore, mutate) => {
 	// shape a torn or hostile backend leaves behind.
 	const corrupted = JSON.stringify(parsed)
 	const wrapped = Object.create(bStore)
-	wrapped.loadSession = async (address) => (address === `${A_PEER}.1` ? corrupted : bStore.loadSession(address))
+	wrapped.loadSession = async (address) => (address === `${A_PEER}.0` ? corrupted : bStore.loadSession(address))
 	return new EngineSignalProvider(wrapped)
 }
 

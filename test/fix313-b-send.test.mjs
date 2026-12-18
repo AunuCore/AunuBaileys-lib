@@ -247,7 +247,10 @@ test('HB-636 add. 14: a corrupt-session on the 1:1 send side resets the peer and
 		(err) => err instanceof KernelError && err.code === 'messages/no-session',
 		'the deterministic failure surfaces as the permanent no-session refusal'
 	)
-	assert.equal(encryptCountFor(signal, B_ID), 1, 'fail-fast: the retry budget was NOT burned on an identical deterministic failure')
+	// 3.0.28 candidate walk (.0 + legacy .1): one bounded
+	// walk, both candidates refuse corrupt — still no
+	// retry-budget burn on a deterministic failure.
+	assert.equal(encryptCountFor(signal, B_ID), 2, 'fail-fast: one bounded candidate walk, the retry budget was NOT burned')
 	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the corrupt peer was reset exactly once')
 	assert.equal(service.deadLetters().length, 1, 'the exhausted send is dead-lettered once')
 	assert.equal(service.deadLetters()[0].errorCode, 'messages/no-session')
@@ -258,8 +261,10 @@ test('HB-636 add. 14: a corrupt-session during group distribution resets that me
 	const { signal, port, events, service } = makeService()
 	signal.encryptErrorByPeer.set(B_ID, new SignalError('corrupt-session', 'stub: session record is corrupt'))
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID, C_JID] })
-	assert.deepEqual(signal.resetPeerIds, [B_ID], 'the corrupt member was reset')
-	assert.equal(encryptCountFor(signal, B_ID), 1, 'the distribution budget was not burned either')
+	// Each corrupt candidate slot (.0 + legacy .1) is
+	// reset once; the walk stays bounded at one pass.
+	assert.deepEqual(signal.resetPeerIds, [B_ID, B_ID], 'the corrupt member slots were reset')
+	assert.equal(encryptCountFor(signal, B_ID), 2, 'the distribution budget was not burned either')
 	assert.equal(port.messagesTo(C_JID).length, 1, 'the healthy member was supplied')
 	assert.equal(port.groupFrames().length, 1, 'the group frame left')
 	assert.equal(events.distributionFailed.length, 1)

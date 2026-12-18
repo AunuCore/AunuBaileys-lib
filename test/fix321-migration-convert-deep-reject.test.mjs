@@ -48,7 +48,7 @@ const genuineSessionRecord = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return JSON.parse(await storeA.loadSession('628222.1'))
+	return JSON.parse(await storeA.loadSession('628222.0'))
 }
 
 const withDir = async (files, run) => {
@@ -78,7 +78,7 @@ test('HB-975 add. 58: a session record without indexInfo is rejected per file, t
 		},
 		async (dir) => {
 			const result = await convertLegacyAuthState(dir)
-			const sessionEntry = result.report.find((entry) => entry.component === 'session/628222.1')
+			const sessionEntry = result.report.find((entry) => entry.component === 'session/628222.0')
 			assert.equal(sessionEntry?.status, 'rejected')
 			assert.equal(result.sessions.length, 0)
 			assert.equal(result.preKeys.length, 1, 'the healthy pre-key still moves')
@@ -114,7 +114,7 @@ test('HB-975 add. 58 control: a genuine session record still moves and applies',
 	const record = await genuineSessionRecord()
 	await withDir({ 'session-628222@s_whatsapp_net.json': record }, async (dir) => {
 		const result = await convertLegacyAuthState(dir)
-		assert.equal(result.report.find((entry) => entry.component === 'session/628222.1')?.status, 'moved')
+		assert.equal(result.report.find((entry) => entry.component === 'session/628222.0')?.status, 'moved')
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: new InMemorySignalStore() })
 		assert.equal(summary.sessions, 1)
 	})

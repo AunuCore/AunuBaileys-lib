@@ -15,6 +15,7 @@ import { KernelError, safeStringify } from '../kernel/errors.js'
 import { hasLoneSurrogate } from '../kernel/safe-render.js'
 import { parseInteropJid } from './interop.js'
 import { computeMediaMetadata } from './media-inspect.js'
+import { webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
 import { computeMediaEncSha256, DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 
@@ -160,6 +161,8 @@ const MAX_STICKER_PACK_STICKERS = 256
 const MAX_STICKER_EMOJIS = 64
 const MAX_STICKER_EMOJIS_TOTAL = 1024
 const MAX_ALBUM_ITEMS = 64
+const MAX_MUSIC_LYRIC_LINES = 512
+const MAX_MUSIC_WORD_OFFSETS = 256
 
 const checkCollectionCap = (count: number, cap: number, code: string, what: string): void => {
 	if (count > cap) {
@@ -434,6 +437,16 @@ const reqGroupAddress = (value: unknown, what: string): string => {
 	return address
 }
 
+/** Required digit newsletter address (HB-1088 allocation: the channel invite kinds name a channel). */
+const reqNewsletterAddress = (value: unknown, what: string): string => {
+	const address = reqString(value, what)
+	if (!/^\d{5,20}@newsletter$/.test(address)) {
+		fail('invalid-address', `${what} must be a digit newsletter address`, { what })
+	}
+
+	return address
+}
+
 /** Optional digit user address (HB-982 addendum 141). */
 const optUserAddress = (value: unknown, what: string): string | undefined => {
 	const address = optString(value, what)
@@ -540,6 +553,58 @@ const mediaDimensionsOf = (
 	}
 
 	return { width: width ?? computed.width, height: height ?? computed.height }
+}
+
+/**
+ * The canvas and animation facts a sticker builder
+ * stamps (HB-1073 addendum 21): the addendum 8
+ * discipline against the WebP canvas the tree computes
+ * in-library. The builder stamped caller
+ * width/height/isAnimated verbatim while holding bytes
+ * that refuted them, and stamped no dimensions when
+ * the caller stated none although the bytes proved
+ * the canvas. Absent facts stamp the computed ones; a
+ * stated fact the proven canvas/animation refutes
+ * refuses structured. Bytes proving no canvas (a
+ * lottie payload, an unparseable blob) leave caller
+ * claims standing, exactly as uncomputable video
+ * bytes do — the animation verdict is only trusted
+ * when a canvas is proven, since the animated probe
+ * answers false for non-WebP input too.
+ */
+const stickerFactsOf = (
+	explicitWidth: unknown,
+	explicitHeight: unknown,
+	explicitAnimated: unknown,
+	mediaBytes: Uint8Array | undefined,
+	what: string
+): { width: number | undefined; height: number | undefined; isAnimated: boolean | undefined } => {
+	const width = optDimension(explicitWidth, `${what}.width`)
+	const height = optDimension(explicitHeight, `${what}.height`)
+	const isAnimated = optBool(explicitAnimated, `${what}.isAnimated`)
+	if (mediaBytes === undefined) {
+		return { width, height, isAnimated }
+	}
+
+	const canvas = webpCanvasSize(mediaBytes)
+	if (canvas === undefined) {
+		return { width, height, isAnimated }
+	}
+
+	if (width !== undefined && width !== canvas.width) {
+		fail('invalid-number', `${what}.width contradicts the canvas width computed from mediaBytes`, { what: `${what}.width` })
+	}
+
+	if (height !== undefined && height !== canvas.height) {
+		fail('invalid-number', `${what}.height contradicts the canvas height computed from mediaBytes`, { what: `${what}.height` })
+	}
+
+	const computedAnimated = webpIsAnimated(mediaBytes)
+	if (isAnimated !== undefined && isAnimated !== computedAnimated) {
+		fail('invalid-boolean', `${what}.isAnimated contradicts the animation computed from mediaBytes`, { what: `${what}.isAnimated` })
+	}
+
+	return { width: width ?? canvas.width, height: height ?? canvas.height, isAnimated: isAnimated ?? computedAnimated }
 }
 
 /**
@@ -1492,6 +1557,122 @@ export interface StickerPackInput extends Contextual {
 	packDescription?: string
 	fileLength?: number
 	fileSha256?: Uint8Array
+	/** Recorded StickerPackMessage upload facets (HB-1088 allocation, donor proto fields 7-9, 13-22). */
+	fileEncSha256?: Uint8Array
+	mediaKey?: Uint8Array
+	directPath?: string
+	mediaKeyTimestamp?: number
+	trayIconFileName?: string
+	thumbnailDirectPath?: string
+	thumbnailSha256?: Uint8Array
+	thumbnailEncSha256?: Uint8Array
+	thumbnailHeight?: number
+	thumbnailWidth?: number
+	imageDataHash?: string
+	stickerPackSize?: number
+	/** Recorded StickerPackOrigin enum value (USER_CREATED = 1 in the donor build). */
+	stickerPackOrigin?: number
+}
+
+/** Message field 128 (HB-1088 allocation): a split-payment update naming the split and one participant. */
+export interface SplitPaymentUpdateMessageInput {
+	splitId: string
+	participantJid?: string
+}
+
+/** EmbeddedMusic sub-message of the music content (Message field 129). */
+export interface EmbeddedMusicInput {
+	musicContentMediaId?: string
+	songId?: string
+	author?: string
+	title?: string
+	artworkDirectPath?: string
+	artworkSha256?: Uint8Array
+	artworkEncSha256?: Uint8Array
+	artistAttribution?: string
+	countryBlocklist?: Uint8Array
+	isExplicit?: boolean
+	artworkMediaKey?: Uint8Array
+	musicSongStartTimeInMs?: number
+	derivedContentStartTimeInMs?: number
+}
+
+export interface MusicLyricWordOffsetInput {
+	startIndex?: number
+	endIndex?: number
+	startOffsetMs?: number
+	endOffsetMs?: number
+}
+
+export interface MusicLyricLineInput {
+	startTimeInMs?: number
+	endTimeInMs?: number
+	text?: string
+	wordOffsets?: MusicLyricWordOffsetInput[]
+}
+
+/** Message field 129 (HB-1088 allocation): a music share with optional embedded track data and lyrics. */
+export interface MusicInput extends Contextual {
+	embeddedMusic?: EmbeddedMusicInput
+	songUri?: string
+	artworkUri?: string
+	/** Recorded MusicMessage style enum value (raw non-negative integer). */
+	style?: number
+	lyrics?: { lines: MusicLyricLineInput[] }
+}
+
+/** Message field 130 (HB-1088 allocation): status link-preview style metadata (AUTO 0, COMPACT 1, FULL 2, IMMERSIVE 3). */
+export interface StatusLinkPreviewInput {
+	style: number
+}
+
+/** Message field 131 (HB-1088 allocation): bot-platform registration success, a future-proof wrapper around one message. */
+export interface BotPlatformRegistrationSuccessInput {
+	message: ContentInput
+}
+
+/** Message field 104: a bot-forwarded wrapper around one message. */
+export interface BotForwardedInput {
+	message: ContentInput
+}
+
+/** Message field 113: an invite to follow a channel. */
+export interface NewsletterFollowerInviteInput extends Contextual {
+	newsletterJid: string
+	newsletterName?: string
+	jpegThumbnail?: Uint8Array
+	caption?: string
+}
+
+/** Message field 78: an invite to administer a channel. */
+export interface NewsletterAdminInviteInput extends Contextual {
+	newsletterJid: string
+	newsletterName?: string
+	jpegThumbnail?: Uint8Array
+	caption?: string
+	inviteExpiration?: number
+}
+
+/** Message field 98: a status interaction notification (type: UNKNOWN 0, STATUS_ADD_YOURS 1, STATUS_RESHARE 2, STATUS_QUESTION_ANSWER_RESHARE 3, STATUS_GROUP_STATUS_REPLY 4). */
+export interface StatusNotificationInput {
+	responseMessageKey?: MessageKeyInput
+	originalMessageKey?: MessageKeyInput
+	type?: number
+}
+
+/** Message field 109: a quoted status reference (type: QUESTION_ANSWER 1). */
+export interface StatusQuotedInput {
+	type?: number
+	text?: string
+	thumbnail?: Uint8Array
+	originalStatusId?: MessageKeyInput
+}
+
+/** Message field 110: a sticker interaction on a status (type: UNKNOWN 0, REACTION 1). */
+export interface StatusStickerInteractionInput {
+	key?: MessageKeyInput
+	stickerKey?: string
+	type?: number
 }
 
 export interface InteractiveButtonInput {
@@ -1578,6 +1759,16 @@ export type ContentInput =
 	| { historySyncNotification: HistorySyncNotificationInput }
 	| { appStateSyncKeyShare: AppStateSyncKeyShareInput }
 	| { appStateSyncKeyRequest: AppStateSyncKeyRequestInput }
+	| { splitPaymentUpdate: SplitPaymentUpdateMessageInput }
+	| { music: MusicInput }
+	| { statusLinkPreview: StatusLinkPreviewInput }
+	| { botPlatformRegistrationSuccess: BotPlatformRegistrationSuccessInput }
+	| { botForwarded: BotForwardedInput }
+	| { newsletterFollowerInvite: NewsletterFollowerInviteInput }
+	| { newsletterAdminInvite: NewsletterAdminInviteInput }
+	| { statusNotification: StatusNotificationInput }
+	| { statusQuoted: StatusQuotedInput }
+	| { statusStickerInteraction: StatusStickerInteractionInput }
 
 export interface SenderKeyDistributionInput {
 	groupId: string
@@ -1628,7 +1819,17 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 	'senderKeyDistribution',
 	'historySyncNotification',
 	'appStateSyncKeyShare',
-	'appStateSyncKeyRequest'
+	'appStateSyncKeyRequest',
+	'splitPaymentUpdate',
+	'music',
+	'statusLinkPreview',
+	'botPlatformRegistrationSuccess',
+	'botForwarded',
+	'newsletterFollowerInvite',
+	'newsletterAdminInvite',
+	'statusNotification',
+	'statusQuoted',
+	'statusStickerInteraction'
 ])
 
 /** Contextual facet names that may sit at the content root beside the shape key (HB-729 addendum 26). */
@@ -4804,18 +5005,21 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const input = (content as { sticker: StickerInput }).sticker
 			reqRecord(input, 'sticker')
 			const inner = new ProtoWriter()
-			writeMediaCore(inner, input, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'sticker')
-			const height = optDimension(input.height, 'sticker.height')
+			const mediaBytesSnapshot = writeMediaCore(inner, input, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'sticker')
+			// HB-1073 addendum 21: absent canvas facts
+			// stamp the computed ones; stated facts
+			// the WebP bytes refute refuse
+			// (stickerFactsOf).
+			const { width, height, isAnimated } = stickerFactsOf(input.width, input.height, input.isAnimated, mediaBytesSnapshot, 'sticker')
 			if (height !== undefined) {
 				inner.varintField(6, height)
 			}
 
-			const width = optDimension(input.width, 'sticker.width')
 			if (width !== undefined) {
 				inner.varintField(7, width)
 			}
 
-			if (optBool(input.isAnimated, 'sticker.isAnimated') === true) {
+			if (isAnimated === true) {
 				inner.boolField(13, true)
 			}
 
@@ -5709,7 +5913,7 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			}
 
 			const inner = new ProtoWriter()
-			writeMediaCore(inner, sticker as unknown as StickerInput, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'sticker')
+			const stickerBytesSnapshot = writeMediaCore(inner, sticker as unknown as StickerInput, { url: 1, fileSha256: 2, fileEncSha256: 3, mediaKey: 4, mimetype: 5, directPath: 8, fileLength: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'sticker')
 			// HB-1041 addendum 1: the sticker half is a
 			// sticker message — its canvas and animation
 			// facts encode exactly as the plain sticker
@@ -5718,17 +5922,19 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			// true unconditionally, so a static sound
 			// sticker published as animated and
 			// dimensionless whatever its bytes said.
-			const stickerHeight = optDimension(sticker['height'], 'stickerAudio.sticker.height')
-			if (stickerHeight !== undefined) {
-				inner.varintField(6, stickerHeight)
+			// HB-1073 addendum 21: the same byte
+			// judgement as the plain sticker builder
+			// (stickerFactsOf).
+			const stickerFacts = stickerFactsOf(sticker['width'], sticker['height'], sticker['isAnimated'], stickerBytesSnapshot, 'stickerAudio.sticker')
+			if (stickerFacts.height !== undefined) {
+				inner.varintField(6, stickerFacts.height)
 			}
 
-			const stickerWidth = optDimension(sticker['width'], 'stickerAudio.sticker.width')
-			if (stickerWidth !== undefined) {
-				inner.varintField(7, stickerWidth)
+			if (stickerFacts.width !== undefined) {
+				inner.varintField(7, stickerFacts.width)
 			}
 
-			if (optBool(sticker['isAnimated'], 'stickerAudio.sticker.isAnimated') === true) {
+			if (stickerFacts.isAnimated === true) {
 				inner.boolField(13, true)
 			}
 
@@ -5873,7 +6079,399 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 				inner.stringField(12, packDescription)
 			}
 
+			// HB-1088 allocation: the recorded upload facets
+			// (fields 7-9, 13-22) a prepared pack carries —
+			// the encoder used to drop them, so a builder's
+			// uploaded pack could not be relayed whole.
+			const fileEncSha256 = optBytes(record['fileEncSha256'], 'stickerPack.fileEncSha256', 32)
+			if (fileEncSha256 !== undefined) {
+				inner.bytesField(7, fileEncSha256)
+			}
+
+			const mediaKey = optBytes(record['mediaKey'], 'stickerPack.mediaKey', 32)
+			if (mediaKey !== undefined) {
+				inner.bytesField(8, mediaKey)
+			}
+
+			const directPath = optString(record['directPath'], 'stickerPack.directPath')
+			if (directPath !== undefined) {
+				inner.stringField(9, directPath)
+			}
+
+			const mediaKeyTimestamp = optEpochSeconds(record['mediaKeyTimestamp'], 'stickerPack.mediaKeyTimestamp')
+			if (mediaKeyTimestamp !== undefined) {
+				inner.varintField(13, BigInt(mediaKeyTimestamp))
+			}
+
+			const trayIconFileName = optString(record['trayIconFileName'], 'stickerPack.trayIconFileName')
+			if (trayIconFileName !== undefined) {
+				inner.stringField(14, reqMediaFileName(trayIconFileName, 'stickerPack.trayIconFileName'))
+			}
+
+			const thumbnailDirectPath = optString(record['thumbnailDirectPath'], 'stickerPack.thumbnailDirectPath')
+			if (thumbnailDirectPath !== undefined) {
+				inner.stringField(15, thumbnailDirectPath)
+			}
+
+			const thumbnailSha256 = optBytes(record['thumbnailSha256'], 'stickerPack.thumbnailSha256', 32)
+			if (thumbnailSha256 !== undefined) {
+				inner.bytesField(16, thumbnailSha256)
+			}
+
+			const thumbnailEncSha256 = optBytes(record['thumbnailEncSha256'], 'stickerPack.thumbnailEncSha256', 32)
+			if (thumbnailEncSha256 !== undefined) {
+				inner.bytesField(17, thumbnailEncSha256)
+			}
+
+			const thumbnailHeight = optCount(record['thumbnailHeight'], 'stickerPack.thumbnailHeight')
+			if (thumbnailHeight !== undefined) {
+				inner.varintField(18, BigInt(thumbnailHeight))
+			}
+
+			const thumbnailWidth = optCount(record['thumbnailWidth'], 'stickerPack.thumbnailWidth')
+			if (thumbnailWidth !== undefined) {
+				inner.varintField(19, BigInt(thumbnailWidth))
+			}
+
+			const imageDataHash = optString(record['imageDataHash'], 'stickerPack.imageDataHash')
+			if (imageDataHash !== undefined) {
+				inner.stringField(20, imageDataHash)
+			}
+
+			const stickerPackSize = optCount(record['stickerPackSize'], 'stickerPack.stickerPackSize')
+			if (stickerPackSize !== undefined) {
+				inner.varintField(21, BigInt(stickerPackSize))
+			}
+
+			const stickerPackOrigin = optCount(record['stickerPackOrigin'], 'stickerPack.stickerPackOrigin')
+			if (stickerPackOrigin !== undefined) {
+				inner.varintField(22, BigInt(stickerPackOrigin))
+			}
+
 			writer.bytesField(86, inner.finish())
+			return writer.finish()
+		}
+		case 'splitPaymentUpdate': {
+			const input = (content as { splitPaymentUpdate: SplitPaymentUpdateMessageInput }).splitPaymentUpdate
+			const record = reqRecord(input, 'splitPaymentUpdate')
+			const inner = new ProtoWriter().stringField(1, reqString(record['splitId'], 'splitPaymentUpdate.splitId'))
+			const participantJid = optString(record['participantJid'], 'splitPaymentUpdate.participantJid')
+			if (participantJid !== undefined) {
+				inner.stringField(2, participantJid)
+			}
+
+			writer.bytesField(128, inner.finish())
+			return writer.finish()
+		}
+		case 'music': {
+			const input = (content as { music: MusicInput }).music
+			const record = reqRecord(input, 'music')
+			const inner = new ProtoWriter()
+			if (record['embeddedMusic'] !== undefined) {
+				const embedded = reqRecord(record['embeddedMusic'], 'music.embeddedMusic')
+				const embeddedWriter = new ProtoWriter()
+				const embeddedStrings: [number, string][] = [
+					[1, 'musicContentMediaId'],
+					[2, 'songId'],
+					[3, 'author'],
+					[4, 'title'],
+					[5, 'artworkDirectPath'],
+					[8, 'artistAttribution']
+				]
+				for (const [field, key] of embeddedStrings) {
+					const value = optString(embedded[key], `music.embeddedMusic.${key}`)
+					if (value !== undefined) {
+						embeddedWriter.stringField(field, value)
+					}
+				}
+
+				const artworkSha256 = optBytes(embedded['artworkSha256'], 'music.embeddedMusic.artworkSha256', 32)
+				if (artworkSha256 !== undefined) {
+					embeddedWriter.bytesField(6, artworkSha256)
+				}
+
+				const artworkEncSha256 = optBytes(embedded['artworkEncSha256'], 'music.embeddedMusic.artworkEncSha256', 32)
+				if (artworkEncSha256 !== undefined) {
+					embeddedWriter.bytesField(7, artworkEncSha256)
+				}
+
+				const countryBlocklist = optBytes(embedded['countryBlocklist'], 'music.embeddedMusic.countryBlocklist')
+				if (countryBlocklist !== undefined) {
+					embeddedWriter.bytesField(9, countryBlocklist)
+				}
+
+				if (optBool(embedded['isExplicit'], 'music.embeddedMusic.isExplicit') === true) {
+					embeddedWriter.boolField(10, true)
+				}
+
+				const artworkMediaKey = optBytes(embedded['artworkMediaKey'], 'music.embeddedMusic.artworkMediaKey', 32)
+				if (artworkMediaKey !== undefined) {
+					embeddedWriter.bytesField(11, artworkMediaKey)
+				}
+
+				const songStart = optCount(embedded['musicSongStartTimeInMs'], 'music.embeddedMusic.musicSongStartTimeInMs')
+				if (songStart !== undefined) {
+					embeddedWriter.varintField(12, BigInt(songStart))
+				}
+
+				const derivedStart = optCount(embedded['derivedContentStartTimeInMs'], 'music.embeddedMusic.derivedContentStartTimeInMs')
+				if (derivedStart !== undefined) {
+					embeddedWriter.varintField(13, BigInt(derivedStart))
+				}
+
+				inner.bytesField(1, embeddedWriter.finish())
+			}
+
+			const songUri = optString(record['songUri'], 'music.songUri')
+			if (songUri !== undefined) {
+				inner.stringField(2, songUri)
+			}
+
+			const artworkUri = optString(record['artworkUri'], 'music.artworkUri')
+			if (artworkUri !== undefined) {
+				inner.stringField(3, artworkUri)
+			}
+
+			const style = optCount(record['style'], 'music.style')
+			if (style !== undefined) {
+				inner.varintField(4, BigInt(style))
+			}
+
+			withContext(inner, 5, input, forwardPatch, depth)
+			if (record['lyrics'] !== undefined) {
+				const lyrics = reqRecord(record['lyrics'], 'music.lyrics')
+				const linesRaw = lyrics['lines']
+				if (!isArrayValue(linesRaw)) {
+					fail('invalid-music', 'music.lyrics.lines must be an array')
+				}
+
+				checkCollectionCap((linesRaw as unknown[]).length, MAX_MUSIC_LYRIC_LINES, 'invalid-music', 'music.lyrics.lines')
+				const lyricsWriter = new ProtoWriter()
+				for (const entry of linesRaw as unknown[]) {
+					const line = reqRecord(entry, 'music.lyrics.lines[]')
+					const lineWriter = new ProtoWriter()
+					const startTime = optCount(line['startTimeInMs'], 'music.lyrics.lines[].startTimeInMs')
+					if (startTime !== undefined) {
+						lineWriter.varintField(1, BigInt(startTime))
+					}
+
+					const endTime = optCount(line['endTimeInMs'], 'music.lyrics.lines[].endTimeInMs')
+					if (endTime !== undefined) {
+						lineWriter.varintField(2, BigInt(endTime))
+					}
+
+					const text = optString(line['text'], 'music.lyrics.lines[].text')
+					if (text !== undefined) {
+						lineWriter.stringField(3, text)
+					}
+
+					const offsetsRaw = line['wordOffsets']
+					if (offsetsRaw !== undefined) {
+						if (!isArrayValue(offsetsRaw)) {
+							fail('invalid-music', 'music.lyrics.lines[].wordOffsets must be an array')
+						}
+
+						checkCollectionCap((offsetsRaw as unknown[]).length, MAX_MUSIC_WORD_OFFSETS, 'invalid-music', 'music.lyrics.lines[].wordOffsets')
+						for (const offsetEntry of offsetsRaw as unknown[]) {
+							const offset = reqRecord(offsetEntry, 'music.lyrics.lines[].wordOffsets[]')
+							const offsetWriter = new ProtoWriter()
+							const startIndex = optCount(offset['startIndex'], 'music.lyrics.lines[].wordOffsets[].startIndex')
+							if (startIndex !== undefined) {
+								offsetWriter.varintField(1, BigInt(startIndex))
+							}
+
+							const endIndex = optCount(offset['endIndex'], 'music.lyrics.lines[].wordOffsets[].endIndex')
+							if (endIndex !== undefined) {
+								offsetWriter.varintField(2, BigInt(endIndex))
+							}
+
+							const startOffsetMs = optCount(offset['startOffsetMs'], 'music.lyrics.lines[].wordOffsets[].startOffsetMs')
+							if (startOffsetMs !== undefined) {
+								offsetWriter.varintField(3, BigInt(startOffsetMs))
+							}
+
+							const endOffsetMs = optCount(offset['endOffsetMs'], 'music.lyrics.lines[].wordOffsets[].endOffsetMs')
+							if (endOffsetMs !== undefined) {
+								offsetWriter.varintField(4, BigInt(endOffsetMs))
+							}
+
+							lineWriter.bytesField(4, offsetWriter.finish())
+						}
+					}
+
+					lyricsWriter.bytesField(1, lineWriter.finish())
+				}
+
+				inner.bytesField(6, lyricsWriter.finish())
+			}
+
+			writer.bytesField(129, inner.finish())
+			return writer.finish()
+		}
+		case 'statusLinkPreview': {
+			const input = (content as { statusLinkPreview: StatusLinkPreviewInput }).statusLinkPreview
+			const record = reqRecord(input, 'statusLinkPreview')
+			const style = optCount(record['style'], 'statusLinkPreview.style')
+			if (style === undefined || style > 3) {
+				return fail('invalid-status-link-preview', 'statusLinkPreview.style must be a recorded style value (0..3)')
+			}
+
+			const inner = new ProtoWriter().varintField(1, BigInt(style))
+			writer.bytesField(130, inner.finish())
+			return writer.finish()
+		}
+		case 'botPlatformRegistrationSuccess': {
+			const input = (content as { botPlatformRegistrationSuccess: BotPlatformRegistrationSuccessInput }).botPlatformRegistrationSuccess
+			const record = reqRecord(input, 'botPlatformRegistrationSuccess')
+			const messageRaw = record['message']
+			if (messageRaw === undefined) {
+				fail('invalid-bot-registration', 'botPlatformRegistrationSuccess.message is required')
+			}
+
+			const inner = new ProtoWriter().bytesField(1, encodeShape(messageRaw as ContentInput, forwardPatch, depth + 1, allowedMediaHosts))
+			writer.bytesField(131, inner.finish())
+			return writer.finish()
+		}
+		case 'botForwarded': {
+			const input = (content as { botForwarded: BotForwardedInput }).botForwarded
+			const record = reqRecord(input, 'botForwarded')
+			const messageRaw = record['message']
+			if (messageRaw === undefined) {
+				fail('invalid-bot-forwarded', 'botForwarded.message is required')
+			}
+
+			const inner = new ProtoWriter().bytesField(1, encodeShape(messageRaw as ContentInput, forwardPatch, depth + 1, allowedMediaHosts))
+			writer.bytesField(104, inner.finish())
+			return writer.finish()
+		}
+		case 'newsletterFollowerInvite': {
+			const input = (content as { newsletterFollowerInvite: NewsletterFollowerInviteInput }).newsletterFollowerInvite
+			const record = reqRecord(input, 'newsletterFollowerInvite')
+			const inner = new ProtoWriter().stringField(1, reqNewsletterAddress(record['newsletterJid'], 'newsletterFollowerInvite.newsletterJid'))
+			const newsletterName = optString(record['newsletterName'], 'newsletterFollowerInvite.newsletterName')
+			if (newsletterName !== undefined) {
+				inner.stringField(2, newsletterName)
+			}
+
+			const jpegThumbnail = optThumbnailBytes(record['jpegThumbnail'], 'newsletterFollowerInvite.jpegThumbnail')
+			if (jpegThumbnail !== undefined) {
+				inner.bytesField(3, jpegThumbnail)
+			}
+
+			const caption = optString(record['caption'], 'newsletterFollowerInvite.caption')
+			if (caption !== undefined) {
+				inner.stringField(4, caption)
+			}
+
+			withContext(inner, 5, input, forwardPatch, depth)
+			writer.bytesField(113, inner.finish())
+			return writer.finish()
+		}
+		case 'newsletterAdminInvite': {
+			const input = (content as { newsletterAdminInvite: NewsletterAdminInviteInput }).newsletterAdminInvite
+			const record = reqRecord(input, 'newsletterAdminInvite')
+			const inner = new ProtoWriter().stringField(1, reqNewsletterAddress(record['newsletterJid'], 'newsletterAdminInvite.newsletterJid'))
+			const newsletterName = optString(record['newsletterName'], 'newsletterAdminInvite.newsletterName')
+			if (newsletterName !== undefined) {
+				inner.stringField(2, newsletterName)
+			}
+
+			const jpegThumbnail = optThumbnailBytes(record['jpegThumbnail'], 'newsletterAdminInvite.jpegThumbnail')
+			if (jpegThumbnail !== undefined) {
+				inner.bytesField(3, jpegThumbnail)
+			}
+
+			const caption = optString(record['caption'], 'newsletterAdminInvite.caption')
+			if (caption !== undefined) {
+				inner.stringField(4, caption)
+			}
+
+			const inviteExpiration = optEpochSeconds(record['inviteExpiration'], 'newsletterAdminInvite.inviteExpiration')
+			if (inviteExpiration !== undefined) {
+				inner.varintField(5, BigInt(inviteExpiration))
+			}
+
+			withContext(inner, 6, input, forwardPatch, depth)
+			writer.bytesField(78, inner.finish())
+			return writer.finish()
+		}
+		case 'statusNotification': {
+			const input = (content as { statusNotification: StatusNotificationInput }).statusNotification
+			const record = reqRecord(input, 'statusNotification')
+			const inner = new ProtoWriter()
+			if (record['responseMessageKey'] !== undefined) {
+				inner.bytesField(1, buildMessageKey(record['responseMessageKey'], 'statusNotification.responseMessageKey'))
+			}
+
+			if (record['originalMessageKey'] !== undefined) {
+				inner.bytesField(2, buildMessageKey(record['originalMessageKey'], 'statusNotification.originalMessageKey'))
+			}
+
+			const type = optCount(record['type'], 'statusNotification.type')
+			if (type !== undefined) {
+				if (type > 4) {
+					fail('invalid-status-notification', 'statusNotification.type must be a recorded type value (0..4)')
+				}
+
+				inner.varintField(3, BigInt(type))
+			}
+
+			writer.bytesField(98, inner.finish())
+			return writer.finish()
+		}
+		case 'statusQuoted': {
+			const input = (content as { statusQuoted: StatusQuotedInput }).statusQuoted
+			const record = reqRecord(input, 'statusQuoted')
+			const inner = new ProtoWriter()
+			const type = optCount(record['type'], 'statusQuoted.type')
+			if (type !== undefined) {
+				if (type !== 1) {
+					fail('invalid-status-quoted', 'statusQuoted.type must be the recorded QUESTION_ANSWER value (1)')
+				}
+
+				inner.varintField(1, BigInt(type))
+			}
+
+			const text = optString(record['text'], 'statusQuoted.text')
+			if (text !== undefined) {
+				inner.stringField(2, text)
+			}
+
+			const thumbnail = optThumbnailBytes(record['thumbnail'], 'statusQuoted.thumbnail')
+			if (thumbnail !== undefined) {
+				inner.bytesField(3, thumbnail)
+			}
+
+			if (record['originalStatusId'] !== undefined) {
+				inner.bytesField(4, buildMessageKey(record['originalStatusId'], 'statusQuoted.originalStatusId'))
+			}
+
+			writer.bytesField(109, inner.finish())
+			return writer.finish()
+		}
+		case 'statusStickerInteraction': {
+			const input = (content as { statusStickerInteraction: StatusStickerInteractionInput }).statusStickerInteraction
+			const record = reqRecord(input, 'statusStickerInteraction')
+			const inner = new ProtoWriter()
+			if (record['key'] !== undefined) {
+				inner.bytesField(1, buildMessageKey(record['key'], 'statusStickerInteraction.key'))
+			}
+
+			const stickerKey = optString(record['stickerKey'], 'statusStickerInteraction.stickerKey')
+			if (stickerKey !== undefined) {
+				inner.stringField(2, stickerKey)
+			}
+
+			const type = optCount(record['type'], 'statusStickerInteraction.type')
+			if (type !== undefined) {
+				if (type > 1) {
+					fail('invalid-status-sticker-interaction', 'statusStickerInteraction.type must be a recorded type value (0..1)')
+				}
+
+				inner.varintField(3, BigInt(type))
+			}
+
+			writer.bytesField(110, inner.finish())
 			return writer.finish()
 		}
 		case 'interactive': {
@@ -6656,18 +7254,20 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			const input = (content as { sticker: StickerInput }).sticker
 			reqRecord(input, 'sticker')
 			const inner = new ProtoWriter()
-			writeMediaPreviewCore(inner, input, { mimetype: 5, fileLength: 9 }, 'sticker')
-			const height = optDimension(input.height, 'sticker.height')
+			const mediaBytesSnapshot = writeMediaPreviewCore(inner, input, { mimetype: 5, fileLength: 9 }, 'sticker')
+			// HB-1073 addendum 21: the preview builder
+			// takes the same canvas judgement as the
+			// full builder (stickerFactsOf).
+			const { width, height, isAnimated } = stickerFactsOf(input.width, input.height, input.isAnimated, mediaBytesSnapshot, 'sticker')
 			if (height !== undefined) {
 				inner.varintField(6, height)
 			}
 
-			const width = optDimension(input.width, 'sticker.width')
 			if (width !== undefined) {
 				inner.varintField(7, width)
 			}
 
-			if (optBool(input.isAnimated, 'sticker.isAnimated') === true) {
+			if (isAnimated === true) {
 				inner.boolField(13, true)
 			}
 
@@ -6773,18 +7373,19 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			const sticker = reqRecord(record['sticker'], 'stickerAudio.sticker')
 			const audio = reqRecord(record['audio'], 'stickerAudio.audio')
 			const inner = new ProtoWriter()
-			writeMediaPreviewCore(inner, sticker as unknown as StickerInput, { mimetype: 5, fileLength: 9 }, 'sticker')
-			const stickerHeight = optDimension(sticker['height'], 'stickerAudio.sticker.height')
-			if (stickerHeight !== undefined) {
-				inner.varintField(6, stickerHeight)
+			const stickerBytesSnapshot = writeMediaPreviewCore(inner, sticker as unknown as StickerInput, { mimetype: 5, fileLength: 9 }, 'sticker')
+			// HB-1073 addendum 21: same canvas judgement
+			// as the full builder (stickerFactsOf).
+			const stickerFacts = stickerFactsOf(sticker['width'], sticker['height'], sticker['isAnimated'], stickerBytesSnapshot, 'stickerAudio.sticker')
+			if (stickerFacts.height !== undefined) {
+				inner.varintField(6, stickerFacts.height)
 			}
 
-			const stickerWidth = optDimension(sticker['width'], 'stickerAudio.sticker.width')
-			if (stickerWidth !== undefined) {
-				inner.varintField(7, stickerWidth)
+			if (stickerFacts.width !== undefined) {
+				inner.varintField(7, stickerFacts.width)
 			}
 
-			if (optBool(sticker['isAnimated'], 'stickerAudio.sticker.isAnimated') === true) {
+			if (stickerFacts.isAnimated === true) {
 				inner.boolField(13, true)
 			}
 
@@ -8002,10 +8603,24 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 				audioParsed.waveform = stickerAudioWaveform
 			}
 
-			const parsed: StickerAudioInput = { sticker: stickerParsed, audio: audioParsed }
-			applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
-			result.content = { stickerAudio: parsed }
-			return result
+			// HB-984 addendum 10: field 26's mere presence
+			// classified the sticker as stickerAudio even
+			// when the sub-message carried no media fact at
+			// all (empty, or unknown proto fields only) —
+			// the phantom audio (empty url from
+			// readMediaCore) then failed the relay encode
+			// and a lawful plain sticker was lost whole.
+			// Field 26 classifies only when its sub-message
+			// yields an encodable audio core (a usable url
+			// and the 32-byte digest writeMediaCore
+			// requires); a zero-parse field 26 falls
+			// through to the plain sticker below.
+			if (audioParsed.url !== '' && audioParsed.fileSha256 !== undefined) {
+				const parsed: StickerAudioInput = { sticker: stickerParsed, audio: audioParsed }
+				applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
+				result.content = { stickerAudio: parsed }
+				return result
+			}
 		}
 
 		const parsed: StickerInput = {
@@ -8710,6 +9325,75 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.packDescription = packDescription
 		}
 
+		// HB-1088 allocation: the recorded upload facets
+		// (fields 7-9, 13-22) normalise like the blob
+		// facts above — a wrong-length hash or key reads
+		// as absent so the pack still relays.
+		const fileEncSha256 = fBytes(inner, 7)
+		if (fileEncSha256 !== undefined && trueByteLength(fileEncSha256) === 32) {
+			parsed.fileEncSha256 = fileEncSha256
+		}
+
+		const mediaKey = fBytes(inner, 8)
+		if (mediaKey !== undefined && trueByteLength(mediaKey) === 32) {
+			parsed.mediaKey = mediaKey
+		}
+
+		const directPath = fString(inner, 9)
+		if (directPath !== undefined) {
+			parsed.directPath = directPath
+		}
+
+		const mediaKeyTimestamp = fNum(inner, 13)
+		if (mediaKeyTimestamp !== undefined) {
+			parsed.mediaKeyTimestamp = mediaKeyTimestamp
+		}
+
+		const trayIconFileName = fString(inner, 14)
+		if (trayIconFileName !== undefined) {
+			parsed.trayIconFileName = parseMediaFileName(trayIconFileName)
+		}
+
+		const thumbnailDirectPath = fString(inner, 15)
+		if (thumbnailDirectPath !== undefined) {
+			parsed.thumbnailDirectPath = thumbnailDirectPath
+		}
+
+		const thumbnailSha256 = fBytes(inner, 16)
+		if (thumbnailSha256 !== undefined && trueByteLength(thumbnailSha256) === 32) {
+			parsed.thumbnailSha256 = thumbnailSha256
+		}
+
+		const thumbnailEncSha256 = fBytes(inner, 17)
+		if (thumbnailEncSha256 !== undefined && trueByteLength(thumbnailEncSha256) === 32) {
+			parsed.thumbnailEncSha256 = thumbnailEncSha256
+		}
+
+		const thumbnailHeight = fNum(inner, 18)
+		if (thumbnailHeight !== undefined) {
+			parsed.thumbnailHeight = thumbnailHeight
+		}
+
+		const thumbnailWidth = fNum(inner, 19)
+		if (thumbnailWidth !== undefined) {
+			parsed.thumbnailWidth = thumbnailWidth
+		}
+
+		const imageDataHash = fString(inner, 20)
+		if (imageDataHash !== undefined) {
+			parsed.imageDataHash = imageDataHash
+		}
+
+		const stickerPackSize = fNum(inner, 21)
+		if (stickerPackSize !== undefined) {
+			parsed.stickerPackSize = stickerPackSize
+		}
+
+		const stickerPackOrigin = fNum(inner, 22)
+		if (stickerPackOrigin !== undefined) {
+			parsed.stickerPackOrigin = stickerPackOrigin
+		}
+
 		applyCtx(parsed, parseContextInfo(fBytes(inner, 11), depth))
 		result.content = { stickerPack: parsed }
 		return result
@@ -8809,6 +9493,16 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (botForwarded !== undefined) {
 		const innerMessage = fBytes(readProtoFields(botForwarded), 1)
 		const richBytes = innerMessage !== undefined ? fBytes(readProtoFields(innerMessage), 97) : undefined
+		if (richBytes === undefined && innerMessage !== undefined) {
+			// HB-1088 allocation: a bot-forwarded envelope
+			// around an ordinary message (not the rich tag
+			// card above) parses as the botForwarded kind —
+			// the wrapper used to fall through to the
+			// unknown-shape refusal.
+			const innerParsed = parseCore(readProtoFields(innerMessage), depth + 1)
+			result.content = { botForwarded: { message: innerParsed.content } }
+			return result
+		}
 		if (richBytes !== undefined) {
 			// Rich tag card (HB-604): the bot-forwarded envelope around
 			// a rich response. The tag fields themselves live in the
@@ -8859,6 +9553,309 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			result.content = { richTagCard: parsed }
 			return result
 		}
+	}
+
+	// HB-1088 allocation: Message fields 128-131 and the
+	// modern invite/status kinds (78, 98, 109, 110, 113)
+	// parse into their content kinds — the field mapping
+	// is the recorded donor proto's.
+	const splitPaymentUpdate = present(128)
+	if (splitPaymentUpdate !== undefined) {
+		const inner = readProtoFields(splitPaymentUpdate)
+		const parsed: SplitPaymentUpdateMessageInput = { splitId: fString(inner, 1) ?? '' }
+		const participantJid = fString(inner, 2)
+		if (participantJid !== undefined) {
+			parsed.participantJid = participantJid
+		}
+
+		result.content = { splitPaymentUpdate: parsed }
+		return result
+	}
+
+	const music = present(129)
+	if (music !== undefined) {
+		const inner = readProtoFields(music)
+		const parsed: MusicInput = {}
+		const embeddedBytes = fBytes(inner, 1)
+		if (embeddedBytes !== undefined) {
+			const embedded = readProtoFields(embeddedBytes)
+			const embeddedParsed: EmbeddedMusicInput = {}
+			const embeddedStrings: [number, 'musicContentMediaId' | 'songId' | 'author' | 'title' | 'artworkDirectPath' | 'artistAttribution'][] = [
+				[1, 'musicContentMediaId'],
+				[2, 'songId'],
+				[3, 'author'],
+				[4, 'title'],
+				[5, 'artworkDirectPath'],
+				[8, 'artistAttribution']
+			]
+			for (const [field, key] of embeddedStrings) {
+				const value = fString(embedded, field)
+				if (value !== undefined) {
+					embeddedParsed[key] = value
+				}
+			}
+
+			const artworkSha256 = fBytes(embedded, 6)
+			if (artworkSha256 !== undefined) {
+				embeddedParsed.artworkSha256 = artworkSha256
+			}
+
+			const artworkEncSha256 = fBytes(embedded, 7)
+			if (artworkEncSha256 !== undefined) {
+				embeddedParsed.artworkEncSha256 = artworkEncSha256
+			}
+
+			const countryBlocklist = fBytes(embedded, 9)
+			if (countryBlocklist !== undefined) {
+				embeddedParsed.countryBlocklist = countryBlocklist
+			}
+
+			const isExplicit = fBool(embedded, 10)
+			if (isExplicit !== undefined) {
+				embeddedParsed.isExplicit = isExplicit
+			}
+
+			const artworkMediaKey = fBytes(embedded, 11)
+			if (artworkMediaKey !== undefined) {
+				embeddedParsed.artworkMediaKey = artworkMediaKey
+			}
+
+			const songStart = fNum(embedded, 12)
+			if (songStart !== undefined) {
+				embeddedParsed.musicSongStartTimeInMs = songStart
+			}
+
+			const derivedStart = fNum(embedded, 13)
+			if (derivedStart !== undefined) {
+				embeddedParsed.derivedContentStartTimeInMs = derivedStart
+			}
+
+			parsed.embeddedMusic = embeddedParsed
+		}
+
+		const songUri = fString(inner, 2)
+		if (songUri !== undefined) {
+			parsed.songUri = songUri
+		}
+
+		const artworkUri = fString(inner, 3)
+		if (artworkUri !== undefined) {
+			parsed.artworkUri = artworkUri
+		}
+
+		const style = fNum(inner, 4)
+		if (style !== undefined) {
+			parsed.style = style
+		}
+
+		const lyricsBytes = fBytes(inner, 6)
+		if (lyricsBytes !== undefined) {
+			const lineEntries = fAllBytes(readProtoFields(lyricsBytes), 1)
+			checkCollectionCap(lineEntries.length, MAX_MUSIC_LYRIC_LINES, 'invalid-music', 'music.lyrics.lines')
+			const lines: MusicLyricLineInput[] = lineEntries.map((lineBytes) => {
+				const lineFields = readProtoFields(lineBytes)
+				const line: MusicLyricLineInput = {}
+				const startTime = fNum(lineFields, 1)
+				if (startTime !== undefined) {
+					line.startTimeInMs = startTime
+				}
+
+				const endTime = fNum(lineFields, 2)
+				if (endTime !== undefined) {
+					line.endTimeInMs = endTime
+				}
+
+				const text = fString(lineFields, 3)
+				if (text !== undefined) {
+					line.text = text
+				}
+
+				const offsetEntries = fAllBytes(lineFields, 4)
+				checkCollectionCap(offsetEntries.length, MAX_MUSIC_WORD_OFFSETS, 'invalid-music', 'music.lyrics.lines[].wordOffsets')
+				if (offsetEntries.length > 0) {
+					line.wordOffsets = offsetEntries.map((offsetBytes) => {
+						const offsetFields = readProtoFields(offsetBytes)
+						const offset: MusicLyricWordOffsetInput = {}
+						const startIndex = fNum(offsetFields, 1)
+						if (startIndex !== undefined) {
+							offset.startIndex = startIndex
+						}
+
+						const endIndex = fNum(offsetFields, 2)
+						if (endIndex !== undefined) {
+							offset.endIndex = endIndex
+						}
+
+						const startOffsetMs = fNum(offsetFields, 3)
+						if (startOffsetMs !== undefined) {
+							offset.startOffsetMs = startOffsetMs
+						}
+
+						const endOffsetMs = fNum(offsetFields, 4)
+						if (endOffsetMs !== undefined) {
+							offset.endOffsetMs = endOffsetMs
+						}
+
+						return offset
+					})
+				}
+
+				return line
+			})
+			parsed.lyrics = { lines }
+		}
+
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 5), depth))
+		result.content = { music: parsed }
+		return result
+	}
+
+	const statusLinkPreview = present(130)
+	if (statusLinkPreview !== undefined) {
+		const inner = readProtoFields(statusLinkPreview)
+		result.content = { statusLinkPreview: { style: fNum(inner, 1) ?? 0 } }
+		return result
+	}
+
+	const botPlatformRegistrationSuccess = present(131)
+	if (botPlatformRegistrationSuccess !== undefined) {
+		const innerMessage = fBytes(readProtoFields(botPlatformRegistrationSuccess), 1)
+		if (innerMessage !== undefined) {
+			const innerParsed = parseCore(readProtoFields(innerMessage), depth + 1)
+			result.content = { botPlatformRegistrationSuccess: { message: innerParsed.content } }
+			return result
+		}
+	}
+
+	const newsletterAdminInvite = present(78)
+	if (newsletterAdminInvite !== undefined) {
+		const inner = readProtoFields(newsletterAdminInvite)
+		const parsed: NewsletterAdminInviteInput = { newsletterJid: fString(inner, 1) ?? '' }
+		const newsletterName = fString(inner, 2)
+		if (newsletterName !== undefined) {
+			parsed.newsletterName = newsletterName
+		}
+
+		const jpegThumbnail = fBytes(inner, 3)
+		// HB-982 addendum 171: an over-cap or 0-byte wire
+		// thumbnail reads as absent, the parse-media
+		// discipline — keeping it made the invite
+		// unrelayable at the encode cap.
+		if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) > 0 && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
+			parsed.jpegThumbnail = jpegThumbnail
+		}
+
+		const caption = fString(inner, 4)
+		if (caption !== undefined) {
+			parsed.caption = caption
+		}
+
+		const inviteExpiration = fNum(inner, 5)
+		if (inviteExpiration !== undefined) {
+			parsed.inviteExpiration = inviteExpiration
+		}
+
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 6), depth))
+		result.content = { newsletterAdminInvite: parsed }
+		return result
+	}
+
+	const statusNotification = present(98)
+	if (statusNotification !== undefined) {
+		const inner = readProtoFields(statusNotification)
+		const parsed: StatusNotificationInput = {}
+		const responseKeyBytes = fBytes(inner, 1)
+		if (responseKeyBytes !== undefined) {
+			parsed.responseMessageKey = parseMessageKey(responseKeyBytes)
+		}
+
+		const originalKeyBytes = fBytes(inner, 2)
+		if (originalKeyBytes !== undefined) {
+			parsed.originalMessageKey = parseMessageKey(originalKeyBytes)
+		}
+
+		const type = fNum(inner, 3)
+		if (type !== undefined) {
+			parsed.type = type
+		}
+
+		result.content = { statusNotification: parsed }
+		return result
+	}
+
+	const statusQuoted = present(109)
+	if (statusQuoted !== undefined) {
+		const inner = readProtoFields(statusQuoted)
+		const parsed: StatusQuotedInput = {}
+		const type = fNum(inner, 1)
+		if (type !== undefined) {
+			parsed.type = type
+		}
+
+		const text = fString(inner, 2)
+		if (text !== undefined) {
+			parsed.text = text
+		}
+
+		const thumbnail = fBytes(inner, 3)
+		if (thumbnail !== undefined && trueByteLength(thumbnail) > 0 && trueByteLength(thumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
+			parsed.thumbnail = thumbnail
+		}
+
+		const originalStatusIdBytes = fBytes(inner, 4)
+		if (originalStatusIdBytes !== undefined) {
+			parsed.originalStatusId = parseMessageKey(originalStatusIdBytes)
+		}
+
+		result.content = { statusQuoted: parsed }
+		return result
+	}
+
+	const statusStickerInteraction = present(110)
+	if (statusStickerInteraction !== undefined) {
+		const inner = readProtoFields(statusStickerInteraction)
+		const parsed: StatusStickerInteractionInput = {}
+		const keyBytes = fBytes(inner, 1)
+		if (keyBytes !== undefined) {
+			parsed.key = parseMessageKey(keyBytes)
+		}
+
+		const stickerKey = fString(inner, 2)
+		if (stickerKey !== undefined) {
+			parsed.stickerKey = stickerKey
+		}
+
+		const type = fNum(inner, 3)
+		if (type !== undefined) {
+			parsed.type = type
+		}
+
+		result.content = { statusStickerInteraction: parsed }
+		return result
+	}
+
+	const newsletterFollowerInvite = present(113)
+	if (newsletterFollowerInvite !== undefined) {
+		const inner = readProtoFields(newsletterFollowerInvite)
+		const parsed: NewsletterFollowerInviteInput = { newsletterJid: fString(inner, 1) ?? '' }
+		const newsletterName = fString(inner, 2)
+		if (newsletterName !== undefined) {
+			parsed.newsletterName = newsletterName
+		}
+
+		const jpegThumbnail = fBytes(inner, 3)
+		if (jpegThumbnail !== undefined && trueByteLength(jpegThumbnail) > 0 && trueByteLength(jpegThumbnail) <= MAX_JPEG_THUMBNAIL_BYTES) {
+			parsed.jpegThumbnail = jpegThumbnail
+		}
+
+		const caption = fString(inner, 4)
+		if (caption !== undefined) {
+			parsed.caption = caption
+		}
+
+		applyCtx(parsed, parseContextInfo(fBytes(inner, 5), depth))
+		result.content = { newsletterFollowerInvite: parsed }
+		return result
 	}
 
 	const limitSharingWrap = present(99)

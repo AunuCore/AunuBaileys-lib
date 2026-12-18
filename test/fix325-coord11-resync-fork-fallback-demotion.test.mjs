@@ -77,18 +77,23 @@ test('HB-1048 add. 2: a resync fork demotes the genuine chain and its re-distrib
 	// the wedge after it is.
 	const fork = await attempt(() => bob.processGroupDistribution(GROUP, SENDER, forkBytes(created.distributionMessage, 150_000)))
 	assert.ok(fork.ok, `the past-budget fork is accepted as a resync (got ${fork.code})`)
+	// HB-1048 add. 6 (3.0.28): genuine traffic the fork
+	// cannot open decrypts under the demoted genuine chain,
+	// and that cryptographic proof promotes it back at
+	// once — the traffic no longer has to fail to draw a
+	// re-distribution first.
 	const decM1Early = await attempt(() => bob.decryptFromGroup(GROUP, SENDER, messages[1]))
-	assert.equal(decM1Early.ok, false)
-	assert.equal(decM1Early.code, 'signal/no-sender-key', 'genuine traffic draws a re-distribution')
-	// The sender's genuine re-distribution heals the chain.
-	// Pre-fix: signal/distribution-stale — the fork at
-	// iteration 150_000 made every genuine distribution
+	assert.ok(decM1Early.ok && includesText(decM1Early.value, 'c11 m1'), 'genuine traffic decrypts under the demoted chain and promotes it')
+	// The sender's genuine re-distribution still merges
+	// into the promoted chain. Pre-fix (add. 2): the fork
+	// at iteration 150_000 made every genuine distribution
 	// stale, and only a rotation could heal.
 	const genuine = await alice.createGroupSession(GROUP)
 	const heal = await attempt(() => bob.processGroupDistribution(GROUP, SENDER, genuine.distributionMessage))
-	assert.ok(heal.ok, `the genuine re-distribution must promote the demoted chain back (got ${heal.code})`)
+	assert.ok(heal.ok, `the genuine re-distribution must merge into the promoted chain (got ${heal.code})`)
 	const decM1 = await attempt(() => bob.decryptFromGroup(GROUP, SENDER, messages[1]))
-	assert.ok(decM1.ok && includesText(decM1.value, 'c11 m1'), 'the healed chain decrypts the genuine traffic')
+	assert.equal(decM1.ok, false)
+	assert.equal(decM1.code, 'signal/replayed-message', 'the promoted chain consumed m1 exactly once')
 	const decM2 = await attempt(() => bob.decryptFromGroup(GROUP, SENDER, messages[2]))
 	assert.ok(decM2.ok && includesText(decM2.value, 'c11 m2'), 'the healed chain keeps decrypting')
 	const decM3 = await attempt(() => bob.decryptFromGroup(GROUP, SENDER, messages[3]))

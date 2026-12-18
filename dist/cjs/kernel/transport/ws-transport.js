@@ -293,6 +293,15 @@ class WsTransport {
     keepAliveTimer;
     partialFrameTimer;
     /**
+     * HB-1004 addendum 326: the partial-frame stall deadline
+     * on the monotonic clock. Completions move this stamp;
+     * the single armed timer checks it when it fires and
+     * re-arms only for the remainder — a burst of small
+     * frames used to churn one clearTimeout+setTimeout per
+     * completed frame.
+     */
+    partialFrameDeadlineAt = 0;
+    /**
      * HB-527 addendum 5: inbound frame-progress tracking for
      * the partial-frame deadline. The deadline's contract is
      * "no completed frame for the budget", but the only
@@ -334,8 +343,14 @@ class WsTransport {
      * notified synthetically.
      */
     notifiedSockets = new WeakSet();
-    /** Last moment the peer proved liveness (any inbound message or a pong). */
-    lastActivityAt = 0;
+    /**
+     * Last moment the peer proved liveness (any inbound
+     * message or a pong), on the monotonic clock: the
+     * keepalive compares elapsed time, and a wall-clock
+     * jump must not age the stamp into a false death
+     * verdict (HB-1004 addendum 331).
+     */
+    lastActivityMonoAt = 0;
     options;
     /**
      * HB-1018 addendum 91: the URL as error messages may render
@@ -669,21 +684,21 @@ class WsTransport {
                 // partial frame into it.
                 this.resetFrameTracker();
                 this._state = 'open';
-                this.lastActivityAt = Date.now();
+                this.lastActivityMonoAt = performance.now();
                 this.reconnectTimer?.reset();
                 this.startKeepAlive();
                 resolve();
             });
             socket.on('pong', () => {
                 if (this.socket === socket) {
-                    this.lastActivityAt = Date.now();
+                    this.lastActivityMonoAt = performance.now();
                 }
             });
             socket.on('message', (data) => {
                 if (this.socket !== socket) {
                     return;
                 }
-                this.lastActivityAt = Date.now();
+                this.lastActivityMonoAt = performance.now();
                 const bytes = toBytes(data);
                 if (bytes) {
                     // HB-527 addendum 5: frame completions
@@ -1075,7 +1090,7 @@ class WsTransport {
      * signal has to cross the boundary explicitly: while a partial
      * frame is pending, a stall timer runs that protocol pongs cannot
      * reset — a peer that sends part of a frame and then only answers
-     * pings otherwise updates lastActivityAt forever and the HB-527
+     * pings otherwise updates the activity stamp forever and the HB-527
      * watchdog never fires, leaving the session wedged open with no
      * completed frame (HB-527 add.1). Reporting `true` again while a
      * timer is already armed does not extend the deadline, so a
@@ -1126,24 +1141,50 @@ class WsTransport {
         }
         this.armPartialFrameTimer(socket);
     }
-    /** Arm (or re-arm) the partial-frame stall timer for one socket generation (HB-527 addenda 3/5). */
+    /**
+     * Arm (or re-anchor) the partial-frame stall deadline
+     * for one socket generation (HB-527 addenda 3/5). The
+     * deadline is a monotonic stamp: re-anchoring moves
+     * the stamp and leaves the armed timer standing, and
+     * the timer re-arms itself for the remainder when it
+     * fires early (HB-1004 addendum 326) — completions
+     * cost no timer churn, and a wall-clock jump cannot
+     * move the deadline.
+     */
     armPartialFrameTimer(socket) {
-        this.clearPartialFrameTimer();
         const timeoutMs = positiveMsOr(this.options.partialFrameTimeoutMs, 30_000);
+        this.partialFrameDeadlineAt = performance.now() + timeoutMs;
+        if (this.partialFrameTimer === undefined) {
+            this.schedulePartialFrameTimer(socket, timeoutMs, timeoutMs);
+        }
+    }
+    /** Wait until the stored deadline, re-checking it at each firing (HB-1004 addendum 326). */
+    schedulePartialFrameTimer(socket, timeoutMs, delayMs) {
         this.partialFrameTimer = setTimeout(() => {
             this.partialFrameTimer = undefined;
             if (this.disposed || this.socket !== socket) {
                 return;
             }
-            this.emitError(new errors_js_1.TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.diagnosticUrl}`));
-            try {
-                socket.terminate();
+            const remainingMs = this.partialFrameDeadlineAt - performance.now();
+            if (remainingMs > 0) {
+                // A completion moved the deadline past this
+                // firing: wait out the new remainder.
+                this.schedulePartialFrameTimer(socket, timeoutMs, remainingMs);
+                return;
             }
-            catch {
-                // already gone; the close path handles the fallout
-            }
-        }, timeoutMs);
+            this.firePartialFrameTimeout(socket, timeoutMs);
+        }, delayMs);
         this.partialFrameTimer.unref?.();
+    }
+    /** The partial-frame stall verdict for one socket generation (HB-527). */
+    firePartialFrameTimeout(socket, timeoutMs) {
+        this.emitError(new errors_js_1.TransportError('partial-frame-timeout', `inbound frame was still incomplete after ${timeoutMs}ms on connection to ${this.diagnosticUrl}`));
+        try {
+            socket.terminate();
+        }
+        catch {
+            // already gone; the close path handles the fallout
+        }
     }
     resetFrameTracker() {
         this.frameHeaderBytes = [];
@@ -1244,7 +1285,7 @@ class WsTransport {
             // queued behind local work. One second still separates
             // a dead peer from ordinary jitter at any cadence; at
             // the production cadence the 3x window dominates.
-            if (Date.now() - this.lastActivityAt > Math.max(3 * interval, 1000)) {
+            if (performance.now() - this.lastActivityMonoAt > Math.max(3 * interval, 1000)) {
                 try {
                     socket.terminate();
                 }
@@ -1272,6 +1313,7 @@ class WsTransport {
             clearTimeout(this.partialFrameTimer);
             this.partialFrameTimer = undefined;
         }
+        this.partialFrameDeadlineAt = 0;
     }
     clearConnectTimer() {
         if (this.connectTimer !== undefined) {

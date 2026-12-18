@@ -423,10 +423,13 @@ class AIRichBuilder {
                     if (cells.length >= rich_message_js_1.MAX_TABLE_CELLS) {
                         fail('builder-invalid-input', `a table row carries at most ${rich_message_js_1.MAX_TABLE_CELLS} cells`, { what: 'rows' });
                     }
-                    if (typeof cell !== 'string') {
-                        fail('builder-invalid-input', 'table cells must be strings', { what: 'rows' });
-                    }
-                    cells.push(cell);
+                    // HB-982 addendum 162: a cell takes the
+                    // text gate every sibling string takes —
+                    // the typeof-only check retained empty,
+                    // whitespace, control-bearing and
+                    // unbounded cells for the builder's
+                    // whole lifetime.
+                    cells.push(reqText(cell, 'rows cell'));
                 }
                 copied.push(cells);
             }
@@ -457,10 +460,9 @@ class AIRichBuilder {
                 if (copied.length >= rich_message_js_1.MAX_SUGGESTIONS) {
                     fail('builder-invalid-input', `a suggestions primitive carries at most ${rich_message_js_1.MAX_SUGGESTIONS} suggestions`, { what: 'suggestions' });
                 }
-                if (typeof suggestion !== 'string') {
-                    fail('builder-invalid-input', 'suggestions must be strings', { what: 'suggestions' });
-                }
-                copied.push(suggestion);
+                // HB-982 addendum 162: same text gate as
+                // the table cells above.
+                copied.push(reqText(suggestion, 'suggestions entry'));
             }
         }
         catch (err) {
@@ -535,6 +537,24 @@ class ButtonBuilder {
         return this;
     }
     pushAction(action) {
+        // HB-982 addendum 161: the cap counts unique buttons
+        // on the encoder's dedupe key — the encoder keeps
+        // the first button per params id (per name+params
+        // pair when the params carry no id), so 32 copies
+        // of one reply exhausted this cap and the next
+        // distinct button was refused although the built
+        // message holds one unique entry. A duplicate add
+        // collapses here, first copy wins, exactly as the
+        // encoder would collapse it.
+        const keyOf = (entry) => entry.kind === 'reply'
+            ? JSON.stringify(['cta', entry.id])
+            : entry.kind === 'url'
+                ? JSON.stringify(['cta_url', entry.label, entry.url])
+                : JSON.stringify(['cta_copy', entry.code]);
+        const key = keyOf(action);
+        if (this.state.actions.some((entry) => keyOf(entry) === key)) {
+            return;
+        }
         if (this.state.actions.length >= exports.MAX_BUILDER_BUTTONS) {
             fail('builder-invalid-input', `a button message carries at most ${exports.MAX_BUILDER_BUTTONS} actions`, {
                 what: 'actions'
@@ -638,12 +658,21 @@ class ButtonV2Builder {
         return this;
     }
     addButton(label, id) {
+        const buttonId = reqIdText(id, 'id');
+        const displayText = reqLabel(label, 'label');
+        // HB-982 addendum 161: the classic encoder dedupes
+        // per buttonId (first copy wins) and its cap counts
+        // unique ids — a duplicate add collapses here
+        // instead of spending the builder cap.
+        if (this.state.buttons.some((entry) => entry.buttonId === buttonId)) {
+            return this;
+        }
         if (this.state.buttons.length >= exports.MAX_BUILDER_BUTTONS) {
             fail('builder-invalid-input', `a classic button message carries at most ${exports.MAX_BUILDER_BUTTONS} buttons`, {
                 what: 'buttons'
             });
         }
-        this.state.buttons.push({ buttonId: reqIdText(id, 'id'), displayText: reqLabel(label, 'label') });
+        this.state.buttons.push({ buttonId, displayText });
         return this;
     }
     build() {
@@ -716,15 +745,20 @@ class CarouselBuilder {
         // builder state is untouched because validated
         // cards are only stored after the whole walk.
         try {
-            // HB-982 addendum 14: bounded snapshot — the cap is
-            // checked while reading, so 20,000 cards are refused
-            // after cap+1 element reads instead of snapshotting,
-            // validating and deep-copying every card first.
-            const room = exports.MAX_CAROUSEL_CARDS - this.state.cards.length;
+            // HB-982 addendum 14: bounded snapshot — the walk
+            // refuses past an examined budget instead of
+            // snapshotting, validating and deep-copying every
+            // card first.
+            // HB-982 addendum 161: the budget counts EXAMINED
+            // cards, not the room left — the raw room check
+            // refused a snapshot of [duplicate, new] at 31
+            // held cards although the unique total is the
+            // cap itself. The cap judges the deduplicated
+            // additions below, like the encoder's card cap.
             const snapshot = [];
             for (const card of cards) {
                 snapshot.push(card);
-                if (snapshot.length > room) {
+                if (snapshot.length > exports.MAX_CAROUSEL_CARDS * 64) {
                     fail('builder-invalid-input', `a carousel carries at most ${exports.MAX_CAROUSEL_CARDS} cards`, { what: 'cards' });
                 }
             }
@@ -819,6 +853,11 @@ class CarouselBuilder {
                     seenCards.add(key);
                 }
             }
+            // HB-982 addendum 161: judge the cap on the
+            // deduplicated additions before any state
+            // mutation — a refused addCard leaves the
+            // builder exactly as it was.
+            const additions = [];
             for (const card of validated) {
                 const key = cardKeyOf(card);
                 if (key !== undefined) {
@@ -827,8 +866,12 @@ class CarouselBuilder {
                     }
                     seenCards.add(key);
                 }
-                this.state.cards.push(card);
+                additions.push(card);
             }
+            if (this.state.cards.length + additions.length > exports.MAX_CAROUSEL_CARDS) {
+                fail('builder-invalid-input', `a carousel carries at most ${exports.MAX_CAROUSEL_CARDS} cards`, { what: 'cards' });
+            }
+            this.state.cards.push(...additions);
         }
         catch (err) {
             if (isKernelErrorValue(err)) {

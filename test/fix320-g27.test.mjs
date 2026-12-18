@@ -11,6 +11,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHmac } from 'node:crypto'
 
 import { AppStatePatcher } from '../dist/esm/services/appstate.js'
 import { ChatsService } from '../dist/esm/services/chats.js'
@@ -24,6 +25,25 @@ let unhandled = 0
 process.on('unhandledRejection', () => {
 	unhandled += 1
 })
+
+// 3.0.28: resync adoption judges hash/index-map coherence, so
+// ceiling fixtures must fold their hash like the patcher does.
+const foldHash = (macs) => {
+	const out = new Uint8Array(128)
+	for (const mac of macs) {
+		const expanded = new Uint8Array(128)
+		for (let block = 0; block < 4; block++) {
+			expanded.set(createHmac('sha256', mac).update(new Uint8Array([block])).digest(), block * 32)
+		}
+		for (let limb = 0; limb < 64; limb++) {
+			const value = (((out[limb * 2] << 8) | out[limb * 2 + 1]) + ((expanded[limb * 2] << 8) | expanded[limb * 2 + 1])) & 0xffff
+			out[limb * 2] = value >> 8
+			out[limb * 2 + 1] = value & 0xff
+		}
+	}
+	return out
+}
+
 const tick = () => new Promise((resolve) => setTimeout(resolve, 40))
 
 const n = (tag, attrs = {}, content) => ({ tag, attrs, ...(content !== undefined ? { content } : {}) })
@@ -372,7 +392,7 @@ test('HB-982 add. 80: app-state collection, index and state-map caps bind', asyn
 	)
 	// The ceiling admits exactly its bound and refuses a SET past it.
 	const atCeiling = new Map(Array.from({ length: 16384 }, (_, i) => [`k${i}`, new Uint8Array(32)]))
-	patcher.resyncCollection('regular_high', { version: 1, hash: new Uint8Array(128), indexValueMap: atCeiling })
+	patcher.resyncCollection('regular_high', { version: 1, hash: foldHash(atCeiling.values()), indexValueMap: atCeiling })
 	assert.equal(
 		await codeOf(() => patcher.applyPatch(patchSpec({ collection: 'regular_high', index: ['brand', 'new'] }))),
 		'service/invalid-request'

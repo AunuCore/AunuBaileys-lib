@@ -57,19 +57,32 @@ const HKDF_INFO = {
     'group-history': 'Group History',
     // The history-sync blob download derives with the full info
     // string `WhatsApp History Keys`, like every other type.
-    'md-msg-hist': 'History'
+    'md-msg-hist': 'History',
+    // HB-1035 addendum 45: the external app-state snapshot
+    // blob derives with `WhatsApp App State Keys` (wire
+    // fact, recorded from the donor's media table).
+    'md-app-state': 'App State',
+    // HB-1088 allocation: the sticker-pack upload derives
+    // with `WhatsApp Sticker Pack Keys` (and its thumbnail
+    // with `WhatsApp Sticker Pack Thumbnail Keys`) — donor
+    // media-table facts.
+    'sticker-pack': 'Sticker Pack',
+    'thumbnail-sticker-pack': 'Sticker Pack Thumbnail'
 };
 /** Upload path per media type (wire facts). */
 const MEDIA_PATH = {
     // The history-sync blob is served from the app-state media path.
     'md-msg-hist': '/mms/md-app-state',
+    'md-app-state': '/mms/md-app-state',
     image: '/mms/image',
     video: '/mms/video',
     audio: '/mms/audio',
     document: '/mms/document',
     sticker: '/mms/image',
     gif: '/mms/video',
-    ptt: '/mms/audio'
+    ptt: '/mms/audio',
+    'sticker-pack': '/mms/sticker-pack',
+    'thumbnail-sticker-pack': '/mms/thumbnail-sticker-pack'
 };
 /**
  * D-1703-B: newsletter (channel) upload paths, recorded apart from
@@ -2124,11 +2137,21 @@ class MediaService {
                     // property of the response, so it is terminal
                     // as 'service/invalid-response' like the other
                     // response-shape verdicts above.
-                    if (directPath !== undefined &&
-                        !(0, exports.isValidMediaDirectPath)(directPath)) {
-                        throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a malformed direct_path', {});
-                    }
+                    // HB-878 addendum 27: a broken non-empty
+                    // locator no longer condemns a response
+                    // whose companion locator is valid — the
+                    // blob is already stored, so the terminal
+                    // verdict only orphaned it and forced a
+                    // re-upload, the same shadowing the
+                    // download side closed in HB-609 addendum
+                    // 86. Each locator is judged on its own;
+                    // the broken one is dropped when the
+                    // other stands, both broken stays
+                    // terminal, and a valid pair that
+                    // disagrees stays terminal (addendum 9).
+                    const directPathUsable = directPath !== undefined && (0, exports.isValidMediaDirectPath)(directPath);
                     let parsedUrl;
+                    let urlUsable = false;
                     if (mediaUrl !== undefined) {
                         try {
                             parsedUrl = new URL(mediaUrl);
@@ -2136,35 +2159,48 @@ class MediaService {
                         catch {
                             parsedUrl = undefined;
                         }
-                        if (
-                        // HB-1018 addendum 15: a padded url is refused,
-                        // not embedded verbatim (new URL trims it).
-                        CONTROL_OR_SPACE.test(mediaUrl) ||
-                            // HB-878 addendum 22: the locator cap
-                            // binds the response url too — a 900k
-                            // url passed every shape check here
-                            // and was returned whole, to fail
-                            // only at proto encode.
-                            mediaUrl.length > exports.MAX_MEDIA_LOCATOR_LENGTH ||
-                            parsedUrl === undefined ||
-                            parsedUrl.protocol !== 'https:' ||
-                            // HB-878 addendum 5: an explicit
-                            // non-default port is refused too —
-                            // the checks here are hostname-only,
-                            // so an allowlisted host on an
-                            // arbitrary port used to be embedded
-                            // into outgoing protos verbatim.
-                            // Mirrors parseMediaHost's port
-                            // refusal.
-                            parsedUrl.port.length > 0 ||
-                            // HB-878 addendum 12: embedded userinfo is
-                            // refused too — it would be embedded into
-                            // outgoing protos verbatim.
-                            parsedUrl.username.length > 0 ||
-                            parsedUrl.password.length > 0 ||
-                            !((0, exports.isAllowedMediaHost)(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname))) {
-                            throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url outside the media host allowlist', {});
+                        urlUsable =
+                            // HB-1018 addendum 15: a padded url is refused,
+                            // not embedded verbatim (new URL trims it).
+                            !CONTROL_OR_SPACE.test(mediaUrl) &&
+                                // HB-878 addendum 22: the locator cap
+                                // binds the response url too — a 900k
+                                // url passed every shape check here
+                                // and was returned whole, to fail
+                                // only at proto encode.
+                                mediaUrl.length <= exports.MAX_MEDIA_LOCATOR_LENGTH &&
+                                parsedUrl !== undefined &&
+                                // HB-878 addendum 29 (fix1241): the
+                                // url's pathname is judged here too —
+                                // a root or empty-segment pathname
+                                // counted usable and then condemned
+                                // a valid direct_path companion at
+                                // the agreement check, orphaning the
+                                // stored blob the addendum 27 drop
+                                // exists to save.
+                                (0, exports.isValidMediaDirectPath)(parsedUrl.pathname) &&
+                                parsedUrl.protocol === 'https:' &&
+                                // HB-878 addendum 5: an explicit
+                                // non-default port is refused too —
+                                // the checks here are hostname-only,
+                                // so an allowlisted host on an
+                                // arbitrary port used to be embedded
+                                // into outgoing protos verbatim.
+                                // Mirrors parseMediaHost's port
+                                // refusal.
+                                parsedUrl.port.length === 0 &&
+                                // HB-878 addendum 12: embedded userinfo is
+                                // refused too — it would be embedded into
+                                // outgoing protos verbatim.
+                                parsedUrl.username.length === 0 &&
+                                parsedUrl.password.length === 0 &&
+                                ((0, exports.isAllowedMediaHost)(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname));
+                    }
+                    if (!directPathUsable && !urlUsable) {
+                        if (directPath !== undefined) {
+                            throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a malformed direct_path', {});
                         }
+                        throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url outside the media host allowlist', {});
                     }
                     // HB-878 addendum 9: the two locators name ONE
                     // blob — a url whose pathname disagrees with
@@ -2175,19 +2211,24 @@ class MediaService {
                     // the url's own), and a url-only answer
                     // derives its directPath from that pathname
                     // instead of returning an empty locator.
-                    let resolvedDirectPath = directPath ?? '';
-                    if (parsedUrl !== undefined) {
-                        if (directPath !== undefined && parsedUrl.pathname !== directPath) {
+                    // HB-878 addendum 27: only a usable pair is
+                    // held to the agreement — a dropped locator
+                    // names nothing, so the surviving one
+                    // resolves alone.
+                    let resolvedDirectPath = directPathUsable ? directPath : '';
+                    let resolvedUrl = urlUsable ? mediaUrl : undefined;
+                    if (urlUsable && parsedUrl !== undefined) {
+                        if (directPathUsable && parsedUrl.pathname !== directPath) {
                             throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url whose path disagrees with its direct_path', {});
                         }
-                        if (directPath === undefined) {
+                        if (!directPathUsable) {
                             if (!(0, exports.isValidMediaDirectPath)(parsedUrl.pathname)) {
                                 throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url with no usable direct path', {});
                             }
                             resolvedDirectPath = parsedUrl.pathname;
                         }
                     }
-                    const resolvedUrl = mediaUrl ?? `https://${host}${resolvedDirectPath}`;
+                    resolvedUrl ??= `https://${host}${resolvedDirectPath}`;
                     // HB-878 addendum 22: the built url takes the
                     // same cap — a direct_path at its own cap
                     // builds a url past the locator cap once the
@@ -2359,17 +2400,53 @@ class MediaService {
         // download hosts once — plain hostnames only,
         // capped like the encoder's facet — beside the
         // service's own custom upload hosts.
+        // HB-1004 addendum 323: the walk takes the same
+        // discipline sanitizeCustomUploadHosts applies —
+        // the length is pinned and judged before the
+        // walk (a length trap answering a non-number
+        // read as an empty list, silently dropping the
+        // caller's hosts into a misleading allowlist
+        // refusal), every read is guarded (a throwing
+        // length/iterator/element getter escaped raw
+        // with no code), and the pinned length bounds
+        // the walk (a proxy lengthening itself per read
+        // made the synchronous scan unbounded). A list
+        // that cannot be read earns the structured
+        // invalid-request verdict.
         const allowedDownloadHosts = new Set(this.customUploadHosts);
         if (request.allowedMediaHosts !== undefined) {
-            if (!isArrayValue(request.allowedMediaHosts) || request.allowedMediaHosts.length > 64) {
+            if (!isArrayValue(request.allowedMediaHosts)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {});
             }
-            for (const host of request.allowedMediaHosts) {
-                const parsedHost = plainHostnameOrUndefined(host);
-                if (parsedHost === undefined) {
+            try {
+                const pinnedLength = request.allowedMediaHosts.length;
+                if (!Number.isSafeInteger(pinnedLength) || pinnedLength < 0) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts could not be read', {});
+                }
+                if (pinnedLength > MAX_MEDIA_HOSTS) {
                     throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {});
                 }
-                allowedDownloadHosts.add(parsedHost);
+                let examined = 0;
+                for (const host of request.allowedMediaHosts) {
+                    examined += 1;
+                    if (examined > pinnedLength) {
+                        throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts could not be read', {});
+                    }
+                    const parsedHost = plainHostnameOrUndefined(host);
+                    if (parsedHost === undefined) {
+                        throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {});
+                    }
+                    allowedDownloadHosts.add(parsedHost);
+                }
+                if (examined !== pinnedLength) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts could not be read', {});
+                }
+            }
+            catch (error) {
+                if (isKernelError(error)) {
+                    throw error;
+                }
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts could not be read', {});
             }
         }
         let downloaded;
@@ -2392,7 +2469,7 @@ class MediaService {
             downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation);
         }
         else {
-            downloaded = await this.downloadWithFailover(request, generation);
+            downloaded = await this.downloadWithFailover(request, generation, allowedDownloadHosts);
         }
         // HB-698 addendum 34: bytes fetched across a dispose
         // are not a live service's success to report.
@@ -3112,13 +3189,47 @@ class MediaService {
      * decrypt is a property of the blob, not of the host, so those
      * errors propagate immediately.
      */
-    async downloadWithFailover(request, generation) {
+    async downloadWithFailover(request, generation, allowedHosts) {
         const directPath = request.directPath;
         if (!directPath) {
             throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {});
         }
         // Validation only: the resolved url is rebuilt per host below.
-        this.resolveDownloadUrl(request);
+        this.resolveDownloadUrl(request, allowedHosts);
+        // HB-878 addendum 29 (fix1243): the failover
+        // candidates include the caller-allowed hosts
+        // (custom upload hosts first, the upload order)
+        // and the host a valid, directPath-agreeing url
+        // names — the natural UploadResult round-trip
+        // used to fail over only across media_conn hosts
+        // while the blob sat on the custom host this
+        // service uploaded it to. The url host is judged
+        // like the url branch (https, allowlist or
+        // caller-allowed, no port/userinfo, pathname in
+        // agreement); an unjudged url names no candidate.
+        const extraHosts = [];
+        for (const host of allowedHosts) {
+            extraHosts.push(host === PLACEHOLDER_MEDIA_HOST ? exports.DEFAULT_MEDIA_HOST : host);
+        }
+        if (typeof request.url === 'string' && request.url.length <= exports.MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(request.url)) {
+            let parsedUrl;
+            try {
+                parsedUrl = new URL(request.url);
+            }
+            catch {
+                parsedUrl = undefined;
+            }
+            if (parsedUrl !== undefined &&
+                parsedUrl.protocol === 'https:' &&
+                parsedUrl.port.length === 0 &&
+                parsedUrl.username.length === 0 &&
+                parsedUrl.password.length === 0 &&
+                parsedUrl.pathname === directPath &&
+                ((0, exports.isAllowedMediaHost)(parsedUrl.hostname) || allowedHosts.has(parsedUrl.hostname.toLowerCase()))) {
+                extraHosts.push(parsedUrl.hostname === PLACEHOLDER_MEDIA_HOST ? exports.DEFAULT_MEDIA_HOST : parsedUrl.hostname);
+            }
+        }
+        const mergeHosts = (connHosts) => [...new Set([...extraHosts, ...connHosts])];
         let conn;
         try {
             conn = await this.refreshMediaConn(false);
@@ -3133,7 +3244,7 @@ class MediaService {
         // HB-698 addendum 35: the generation binds the check
         // across a dispose+restart during the refresh.
         this.assertNotDisposed(generation);
-        let hostnames = dedupHostnames(conn);
+        let hostnames = mergeHosts(dedupHostnames(conn));
         if (hostnames.length === 0) {
             hostnames = [exports.DEFAULT_MEDIA_HOST];
         }
@@ -3203,7 +3314,7 @@ class MediaService {
                         conn = await this.refreshMediaConn(true);
                         const refreshed = dedupHostnames(conn);
                         if (refreshed.length > 0) {
-                            hostnames = refreshed;
+                            hostnames = mergeHosts(refreshed);
                         }
                         // HB-900: a refresh that changed the
                         // connection re-opens the hosts already

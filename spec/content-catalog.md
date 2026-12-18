@@ -3373,6 +3373,46 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
   (`newsletterBatchAction`); kegagalan per channel dilaporkan per
   hasil, tidak membatalkan batch.
 
+### HB-888 addendum 4 — Binding subscribers basi, hitungan lewat metadata
+
+- Fakta bundle tercatat (donor, stream-read run-2971): query id
+  `9783111038412085` pada bundle Web kini adalah query
+  pending-admin-invites, dan path `xwa2_newsletter_subscribers`
+  tidak ada pada responsnya. Binding lama `getSubscribers`
+  (id + path itu) selalu berakhir `service/invalid-response`.
+- Query followers tercatat: id `27472091235714801`
+  (donor `Mex.js`: SUBSCRIBERS = FOLLOWERS); query
+  pending-admin-invites donor `28049623068067370`. Bentuk
+  hitungan pada respons followers TIDAK tercatat — hitungan
+  tidak ditebak dari respons itu.
+- Alokasi v3: `getSubscribers` membaca hitungan dari query
+  metadata tercatat (`6563316087068696`, path
+  `xwa2_newsletter`, `thread_metadata.subscribers_count`
+  yang sudah dijudge parser metadata). Hitungan absen →
+  `service/invalid-response`, tidak pernah 0 fabrikasi
+  (disiplin HB-888 induk tetap).
+
+### HB-1088 — Permukaan newsletter/proto donor belum dialokasikan
+
+Inventaris hutang pencatatan (sumber donor run-2971; status
+bukti sebagian besar Derived/Offline, hanya AdminCapabilities
++ transport status diklaim Live oleh donor dan TIDAK
+terverifikasi live di pohon ini). Wire behaviour tidak
+difabrikasi dari klaim Derived (invarian D): setiap
+permukaan di bawah berstatus DEFERRED sampai fakta wire-nya
+terekam dari bundle/live, dan permukaan kode
+(`src/services/newsletter-surfaces.ts`) menjawab vonis
+terstruktur `service/not-allocated` untuk semuanya.
+
+| Permukaan | Fakta tercatat | Status bukti | Pencatatan yang masih terutang |
+|---|---|---|---|
+| `status-revoke-wire` | revoke status newsletter `edit=8`, reaksi `edit=7`, ack `<ack class="status">`, media `meta interaction_type=question`; bentuk POSTING `<status>`+`<plaintext>` sudah tercatat (D-1704-C add. 1), bentuk revoke belum | Derived (transport status diklaim Live donor) | bentuk stanza revoke + ack dari bundle/live |
+| `questions-and-polls` | questions `<meta questiontype=question\|response\|reply>`, poll result `<meta polltype=result_snapshot>`, photo polls (`pollContentType: IMAGE` + `pollCreationOptionImageMessage`), vote poll channel sha256 mentah; v3 hanya `quiz_creation` | Derived/Offline | bentuk meta + proto photo-poll + bentuk vote dari bundle/live |
+| `admin-queries` | AdminCapabilities, AdminInfo, Followers (`27472091235714801`), PendingAdminInvites, Pin/UnpinMessages, PollVoters, ReactionSenders, LabelAiContent/LabelPaidPartnership, mutasi admin-invite, QuestionResponseState, Recommended/Similar, DirectoryList/Search/Categories; v3 hanya fetchInsights | Derived (AdminCapabilities diklaim Live donor) | id query + variabel + bentuk respons per query dari bundle/live |
+| `server-link-preview` | `fetchServerLinkPreview` (`xwa2_newsletter_link_preview`), About MEX emoji+ephemeral, fetchAbout `xwa2_users_updates_since` | Derived/Offline | id query + bentuk respons dari bundle/live |
+| `notices-opt-out-push` | TOS `fetchUserNotices/updateUserNoticeStage`, opt-out `fetchOptOutList/updateOptOut`, push `fetchPushSettings` | Derived/Offline | id query + bentuk respons dari bundle/live |
+| `proto-fields-128-131-kyber` | proto Message field 128–131 (splitPaymentUpdateMessage, musicMessage, statusLinkPreviewMetadata, botPlatformRegistrationSuccessMessage — urutan daftar donor; pemetaan per-field belum terekam), `kyberCiphertext/kyberPreKeyId` di PreKeySignalMessage, 21 operasi notifikasi `w:mex` belum termodel | Derived/Offline | pemetaan nomor field + bentuk sub-proto dari bundle/live |
+
 ### D-1703-A — Terima channel plaintext
 
 - Stanza `<message>` dari channel dengan child `<plaintext>`
@@ -3793,3 +3833,39 @@ Vektor:
   "notes": "Satu entri WebMessageInfo (key CHILD1 dari 628222@s.whatsapp.net, pesan teks 'satu'), parentMessage PARENT1, associationType 12 (MOTION_PHOTO). Decode mengembalikan entri, induk, dan tipe persis; encode ulang menghasilkan byte yang sama (HB-1049 addendum 2)."
 }
 ```
+
+## HB-1088 allocation — Message fields 128-131 + modern invite/status kinds (batch 3.0.28)
+
+Bentuk wire dari proto donor farmed (WAProto encode/decode), dialokasikan
+sebagai jenis konten encode+parse:
+
+| Kunci konten publik | Field Message | Bentuk proto |
+|---|---|---|
+| `splitPaymentUpdate` | 128 | splitId 1 (string), participantJid 2 (string) |
+| `music` | 129 | embeddedMusic 1 (EmbeddedMusic: musicContentMediaId 1, songId 2, author 3, title 4, artworkDirectPath 5, artworkSha256 6, artworkEncSha256 7, artistAttribution 8, countryBlocklist 9, isExplicit 10, artworkMediaKey 11, musicSongStartTimeInMs 12, derivedContentStartTimeInMs 13), songUri 2, artworkUri 3, style 4, contextInfo 5, lyrics 6 (lines 1: startTimeInMs 1, endTimeInMs 2, text 3, wordOffsets 4: startIndex 1, endIndex 2, startOffsetMs 3, endOffsetMs 4) |
+| `statusLinkPreview` | 130 | style 1 (AUTO 0, COMPACT 1, FULL 2, IMMERSIVE 3) |
+| `botPlatformRegistrationSuccess` | 131 | FutureProofMessage: message 1 |
+| `botForwarded` | 104 | BotForwardedMessage: message 1 (jalur rich tag card HB-604 tetap didahulukan pada parse) |
+| `newsletterAdminInvite` | 78 | newsletterJid 1, newsletterName 2, jpegThumbnail 3, caption 4, inviteExpiration 5, contextInfo 6 |
+| `statusNotification` | 98 | responseMessageKey 1, originalMessageKey 2, type 3 (UNKNOWN 0, STATUS_ADD_YOURS 1, STATUS_RESHARE 2, STATUS_QUESTION_ANSWER_RESHARE 3, STATUS_GROUP_STATUS_REPLY 4) |
+| `statusQuoted` | 109 | type 1 (QUESTION_ANSWER 1), text 2, thumbnail 3, originalStatusId 4 (MessageKey) |
+| `statusStickerInteraction` | 110 | key 1 (MessageKey), stickerKey 2, type 3 (UNKNOWN 0, REACTION 1) |
+| `newsletterFollowerInvite` | 113 | newsletterJid 1, newsletterName 2, jpegThumbnail 3, caption 4, contextInfo 5 |
+
+Aturan generate: enum di luar domain tercatat ditolak terstruktur;
+newsletterJid wajib alamat newsletter digit; wrapper (104/131) wajib
+membawa message dan menghormati cap kedalaman konten. Parse menormalkan
+ke domain encoder yang sama. `groupStatusReaction` dan
+`groupStatusAttribution` TIDAK dialokasikan: tidak ada di proto donor
+(klaim donor ketiga tanpa bentuk proto) — tetap utang tercatat.
+
+StickerPackMessage (field 86) dilengkapi faset upload tercatat:
+fileEncSha256 7, mediaKey 8, directPath 9, mediaKeyTimestamp 13,
+trayIconFileName 14, thumbnailDirectPath 15, thumbnailSha256 16,
+thumbnailEncSha256 17, thumbnailHeight 18, thumbnailWidth 19,
+imageDataHash 20, stickerPackSize 21, stickerPackOrigin 22.
+Builder paket: `src/services/sticker-pack.ts` (rakit zip stored,
+validasi WebP, upload lewat port media host).
+
+Status vektor: terverifikasi round-trip encode↔parse di
+`test/fix328-feat-modern-kinds.test.mjs`.

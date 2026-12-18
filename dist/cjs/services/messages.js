@@ -698,6 +698,15 @@ const PRE_DECRYPT_VALIDATION_CODES = new Set([
     // state — an infrastructure failure, not a peer session failure,
     // and the recovery it used to trigger failed at the same store.
     'signal/identity-failed',
+    // Corrupt own identity material (HB-609 addendum 119):
+    // the provider loaded our stored identity/registration
+    // material and judged it malformed — the same
+    // pre-decrypt infrastructure verdict as addendum 8's
+    // bootstrap failure, one step later. Counting it
+    // struck and escalated over a healthy peer session,
+    // and the recovery it provoked failed at the same
+    // store (recovery-bundle-unavailable).
+    'signal/corrupt-identity',
     // Consumed-key replay (HB-627 addendum 3): the engine refused
     // the stanza because its message key was ALREADY USED — the
     // signature of a redelivery whose dedup/store traces were both
@@ -716,6 +725,42 @@ const PRE_DECRYPT_VALIDATION_CODES = new Set([
     // providers that throw raw.
     'messages/unknown-error'
 ]);
+/**
+ * HB-609 addendum 125 (fix1247): enc-candidate retry verdicts —
+ * failures after which the next bytes-carrying enc candidate in
+ * the same stanza may be tried. Every member is decided before
+ * session state is consumed, or is a ciphertext verdict on a
+ * body that failed authentication (the engine persists ratchet
+ * state only after a successful decrypt), so the next candidate
+ * starts from untouched state. Deliberately absent:
+ * 'signal/store-failed' (the plaintext decrypted and the store
+ * write failed — state advanced), liveness verdicts (the
+ * operation may still settle and consume), 'messages/disposed',
+ * and unclassified provider throws.
+ */
+const ENC_CANDIDATE_RETRY_CODES = new Set([
+    'signal/mac-failed',
+    'signal/unsupported-kind',
+    'signal/invalid-ciphertext',
+    'signal/decrypt-failed',
+    'signal/invalid-peer-id',
+    'signal/invalid-group-id',
+    'signal/no-sender-key',
+    'signal/corrupt-sender-key-state',
+    'signal/identity-failed',
+    'signal/replayed-message',
+    'signal/no-session',
+    'signal/missing-signed-pre-key',
+    'signal/missing-pre-key',
+    'signal/corrupt-skipped-key',
+    'signal/identity-changed',
+    'signal/corrupt-pre-key',
+    'signal/corrupt-signed-pre-key',
+    'signal/corrupt-session',
+    'signal/corrupt-peer-identity'
+]);
+/** HB-609 addendum 125 (fix1247): enc candidates attempted per stanza — each attempt is a bounded decrypt, so the candidate walk is capped like the other same-tag candidate walks. */
+const MAX_ENC_CANDIDATES = 16;
 /**
  * Decrypt LIVENESS failures (HB-609 addendum 5): the operation did
  * not settle within its bound. A timeout is NOT a pre-decrypt
@@ -1026,6 +1071,23 @@ const validatedHoldersSnapshot = (snapshot) => {
         holderAccounts = list(accountsRaw);
         if (holderAccounts === undefined) {
             return undefined;
+        }
+        // HB-1044 addendum 15: a baseline missing a holder
+        // account blinds departure detection for that
+        // account. The stores refuse such a snapshot now;
+        // a host provider can still hand one over, so
+        // hydration union-derives the missing accounts from
+        // the holders instead of trusting the gap.
+        const baseline = new Set(holderAccounts);
+        for (const holder of holders) {
+            const account = holderAccountOf(holder);
+            if (!baseline.has(account)) {
+                if (holderAccounts.length >= MAX_DISTRIBUTION_MEMBERS) {
+                    return undefined;
+                }
+                baseline.add(account);
+                holderAccounts.push(account);
+            }
         }
     }
     return {
@@ -1367,6 +1429,31 @@ const isMacValidationFailure = (err) => {
         message.includes('fails its inner MAC') ||
         message.includes('does not decrypt under the derived message key'));
 };
+/**
+ * A group signature failure the provider classified into the
+ * validation family (HB-609 addendum 117): the in-tree
+ * provider names it with the structured signatureFailure
+ * marker beside 'signal/invalid-ciphertext'; the wording
+ * substring remains only as the legacy fallback for
+ * providers that still classify by message, mirroring
+ * isMacValidationFailure. One signature failure is a
+ * content failure (transit corruption, a buggy sender); a
+ * stored signing key diverged from the sender's fails the
+ * signature of EVERY following genuine group message, and
+ * the plain validation surface wedged that channel forever
+ * — no run, no escalation, and the genuine re-distribution
+ * that heals it was never provoked.
+ */
+const isGroupSignatureFailure = (err) => {
+    if (errorCodeOf(err) !== 'signal/invalid-ciphertext') {
+        return false;
+    }
+    const context = (0, safe_render_js_1.safeErrorContext)(err);
+    if (context['signatureFailure'] === true || context['detail'] === 'signature-failed' || context['cause'] === 'signature-failed') {
+        return true;
+    }
+    return safeErrorMessage(err).includes('group ciphertext signature does not verify');
+};
 const errorCodeOf = (err) => {
     // HB-1004 addenda 108/109: read the code defensively — a
     // throwing code getter escaped this classifier raw and
@@ -1462,6 +1549,19 @@ const isCallerInputPreFrameError = (err) => {
     return (code.startsWith('content/') ||
         code.startsWith('identity/') ||
         code === 'messages/group-members-required' ||
+        // HB-1082 addendum 1: a group-participants lookup
+        // failure is raised before any frame exists — the
+        // host's roster seam failed, not a delivery. The
+        // caller holds the structured error and retries
+        // when the roster recovers; a dead letter here
+        // dressed the lookup failure as a lost message.
+        code === 'messages/group-participants-failed' ||
+        code === 'messages/group-participants-timeout' ||
+        // HB-1082 addendum 3: a status audience that
+        // expanded to nobody is judged before any frame
+        // exists — the caller's mentions named no
+        // reachable recipient, not a lost delivery.
+        code === 'messages/status-audience-empty' ||
         // HB-809 addendum 5: the fan-out binding refusals
         // raise 'messages/invalid-input' inside sendOnce
         // when a head check was deferred (credentials
@@ -1988,6 +2088,15 @@ const DIGIT_USER_PART = /^\d+$/;
  * leading-zero spelling still binds and emits canonical.
  */
 const isCappedDigitSegment = (segment) => DIGIT_USER_PART.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+/**
+ * HB-688 addendum 4: user "0" is no account — the capped
+ * segment accepted it, so a stanza from 0@s.whatsapp.net
+ * decrypted in slot 0.0, committed, and drew a receipt
+ * to a dead address (a fresh pkmsg would TOFU-pin in the
+ * ghost slot). The receive bindings take the non-zero
+ * segment the identity layer already requires.
+ */
+const isNonZeroDigitSegment = (segment) => isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0';
 const isUserAddress = (jid) => {
     const kind = (0, identity_js_1.classifyAddress)(jid);
     return kind === 'user-pn' || kind === 'user-lid';
@@ -2002,7 +2111,7 @@ const isDigitUserAddress = (jid) => {
     // passed this binding, encrypted under the bare
     // fallback slot, and framed to a device that does
     // not exist.
-    return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
+    return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
 };
 const isKnownChatAddress = (jid) => (0, identity_js_1.classifyAddress)(jid) !== 'other';
 /**
@@ -2015,7 +2124,7 @@ const isKnownChatAddress = (jid) => (0, identity_js_1.classifyAddress)(jid) !== 
  */
 const isInteropChatAddress = (jid) => {
     const parsed = (0, interop_js_1.parseInteropJid)(jid);
-    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+    return parsed !== undefined && isNonZeroDigitSegment(parsed.user);
 };
 const isDigitChatAddress = (jid) => {
     if (isInteropChatAddress(jid)) {
@@ -2028,11 +2137,19 @@ const isDigitChatAddress = (jid) => {
     switch ((0, identity_js_1.classifyAddress)(jid)) {
         case 'user-pn':
         case 'user-lid':
-        case 'newsletter':
             // HB-858 addendum 19: a user spelling whose
             // device suffix is unkeyable names no device
             // a frame may address.
-            return isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
+        case 'newsletter':
+            // HB-858 addendum 22: a channel address
+            // carries no device suffix — the newsletter
+            // arm shared the user arm's keyable-device
+            // test, so '120363999:5@newsletter' passed
+            // the send gate and framed plaintext to a
+            // device-suffixed channel address no channel
+            // owns. The group arm's verdict applies.
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) === 0;
         case 'group': {
             const segments = parsed.user.split('-');
             // HB-932 addendum 2: a group id carries no
@@ -2040,10 +2157,10 @@ const isDigitChatAddress = (jid) => {
             // reached the provider's deterministic
             // invalid-group-id refusal instead of this
             // gate's caller-input verdict.
-            return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(jid) === 0;
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(jid) === 0;
         }
         case 'broadcast':
-            return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
+            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
         default:
             return false;
     }
@@ -2193,7 +2310,7 @@ const canonicalReceiptAddress = (jid) => {
 };
 /** Receipt types the wire record carries (HB-723 addendum 1): an unrecorded type is omitted, never echoed verbatim. */
 const RECORDED_RECEIPT_TYPES = new Set(['read', 'read-self', 'played', 'played-self', 'sender', 'retry', 'mediaretry']);
-const assertValidGroupMembers = (members) => {
+const assertValidGroupMembers = (members, slotKeyOf = (member) => (0, exports.sessionPeerIdFromJid)(member)) => {
     if (!isArrayValue(members)) {
         throw new errors_js_1.KernelError('messages/invalid-input', 'send option groupMembers must be an array of member JIDs when supplied', {
             groupMembersType: typeof members
@@ -2205,6 +2322,11 @@ const assertValidGroupMembers = (members) => {
     // never grows. A separate examined budget keeps a lying
     // iterator bounded (HB-970 addendum 1: the refusal still
     // lands during the iteration, not after a full walk).
+    // HB-955 addendum 3: uniqueness is the canonical
+    // session slot the distribution encrypts under, not
+    // the verbatim spelling — 1026 spellings (leading
+    // zeros, device padding, hosted twins) of two devices
+    // exhausted the cap and refused a legitimate send.
     const seenMembers = new Set();
     let examinedMembers = 0;
     for (const member of members) {
@@ -2235,7 +2357,8 @@ const assertValidGroupMembers = (members) => {
                 memberType: typeof member
             });
         }
-        if (seenMembers.has(member)) {
+        const slot = slotKeyOf(member);
+        if (seenMembers.has(slot)) {
             continue;
         }
         if (seenMembers.size >= MAX_GROUP_MEMBERS) {
@@ -2243,7 +2366,7 @@ const assertValidGroupMembers = (members) => {
                 memberCount: seenMembers.size + 1
             });
         }
-        seenMembers.add(member);
+        seenMembers.add(slot);
     }
 };
 /** Content kinds whose slot carries a media descriptor (mirrors the media scope recorded in content.ts). */
@@ -2439,6 +2562,48 @@ const peerIdFromJid = (jid) => {
 };
 exports.peerIdFromJid = peerIdFromJid;
 /**
+ * HB-684 addendum 6: the server class a spelling belongs
+ * to — 'hosted' and 's.whatsapp.net' are one phone-number
+ * class, 'hosted.lid' and 'lid' one LID class. Identity
+ * equality in this tree is class + normalised user; the
+ * bare peer name alone equates a LID peer whose digits
+ * happen to equal our phone number with our own echo.
+ */
+const serverClassOfJid = (jid) => {
+    const at = jid.lastIndexOf('@');
+    const server = at > 0 ? jid.slice(at + 1) : '';
+    return server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server;
+};
+/** A peer identity qualified by its server class (HB-684 addendum 6) — the only form self-recognition may compare. */
+const qualifiedPeerId = (jid) => `${serverClassOfJid(jid)}:${(0, exports.peerIdFromJid)(jid)}`;
+/**
+ * The session-slot name for a JID, qualified by server
+ * class (HB-684 addendum 7): the bare peer name equates
+ * two DIFFERENT accounts whose digits coincide across
+ * classes — a phone-number peer `628222@s.whatsapp.net`
+ * and an unlinked LID peer `628222@lid` derived the same
+ * session slot, roster key, distribution-record key and
+ * audience identity, so a send to the LID peer encrypted
+ * under the PN peer's session, read the PN peer's device
+ * roster (sameAccount accepted the PN peer's devices as
+ * the LID peer's — plaintext to the wrong account), and
+ * a distribution record written for the PN peer excused
+ * the LID peer from receiving the sender key. The LID
+ * class carries a `lid-` name prefix inside the
+ * provider's peer-name charset; the phone-number class
+ * keeps the bare name, which is also the pre-qualification
+ * slot every existing session sits in — the candidate
+ * walks consult the unqualified slot as the migration
+ * candidate for LID peers whose sessions predate the
+ * qualification. A linked LID canonicalises to its PN
+ * form before naming, so linked spellings keep sharing
+ * the PN slot.
+ */
+const qualifiedSessionName = (jid) => {
+    const name = (0, exports.peerIdFromJid)(jid);
+    return serverClassOfJid(jid) === 'lid' ? `lid-${name}` : name;
+};
+/**
  * The device index a JID carries (HB-1045): the decimal suffix
  * after the user part's colon, normalised through Number so
  * ':05' and ':5' name one device. The bare form is the primary
@@ -2478,18 +2643,21 @@ const sessionPeerIdOfName = (name, device) => device === undefined ? name : `${n
  * survived while both devices were active. The bare JID form is
  * the primary device (`name.0`).
  */
-const sessionPeerIdFromJid = (jid) => sessionPeerIdOfName((0, exports.peerIdFromJid)(jid), deviceIndexOf(jid));
+const sessionPeerIdFromJid = (jid) => sessionPeerIdOfName(qualifiedSessionName(jid), deviceIndexOf(jid));
 exports.sessionPeerIdFromJid = sessionPeerIdFromJid;
 /**
- * The pre-HB-1045 session slot for a peer name: the bare name
- * itself, which the provider reads as device 1. Sessions and
- * sender-key state established before the per-device derivation
- * sit in this slot, so the session lookups consult it as a
- * last-resort candidate when the per-device slot holds no state
- * — an in-flight chain keeps decrypting instead of being orphaned
- * by the re-keying.
+ * The pre-HB-1045 session slot for a peer name: device 1,
+ * where the provider stored bare-name sessions before
+ * HB-1027 addendum 10 unified the bare spelling with the
+ * primary device 0. Sessions and sender-key state
+ * established before the per-device derivation sit in
+ * this slot, so the session lookups consult it as a
+ * last-resort candidate when the per-device slot holds no
+ * state — an in-flight chain keeps decrypting instead of
+ * being orphaned by the re-keying. The slot is named
+ * explicitly: the bare name now resolves to device 0.
  */
-const legacySessionPeerIdOfName = (name) => name;
+const legacySessionPeerIdOfName = (name) => `${name}.1`;
 /** A JID re-spelled with another JID's device (HB-1045): the retry re-send targets the device that asked, under the stored chat's name and server. */
 const withDeviceOfJid = (jid, deviceSource) => {
     const device = deviceIndexOf(deviceSource);
@@ -3368,6 +3536,38 @@ class MessagesService {
         maxEntries: RETRY_COUNT_LIMIT,
         onEvict: (key, value) => {
             this.groupLoadFailuresEvicted.set(key, value);
+        }
+    });
+    /**
+     * Per-message group load-phase decline counts (HB-609
+     * addendum 121): the ack verdict spends THIS message's
+     * decline budget, keyed channel + message id, while
+     * the channel run above keeps the escalation verdict.
+     * Keyed and tiered like the runs above; a successful
+     * decrypt of the message clears its own count.
+     */
+    groupDeclineCountsEvicted = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
+    groupDeclineCounts = new bounded_map_js_1.BoundedMap({
+        maxEntries: RETRY_COUNT_LIMIT,
+        onEvict: (key, value) => {
+            this.groupDeclineCountsEvicted.set(key, value);
+        }
+    });
+    /**
+     * Consecutive group signature-failure counts per (chat,
+     * canonical peer) channel (HB-609 addendum 117): the
+     * persistence accounting for the validation-class group
+     * signature failures the plain validation surface never
+     * escalated — a diverged stored signing key fails every
+     * genuine message identically. Keyed and tiered exactly
+     * like the group load-phase counts above, and reset by
+     * the same successful decrypt.
+     */
+    groupSignatureFailuresEvicted = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
+    groupSignatureFailures = new bounded_map_js_1.BoundedMap({
+        maxEntries: RETRY_COUNT_LIMIT,
+        onEvict: (key, value) => {
+            this.groupSignatureFailuresEvicted.set(key, value);
         }
     });
     /**
@@ -4561,10 +4761,17 @@ class MessagesService {
                             });
                         }
                         if (typeof member === 'string') {
-                            if (seenSnapshotMembers.has(member)) {
+                            // HB-955 addendum 3: the snapshot
+                            // dedupes on the canonical session
+                            // slot, like the cap check — verbatim
+                            // dedupe truncated the snapshot at
+                            // cap+1 spellings of two devices
+                            // before the slot cap could judge it.
+                            const slot = isDigitUserAddress(member) ? this.canonicalSessionPeerId(member) : member;
+                            if (seenSnapshotMembers.has(slot)) {
                                 continue;
                             }
-                            seenSnapshotMembers.add(member);
+                            seenSnapshotMembers.add(slot);
                         }
                         bounded.push(member);
                         if (bounded.length > MAX_GROUP_MEMBERS) {
@@ -4726,7 +4933,10 @@ class MessagesService {
         // validation below; the distribution path re-checks it as a
         // second line for its other callers.
         if (opts.groupMembers !== undefined) {
-            assertValidGroupMembers(opts.groupMembers);
+            // HB-955 addendum 3: the cap's slot is the
+            // canonical session slot (identity-linked
+            // forms fold with the spellings).
+            assertValidGroupMembers(opts.groupMembers, (member) => this.canonicalSessionPeerId(member));
         }
         // HB-1057: the fan-out lists are shape-validated up
         // front on the same terms — a non-array list or a
@@ -6243,7 +6453,18 @@ class MessagesService {
                 }
             }
             if (audience.length === 0) {
-                throw new errors_js_1.KernelError('messages/broadcast-unsupported', 'a status post needs a statusAudience: the status stanza is encrypted per audience device and an empty audience has no recipient', { chatId: chatJid });
+                // HB-1082 addendum 3: an expansion that
+                // legitimately resolves to nobody (the host
+                // states it has no roster, or every
+                // participant is ourselves) is a caller-input
+                // condition, not an unsupported broadcast —
+                // the broadcast-unsupported verdict
+                // dead-lettered a post that never had a
+                // recipient to encrypt for. Name the real
+                // condition; it takes the pre-frame
+                // caller-input treatment beside
+                // group-participants-failed.
+                throw new errors_js_1.KernelError('messages/status-audience-empty', 'a status post needs a non-empty audience: the mentioned groups expanded to no participants besides ourselves', { chatId: chatJid });
             }
             // HB-809 addenda 6 + 8: the whole audience is
             // judged BEFORE the first encryption — digit shape
@@ -6984,10 +7205,18 @@ class MessagesService {
     }
     /** Whether two addresses name the same account under any linked form (HB-1057 device binding). */
     sameAccount(a, b) {
+        // HB-684 addendum 7: the comparison is class-qualified
+        // — the bare-name sets equated an unlinked LID peer
+        // with a phone-number peer of the same digits, so the
+        // device binding accepted the PN peer's devices as
+        // the LID peer's and plaintext fanned out to the
+        // wrong account. Linked forms still meet: each side
+        // contributes its own class-qualified name, its
+        // canonical form's, and every linked alternate's.
         const namesOf = (jid) => {
-            const names = new Set([(0, exports.peerIdFromJid)(jid), this.canonicalPeerId(jid)]);
+            const names = new Set([qualifiedPeerId(jid), qualifiedPeerId(this.canonicalJid(jid))]);
             for (const form of this.alternateFormsOf(jid)) {
-                names.add((0, exports.peerIdFromJid)(form));
+                names.add(qualifiedPeerId(form));
             }
             return names;
         };
@@ -7069,11 +7298,19 @@ class MessagesService {
     }
     /**
      * The validated participants of one group (HB-1082),
-     * from the host's groupParticipants option: the same
-     * bounded, degrading discipline as the device
-     * roster — a failing, hanging or malformed answer
-     * expands to nobody, and only digit user addresses
-     * (never ourselves) survive validation.
+     * from the host's groupParticipants option: bounded
+     * like the device roster, and only digit user
+     * addresses (never ourselves) survive validation.
+     *
+     * HB-1082 addendum 1: a failing, hanging or malformed
+     * answer no longer expands to nobody in silence — the
+     * swallowed empty list failed a status post as a
+     * misleading broadcast-unsupported dead letter and
+     * reported its group notice as group-members-required.
+     * The lookup failure now surfaces with its own code
+     * (the timeout keeps its dedicated code); an absent
+     * option or an explicit undefined answer still expands
+     * to nobody, which is the host stating it has no list.
      */
     async groupParticipantsOf(groupJid, lockGenerations) {
         if (this.groupParticipantsFn === undefined) {
@@ -7086,38 +7323,86 @@ class MessagesService {
                 timeoutMs: this.lockTimeoutMs
             }));
         }
-        catch {
-            return [];
+        catch (err) {
+            // A structured host verdict (and this lookup's
+            // own timeout above) keeps its code; a raw host
+            // throw takes the lookup-failure code.
+            if (isKernelErrorValue(err)) {
+                throw err;
+            }
+            throw new errors_js_1.KernelError('messages/group-participants-failed', `the group participants for ${groupJid} could not be read: ${safeErrorMessage(err)}`, {
+                chatId: groupJid
+            });
         }
         if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
             throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during send', {
                 chatId: groupJid
             });
         }
-        if (!isArrayValue(answered)) {
+        if (answered === undefined) {
             return [];
+        }
+        if (!isArrayValue(answered)) {
+            throw new errors_js_1.KernelError('messages/group-participants-failed', `the group participants for ${groupJid} answered a malformed list`, {
+                chatId: groupJid
+            });
         }
         const participants = [];
         const seen = new Set();
         let examined = 0;
-        for (const entry of answered) {
-            examined += 1;
-            if (examined > MAX_STATUS_AUDIENCE * 64) {
-                break;
+        // HB-1082 addendum 1: the walk reads the host's
+        // live list — a throwing iterator or element
+        // getter is a malformed answer, refused with the
+        // lookup code instead of escaping raw.
+        try {
+            for (const entry of answered) {
+                examined += 1;
+                if (examined > MAX_STATUS_AUDIENCE * 64) {
+                    // HB-1082 addendum 2: the examined budget
+                    // ran out before the list ended — the
+                    // walk used to break in silence and
+                    // return the truncated prefix as the
+                    // whole audience. An unfinished walk
+                    // proves no audience; it refuses like
+                    // every other lookup failure here.
+                    throw new errors_js_1.KernelError('messages/group-participants-failed', `the group participants for ${groupJid} exceeded the examined budget before the list ended`, {
+                        chatId: groupJid
+                    });
+                }
+                if (typeof entry !== 'string' || !isDigitUserAddress(entry) || this.isSelfAddress(entry)) {
+                    continue;
+                }
+                const canonical = canonicalSendChatId(entry);
+                const key = this.canonicalPeerId(canonical);
+                if (seen.has(key)) {
+                    continue;
+                }
+                // HB-1082 addendum 2: a valid participant
+                // past the audience cap used to be dropped
+                // in silence — a status post mentioning a
+                // 300-member group encrypted for the first
+                // 256 and resolved success, the other 44
+                // never receiving it and no signal saying
+                // so. An explicit audience of 257 refuses
+                // with invalid-input; the group expansion
+                // takes the same verdict before any
+                // encryption.
+                if (participants.length >= MAX_STATUS_AUDIENCE) {
+                    throw new errors_js_1.KernelError('messages/invalid-input', `the group participants for ${groupJid} exceed the status audience cap of ${MAX_STATUS_AUDIENCE}`, {
+                        chatId: groupJid
+                    });
+                }
+                seen.add(key);
+                participants.push(canonical);
             }
-            if (typeof entry !== 'string' || !isDigitUserAddress(entry) || this.isSelfAddress(entry)) {
-                continue;
+        }
+        catch (err) {
+            if (isKernelErrorValue(err)) {
+                throw err;
             }
-            const canonical = canonicalSendChatId(entry);
-            const key = this.canonicalPeerId(canonical);
-            if (seen.has(key)) {
-                continue;
-            }
-            seen.add(key);
-            participants.push(canonical);
-            if (participants.length >= MAX_STATUS_AUDIENCE) {
-                break;
-            }
+            throw new errors_js_1.KernelError('messages/group-participants-failed', `the group participants for ${groupJid} could not be read (an accessor threw)`, {
+                chatId: groupJid
+            });
         }
         return participants;
     }
@@ -7209,6 +7494,27 @@ class MessagesService {
             if (!seenSlots.has(slot)) {
                 seenSlots.add(slot);
                 ordered.push(device);
+            }
+        }
+        // HB-1057 addendum 8: the primary device must be IN
+        // the fan-out for its verdict to exist. A companion
+        // target whose roster (or explicit list) named
+        // only companions resolved a list with no device 0
+        // at all — the send succeeded on the companion
+        // copy alone while the account's main device never
+        // received it, with no fanout-failed event and no
+        // dead letter: addendum 7's rationale with the
+        // primary never even tried. Synthesise the primary
+        // entry from the target account (the addressed
+        // device still leads), so a primary failure always
+        // reaches the addendum 7 verdict.
+        if (!ordered.some((device) => deviceIndexOf(device) === 0)) {
+            const parsed = (0, jid_js_1.parseJid)(target);
+            if (parsed !== undefined) {
+                const primary = `${parsed.user}@${parsed.server}`;
+                if (!seenSlots.has(this.canonicalSessionPeerId(primary))) {
+                    ordered.push(primary);
+                }
             }
         }
         return ordered;
@@ -7512,10 +7818,22 @@ class MessagesService {
                 const targetDevice = deviceIndexOf(deviceJid);
                 const candidates = new Set([(0, exports.sessionPeerIdFromJid)(deviceJid)]);
                 for (const form of this.alternateFormsOf(deviceJid)) {
-                    candidates.add(sessionPeerIdOfName((0, exports.peerIdFromJid)(form), targetDevice));
+                    candidates.add(sessionPeerIdOfName(qualifiedSessionName(form), targetDevice));
                 }
-                // The legacy bare-name slot is read by the
-                // provider as device 1: it can hold this
+                // HB-684 addendum 7: the unqualified slot is
+                // deliberately NOT a send candidate — for a
+                // LID peer it may hold a same-digits
+                // phone-number peer's session, and
+                // encrypting under it is the very collision
+                // the qualification closes. The unqualified
+                // slot stays a DECRYPT candidate, where a
+                // successful decrypt proves the slot belongs
+                // to the sender; a LID peer with only a
+                // pre-qualification session re-establishes
+                // under its qualified slot from a bundle.
+                // The legacy slot is device 1 (where the
+                // provider stored bare-name sessions before
+                // HB-1027 addendum 10): it can hold this
                 // device's pre-HB-1045 session only when the
                 // device is the primary (whose old sends used
                 // the bare name) or device 1 itself. For any
@@ -7523,9 +7841,13 @@ class MessagesService {
                 // and encrypting under it would hand this
                 // device a ciphertext it cannot open (HB-1057).
                 if (targetDevice === undefined || targetDevice <= 1) {
-                    candidates.add(legacySessionPeerIdOfName((0, exports.peerIdFromJid)(deviceJid)));
+                    // HB-684 addendum 7: legacy candidates carry
+                    // their form's class qualification — the
+                    // bare legacy slot of a LID device may hold
+                    // a same-digits PN peer's session.
+                    candidates.add(legacySessionPeerIdOfName(qualifiedSessionName(deviceJid)));
                     for (const form of this.alternateFormsOf(deviceJid)) {
-                        candidates.add(legacySessionPeerIdOfName((0, exports.peerIdFromJid)(form)));
+                        candidates.add(legacySessionPeerIdOfName(qualifiedSessionName(form)));
                     }
                 }
                 candidates.delete(peerId);
@@ -7543,6 +7865,12 @@ class MessagesService {
                 // verdict.
                 let firstCandidateFailure;
                 for (const candidate of candidates) {
+                    disposedCheck();
+                    // HB-885 addendum 10 (fix1250): a reset
+                    // for this candidate slot may have
+                    // started after the head wait — never
+                    // encrypt under a slot being reset.
+                    await this.awaitPeerSessionResetsSettled(candidate);
                     disposedCheck();
                     try {
                         const encrypted = await encryptOnce(candidate);
@@ -7614,6 +7942,31 @@ class MessagesService {
                 // the canonical slot otherwise.
                 await this.resetCorruptPeer(corruptSlot ?? peerId);
                 disposedCheck();
+                // HB-636 addendum 57: the corrupt verdict on
+                // the CANONICAL slot threw before tryEncrypt
+                // ever entered its candidate walk — after
+                // the reset the slot stands in exactly the
+                // no-session state the walk exists for, so
+                // run it now: a healthy alternate/legacy
+                // session encrypts instead of dead-lettering
+                // beside it. A walk that finds only
+                // no-session (or another corrupt slot,
+                // reset here) falls through to bundle
+                // establishment below.
+                try {
+                    return await tryEncrypt();
+                }
+                catch (walkErr) {
+                    if (isCorruptSessionSignalError(walkErr)) {
+                        if (corruptSlot !== undefined && corruptSlot !== peerId) {
+                            await this.resetCorruptPeer(corruptSlot);
+                            disposedCheck();
+                        }
+                    }
+                    else if (!isNoSessionSignalError(walkErr)) {
+                        throw walkErr;
+                    }
+                }
                 const supplied = await trySuppliedBundle();
                 if (supplied !== undefined) {
                     return supplied;
@@ -7729,13 +8082,34 @@ class MessagesService {
     // the match is on the bare account name; the loop
     // re-checks because a fresh reset may start while an
     // earlier one settles.
+    // HB-885 addendum 10 (fix1250): the account match spans
+    // every linked form name — a reset tracked under the
+    // alternate-form slot (the LID digits) never matched
+    // the canonical PN name, so the wait passed and the
+    // candidate walk encrypted under the very slot being
+    // reset. The form set is re-derived each pass, so a
+    // link learned while waiting widens the match too.
     async awaitPeerSessionResetsSettled(peerId) {
         const bareName = (slot) => slot.split('.')[0];
-        const target = bareName(peerId);
         for (;;) {
+            // The slot name may carry the LID class prefix
+            // (HB-684 addendum 7): derive the account digits
+            // from either spelling, and match resets under
+            // the qualified name, the bare name, and every
+            // linked form's both spellings.
+            const bare = bareName(peerId);
+            const digits = bare.startsWith('lid-') ? bare.slice(4) : bare;
+            const targetNames = new Set([bare, digits]);
+            for (const spelling of [`${digits}@s.whatsapp.net`, `${digits}@lid`]) {
+                targetNames.add(this.canonicalPeerId(spelling));
+                for (const form of this.alternateFormsOf(spelling)) {
+                    targetNames.add((0, exports.peerIdFromJid)(form));
+                    targetNames.add(qualifiedSessionName(form));
+                }
+            }
             const pending = [];
             for (const [slot, tracked] of this.peerSessionResetsInFlight) {
-                if (bareName(slot) === target) {
+                if (targetNames.has(bareName(slot))) {
                     pending.push(tracked);
                 }
             }
@@ -7759,13 +8133,19 @@ class MessagesService {
         if (meJid === undefined) {
             return false;
         }
-        const selfIds = new Set([(0, exports.peerIdFromJid)(meJid), this.canonicalPeerId(meJid)]);
+        // HB-684 addendum 6: compare server-class-qualified
+        // identities — the bare peer name equated an
+        // unlinked LID peer sharing our phone-number digits
+        // with our own address. Linked forms still meet:
+        // the canonical and alternate spellings are
+        // qualified on both sides.
+        const selfIds = new Set([qualifiedPeerId(meJid), qualifiedPeerId(this.canonicalJid(meJid))]);
         for (const form of this.alternateFormsOf(meJid)) {
-            selfIds.add((0, exports.peerIdFromJid)(form));
+            selfIds.add(qualifiedPeerId(form));
         }
-        const candidateIds = [(0, exports.peerIdFromJid)(jid), this.canonicalPeerId(jid)];
+        const candidateIds = [qualifiedPeerId(jid), qualifiedPeerId(this.canonicalJid(jid))];
         for (const form of this.alternateFormsOf(jid)) {
-            candidateIds.push((0, exports.peerIdFromJid)(form));
+            candidateIds.push(qualifiedPeerId(form));
         }
         return candidateIds.some((candidate) => selfIds.has(candidate));
     }
@@ -7792,7 +8172,7 @@ class MessagesService {
         if (members !== undefined) {
             // Second line of the HB-762 validation for callers that
             // reach distribution without passing send()'s gate.
-            assertValidGroupMembers(members);
+            assertValidGroupMembers(members, (member) => this.canonicalSessionPeerId(member));
         }
         if (!members || members.length === 0) {
             throw new errors_js_1.KernelError('messages/group-members-required', 'a group send requires groupMembers: the sender-key distribution is encrypted per recipient and is never broadcast in the clear', { chatId: groupId });
@@ -7857,8 +8237,13 @@ class MessagesService {
             const currentForms = new Set();
             const currentNames = new Set();
             for (const member of members) {
+                // HB-684 addendum 7: qualified spellings only —
+                // a LID member's bare name/session form would
+                // excuse a departed same-digits PN holder
+                // from rotation. (For PN members the
+                // qualified name is the bare name.)
                 currentForms.add(this.canonicalPeerId(member));
-                currentForms.add((0, exports.peerIdFromJid)(member));
+                currentForms.add(qualifiedSessionName(member));
                 // HB-1045: the record is keyed by session peer
                 // id, so the holder comparison consults the
                 // member's session forms as well — a holder
@@ -7868,11 +8253,11 @@ class MessagesService {
                 currentForms.add(this.canonicalSessionPeerId(member));
                 currentForms.add((0, exports.sessionPeerIdFromJid)(member));
                 currentNames.add(this.canonicalPeerId(member));
-                currentNames.add((0, exports.peerIdFromJid)(member));
+                currentNames.add(qualifiedSessionName(member));
                 for (const alternate of this.alternateFormsOf(member)) {
-                    currentForms.add((0, exports.peerIdFromJid)(alternate));
-                    currentForms.add(sessionPeerIdOfName((0, exports.peerIdFromJid)(alternate), deviceIndexOf(member)));
-                    currentNames.add((0, exports.peerIdFromJid)(alternate));
+                    currentForms.add(qualifiedSessionName(alternate));
+                    currentForms.add(sessionPeerIdOfName(qualifiedSessionName(alternate), deviceIndexOf(member)));
+                    currentNames.add(qualifiedSessionName(alternate));
                 }
             }
             const isCurrentHolder = (holder) => currentForms.has(holder) || currentNames.has(holder.replace(/\.\d+$/, ''));
@@ -8194,6 +8579,12 @@ class MessagesService {
             const bundleKeys = [
                 peerId,
                 (0, exports.sessionPeerIdFromJid)(member),
+                // HB-684 addendum 7: alternate forms key by
+                // their class-qualified session names too —
+                // the bare-name keys stay honoured below for
+                // hosts that keyed bundles before the
+                // qualification.
+                ...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName(qualifiedSessionName(form), memberDevice)),
                 ...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName((0, exports.peerIdFromJid)(form), memberDevice)),
                 this.canonicalPeerId(member),
                 (0, exports.peerIdFromJid)(member),
@@ -8235,6 +8626,117 @@ class MessagesService {
                 });
             }
             attempts += 1;
+            // HB-636 addendum 57: the legacy/alternate
+            // candidate walk, shared by the no-session and
+            // corrupt branches — after a corrupt reset the
+            // canonical slot stands in exactly the
+            // no-session state this walk exists for, yet
+            // the corrupt branch used to skip it and
+            // dead-letter beside a healthy alternate slot.
+            const walkAlternateSlots = async () => {
+                if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+                    throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                        chatId: groupId
+                    });
+                }
+                let walked;
+                let walkFailure;
+                // The legacy bare-name slot is read by the
+                // provider as device 1, so it can hold
+                // this member device's pre-HB-1045
+                // session only for the primary device or
+                // device 1; for another companion it
+                // would encrypt under device 1's session
+                // (HB-1057).
+                const memberDeviceIndex = deviceIndexOf(member);
+                const legacyCandidates = memberDeviceIndex === undefined || memberDeviceIndex <= 1
+                    ? new Set([
+                        legacySessionPeerIdOfName(this.canonicalPeerId(member)),
+                        // HB-684 addendum 7: the member's own
+                        // class-qualified legacy slot — the
+                        // bare legacy slot of a LID member may
+                        // hold a same-digits PN peer's session.
+                        legacySessionPeerIdOfName(qualifiedSessionName(member))
+                    ])
+                    : new Set();
+                legacyCandidates.delete(peerId);
+                // HB-636 addendum 49: the distribution walk
+                // continues past a per-slot failure like
+                // the 1:1 walk — a corrupt legacy slot is
+                // reset and the NEXT candidate tried, and
+                // a generic failure is recorded instead of
+                // aborting the walk before a healthy slot.
+                for (const legacy of legacyCandidates) {
+                    // HB-885 addendum 10 (fix1250): the
+                    // per-candidate reset wait, as on the
+                    // 1:1 walk.
+                    await this.awaitPeerSessionResetsSettled(legacy);
+                    try {
+                        walked = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(legacy, protoBytes));
+                        break;
+                    }
+                    catch (legacyErr) {
+                        // HB-636 addendum 36: a corrupt legacy
+                        // slot is deterministic like a corrupt
+                        // canonical slot — reset it and fall
+                        // through to the supplied-bundle /
+                        // fetch establishment below instead of
+                        // rethrowing it as a transient failure
+                        // the budgets re-encrypt against
+                        // forever without ever resetting.
+                        if (isCorruptSessionSignalError(legacyErr)) {
+                            await this.resetCorruptPeer(legacy);
+                            continue;
+                        }
+                        if (!isNoSessionSignalError(legacyErr)) {
+                            walkFailure ??= legacyErr;
+                        }
+                    }
+                }
+                if (walked === undefined) {
+                    // HB-549 addendum 17: the alternate-form
+                    // slots are tried next, mirroring the 1:1
+                    // path — a session established under the
+                    // member's linked spelling before the link
+                    // was learned sits there, and refusing
+                    // no-session dead-lettered the group send
+                    // while that session was alive. A corrupt
+                    // alternate slot is reset and the walk
+                    // falls through to bundle establishment.
+                    if (this.disposed || generations.some((generation) => generation !== this.generation)) {
+                        throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
+                            chatId: groupId
+                        });
+                    }
+                    const alternateCandidates = new Set([
+                        (0, exports.sessionPeerIdFromJid)(member),
+                        ...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName(qualifiedSessionName(form), memberDeviceIndex))
+                    ]);
+                    alternateCandidates.delete(peerId);
+                    for (const legacy of legacyCandidates) {
+                        alternateCandidates.delete(legacy);
+                    }
+                    for (const alternate of alternateCandidates) {
+                        await this.awaitPeerSessionResetsSettled(alternate);
+                        try {
+                            walked = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(alternate, protoBytes));
+                            break;
+                        }
+                        catch (alternateErr) {
+                            // HB-636 addendum 49: continue the
+                            // walk like the legacy loop above.
+                            if (isCorruptSessionSignalError(alternateErr)) {
+                                await this.resetCorruptPeer(alternate);
+                                continue;
+                            }
+                            if (!isNoSessionSignalError(alternateErr)) {
+                                walkFailure ??= alternateErr;
+                            }
+                        }
+                    }
+                }
+                return { encrypted: walked, walkFailure };
+            };
             try {
                 let encrypted;
                 try {
@@ -8267,92 +8769,9 @@ class MessagesService {
                                 chatId: groupId
                             });
                         }
-                        // The legacy bare-name slot is read by the
-                        // provider as device 1, so it can hold
-                        // this member device's pre-HB-1045
-                        // session only for the primary device or
-                        // device 1; for another companion it
-                        // would encrypt under device 1's session
-                        // (HB-1057).
-                        const memberDeviceIndex = deviceIndexOf(member);
-                        const legacyCandidates = memberDeviceIndex === undefined || memberDeviceIndex <= 1
-                            ? new Set([
-                                legacySessionPeerIdOfName(this.canonicalPeerId(member)),
-                                legacySessionPeerIdOfName((0, exports.peerIdFromJid)(member))
-                            ])
-                            : new Set();
-                        legacyCandidates.delete(peerId);
-                        // HB-636 addendum 49: the distribution walk
-                        // continues past a per-slot failure like
-                        // the 1:1 walk — a corrupt legacy slot is
-                        // reset and the NEXT candidate tried, and
-                        // a generic failure is recorded instead of
-                        // aborting the walk before a healthy slot.
-                        let walkFailure;
-                        for (const legacy of legacyCandidates) {
-                            try {
-                                encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(legacy, protoBytes));
-                                break;
-                            }
-                            catch (legacyErr) {
-                                // HB-636 addendum 36: a corrupt legacy
-                                // slot is deterministic like a corrupt
-                                // canonical slot — reset it and fall
-                                // through to the supplied-bundle /
-                                // fetch establishment below instead of
-                                // rethrowing it as a transient failure
-                                // the budgets re-encrypt against
-                                // forever without ever resetting.
-                                if (isCorruptSessionSignalError(legacyErr)) {
-                                    await this.resetCorruptPeer(legacy);
-                                    continue;
-                                }
-                                if (!isNoSessionSignalError(legacyErr)) {
-                                    walkFailure ??= legacyErr;
-                                }
-                            }
-                        }
-                        if (encrypted === undefined) {
-                            // HB-549 addendum 17: the alternate-form
-                            // slots are tried next, mirroring the 1:1
-                            // path — a session established under the
-                            // member's linked spelling before the link
-                            // was learned sits there, and refusing
-                            // no-session dead-lettered the group send
-                            // while that session was alive. A corrupt
-                            // alternate slot is reset and the walk
-                            // falls through to bundle establishment.
-                            if (this.disposed || generations.some((generation) => generation !== this.generation)) {
-                                throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
-                                    chatId: groupId
-                                });
-                            }
-                            const alternateCandidates = new Set([
-                                (0, exports.sessionPeerIdFromJid)(member),
-                                ...this.alternateFormsOf(member).map((form) => sessionPeerIdOfName((0, exports.peerIdFromJid)(form), memberDeviceIndex))
-                            ]);
-                            alternateCandidates.delete(peerId);
-                            for (const legacy of legacyCandidates) {
-                                alternateCandidates.delete(legacy);
-                            }
-                            for (const alternate of alternateCandidates) {
-                                try {
-                                    encrypted = await this.signalCall('encrypt-failed', 'failed to encrypt for peer', () => this.signal.encryptForPeer(alternate, protoBytes));
-                                    break;
-                                }
-                                catch (alternateErr) {
-                                    // HB-636 addendum 49: continue the
-                                    // walk like the legacy loop above.
-                                    if (isCorruptSessionSignalError(alternateErr)) {
-                                        await this.resetCorruptPeer(alternate);
-                                        continue;
-                                    }
-                                    if (!isNoSessionSignalError(alternateErr)) {
-                                        walkFailure ??= alternateErr;
-                                    }
-                                }
-                            }
-                        }
+                        const walked = await walkAlternateSlots();
+                        encrypted = walked.encrypted;
+                        const walkFailure = walked.walkFailure;
                         if (encrypted !== undefined) {
                             // The legacy or alternate slot supplied
                             // the session: fall through to the
@@ -8455,14 +8874,20 @@ class MessagesService {
                         // send) budgets re-encrypting against the
                         // same broken record.
                         await this.resetCorruptPeer(peerId);
-                        // HB-636 addendum 36: after the reset the
+                        // HB-636 addendum 57: after the reset the
                         // slot stands in the no-session state, so
-                        // the caller's supplied bundle is tried
-                        // first — the same order the no-session
-                        // branch uses — instead of depending on
-                        // a fetch alone while a valid supplied
-                        // bundle sat unconsulted.
-                        const suppliedBundle = lookupSuppliedBundle();
+                        // the candidate walk runs before any
+                        // bundle establishment — a healthy
+                        // alternate/legacy session distributes
+                        // instead of dead-lettering beside it.
+                        const walkedAfterReset = await walkAlternateSlots();
+                        encrypted = walkedAfterReset.encrypted;
+                        // HB-636 addendum 36: the caller's supplied
+                        // bundle is tried next — the same order
+                        // the no-session branch uses — instead of
+                        // depending on a fetch alone while a
+                        // valid supplied bundle sat unconsulted.
+                        const suppliedBundle = encrypted === undefined ? lookupSuppliedBundle() : undefined;
                         if (suppliedBundle !== undefined) {
                             if (this.disposed || generations.some((generation) => generation !== this.generation)) {
                                 throw new errors_js_1.KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
@@ -8508,6 +8933,14 @@ class MessagesService {
                             }
                         }
                         if (encrypted === undefined) {
+                            // HB-636 addendum 57: a recorded
+                            // per-slot generic failure from the
+                            // post-reset walk keeps its own
+                            // transient verdict (addendum 49),
+                            // not the flattened permanent one.
+                            if (walkedAfterReset.walkFailure !== undefined) {
+                                throw walkedAfterReset.walkFailure;
+                            }
                             throw new errors_js_1.KernelError('messages/no-session', `the stored signal session for group member ${member} is corrupt and was reset; a fresh session must be established before distributing`, { chatId: groupId, cause: errorCodeOf(err) });
                         }
                     }
@@ -9180,8 +9613,13 @@ class MessagesService {
         // reset OUR OWN session and draw a retry receipt to
         // ourselves. Canonicalising both sides through the identity
         // map recognises every linked form of our own address.
+        // HB-684 addendum 6: the bare-name leg is
+        // server-class-qualified — an unlinked LID peer
+        // sharing our phone-number digits is a peer, not
+        // our echo; linked cross-form echoes still meet
+        // through the canonical leg.
         const fromSelf = meJid !== undefined &&
-            ((0, exports.peerIdFromJid)(sender) === (0, exports.peerIdFromJid)(meJid) || this.canonicalJid(sender) === this.canonicalJid(meJid));
+            (qualifiedPeerId(sender) === qualifiedPeerId(meJid) || this.canonicalJid(sender) === this.canonicalJid(meJid));
         // HB-1018 add. 5: a whitespace-bearing recipient passed
         // the length-only check and committed the echo under a
         // ghost chat; fall back to chatId, as for a missing one.
@@ -9304,7 +9742,12 @@ class MessagesService {
         // payload, never the signal enc — selecting it routed
         // the stanza to signal/unsupported-kind and shadowed
         // the genuine msg enc behind it, losing the message.
-        const encPinned = pinned.find((entry) => entry !== botPinned && !entry.msmsgTyped && entry.tag === 'enc' && entry.bytes);
+        // HB-609 addendum 125 (fix1247): every bytes-carrying
+        // enc candidate is kept in document order — the
+        // decrypt dispatch below iterates them, so a broken
+        // first enc no longer shadows a genuine second one.
+        const encCandidates = pinned.filter((entry) => entry !== botPinned && !entry.msmsgTyped && entry.tag === 'enc' && entry.bytes);
+        const encPinned = encCandidates[0];
         const encNode = encPinned?.node;
         // HB-1064: the hidden decrypt-failure shape — a
         // stanza typed `reaction`, or an enc child carrying
@@ -9446,13 +9889,69 @@ class MessagesService {
                 // already at the cap is not attempted (and
                 // not re-announced) again.
                 const botOnlyPendingKey = this.botPendingKeyOf(commitChatId, canonicalSender, id);
-                if (this.botMsmsgFailedAttemptsOf(botOnlyPendingKey) >= MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
+                // HB-1038 addendum 11: the bot-only cap floors on a
+                // durable attempts record, like the signal+bot
+                // pending twin (addendum 8) — the in-memory count
+                // alone reset on restart, so a permanently wrong
+                // secret plus a restart before the cap failed
+                // open without bound and the dead letter never
+                // landed. The record carries the spent attempts
+                // only (no botMsmsg commit flag, no pending flag):
+                // it is cap bookkeeping in the slot the success
+                // marker will overwrite.
+                let durableBotAttempts = 0;
+                try {
+                    // HB-1038 addendum 12: the durable floor
+                    // consults the hosted/plain twins too —
+                    // attempts spent under the other spelling
+                    // are the same payload's attempts, and
+                    // reading only the arriving spelling let
+                    // alternating redeliveries halve the
+                    // floor on every other delivery.
+                    const attemptsChats = new Set([commitChatId, ...this.hostedEquivalentForms(commitChatId)]);
+                    for (const form of [...attemptsChats]) {
+                        const bare = deviceStrippedJid(form);
+                        if (bare !== undefined) {
+                            attemptsChats.add(bare);
+                        }
+                    }
+                    for (const attemptsChat of attemptsChats) {
+                        const attemptsRecord = await this.storeGetInbound(attemptsChat, id);
+                        if (attemptsRecord !== undefined &&
+                            attemptsRecord.fromMe === fromSelf &&
+                            this.storedSenderMatches(attemptsRecord.from, sender, canonicalSender)) {
+                            const spent = attemptsRecord.botMsmsgPendingAttempts;
+                            if (typeof spent === 'number' && Number.isInteger(spent) && spent > durableBotAttempts) {
+                                durableBotAttempts = spent;
+                            }
+                        }
+                    }
+                }
+                catch {
+                    // The in-process count still bounds this process;
+                    // the durable floor is best-effort like the flag.
+                }
+                if (Math.max(this.botMsmsgFailedAttemptsOf(botOnlyPendingKey), durableBotAttempts) >= MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
                     return;
                 }
                 const botOutcome = await this.decryptBotMsmsg(botNode, chatId, id, sender, undefined, hiddenDecryptFail);
-                const noteBotOnlyFailure = () => {
-                    const attempts = this.botMsmsgFailedAttemptsOf(botOnlyPendingKey) + 1;
+                const noteBotOnlyFailure = async () => {
+                    const attempts = Math.max(this.botMsmsgFailedAttemptsOf(botOnlyPendingKey), durableBotAttempts) + 1;
                     this.setBotMsmsgFailedAttempts(botOnlyPendingKey, attempts);
+                    try {
+                        await this.storeUpsert(commitChatId, {
+                            id,
+                            chatId: commitChatId,
+                            from: sender,
+                            fromMe: fromSelf,
+                            content: { text: '' },
+                            timestamp: this.safeNow(),
+                            botMsmsgPendingAttempts: attempts
+                        });
+                    }
+                    catch {
+                        // Best-effort durability, as above.
+                    }
                     if (attempts < MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
                         return false;
                     }
@@ -9470,7 +9969,7 @@ class MessagesService {
                     if (this.disposed || handlerGeneration !== this.generation) {
                         return client_js_1.ACK_DECLINED;
                     }
-                    return noteBotOnlyFailure() ? undefined : client_js_1.ACK_DECLINED;
+                    return (await noteBotOnlyFailure()) ? undefined : client_js_1.ACK_DECLINED;
                 }
                 if (botOutcome === 'unavailable' || (botOutcome === undefined && this.botMessageSecret !== undefined)) {
                     // HB-1038 addendum 9: a transiently
@@ -9594,8 +10093,16 @@ class MessagesService {
                         this.announceBotMsmsg(botOutcome, commitChatId, id, sender);
                     }
                     // HB-698 addendum 47: announce complete
-                    // — clear the durable marker.
-                    await this.clearAnnouncePending({ id, chatId: commitChatId, from: sender, fromMe: fromSelf, content: { text: botOutcome.text }, timestamp: this.safeNow(), botMsmsg: true });
+                    // — clear the durable marker. The clear
+                    // keys on the committed record itself:
+                    // a freshly built copy carries a new
+                    // timestamp, the same-record check
+                    // refused it once an await landed
+                    // between commit and clear, and the
+                    // standing marker re-announced the
+                    // payload after a restart.
+                    const committedBot = await this.storeGetInbound(commitChatId, id).catch(() => undefined);
+                    await this.clearAnnouncePending(committedBot ?? { id, chatId: commitChatId, from: sender, fromMe: fromSelf, content: { text: botOutcome.text }, timestamp: this.safeNow(), botMsmsg: true });
                     return;
                 }
             }
@@ -9745,6 +10252,29 @@ class MessagesService {
                         committedChats.add(bare);
                     }
                 }
+                // HB-627 addendum 28: the durable tier is
+                // spelling-exact per chat, and the set above
+                // never named the hosted/plain twin — a
+                // message committed under the hosted
+                // spelling was invisible to the plain
+                // spelling's post-restart redelivery, which
+                // fell into the decrypt path, failed on the
+                // consumed key, and struck a healthy session
+                // to escalation. The in-memory tier survived
+                // through canonicalisation; the durable
+                // lookup now consults the hosted twins too
+                // (storedSenderMatches was already
+                // hosted-aware — the chat set was the blind
+                // side).
+                for (const form of [...committedChats]) {
+                    for (const twin of this.hostedEquivalentForms(form)) {
+                        committedChats.add(twin);
+                        const bareTwin = deviceStrippedJid(twin);
+                        if (bareTwin !== undefined) {
+                            committedChats.add(bareTwin);
+                        }
+                    }
+                }
                 for (const chat of committedChats) {
                     const stored = await this.storeGetInbound(chat, id);
                     // Sender-matched (HB-627 addendum 5): the check
@@ -9880,28 +10410,7 @@ class MessagesService {
                 return;
             }
         }
-        const encTypeAttr = attrString(encNode, 'type');
-        const encType = encTypeAttr ?? 'msg';
-        // A sender-key distribution in the clear: the chain key inside
-        // would be visible to anyone routing the stanza, including the
-        // server. Refuse it outright — distributions only arrive
-        // encrypted inside an authenticated 1:1 session (decrypted
-        // below), never as a plaintext group stanza. Real group
-        // ciphertext does not parse as a distribution shape, so the
-        // check cannot misroute it.
         let parsed;
-        if (isGroup && encType === 'skmsg') {
-            try {
-                const candidate = (0, message_proto_js_1.parseMessageProto)(encNode.content);
-                if ('senderKeyDistribution' in candidate.content) {
-                    this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/plaintext-distribution-rejected', ...(hiddenDecryptFail ? { hidden: true } : {}) });
-                    return;
-                }
-            }
-            catch {
-                // Not a distribution stanza: fall through to decryption.
-            }
-        }
         if (parsed === undefined) {
             // Disposal during the committed-check await (HB-698
             // addendum 16): decrypting from a dead service consumes
@@ -9910,40 +10419,19 @@ class MessagesService {
             if (this.disposed || handlerGeneration !== this.generation) {
                 return;
             }
-            // A 1:1 enc stanza with NO type attribute (HB-609
-            // addendum 12): the default above silently routes it as
-            // a ratchet ('msg') body, so a VALID pkmsg body fails
-            // decryption as a session failure and three such
-            // stanzas reset a healthy session. An absent kind is a
-            // pre-decrypt validation failure, exactly like an
-            // unknown kind (addendum 3): surfaced, never counted.
-            // The group path ignores the kind entirely, so it is
-            // exempt; an own-device echo stays silent, as on the
-            // decrypt-failure path below.
-            if (!isGroup && encTypeAttr === undefined) {
-                if (!fromSelf) {
-                    this.noteValidationFailure(chatId, id, 'signal/unsupported-kind', hiddenDecryptFail);
-                }
-                return;
-            }
-            // HB-609 addendum 56: the group path ignored the
-            // enc type entirely — a bogus, missing, or 1:1
-            // ('pkmsg'/'msg') type on a group stanza decrypted
-            // as sender-key ciphertext. Group ciphertext is
-            // 'skmsg' by construction; anything else is the
-            // same pre-decrypt validation failure as above.
-            if (isGroup && encTypeAttr !== 'skmsg') {
-                if (!fromSelf) {
-                    this.noteValidationFailure(chatId, id, 'signal/unsupported-kind', hiddenDecryptFail);
-                }
-                return;
-            }
-            let plaintext;
-            try {
+            // HB-609 addendum 125 (fix1247): one decrypt attempt
+            // for one enc candidate — the canonical decrypt with
+            // its alternate-form fallbacks. A success returns the
+            // plaintext (and leaves senderPeerId on the slot that
+            // recovered it); a failure throws its verdict and
+            // leaves senderPeerId untouched, so the next
+            // candidate starts from the same state.
+            const attemptEncDecrypt = async (candidateNode, candidateType) => {
+                const candidateBody = candidateNode.content;
                 try {
-                    plaintext = await this.decryptBounded(isGroup
-                        ? this.signal.decryptFromGroup(chatId, senderPeerId, encNode.content)
-                        : this.signal.decryptFromPeer(senderPeerId, encType, encNode.content));
+                    return await this.decryptBounded(isGroup
+                        ? this.signal.decryptFromGroup(chatId, senderPeerId, candidateBody)
+                        : this.signal.decryptFromPeer(senderPeerId, candidateType, candidateBody));
                 }
                 catch (firstErr) {
                     // Alternate-form fallback (HB-549 addenda 6–7): a
@@ -10010,7 +10498,7 @@ class MessagesService {
                     // can mint a pin under an alternate form.
                     const peerFallback = firstCode === 'signal/no-session' ||
                         firstCode === 'signal/corrupt-session' ||
-                        (encType === 'msg' && firstCode === 'signal/decrypt-failed');
+                        (candidateType === 'msg' && firstCode === 'signal/decrypt-failed');
                     const fallbackApplies = rawPeerId !== senderPeerId &&
                         ((!isGroup && peerFallback) ||
                             (isGroup &&
@@ -10019,12 +10507,12 @@ class MessagesService {
                         let rawErr;
                         let rawAttempted = false;
                         let recovered;
-                        if (isGroup || (await this.fallbackSlotMayDecrypt(rawPeerId, encType))) {
+                        if (isGroup || (await this.fallbackSlotMayDecrypt(rawPeerId, candidateType))) {
                             rawAttempted = true;
                             try {
                                 recovered = await this.decryptBounded(isGroup
-                                    ? this.signal.decryptFromGroup(chatId, rawPeerId, encNode.content)
-                                    : this.signal.decryptFromPeer(rawPeerId, encType, encNode.content));
+                                    ? this.signal.decryptFromGroup(chatId, rawPeerId, candidateBody)
+                                    : this.signal.decryptFromPeer(rawPeerId, candidateType, candidateBody));
                                 senderPeerId = rawPeerId;
                             }
                             catch (err) {
@@ -10032,7 +10520,7 @@ class MessagesService {
                             }
                         }
                         if (recovered !== undefined) {
-                            plaintext = recovered;
+                            return recovered;
                         }
                         else {
                             // HB-1045: both per-device slots proved
@@ -10052,16 +10540,58 @@ class MessagesService {
                             const legacyApplies = legacyPeerId !== rawPeerId &&
                                 legacyPeerId !== senderPeerId &&
                                 (!rawAttempted || errorCodeOf(rawErr) === (isGroup ? 'signal/no-sender-key' : 'signal/no-session'));
-                            if (!legacyApplies || (!isGroup && !(await this.fallbackSlotMayDecrypt(legacyPeerId, encType)))) {
+                            // HB-684 addendum 7: a LID sender's chain
+                            // established before the class
+                            // qualification sits in the unqualified
+                            // per-device slot, not the device-1
+                            // legacy slot — consulted first, under
+                            // the same state-absent gate, so the
+                            // qualification does not orphan it.
+                            const unqualifiedPeerId = sessionPeerIdOfName((0, exports.peerIdFromJid)(canonicalSenderJid), deviceIndexOf(sender));
+                            if (unqualifiedPeerId !== rawPeerId &&
+                                unqualifiedPeerId !== senderPeerId &&
+                                unqualifiedPeerId !== legacyPeerId &&
+                                (!rawAttempted || errorCodeOf(rawErr) === (isGroup ? 'signal/no-sender-key' : 'signal/no-session')) &&
+                                (isGroup || (await this.fallbackSlotMayDecrypt(unqualifiedPeerId, candidateType)))) {
+                                try {
+                                    return await this.decryptBounded(isGroup
+                                        ? this.signal.decryptFromGroup(chatId, unqualifiedPeerId, candidateBody)
+                                        : this.signal.decryptFromPeer(unqualifiedPeerId, candidateType, candidateBody));
+                                    senderPeerId = unqualifiedPeerId;
+                                }
+                                catch (unqualifiedErr) {
+                                    if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(unqualifiedErr))) {
+                                        throw unqualifiedErr;
+                                    }
+                                    // Not this slot either — the legacy
+                                    // attempt below keeps its verdict.
+                                }
+                            }
+                            if (!legacyApplies || (!isGroup && !(await this.fallbackSlotMayDecrypt(legacyPeerId, candidateType)))) {
                                 throw rawAttempted ? rawErr : firstErr;
                             }
                             try {
-                                plaintext = await this.decryptBounded(isGroup
-                                    ? this.signal.decryptFromGroup(chatId, legacyPeerId, encNode.content)
-                                    : this.signal.decryptFromPeer(legacyPeerId, encType, encNode.content));
+                                return await this.decryptBounded(isGroup
+                                    ? this.signal.decryptFromGroup(chatId, legacyPeerId, candidateBody)
+                                    : this.signal.decryptFromPeer(legacyPeerId, candidateType, candidateBody));
                                 senderPeerId = legacyPeerId;
                             }
-                            catch {
+                            catch (legacyErr) {
+                                // HB-549 addendum 18: a liveness
+                                // failure on the legacy attempt is
+                                // not "not this slot" — the
+                                // operation timed out and may still
+                                // be running against that slot's
+                                // state, so the verdict is the
+                                // timeout (the addendum-16
+                                // alternate-form rule), never the
+                                // load-phase failure that draws a
+                                // retry receipt over it. A settled
+                                // legacy failure keeps the
+                                // established propagation.
+                                if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(legacyErr))) {
+                                    throw legacyErr;
+                                }
                                 throw rawAttempted ? rawErr : firstErr;
                             }
                         }
@@ -10120,8 +10650,12 @@ class MessagesService {
                         const senderDevice = deviceIndexOf(sender);
                         const alternateCandidates = new Set();
                         for (const form of this.alternateFormsOf(sender)) {
-                            alternateCandidates.add(sessionPeerIdOfName((0, exports.peerIdFromJid)(form), senderDevice));
+                            alternateCandidates.add(sessionPeerIdOfName(qualifiedSessionName(form), senderDevice));
                         }
+                        // HB-684 addendum 7: the pre-qualification
+                        // unqualified slot closes the list beside
+                        // the device-1 legacy slot.
+                        alternateCandidates.add(sessionPeerIdOfName((0, exports.peerIdFromJid)(canonicalSenderJid), senderDevice));
                         alternateCandidates.add(legacySessionPeerIdOfName((0, exports.peerIdFromJid)(canonicalSenderJid)));
                         alternateCandidates.delete(senderPeerId);
                         for (const alternatePeerId of alternateCandidates) {
@@ -10130,13 +10664,13 @@ class MessagesService {
                             // the envelope identity under this
                             // alternate form — skip the slot instead;
                             // the canonical failure stands.
-                            if (!isGroup && !(await this.fallbackSlotMayDecrypt(alternatePeerId, encType))) {
+                            if (!isGroup && !(await this.fallbackSlotMayDecrypt(alternatePeerId, candidateType))) {
                                 continue;
                             }
                             try {
                                 recovered = await this.decryptBounded(isGroup
-                                    ? this.signal.decryptFromGroup(chatId, alternatePeerId, encNode.content)
-                                    : this.signal.decryptFromPeer(alternatePeerId, encType, encNode.content));
+                                    ? this.signal.decryptFromGroup(chatId, alternatePeerId, candidateBody)
+                                    : this.signal.decryptFromPeer(alternatePeerId, candidateType, candidateBody));
                                 recoveredPeerId = alternatePeerId;
                                 break;
                             }
@@ -10150,13 +10684,84 @@ class MessagesService {
                         if (recovered === undefined) {
                             throw livenessErr ?? firstErr;
                         }
-                        plaintext = recovered;
                         senderPeerId = recoveredPeerId;
+                        return recovered;
                     }
                     else {
                         throw firstErr;
                     }
                 }
+            };
+            // HB-609 addendum 125 (fix1247): iterate the enc
+            // candidates in document order. A candidate whose
+            // type fails the pre-decrypt validation, or whose
+            // decrypt fails with a verdict that consumed no
+            // session state (ENC_CANDIDATE_RETRY_CODES), yields
+            // to the next candidate; the failure accounting
+            // below runs once, on the LAST candidate's verdict,
+            // so a broken first enc neither loses the message
+            // nor strikes the healthy session when a later
+            // candidate decrypts.
+            let plaintext;
+            try {
+                let decrypted;
+                let lastEncFailure;
+                let candidatesAttempted = 0;
+                for (const candidate of encCandidates) {
+                    if (candidatesAttempted >= MAX_ENC_CANDIDATES) {
+                        break;
+                    }
+                    candidatesAttempted += 1;
+                    const candidateNode = candidate.node;
+                    const candidateTypeAttr = attrString(candidateNode, 'type');
+                    const candidateType = candidateTypeAttr ?? 'msg';
+                    // A sender-key distribution in the clear: the
+                    // chain key inside would be visible to anyone
+                    // routing the stanza, including the server.
+                    // Refuse it outright — distributions only
+                    // arrive encrypted inside an authenticated
+                    // 1:1 session (decrypted below), never as a
+                    // plaintext group stanza. Real group
+                    // ciphertext does not parse as a distribution
+                    // shape, so the check cannot misroute it.
+                    if (isGroup && candidateType === 'skmsg') {
+                        try {
+                            const distributionCandidate = (0, message_proto_js_1.parseMessageProto)(candidateNode.content);
+                            if ('senderKeyDistribution' in distributionCandidate.content) {
+                                this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/plaintext-distribution-rejected', ...(hiddenDecryptFail ? { hidden: true } : {}) });
+                                return;
+                            }
+                        }
+                        catch {
+                            // Not a distribution stanza: fall through to decryption.
+                        }
+                    }
+                    // A 1:1 enc candidate with NO type attribute
+                    // (HB-609 addendum 12) and a group candidate
+                    // whose type is not 'skmsg' (addendum 56) are
+                    // pre-decrypt validation failures for THIS
+                    // candidate: surfaced through the failure
+                    // accounting below only when no candidate
+                    // decrypts, never counted as a strike.
+                    if ((!isGroup && candidateTypeAttr === undefined) || (isGroup && candidateTypeAttr !== 'skmsg')) {
+                        lastEncFailure = new errors_js_1.KernelError('signal/unsupported-kind', 'the enc candidate carries no usable ciphertext kind', {});
+                        continue;
+                    }
+                    try {
+                        decrypted = await attemptEncDecrypt(candidateNode, candidateType);
+                        break;
+                    }
+                    catch (candidateErr) {
+                        lastEncFailure = candidateErr;
+                        if (!ENC_CANDIDATE_RETRY_CODES.has(errorCodeOf(candidateErr))) {
+                            break;
+                        }
+                    }
+                }
+                if (decrypted === undefined) {
+                    throw lastEncFailure ?? new errors_js_1.KernelError('signal/unsupported-kind', 'the stanza carried no usable enc candidate', {});
+                }
+                plaintext = decrypted;
             }
             catch (err) {
                 // An own-device echo that does not decrypt is the
@@ -10266,6 +10871,33 @@ class MessagesService {
                         await this.noteMacValidationFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hiddenDecryptFail);
                         return;
                     }
+                    // HB-609 addendum 117: a group signature
+                    // failure takes persistence accounting
+                    // instead of the plain validation surface
+                    // — below the threshold it behaves exactly
+                    // like one (and declines the ack, because
+                    // the re-distribution that heals a
+                    // diverged stored signing key may still be
+                    // in flight; a signature failure consumed
+                    // no chain material, so the redelivery
+                    // decrypts once it lands), at the
+                    // threshold it escalates like a group
+                    // load-phase run. Under a watchdog
+                    // inversion the predecessor still in
+                    // flight may be that very re-distribution,
+                    // so the failure is surfaced but never
+                    // counted.
+                    if (isGroupSignatureFailure(err) && (0, identity_js_1.classifyAddress)(chatId) === 'group') {
+                        if (orderInverted) {
+                            this.noteValidationFailure(chatId, id, code, hiddenDecryptFail);
+                            return client_js_1.ACK_DECLINED;
+                        }
+                        const signatureFailures = this.noteGroupSignatureFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hiddenDecryptFail);
+                        if (signatureFailures < DECRYPT_FAILURE_ESCALATION_THRESHOLD) {
+                            return client_js_1.ACK_DECLINED;
+                        }
+                        return;
+                    }
                     // HB-609 addendum 83: a group load-phase
                     // failure (no sender-key state, or a
                     // corrupt one) takes persistence
@@ -10297,9 +10929,21 @@ class MessagesService {
                         // about to make readable. Once the
                         // run escalates, the verdict stands
                         // and the stanza acks away.
-                        const groupFailures = this.noteGroupLoadPhaseFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hiddenDecryptFail);
-                        const groupThreshold = code === 'signal/corrupt-sender-key-state' ? 1 : DECRYPT_FAILURE_ESCALATION_THRESHOLD;
-                        if (groupFailures < groupThreshold) {
+                        // HB-540 addendum 5: the escalation
+                        // threshold and the decline budget
+                        // are different verdicts — corrupt
+                        // state escalates at the first
+                        // failure, but its ack-away used to
+                        // ride that same threshold of 1, so
+                        // a wire inversion (ciphertext ahead
+                        // of its healing distribution) acked
+                        // the message away before the heal
+                        // landed. The decline budget below
+                        // is per message (HB-609 addendum
+                        // 121) and binds every load-phase
+                        // class alike.
+                        this.noteGroupLoadPhaseFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hiddenDecryptFail);
+                        if (await this.groupLoadPhaseDeclines(chatId, id, canonicalSenderJid, senderPeerId, code)) {
                             return client_js_1.ACK_DECLINED;
                         }
                         return;
@@ -10347,6 +10991,31 @@ class MessagesService {
                 // receipt answers a broadcast poster exactly as
                 // a 1:1 peer — the session that is missing is
                 // the poster's peer session either way.
+                // HB-627 addendum 30: the group corrupt
+                // skipped-key verdict is a heal-class load
+                // failure, not a strike. The engine evicts
+                // the corrupt slot so a redelivery draws
+                // redistribution — but the group exclusion
+                // below dropped the verdict into the strike
+                // counter: acked away on the first failure,
+                // no receipt, no redelivery provoked, the
+                // heal surface never reached. It takes the
+                // group load-phase accounting instead:
+                // persistence without a strike, declines
+                // under the per-message budget, and the
+                // participant-named recovery receipt at
+                // the ack-away point.
+                if (code === 'signal/corrupt-skipped-key' && (0, identity_js_1.classifyAddress)(chatId) === 'group') {
+                    if (orderInverted) {
+                        this.noteValidationFailure(chatId, id, code, hiddenDecryptFail);
+                        return client_js_1.ACK_DECLINED;
+                    }
+                    this.noteGroupLoadPhaseFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hiddenDecryptFail);
+                    if (await this.groupLoadPhaseDeclines(chatId, id, canonicalSenderJid, senderPeerId, code)) {
+                        return client_js_1.ACK_DECLINED;
+                    }
+                    return;
+                }
                 if (DECRYPT_LOAD_PHASE_RECEIPT_CODES.has(code) && (0, identity_js_1.classifyAddress)(chatId) !== 'group') {
                     this.noteValidationFailure(chatId, id, code, hiddenDecryptFail);
                     await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
@@ -10447,6 +11116,16 @@ class MessagesService {
                 // healed, so the persistence evidence is
                 // spent.
                 this.deleteGroupLoadFailureCount(key);
+                // HB-609 addendum 117: the success breaks
+                // the group signature run too — the stored
+                // signing key verifies again, so the
+                // divergence evidence is spent.
+                this.deleteGroupSignatureFailureCount(key);
+                // HB-609 addendum 121: this message's
+                // decline budget is spent with it — a
+                // later redelivery under the same id
+                // starts a fresh budget.
+                this.deleteGroupDeclineCount(`${key}\n${id}`);
             }
             // HB-609 addendum 69: the message decrypted, so its
             // retry-stamp series is over — a later receipt for
@@ -11483,9 +12162,14 @@ class MessagesService {
     failureKeysFor(chatId, canonicalSenderJid, senderPeerId) {
         const deviceMatch = /\.(\d+)$/.exec(senderPeerId);
         const device = deviceMatch === null ? undefined : Number(deviceMatch[1]);
-        const names = new Set([(0, exports.peerIdFromJid)(canonicalSenderJid)]);
+        // HB-684 addendum 7: qualified names only — the bare
+        // name of a LID sender is a same-digits PN peer's
+        // channel key, and reading its run would import the
+        // other account's strikes. (For PN forms the
+        // qualified name IS the bare name.)
+        const names = new Set([qualifiedSessionName(canonicalSenderJid)]);
         for (const form of this.alternateFormsOf(canonicalSenderJid)) {
-            names.add((0, exports.peerIdFromJid)(form));
+            names.add(qualifiedSessionName(form));
         }
         const peerIds = new Set([senderPeerId]);
         for (const name of names) {
@@ -11506,12 +12190,12 @@ class MessagesService {
         const devices = new Set([deviceIndexOf(sender)]);
         const slotDevice = /\.(\d+)$/.exec(senderPeerId);
         devices.add(slotDevice === null ? undefined : Number(slotDevice[1]));
-        const names = new Set([(0, exports.peerIdFromJid)(canonicalSenderJid), (0, exports.peerIdFromJid)(sender)]);
+        const names = new Set([qualifiedSessionName(canonicalSenderJid), qualifiedSessionName(sender)]);
         for (const form of this.alternateFormsOf(canonicalSenderJid)) {
-            names.add((0, exports.peerIdFromJid)(form));
+            names.add(qualifiedSessionName(form));
         }
         for (const form of this.alternateFormsOf(sender)) {
-            names.add((0, exports.peerIdFromJid)(form));
+            names.add(qualifiedSessionName(form));
         }
         const peerIds = new Set([senderPeerId, this.canonicalSessionPeerId(sender)]);
         for (const name of names) {
@@ -11575,6 +12259,24 @@ class MessagesService {
             }
         }
         this.setGroupLoadFailureCount(canonicalKey, failures);
+    }
+    /** The channel's consecutive group signature-failure count across every linked form (HB-609 addendum 117). */
+    groupSignatureFailureRunOf(chatId, canonicalSenderJid, senderPeerId) {
+        let run = 0;
+        for (const key of this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)) {
+            run = Math.max(run, this.groupSignatureFailureCountOf(key));
+        }
+        return run;
+    }
+    /** Write the group signature run onto the canonical key, canonicalising the other forms away like the load-phase run. */
+    setGroupSignatureFailureRun(chatId, canonicalSenderJid, senderPeerId, failures) {
+        const canonicalKey = this.failureKeyOf(chatId, senderPeerId);
+        for (const key of this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)) {
+            if (key !== canonicalKey) {
+                this.deleteGroupSignatureFailureCount(key);
+            }
+        }
+        this.setGroupSignatureFailureCount(canonicalKey, failures);
     }
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
@@ -11679,7 +12381,7 @@ class MessagesService {
         const collect = (what, holder) => {
             if (holder !== null && typeof holder === 'object' && !Array.isArray(holder)) {
                 const key = holder;
-                keyChats.push({ what, chat: key['chat'], participant: key['participant'] });
+                keyChats.push({ what, chat: key['chat'], participant: key['participant'], fromMe: key['fromMe'] });
             }
         };
         // HB-914 addendum 6: the collection walks every nested
@@ -11750,6 +12452,12 @@ class MessagesService {
             collect('pollVote.pollKey.chat', keyOf('pollVote', 'pollKey'));
             collect('secretEncryptedMessage.targetMessageKey.chat', keyOf('secretEncryptedMessage', 'targetMessageKey'));
             collect('scheduledCallEdit.key.chat', keyOf('scheduledCallEdit', 'key'));
+            // HB-914 addendum 19: the statusMention key was
+            // the one MessageKey-bearing content never
+            // collected — a notice naming a third party as
+            // the status author (or a group chat as the
+            // status post) encoded verbatim and framed.
+            collect('statusMention.key.chat', keyOf('statusMention', 'key'));
             for (const entry of Object.values(holder)) {
                 walk(entry, depth + 1);
             }
@@ -11809,7 +12517,7 @@ class MessagesService {
                 }
             }
         }
-        for (const { what, chat, participant } of keyChats) {
+        for (const { what, chat, participant, fromMe } of keyChats) {
             if (typeof chat !== 'string' || chat.length === 0) {
                 continue;
             }
@@ -11833,6 +12541,23 @@ class MessagesService {
                         typeof participant === 'string' &&
                         (targetForms.has(participant) ||
                             [...this.addressFormsOf(participant)].some((form) => targetForms.has(form)));
+            }
+            if (what === 'statusMention.key.chat') {
+                // HB-914 addendum 19: a status-mention notice
+                // is OUR notification that OUR status named
+                // the recipient — the only shape the internal
+                // sender builds. The key binds when it names
+                // the status chat, claims fromMe, and names
+                // ourselves as the status author; anything
+                // else attributes a status post to a party
+                // who never wrote it.
+                const selfForms = selfJid === undefined ? undefined : new Set(this.addressFormsOf(selfJid));
+                bound =
+                    chat === 'status@broadcast' &&
+                        fromMe === true &&
+                        typeof participant === 'string' &&
+                        selfForms !== undefined &&
+                        (selfForms.has(participant) || [...this.addressFormsOf(participant)].some((form) => selfForms.has(form)));
             }
             if (!bound && what === 'reaction.key.chat' && chat === 'status@broadcast' && typeof participant === 'string') {
                 // A status reaction keys the status chat itself and
@@ -11895,7 +12620,14 @@ class MessagesService {
      * canonicalSessionPeerId (HB-1045).
      */
     canonicalPeerId(jid) {
-        return (0, exports.peerIdFromJid)(this.canonicalJid(jid));
+        // HB-684 addendum 7: the canonical name is qualified
+        // by the canonical form's server class — an unlinked
+        // LID peer's bookkeeping (roster key, audience dedup,
+        // distribution record, retry budgets) must not
+        // collide with a phone-number peer of the same
+        // digits. A linked LID canonicalises to its PN form
+        // first, so linked spellings still share one name.
+        return qualifiedSessionName(this.canonicalJid(jid));
     }
     /**
      * The session peer id of a JID's canonical form (HB-1045):
@@ -12914,6 +13646,16 @@ class MessagesService {
         this.historyRefusals.delete(key);
         this.historyRefusalsEvicted.delete(key);
     }
+    /** Fold a hosted server spelling onto its plain class twin (HB-1038 addendum 12). */
+    foldHostedServerClass(jid) {
+        const at = jid.lastIndexOf('@');
+        if (at <= 0) {
+            return jid;
+        }
+        const server = jid.slice(at + 1);
+        const folded = server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server;
+        return folded === server ? jid : `${jid.slice(0, at)}@${folded}`;
+    }
     /** The sender-namespaced pending-bot key for one stanza (HB-1038 addendum 1). */
     botPendingKeyOf(commitChatId, canonicalSender, id) {
         // HB-1038 addendum 3: the key names the chat in its
@@ -12921,7 +13663,16 @@ class MessagesService {
         // forms of a redelivery compute — so a payload pended
         // under the device form is found by the bare-form
         // redelivery (and the reverse).
-        return JSON.stringify([deviceStrippedJid(commitChatId) ?? commitChatId, canonicalSender, id]);
+        // HB-1038 addendum 12: the server class folds too —
+        // redeliveries alternating hosted/plain spellings
+        // split the failed-open count across two keys, so
+        // the cap never landed and the dead letter never
+        // fired.
+        return JSON.stringify([
+            this.foldHostedServerClass(deviceStrippedJid(commitChatId) ?? commitChatId),
+            this.foldHostedServerClass(canonicalSender),
+            id
+        ]);
     }
     async retryPendingBotMsmsg(botNode, chatId, commitChatId, id, sender, fromSelf, groupLike, dedupKeys) {
         if (botNode === undefined || !(botNode.content instanceof Uint8Array) || this.botMessageSecret === undefined) {
@@ -12949,7 +13700,18 @@ class MessagesService {
         // the bare-form redelivery, which then receipted the
         // stanza and lost the payload.
         const bareChat = deviceStrippedJid(commitChatId);
-        const candidateChats = bareChat === undefined ? [commitChatId] : [commitChatId, bareChat];
+        // HB-1038 addendum 12: the hosted/plain twins are
+        // candidate spellings too — a payload pended under
+        // the hosted spelling was invisible to the plain
+        // redelivery's slot scan.
+        const candidateChats = [
+            ...new Set([
+                commitChatId,
+                ...(bareChat === undefined ? [] : [bareChat]),
+                ...this.hostedEquivalentForms(commitChatId),
+                ...(bareChat === undefined ? [] : this.hostedEquivalentForms(bareChat))
+            ])
+        ];
         let storeReadFailed = false;
         const flaggedSlots = [];
         const readFlaggedSlots = async () => {
@@ -13798,6 +14560,88 @@ class MessagesService {
         return failures;
     }
     /**
+     * HB-609 addendum 121: the ack verdict for a group
+     * load-phase failure spends the MESSAGE's decline
+     * budget, not the channel run's. The run conflated a
+     * redelivery of one message with distinct messages:
+     * in a burst ahead of the distribution, the third
+     * distinct message acked away although it had never
+     * been redelivered once, and the ack-away point sent
+     * the sender no signal and left no dead letter. Each
+     * message now declines while its own budget lasts;
+     * at the ack-away point the sender draws the
+     * participant-named recovery receipt (the addendum 89
+     * machinery, stamp-capped) and the message
+     * dead-letters once, observably. Returns true when
+     * the stanza declines its ack.
+     */
+    async groupLoadPhaseDeclines(chatId, id, canonicalSenderJid, senderPeerId, code) {
+        let declines = 0;
+        for (const key of this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)) {
+            declines = Math.max(declines, this.groupDeclineCountOf(`${key}\n${id}`));
+        }
+        declines += 1;
+        const canonicalKey = `${this.failureKeyOf(chatId, senderPeerId)}\n${id}`;
+        for (const key of this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)) {
+            const declineKey = `${key}\n${id}`;
+            if (declineKey !== canonicalKey) {
+                this.deleteGroupDeclineCount(declineKey);
+            }
+        }
+        this.setGroupDeclineCount(canonicalKey, declines);
+        if (declines < DECRYPT_FAILURE_ESCALATION_THRESHOLD) {
+            return true;
+        }
+        if (declines === DECRYPT_FAILURE_ESCALATION_THRESHOLD) {
+            this.recordDeadLetter(chatId, { text: '' }, new errors_js_1.KernelError('messages/group-load-phase-exhausted', `the group message ${id} exhausted its load-phase decline budget under ${code}`, {
+                chatId,
+                id,
+                code,
+                attempts: declines
+            }), declines);
+        }
+        await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
+        return false;
+    }
+    /**
+     * A group signature failure (HB-609 addendum 117):
+     * surfaced like a validation failure, but counted for
+     * PERSISTENCE on its own per-channel run, mirroring the
+     * MAC accounting (addendum 79). One signature failure
+     * is a content failure and must never strike — that is
+     * the addendum 28 premise this accounting preserves. A
+     * stored signing key diverged from the sender's fails
+     * the signature of EVERY following genuine group
+     * message, though, and the plain validation surface
+     * wedged that channel forever: no run, no escalation,
+     * no recovery signal, and the genuine re-distribution
+     * that heals the stored key was never provoked. At the
+     * escalation threshold of consecutive signature
+     * failures the escalation event therefore fires — the
+     * host's group-recovery surface, exactly like a group
+     * load-phase run — and re-arms at every multiple. A
+     * successful decrypt breaks the run at the same site
+     * that breaks the MAC run.
+     */
+    noteGroupSignatureFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hidden = false) {
+        if (this.disposed) {
+            return 0;
+        }
+        this.busEmit('messages.decrypt-failure', { chatId, id, code, ...(hidden ? { hidden: true } : {}) });
+        const failures = this.groupSignatureFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1;
+        this.setGroupSignatureFailureRun(chatId, canonicalSenderJid, senderPeerId, failures);
+        if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD !== 0) {
+            return failures;
+        }
+        this.busEmit('messages.decrypt-failure-escalation', {
+            chatId,
+            peerId: senderPeerId,
+            failures,
+            code
+        });
+        return failures;
+    }
+    /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
      * the recovery bundle FIRST, drop the stale session and identity
      * pin via resetPeer SECOND, and publish the retry receipt for the
@@ -13850,6 +14694,28 @@ class MessagesService {
         // escalated (and the reverse), which is the flip-flop
         // this fix removes.
         const peerId = senderPeerId;
+        // HB-1038 addendum 13 (fix1248): the threshold/MAC
+        // recovery shares the retry series' cap, mirroring
+        // the load-phase gate (addendum 10) — the stamp
+        // value saturated at the cap while receipts and
+        // resets kept issuing past it, so one unhealable
+        // message reset the session forever with no
+        // dead-letter. At the cap the message dead-letters
+        // once and neither reset nor receipt runs again;
+        // the escalation event the caller already emitted
+        // stays the observable signal.
+        const stampKey = JSON.stringify([peerId, id]);
+        if (this.retryStampOf(stampKey) + (this.retryStampsInFlight.get(stampKey) ?? 0) >= MAX_MESSAGE_RETRY_RESENDS) {
+            if (!this.recoveryReceiptExhaustedHas(stampKey)) {
+                this.recoveryReceiptExhaustedSet(stampKey);
+                this.recordDeadLetter(chatId, { text: '' }, new errors_js_1.KernelError('messages/recovery-receipt-limit', `the recovery receipt series for ${id} reached the re-send cap`, {
+                    chatId,
+                    id,
+                    attempts: MAX_MESSAGE_RETRY_RESENDS
+                }), MAX_MESSAGE_RETRY_RESENDS);
+            }
+            return;
+        }
         const built = await this.buildRecoveryReceiptContent(id, failures, peerId);
         if (this.disposed || generation !== this.generation) {
             built?.rollbackStamp();
@@ -15307,11 +16173,30 @@ class MessagesService {
      */
     async clearAnnouncePending(stored) {
         try {
+            // HB-698 addendum 48: the slot is chat+id, shared
+            // across senders in a group — clear only the
+            // record whose announce completed. A replacement
+            // record landing between the read and the write
+            // (or already standing when the read lands) is
+            // another sender's commit: writing the cleared
+            // copy over it regressed the slot and cleared a
+            // marker whose announce had not finished.
+            const sameRecord = (candidate) => candidate.fromMe === stored.fromMe &&
+                candidate.timestamp === stored.timestamp &&
+                this.storedSenderMatches(candidate.from, stored.from, this.canonicalJid(stored.from)) &&
+                JSON.stringify(candidate.content) === JSON.stringify(stored.content);
             const current = await this.storeGetInbound(stored.chatId, stored.id);
-            if (current === undefined || current.announcePending !== true) {
+            if (current === undefined || current.announcePending !== true || !sameRecord(current)) {
                 return;
             }
-            const cleared = { ...current };
+            // Re-read immediately before the write: a
+            // replacement landing after the first read must
+            // not be regressed by the cleared copy either.
+            const reread = await this.storeGetInbound(stored.chatId, stored.id);
+            if (reread === undefined || reread.announcePending !== true || !sameRecord(reread)) {
+                return;
+            }
+            const cleared = { ...reread };
             delete cleared.announcePending;
             await this.storeUpsert(stored.chatId, cleared);
             const bareChat = deviceStrippedJid(stored.chatId);
@@ -15633,6 +16518,18 @@ class MessagesService {
         this.macFailures.delete(failureKey);
         this.macFailuresEvicted.delete(failureKey);
     }
+    /** Per-message group decline count across both tiers (HB-609 addendum 121). */
+    groupDeclineCountOf(declineKey) {
+        return this.groupDeclineCounts.get(declineKey) ?? this.groupDeclineCountsEvicted.get(declineKey) ?? 0;
+    }
+    setGroupDeclineCount(declineKey, declines) {
+        this.groupDeclineCountsEvicted.delete(declineKey);
+        this.groupDeclineCounts.set(declineKey, declines);
+    }
+    deleteGroupDeclineCount(declineKey) {
+        this.groupDeclineCounts.delete(declineKey);
+        this.groupDeclineCountsEvicted.delete(declineKey);
+    }
     /** Group load-phase persistence count across both tiers (HB-609 addendum 83). */
     groupLoadFailureCountOf(failureKey) {
         return this.groupLoadFailures.get(failureKey) ?? this.groupLoadFailuresEvicted.get(failureKey) ?? 0;
@@ -15644,6 +16541,18 @@ class MessagesService {
     deleteGroupLoadFailureCount(failureKey) {
         this.groupLoadFailures.delete(failureKey);
         this.groupLoadFailuresEvicted.delete(failureKey);
+    }
+    /** Group signature-failure persistence count across both tiers (HB-609 addendum 117). */
+    groupSignatureFailureCountOf(failureKey) {
+        return this.groupSignatureFailures.get(failureKey) ?? this.groupSignatureFailuresEvicted.get(failureKey) ?? 0;
+    }
+    setGroupSignatureFailureCount(failureKey, failures) {
+        this.groupSignatureFailuresEvicted.delete(failureKey);
+        this.groupSignatureFailures.set(failureKey, failures);
+    }
+    deleteGroupSignatureFailureCount(failureKey) {
+        this.groupSignatureFailures.delete(failureKey);
+        this.groupSignatureFailuresEvicted.delete(failureKey);
     }
     /** Retry re-send count across both tiers (HB-825). */
     retryCountOf(retryKey) {
@@ -16117,13 +17026,20 @@ class MessagesService {
      * device's receipt.
      */
     sessionCandidatesFor(peerKey, node) {
-        const candidateSet = new Set([peerKey, peerKey.replace(/\.\d+$/, '')]);
+        // HB-1027 addendum 10: the legacy candidate names the
+        // pre-HB-1045 slot explicitly (`name.1`); the bare
+        // spelling now resolves to the primary device 0 and
+        // would aim this candidate at the wrong slot.
+        const candidateSet = new Set([peerKey, legacySessionPeerIdOfName(peerKey.replace(/\.\d+$/, ''))]);
         const requesterJid = this.pinnedCleanAttr(node, 'participant') ?? this.pinnedCleanAttr(node, 'from');
         if (requesterJid !== undefined) {
             const requesterDevice = deviceIndexOf(requesterJid);
-            const formNames = new Set([(0, exports.peerIdFromJid)(requesterJid), this.canonicalPeerId(requesterJid)]);
+            // HB-684 addendum 7: qualified names only — a bare
+            // candidate would aim this requester's reset
+            // evidence at a same-digits PN peer's slot.
+            const formNames = new Set([this.canonicalPeerId(requesterJid), qualifiedSessionName(requesterJid)]);
             for (const form of this.alternateFormsOf(requesterJid)) {
-                formNames.add((0, exports.peerIdFromJid)(form));
+                formNames.add(qualifiedSessionName(form));
             }
             for (const name of formNames) {
                 candidateSet.add(sessionPeerIdOfName(name, requesterDevice));
@@ -16168,17 +17084,18 @@ class MessagesService {
      * re-send went out under the stale session only the old
      * peer could read, burning the whole cap before the
      * limit-branch reset. The engine names resetPeer as the
-     * recovery, so on positive evidence of an identity
-     * change — the bundle's registration id disagreeing with
-     * the stored session's, or the engine's identity-changed
-     * refusal itself — every session candidate is reset
-     * (the stale-registration reset's own candidate set,
-     * HB-1045) and the bundle is injected once more, before
-     * the caller's re-send. Any other injection failure
-     * keeps the historical verdict (no injection, the
-     * existing path runs); a failed reset is best-effort and
-     * the single re-injection simply meets the pin again.
-     * Answers whether the bundle landed.
+     * recovery, so on the engine's identity-changed
+     * refusal — positive evidence of an identity change
+     * from a bundle that already passed signature
+     * validation (HB-614 addendum 22) — every session
+     * candidate is reset (the stale-registration reset's
+     * own candidate set, HB-1045) and the bundle is
+     * injected once more, before the caller's re-send.
+     * Any other injection failure keeps the historical
+     * verdict (no injection, the existing path runs); a
+     * failed reset is best-effort and the single
+     * re-injection simply meets the pin again. Answers
+     * whether the bundle landed.
      */
     async injectRetryBundle(peerKey, bundle, node, handlerGeneration, hop) {
         const resetCandidates = async () => {
@@ -16200,20 +17117,20 @@ class MessagesService {
                 }
             }
         };
-        const stored = await this.peerSessionInfoGuarded(peerKey);
-        if (stored !== undefined && stored.registrationId !== 0 && stored.registrationId !== bundle.registrationId) {
-            await resetCandidates();
-            if (this.disposed || handlerGeneration !== this.generation) {
-                return false;
-            }
-            try {
-                await this.signal.processPeerBundle(peerKey, bundle);
-                return true;
-            }
-            catch {
-                return false;
-            }
-        }
+        // HB-614 addendum 22: the bundle is injected FIRST and
+        // the reset follows only the engine's own
+        // identity-changed verdict. The pre-reset this
+        // replaces reset every candidate (session + TOFU pin)
+        // on a registration-id disagreement BEFORE the bundle
+        // was validated — a signature-invalid bundle then
+        // failed its injection with the healthy session and
+        // pin already destroyed on unvalidated wire evidence.
+        // The engine verifies the signed-pre-key signature
+        // before its trust check, so an invalid bundle now
+        // refuses without touching the session, and a valid
+        // reinstall bundle reaches the identity-changed arm
+        // below, which resets and re-injects exactly as
+        // before.
         try {
             await this.signal.processPeerBundle(peerKey, bundle);
             return true;
@@ -16765,15 +17682,19 @@ class MessagesService {
         // (canonical, raw, alternates carrying the requester's
         // device) alongside the bare names.
         const requesterDevice = deviceIndexOf(requester);
+        // HB-684 addendum 7: qualified spellings only — a LID
+        // requester's bare forms would match a same-digits PN
+        // holder and pass the membership gate for an account
+        // that never held the chain.
         const requesterForms = new Set([
             requesterSessionId,
             (0, exports.sessionPeerIdFromJid)(requester),
             requesterId,
-            (0, exports.peerIdFromJid)(requester)
+            qualifiedSessionName(requester)
         ]);
         for (const alternate of this.alternateFormsOf(requester)) {
-            requesterForms.add(sessionPeerIdOfName((0, exports.peerIdFromJid)(alternate), requesterDevice));
-            requesterForms.add((0, exports.peerIdFromJid)(alternate));
+            requesterForms.add(sessionPeerIdOfName(qualifiedSessionName(alternate), requesterDevice));
+            requesterForms.add(qualifiedSessionName(alternate));
         }
         // HB-1045 addendum 4: membership is per ACCOUNT, like
         // the departure detection in ensureGroupDistribution —
@@ -16787,9 +17708,9 @@ class MessagesService {
         // the requester's names, canonical or alternate; the
         // re-supply below still encrypts for the requesting
         // device's own slot and records that device.
-        const requesterNames = new Set([requesterId, (0, exports.peerIdFromJid)(requester)]);
+        const requesterNames = new Set([requesterId, qualifiedSessionName(requester)]);
         for (const alternate of this.alternateFormsOf(requester)) {
-            requesterNames.add((0, exports.peerIdFromJid)(alternate));
+            requesterNames.add(qualifiedSessionName(alternate));
         }
         const isRecordedMember = (members) => members !== undefined &&
             [...members].some((holder) => requesterForms.has(holder) || requesterNames.has(holder.replace(/\.\d+$/, '')));

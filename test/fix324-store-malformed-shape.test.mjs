@@ -148,7 +148,7 @@ const legacyCreds = async (registered) => {
 		noiseKey: { public: b64(noise.publicKey.slice(1)), private: b64(noise.privateKey) },
 		registrationId: 1234,
 		me: { id: '628111@s.whatsapp.net' },
-		advSecretKey: b64(new Uint8Array(32).fill(7))
+		advSecretKey: b64(Uint8Array.from({ length: 32 }, (_, i) => (7 + i * 7) & 0xff))
 	}
 }
 

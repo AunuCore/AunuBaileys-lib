@@ -122,7 +122,7 @@ const pair = () => {
 
 const collectionRecord = (version) => ({
 	version,
-	hash: Buffer.alloc(128, 7).toString('base64'),
+	hash: Buffer.alloc(128).toString('base64'),
 	indexValueMap: {}
 })
 

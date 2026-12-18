@@ -268,7 +268,7 @@ test('HB-704 add. 2: a no-session failure on the second encrypt after bundle inj
 	// bare-name candidate is tried, then the bundle is processed
 	// and the device slot retried — three encrypts, one bundle,
 	// one send attempt: the budget still is not burned.
-	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222', '628222.0'])
+	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222.1', '628222.0'])
 	assert.equal(signal.bundlePeerIds.length, 1, 'the bundle was processed exactly once')
 	assert.equal(port.messageFrames().length, 0, 'no frame left')
 	assert.equal(service.deadLetters().length, 1)
@@ -284,7 +284,7 @@ test('HB-704 add. 2: when the second encrypt succeeds the send completes (contro
 	signal.failEncryptTimes = 2
 	const sent = await service.send(B_JID, { text: 'halo' }, { peerBundle: DUMMY_BUNDLE })
 	assert.equal(sent.content.text, 'halo')
-	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222', '628222.0'])
+	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222.1', '628222.0'])
 	assert.equal(signal.bundlePeerIds.length, 1)
 	assert.equal(port.messagesTo(B_JID).length, 1)
 	assert.equal(service.deadLetters().length, 0)
@@ -303,7 +303,7 @@ test('HB-704 add. 3: a no-session failure on the distribution second encrypt map
 	)
 	// HB-1045: device slot, legacy candidate, post-bundle
 	// device retry — the same bundle is still processed once.
-	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222', '628222.0'])
+	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222.1', '628222.0'])
 	assert.equal(signal.bundlePeerIds.length, 1, 'the bundle was processed exactly once')
 	assert.equal(port.messageFrames().length, 0, 'neither the distribution nor the group frame left')
 	assert.equal(service.deadLetters().length, 1)
@@ -317,7 +317,7 @@ test('HB-704 add. 3: when the distribution second encrypt succeeds the group sen
 	// so the post-bundle distribution encrypt succeeds.
 	signal.failEncryptTimes = 2
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID], groupPeerBundles: { '628222': DUMMY_BUNDLE } })
-	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222', '628222.0'])
+	assert.deepEqual(signal.encryptCalls, ['628222.0', '628222.1', '628222.0'])
 	assert.equal(signal.bundlePeerIds.length, 1)
 	assert.equal(port.messageFrames().length, 2, 'the distribution frame and the group frame both left')
 	assert.equal(service.deadLetters().length, 0)

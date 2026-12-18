@@ -117,7 +117,7 @@ const tamperRecord = (raw, mutate) => {
 
 test('HB-636 add. 37: a sending counter at the wire ceiling is corrupt-session, not invalid-record', async () => {
 	const { inner, tamper, a } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 
 	for (const counter of [MAX_WIRE, MAX_WIRE - 1]) {
 		tamper.apply = (raw) =>
@@ -140,9 +140,9 @@ test('HB-636 add. 37: a sending counter at the wire ceiling is corrupt-session, 
 		sending.chainKey.counter = MAX_WIRE
 	})
 	const store = new InMemorySignalStore()
-	await store.saveSession(`${B_PEER}.1`, genuine)
-	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.1`, atCeiling)), 'signal/invalid-record')
-	assert.equal(await store.loadSession(`${B_PEER}.1`), genuine)
+	await store.saveSession(`${B_PEER}.0`, genuine)
+	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.0`, atCeiling)), 'signal/invalid-record')
+	assert.equal(await store.loadSession(`${B_PEER}.0`), genuine)
 
 	// Control: the untampered session still encrypts.
 	const ok = await a.encryptForPeer(B_PEER, enc.encode('still-ok'))
@@ -151,7 +151,7 @@ test('HB-636 add. 37: a sending counter at the wire ceiling is corrupt-session, 
 
 test('HB-636 add. 38: an absent current receiving chain is corrupt-session at load and save', async () => {
 	const { inner, tamper, a, b } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const next = await b.encryptForPeer(A_PEER, enc.encode('next'))
 
 	tamper.apply = (raw) =>
@@ -166,12 +166,12 @@ test('HB-636 add. 38: an absent current receiving chain is corrupt-session at lo
 		delete entry._chains[entry.currentRatchet.lastRemoteEphemeralKey]
 	})
 	const store = new InMemorySignalStore()
-	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.1`, absent)), 'signal/invalid-record')
+	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.0`, absent)), 'signal/invalid-record')
 })
 
 test('HB-636 add. 39: a current receiving chain without key material is corrupt-session', async () => {
 	const { inner, tamper, a, b } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const next = await b.encryptForPeer(A_PEER, enc.encode('next'))
 
 	tamper.apply = (raw) =>
@@ -186,5 +186,5 @@ test('HB-636 add. 39: a current receiving chain without key material is corrupt-
 		entry._chains[entry.currentRatchet.lastRemoteEphemeralKey].chainKey.key = false
 	})
 	const store = new InMemorySignalStore()
-	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.1`, materialless)), 'signal/invalid-record')
+	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.0`, materialless)), 'signal/invalid-record')
 })

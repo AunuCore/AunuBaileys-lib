@@ -87,7 +87,7 @@ const rig = async (mutate) => {
 	await b.processPeerBundle(A_PEER, await bundleFor(a, 600))
 	const m0 = await a.encryptForPeer(B_PEER, enc.encode('m0'))
 	await b.decryptFromPeer(A_PEER, m0.kind, m0.body)
-	const genuine = await bBase.loadSession(`${A_PEER}.1`)
+	const genuine = await bBase.loadSession(`${A_PEER}.0`)
 	assert.ok(genuine)
 	const record = JSON.parse(genuine)
 	mutate(record)

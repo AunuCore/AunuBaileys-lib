@@ -250,7 +250,7 @@ test('fix1096 (HB-974 add. 68): a session record with a 0xff root key is refused
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	const text = await storeA.loadSession('628222.1')
+	const text = await storeA.loadSession('628222.0')
 	const parsed = JSON.parse(text)
 	const entry = Object.values(parsed._sessions)[0]
 	entry.currentRatchet.rootKey = Buffer.from(new Uint8Array(32).fill(0xff)).toString('base64')

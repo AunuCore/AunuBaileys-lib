@@ -29,7 +29,7 @@
 // Every malformed input is rejected at the boundary with a structured
 // KernelError whose code starts with 'newsletter-status/'.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.ChannelStatusService = exports.ChannelStatusReceiver = exports.buildChannelStatusAckNode = exports.parseChannelStatusList = exports.buildChannelStatusListNode = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.applyChannelStatusAttribution = exports.buildChannelStatusAttribution = exports.NEWSLETTER_STATUS_ATTRIBUTION_TYPE = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
+exports.makeChannelStatus = exports.makeNewsletterStatusSender = exports.parseNewsletterStatusAck = exports.ChannelStatusService = exports.ChannelStatusReceiver = exports.buildChannelStatusAckNode = exports.parseChannelStatusList = exports.buildChannelStatusListNode = exports.parseChannelStatusNode = exports.buildChannelStatusPublishNode = exports.applyChannelStatusAttribution = exports.buildChannelStatusAttribution = exports.NEWSLETTER_STATUS_ATTRIBUTION_TYPE = exports.buildNewsletterStatusRevokeNode = exports.buildNewsletterStatusReactionNode = exports.buildNewsletterStatusNode = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -38,6 +38,7 @@ const thenable_js_1 = require("../kernel/thenable.js");
 const iq_js_1 = require("./iq.js");
 const message_proto_js_1 = require("./message-proto.js");
 const messages_js_1 = require("./messages.js");
+const newsletter_js_1 = require("./newsletter.js");
 // ---- guards -----------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`newsletter-status/${code}`, message, context);
@@ -1196,4 +1197,34 @@ const makeNewsletterStatusSender = (port) => {
     };
 };
 exports.makeNewsletterStatusSender = makeNewsletterStatusSender;
+/**
+ * Wire the channel-status send and receive surfaces in one
+ * call (batch 3.0.28 feature allocation): the status
+ * service's metadata gate is fed by a NewsletterService
+ * over the same session port, and the receiver subscribes
+ * to inbound channel-status stanzas. start()/dispose()
+ * drive both halves; the two halves stay reachable for
+ * hosts that want only one direction.
+ */
+const makeChannelStatus = (port, options = {}) => {
+    const newsletters = new newsletter_js_1.NewsletterService(port);
+    const service = new ChannelStatusService(port, (jid) => newsletters.getNewsletterMetadata(jid), options.bus);
+    const receiver = new ChannelStatusReceiver(port, options.receiverBus);
+    return {
+        name: 'channel-status',
+        service,
+        receiver,
+        start: () => {
+            newsletters.start();
+            service.start();
+            receiver.start();
+        },
+        dispose: () => {
+            receiver.dispose();
+            service.dispose();
+            newsletters.dispose();
+        }
+    };
+};
+exports.makeChannelStatus = makeChannelStatus;
 //# sourceMappingURL=newsletter-status.js.map

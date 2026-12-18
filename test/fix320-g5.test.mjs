@@ -92,7 +92,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundleB.preKeys[0].keyId, publicKey: bundleB.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('222', new TextEncoder().encode('hello'))
-	return storeA.loadSession('222.1')
+	return storeA.loadSession('222.0')
 }
 
 const hasCode = (code) => (error) => error && error.code === code

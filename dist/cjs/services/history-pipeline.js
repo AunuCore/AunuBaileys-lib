@@ -66,6 +66,8 @@ const SYNC_TYPE_PUSH_NAME = 4;
 const CONVERSATION_SYNC_TYPES = new Set([0, 3, 2, 6]);
 /** Largest pause timeout accepted: the 32-bit platform timer range. */
 const MAX_TIMER_MS = 2_147_483_647;
+/** HB-1059 addendum 8: running + queued history notifications per instance (mirrors the signal chain depth cap). */
+const MAX_NOTIFICATION_DEPTH = 64;
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`service/${code}`, message, context);
 };
@@ -566,6 +568,13 @@ class HistorySyncService {
      */
     notificationChain = Promise.resolve();
     notificationsInFlight = new Map();
+    // HB-1059 addendum 8: running + queued notifications,
+    // for the chain depth cap. The chain and the in-flight
+    // map retained every queued input without bound
+    // behind one slow download (invariant A); past the
+    // cap the refusal is the structured queue-full
+    // verdict and the notification never queues.
+    notificationDepth = 0;
     constructor(options) {
         // HB-1004 addendum 143: snapshot every option (and the
         // downloader method) exactly once under a guard — a
@@ -591,8 +600,40 @@ class HistorySyncService {
         if (shouldSync !== undefined && !isLiveFunction(shouldSync)) {
             fail('invalid-request', 'HistorySyncService shouldSyncHistoryMessage must be a function when supplied');
         }
+        // HB-729 addendum 46: an unknown option key is a
+        // typo that silently dropped the bound it named —
+        // refuse keys outside the written set, like every
+        // other options surface in this tree.
+        let optionKeys = [];
+        try {
+            optionKeys = Object.keys(options);
+        }
+        catch {
+            fail('invalid-request', 'HistorySyncService options could not be read');
+        }
+        for (const optionKey of optionKeys) {
+            if (optionKey !== 'bus' &&
+                optionKey !== 'downloader' &&
+                optionKey !== 'shouldSyncHistoryMessage' &&
+                optionKey !== 'pausedTimeoutMs' &&
+                optionKey !== 'downloadTimeoutMs') {
+                fail('invalid-request', `HistorySyncService options carry an unknown key "${optionKey.slice(0, 64)}"`, { key: optionKey.slice(0, 64) });
+            }
+        }
         const pausedTimeoutMs = hostRead(() => options.pausedTimeoutMs, 'invalid-request');
         const downloadTimeoutMs = hostRead(() => options.downloadTimeoutMs, 'invalid-request');
+        // HB-729 addendum 46: an invalid timeout used to
+        // fall back to the default horizon silently — the
+        // bound the host believed installed never applied.
+        // Refuse it structurally instead.
+        for (const [name, value] of [
+            ['pausedTimeoutMs', pausedTimeoutMs],
+            ['downloadTimeoutMs', downloadTimeoutMs]
+        ]) {
+            if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+                fail('invalid-request', `HistorySyncService ${name} must be a positive finite number of milliseconds when supplied`);
+            }
+        }
         this.busEmit = busEmit.bind(bus);
         this.downloader =
             downloader === undefined
@@ -663,11 +704,22 @@ class HistorySyncService {
                 return inFlight;
             }
         }
+        // HB-1059 addendum 8: a coalesced duplicate rides
+        // the run already queued and charges no depth; a
+        // new run past the cap is refused before it queues.
+        if (this.notificationDepth >= MAX_NOTIFICATION_DEPTH) {
+            fail('history-sync-queue-full', 'the history notification queue is full', { depth: this.notificationDepth });
+        }
+        this.notificationDepth += 1;
         const run = this.notificationChain.then(() => this.handleNotificationInner(input));
         // The chain itself never rejects: one notification's
         // failure is its own caller's verdict, and the next
         // notification still processes.
-        this.notificationChain = run.then(() => undefined, () => undefined);
+        this.notificationChain = run.then(() => {
+            this.notificationDepth -= 1;
+        }, () => {
+            this.notificationDepth -= 1;
+        });
         if (key !== undefined) {
             this.notificationsInFlight.set(key, run);
             void run.then(() => {
@@ -691,6 +743,16 @@ class HistorySyncService {
      * still serializes. Reads are guarded: a throwing
      * accessor yields no key here and takes the inner
      * pipeline's structured verdict there.
+     *
+     * HB-1086 addendum 1: the key is a JSON tuple, not a
+     * separator-joined string — a session id carrying
+     * "|path:/p" collided with the session+path pair and
+     * the second chunk inherited the first's verdict
+     * unprocessed. The tuple also carries fromMe and
+     * progress (a non-fromMe copy coalesced onto the
+     * genuine run, a progress-100 copy onto progress-50),
+     * and chunkOrder keys unclamped (the 1e6 clamp folded
+     * distinct orders together).
      */
     notificationCoalesceKey(input) {
         try {
@@ -705,29 +767,35 @@ class HistorySyncService {
             if (syncType === undefined) {
                 return undefined;
             }
-            const parts = [`type:${syncType}`];
-            let identified = false;
-            const chunkOrder = sanitizeCount(notification.chunkOrder, 1_000_000);
-            if (chunkOrder !== undefined) {
-                parts.push(`order:${chunkOrder}`);
-                identified = true;
-            }
-            const sessionId = notification.peerDataRequestSessionId;
-            if (typeof sessionId === 'string' && sessionId.length > 0) {
-                parts.push(`session:${sessionId}`);
-                identified = true;
-            }
-            const directPath = notification.directPath;
-            if (typeof directPath === 'string' && directPath.length > 0) {
-                parts.push(`path:${directPath}`);
-                identified = true;
-            }
+            const boundedText = (value) => {
+                if (typeof value !== 'string' || value.length === 0) {
+                    return undefined;
+                }
+                return value.length <= 256 ? value : `sha256:${(0, node_crypto_1.createHash)('sha256').update(value).digest('hex')}`;
+            };
+            const rawChunkOrder = notification.chunkOrder;
+            const chunkOrder = typeof rawChunkOrder === 'number' && Number.isFinite(rawChunkOrder) && rawChunkOrder >= 0
+                ? Math.trunc(rawChunkOrder)
+                : undefined;
+            const sessionId = boundedText(notification.peerDataRequestSessionId);
+            const directPath = boundedText(notification.directPath);
             const inline = notification.initialHistBootstrapInlinePayload;
-            if (isBytesValue(inline) && (0, safe_render_js_1.intrinsicByteLength)(inline) > 0) {
-                parts.push(`inline:${(0, node_crypto_1.createHash)('sha256').update((0, safe_render_js_1.copyIntrinsicBytes)(inline)).digest('hex')}`);
-                identified = true;
+            const inlineHash = isBytesValue(inline) && (0, safe_render_js_1.intrinsicByteLength)(inline) > 0
+                ? (0, node_crypto_1.createHash)('sha256').update((0, safe_render_js_1.copyIntrinsicBytes)(inline)).digest('hex')
+                : undefined;
+            const identified = chunkOrder !== undefined || sessionId !== undefined || directPath !== undefined || inlineHash !== undefined;
+            if (!identified) {
+                return undefined;
             }
-            return identified ? parts.join('|') : undefined;
+            return JSON.stringify([
+                input.fromMe === true,
+                syncType,
+                chunkOrder ?? null,
+                sessionId ?? null,
+                directPath ?? null,
+                inlineHash ?? null,
+                sanitizeProgress(notification.progress) ?? null
+            ]);
         }
         catch {
             return undefined;

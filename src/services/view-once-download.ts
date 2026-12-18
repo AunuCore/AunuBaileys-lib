@@ -949,14 +949,47 @@ export class ViewOnceDownloader {
 
 		const resolvedMessage = await resolveBranch(message, messagePin)
 
+		// HB-909 addendum 7 (fix1244): a branch's credential
+		// verdict (key-missing / no-locator) falls through
+		// to the next branch instead of escaping — the
+		// quoted copy is not yet remembered when the direct
+		// branch throws, and the recent loop never ran
+		// behind a quoted throw. The first credential
+		// verdict is reported only when no branch yields
+		// media; every other verdict keeps propagating.
+		let credentialFailure: unknown
+		const tryBranch = async (
+			candidate: StoredMessage,
+			media: ViewOnceMedia,
+			pin: IdentityPin | undefined
+		): Promise<ViewOnceDownloadResult | undefined> => {
+			this.assertNotDisposed(generation)
+			try {
+				return await this.downloadMedia(candidate, media, pin)
+			} catch (error) {
+				if (
+					isKernelError(error) &&
+					(error.code === 'runtime/view-once-key-missing' || error.code === 'runtime/view-once-no-locator')
+				) {
+					if (credentialFailure === undefined) {
+						credentialFailure = error
+					}
+					return undefined
+				}
+				throw error
+			}
+		}
+
 		// HB-1004 addendum 297: each branch's selection is
 		// read once and its envelope pin rides to the
 		// final verdict below.
 		const directSelection = mediaSelectionOf(resolvedMessage)
 		const direct = directSelection.media
 		if (direct !== undefined && isMarkedViewOnce(resolvedMessage, direct)) {
-			this.assertNotDisposed(generation)
-			return this.downloadMedia(resolvedMessage, direct, messagePin)
+			const directResult = await tryBranch(resolvedMessage, direct, messagePin)
+			if (directResult !== undefined) {
+				return directResult
+			}
 		}
 
 		// HB-909: the quoted message is resolved only once the
@@ -999,8 +1032,10 @@ export class ViewOnceDownloader {
 		if (resolvedQuoted !== undefined) {
 			const quotedMedia = quotedSelection?.media
 			if (quotedMedia !== undefined && isMarkedViewOnce(resolvedQuoted, quotedMedia)) {
-				this.assertNotDisposed(generation)
-				return this.downloadMedia(resolvedQuoted, quotedMedia, quotedPin)
+				const quotedResult = await tryBranch(resolvedQuoted, quotedMedia, quotedPin)
+				if (quotedResult !== undefined) {
+					return quotedResult
+				}
 			}
 		}
 
@@ -1020,10 +1055,21 @@ export class ViewOnceDownloader {
 			if (recent !== undefined && recent !== candidate) {
 				const recentMedia = mediaOf(recent)
 				if (recentMedia !== undefined && isMarkedViewOnce(recent, recentMedia)) {
-					this.assertNotDisposed(generation)
-					return this.downloadMedia(recent, recentMedia, pin)
+					const recentResult = await tryBranch(recent, recentMedia, pin)
+					if (recentResult !== undefined) {
+						return recentResult
+					}
 				}
 			}
+		}
+
+		// HB-909 addendum 7 (fix1244): no branch yielded
+		// media — the recorded credential verdict is the
+		// branch failure that kept every copy from
+		// downloading, reported ahead of the re-fetch
+		// record it may have ridden behind.
+		if (credentialFailure !== undefined) {
+			throw credentialFailure
 		}
 
 		// HB-909 addendum 1: no branch yielded media — a recorded
@@ -1648,6 +1694,39 @@ const isRefetchNonRegressive = (original: StoredMessage, refetched: StoredMessag
 		return false
 	}
 
+	// HB-1007 addendum 11 (fix1242): the credential facets
+	// are preserved or gained like the mark — an
+	// insufficient re-fetch that loses the original's
+	// valid 32-byte key (or plaintext hash pair) or its
+	// valid locator is regression: accepting it overwrote
+	// the stored copy and destroyed the one credential
+	// half a later copy could have completed.
+	const credentialFacets = (message: StoredMessage): { key: boolean; locator: boolean } => {
+		try {
+			const snapshot = mediaOf(message)?.snapshot
+			if (snapshot === undefined) {
+				return { key: false, locator: false }
+			}
+			return {
+				key:
+					(isBytes(snapshot.mediaKey) && trueByteLength(snapshot.mediaKey) === 32) ||
+					isPlaintextHashPair(snapshot.fileSha256, snapshot.fileEncSha256),
+				locator: isValidMediaDownloadUrl(snapshot.url) || isValidMediaDirectPath(snapshot.directPath)
+			}
+		} catch {
+			return { key: false, locator: false }
+		}
+	}
+	const originalFacets = credentialFacets(original)
+	const refetchedFacets = credentialFacets(refetched)
+	if (originalFacets.key && !refetchedFacets.key) {
+		return false
+	}
+
+	if (originalFacets.locator && !refetchedFacets.locator) {
+		return false
+	}
+
 	return true
 }
 
@@ -1982,9 +2061,16 @@ export class RecentMessageStore {
 		if (
 			typeof id !== 'string' ||
 			id.length === 0 ||
+			// HB-982 addendum 172: the identity caps every
+			// sibling surface enforces (id ≤1024, chat
+			// ≤256) — an uncapped wire id was retained
+			// whole as a Map key and in the stored copy,
+			// so the entry bound held count, never bytes.
+			id.length > 1024 ||
 			CONTROL_OR_SPACE.test(id) ||
 			typeof chatId !== 'string' ||
 			chatId.length === 0 ||
+			chatId.length > 256 ||
 			CONTROL_OR_SPACE.test(chatId) ||
 			!isRecord(content)
 		) {
@@ -2038,6 +2124,13 @@ export class RecentMessageStore {
 		// key. remember() validates its boundary; get() now
 		// refuses wrong-typed lookups the same quiet way.
 		if (typeof chatId !== 'string' || typeof id !== 'string' || this.disposed) {
+			return undefined
+		}
+
+		// HB-982 addendum 172: an over-cap identity names
+		// no entry (remember refuses it) — answer without
+		// building a giant lookup key.
+		if (id.length > 1024 || chatId.length > 256) {
 			return undefined
 		}
 

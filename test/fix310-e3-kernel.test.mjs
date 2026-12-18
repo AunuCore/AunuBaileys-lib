@@ -535,7 +535,7 @@ const wrapSignalGate = (real) => {
 
 			if (prop === 'encryptForPeer') {
 				return async (peerId, plaintext) => {
-					if (ctl.gateArmed && peerId === G_D) {
+					if (ctl.gateArmed && (peerId === G_D || peerId.startsWith(`${G_D}.`))) {
 						ctl.gateHit = true
 						await ctl.gatePromise
 					}

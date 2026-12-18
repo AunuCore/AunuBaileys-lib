@@ -18,7 +18,7 @@ import { MemoryCredsStore, normalizeCredentials } from '../dist/esm/kernel/sessi
 import { applyMigration } from '../dist/esm/migration/index.js'
 import { EngineSignalProvider, InMemorySignalStore } from '../dist/esm/signal/index.js'
 
-const ADDRESS = '628111.1'
+const ADDRESS = '628111.0'
 // Batch 3.0.25 (HB-627 add. 17): tombstone chainIds are
 // canonical public keys (0x05 || u, u = 9 here).
 const CHAIN_OLD = Buffer.from(Uint8Array.from([0x05, 9, ...new Array(31).fill(0)])).toString('base64')

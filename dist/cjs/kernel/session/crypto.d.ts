@@ -5,6 +5,22 @@ export interface KeyPairBytes {
 export declare const generateX25519KeyPair: () => KeyPairBytes;
 export declare const generateEd25519KeyPair: () => KeyPairBytes;
 export declare const deriveX25519PublicKey: (privateKey: Uint8Array) => Buffer;
+/**
+ * HB-974 addenda 67/70/72: an X25519 private key whose
+ * clamped scalar is publicly known derives a public key
+ * anyone can compute, so its pair proof proves nothing.
+ * Two families qualify: the clamp-zero family (byte 0's
+ * low three bits and every bit but 254 clear — the clamp
+ * lands on 2^254, the all-zero key and its twins) and
+ * uniform fill (all 32 bytes one repeated corruption
+ * byte). A genuine random key lands in neither family
+ * with overwhelming probability, so refusing both never
+ * refuses healthy material. One predicate, judged on an
+ * intrinsic copy, so the creds, signal and provider
+ * boundaries all take the same verdict.
+ */
+export declare const isPubliclyDerivableX25519PrivateKey: (privateKey: Uint8Array) => boolean;
+export declare const isBlacklistedCurvePoint: (uCoordinate: Uint8Array) => boolean;
 /** X25519 Diffie-Hellman: 32-byte shared secret. */
 export declare const x25519SharedSecret: (own: KeyPairBytes, peerPublic: Uint8Array) => Buffer;
 export declare const ed25519Sign: (pair: KeyPairBytes, data: Uint8Array) => Buffer;

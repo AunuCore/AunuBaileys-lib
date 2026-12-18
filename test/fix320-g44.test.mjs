@@ -287,7 +287,7 @@ test('HB-1015 addendum 20 control: a session the save side accepts loads verbati
 		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
 		oneTimePreKey: { keyId: oneTime.keyId, publicKey: oneTime.keyPair.publicKey }
 	})
-	const loaded = await attempt(() => auth.signalStore.loadSession('628111.1'))
+	const loaded = await attempt(() => auth.signalStore.loadSession('628111.0'))
 	assert.equal(loaded.ok, true, 'a genuine stored session passes the load-side consistency assert')
 	assert.ok(typeof loaded.value === 'string' && loaded.value.length > 0)
 	auth.dispose()

@@ -323,12 +323,14 @@ test('HB-1004 addendum 291: a hostile roster iterator is ignored whole, never ra
 test('HB-549 addendum 17: group distribution falls back to the alternate-form slot', async () => {
 	const rig = makeRig()
 	rig.port.identity.link(PEER, PEER_LID)
-	// Canonical slot (PN .0) has no session; the LID slot does.
+	// Canonical slot (PN .0) and its legacy candidate
+	// (.1) have no session; the qualified LID slot does.
 	rig.signal.noSessionSlots.add('628111.0')
+	rig.signal.noSessionSlots.add('628111.1')
 	rig.signal.noSessionSlots.add('628111')
 	rig.signal.noSessionSlots.add('777111')
 	const sent = await rig.service.send(GROUP, { text: 'x' }, { messageId: 'F325-G1', groupMembers: [PEER] })
 	assert.ok(sent.id, 'the group send resolves through the alternate slot')
-	assert.ok(rig.signal.encryptSlots.includes('777111.0'), 'the alternate slot was encrypted for')
+	assert.ok(rig.signal.encryptSlots.includes('lid-777111.0'), 'the alternate slot was encrypted for')
 	rig.service.dispose()
 })

@@ -335,7 +335,7 @@ test('HB-588: chatModify applies every key of a multi-key modification', async (
 	assert.deepEqual(events, [
 		{ chats: [{ id: '628222@s.whatsapp.net', muteEnd: 1794000000 }] },
 		{ chats: [{ id: '628222@s.whatsapp.net', markRead: true }] },
-		{ chats: [{ id: '628222@s.whatsapp.net' }] }
+		{ chats: [{ id: '628222@s.whatsapp.net', star: { fromMe: false, messageId: 'M1', starred: true } }] }
 	])
 })
 

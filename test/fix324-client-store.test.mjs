@@ -63,7 +63,7 @@ const replyIq = (node) => {
 	return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: '@s.whatsapp.net' }, content: [] }
 }
 
-const keyShare = (fill) => [{ keyId: new Uint8Array(4).fill(fill), keyData: new Uint8Array(32).fill(fill) }]
+const keyShare = (fill) => [{ keyId: new Uint8Array(4).fill(fill), keyData: Uint8Array.from({ length: 32 }, (_, i) => (fill * 37 + i * 13 + 7) & 0xff) }]
 
 test('HB-948 add. 6: a store mutating its retained save argument cannot rewrite the repair snapshot', async () => {
 	const rig = await startFakeServer({ script: replyIq })

@@ -93,7 +93,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const SESSION_TEXT = await sessionSa.loadSession('628222.0')
 const sameBytes = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 
 const rejectsWithCode = async (promise, code) => {
@@ -460,21 +460,21 @@ test('HB-636: a session record with a non-object _sessions field is rejected at 
 	try {
 		const result = await convertLegacyAuthState(dir)
 
-		const badEntry = result.report.find((entry) => entry.component === 'session/628333.1')
+		const badEntry = result.report.find((entry) => entry.component === 'session/628333.0')
 		assert.ok(badEntry, 'a report entry exists for the malformed session')
 		assert.equal(badEntry.status, 'rejected')
-		const arrayEntry = result.report.find((entry) => entry.component === 'session/628444.1')
+		const arrayEntry = result.report.find((entry) => entry.component === 'session/628444.0')
 		assert.equal(arrayEntry.status, 'rejected', 'a non-object session record is rejected too')
 
 		assert.equal(result.sessions.length, 1, 'only the well-formed record migrates')
-		assert.equal(result.sessions[0].address, '628555.1')
+		assert.equal(result.sessions[0].address, '628555.0')
 		assert.equal(result.sessions[0].serialized, SESSION_TEXT, 'the well-formed record crosses verbatim')
 
 		const store = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
-		assert.equal(await store.loadSession('628333.1'), undefined)
-		assert.equal(await store.loadSession('628444.1'), undefined)
-		assert.equal(await store.loadSession('628555.1'), result.sessions[0].serialized)
+		assert.equal(await store.loadSession('628333.0'), undefined)
+		assert.equal(await store.loadSession('628444.0'), undefined)
+		assert.equal(await store.loadSession('628555.0'), result.sessions[0].serialized)
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true })
 	}

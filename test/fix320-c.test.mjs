@@ -753,7 +753,7 @@ const genuineSessionText = async () => {
 	})
 	const pk = await alice.encryptForPeer('bob', new TextEncoder().encode('hello'))
 	await bob.decryptFromPeer('alice', pk.kind, pk.body)
-	return bobStore.loadSession('alice.1')
+	return bobStore.loadSession('alice.0')
 }
 
 test('HB-625 add. 16: adapter remove/load refuse non-string identifiers instead of coercing them', async () => {

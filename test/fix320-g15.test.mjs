@@ -71,7 +71,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundleB.preKeys[0].keyId, publicKey: bundleB.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('222', new TextEncoder().encode('hello'))
-	return storeA.loadSession('222.1')
+	return storeA.loadSession('222.0')
 }
 const SESSION_JSON = await genuineSessionText()
 
@@ -678,14 +678,14 @@ const establishedPair = async () => {
 // refuses them at save).
 const providerWithRecord = (sb, text) => {
 	const wrapped = Object.create(sb)
-	wrapped.loadSession = async (address) => (address === '628111.1' ? text : sb.loadSession(address))
+	wrapped.loadSession = async (address) => (address === '628111.0' ? text : sb.loadSession(address))
 	return new EngineSignalProvider(wrapped)
 }
 
 test('HB-609 add. 52: an archived same-chain clone placed after the open session does not veto a genuine message', async () => {
 	const { a, b, sb, enc, dec } = await establishedPair()
 	const m = await enc(a, '628222', 'm2')
-	const orig = await sb.loadSession('628111.1')
+	const orig = await sb.loadSession('628111.0')
 	const rec = JSON.parse(orig)
 	const entry = Object.values(rec._sessions)[0]
 	const clone = structuredClone(entry)
@@ -699,14 +699,14 @@ test('HB-609 add. 52: an archived same-chain clone placed after the open session
 	}
 
 	rec._sessions = { ...rec._sessions, [fake.toString('base64')]: clone }
-	await sb.saveSession('628111.1', JSON.stringify(rec))
+	await sb.saveSession('628111.0', JSON.stringify(rec))
 	assert.equal(await dec(b, '628111', m), 'm2')
 })
 
 test('HB-636 add. 20: non-canonical chain keys and garbage message-key slots take the corrupt-session diagnosis', async () => {
 	const { a, b, sb, enc, dec } = await establishedPair()
 	const m = await enc(a, '628222', 'm2')
-	const orig = await sb.loadSession('628111.1')
+	const orig = await sb.loadSession('628111.0')
 
 	const recEq = JSON.parse(orig)
 	for (const e of Object.values(recEq._sessions)) {
@@ -729,7 +729,7 @@ test('HB-636 add. 20: non-canonical chain keys and garbage message-key slots tak
 	const bGarbage = providerWithRecord(sb, JSON.stringify(recGarbage))
 	await assert.rejects(dec(bGarbage, '628111', m), hasCode('signal/corrupt-session'))
 
-	await sb.saveSession('628111.1', orig)
+	await sb.saveSession('628111.0', orig)
 	assert.equal(await dec(b, '628111', m), 'm2')
 })
 

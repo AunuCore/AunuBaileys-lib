@@ -176,7 +176,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const SESSION_TEXT = await sessionSa.loadSession('628222.0')
 const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
 const genuineIdentity = await genuineProvider.identityKeyPair()
 const genuineBundle = await genuineProvider.ownPreKeyBundle({ oneTimeCount: 1 })

@@ -435,7 +435,7 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 	})
 	const pk = await alice.encryptForPeer('bob', new TextEncoder().encode('hello'))
 	await bob.decryptFromPeer('alice', pk.kind, pk.body)
-	const genuine = await bobStore.loadSession('alice.1')
+	const genuine = await bobStore.loadSession('alice.0')
 	await small.signalStore.saveSession('6281281@s.whatsapp.net.0', genuine)
 	assert.deepEqual(await small.signalStore.sessionAddresses(), ['6281281@s.whatsapp.net.0'])
 })

@@ -474,7 +474,7 @@ test('HB-1004 add. 43 T1/T3: changing signingPublicKey/keyId getters cannot raw-
 	const receiver = new EngineSignalProvider(receiverStore)
 	const distA = await senderA.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, A_PEER, distA.distributionMessage)
-	const genuine = await receiverStore.loadSenderKeyState(`peer:${GROUP}:${A_PEER}.1`)
+	const genuine = await receiverStore.loadSenderKeyState(`peer:${GROUP}:${A_PEER}.0`)
 	assert.ok(genuine, 'peer state stored under the canonical address')
 
 	// T1: signingPublicKey genuine on the validation read, null after.
@@ -516,7 +516,7 @@ test('HB-1004 add. 43 T1/T3: changing signingPublicKey/keyId getters cannot raw-
 	const senderC = new EngineSignalProvider(new InMemorySignalStore())
 	const distC = await senderC.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, A_PEER, distC.distributionMessage)
-	const retired = await receiverStore.loadRetiredSenderKeyIds(`peer:${GROUP}:${A_PEER}.1`)
+	const retired = await receiverStore.loadRetiredSenderKeyIds(`peer:${GROUP}:${A_PEER}.0`)
 	assert.deepEqual(retired, [genuine.keyId], 'the genuine id retired, the getter\u2019s second value did not')
 	assert.equal(
 		await codeOf(() => receiver.processGroupDistribution(GROUP, A_PEER, distA.distributionMessage)),
@@ -748,9 +748,9 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 		port.inject(receipt)
 		await waitFor(() => events.retryUnresolvable.length === 1, `${label}: receipt answered`)
 		// HB-1045: the reset condemns the peer across session
-		// candidates (per-device slot + legacy bare name) so the
+		// candidates (per-device slot + legacy .1 slot, HB-1027 add. 10) so the
 		// encrypt fallback cannot resurrect the stale session.
-		assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, B_PEER], `${label}: the stale session was reset, not suppressed`)
+		assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, `${B_PEER}.1`], `${label}: the stale session was reset, not suppressed`)
 		assert.deepEqual(signal.bundlePeerIds, [], `${label}: the engine-invalid bundle was never injected`)
 		assert.equal(port.messagesTo(B_JID).length, 0, `${label}: no re-send under the stale session`)
 		service.dispose()
@@ -760,12 +760,13 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 	// is the SPK-only sentinel, not an engine-invalid bundle —
 	// the one-time prekey drops out and the bundle injects and
 	// re-sends like any valid SPK-only bundle.
-	// Batch 3.0.25 amendment (HB-614 add. 20, item 278): the
-	// bundle's registration (9999) disagrees with the stored
-	// session's (1111), so the injection now resets every
-	// session candidate first and re-injects under the rebuilt
-	// session — the SPK-only bundle still injects and re-sends,
-	// never under the stale session.
+	// Batch 3.0.28 amendment (HB-614 add. 22, fix1168): the
+	// bundle is injected FIRST and the reset follows only
+	// the engine's identity-changed verdict — a bare
+	// registration disagreement (9999 vs stored 1111) no
+	// longer resets on unvalidated evidence. This rig's
+	// engine accepts the SPK-only bundle, so it injects
+	// and re-sends with no reset.
 	{
 		const { signal, port, store, service } = makeService()
 		seedOutbound(store, B_JID, 'm1')
@@ -773,7 +774,7 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 		port.inject(bundleReceipt('m1', { registrationId: 9999, prekeyId: 0 }))
 		await waitFor(() => port.messagesTo(B_JID).length === 1, 'prekeyId 0: re-sent as SPK-only bundle')
 		assert.deepEqual(signal.bundlePeerIds, [B_SESSION_PEER], 'prekeyId 0: the SPK-only bundle injected')
-		assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, B_PEER], 'prekeyId 0: the registration mismatch reset the stale candidates before injecting')
+		assert.deepEqual(signal.resetPeerIds, [], 'prekeyId 0: no pre-reset on unvalidated registration evidence (HB-614 add. 22)')
 		service.dispose()
 	}
 
@@ -794,16 +795,16 @@ test('HB-614 add. 13: engine-invalid bundles (skeyId 0, registration > 16383, pr
 	}
 
 	// Control: a genuinely valid bundle still injects and re-sends.
-	// Batch 3.0.25 amendment (HB-614 add. 20, item 278): its
-	// registration likewise disagrees with the stored
-	// session's, so the candidates reset before the injection.
+	// Batch 3.0.28 amendment (HB-614 add. 22, fix1168): the
+	// injection runs first; this rig's engine accepts, so
+	// no reset follows the registration disagreement.
 	const { signal, port, store, service } = makeService()
 	seedOutbound(store, B_JID, 'm1')
 	signal.sessionInfoByPeer.set(B_SESSION_PEER, { registrationId: 1111, baseKey: 'BASE-B-OLD' })
 	port.inject(bundleReceipt('m1', { registrationId: 9999, prekeyId: 5 }))
 	await waitFor(() => port.messagesTo(B_JID).length === 1, 'valid bundle receipt re-sent')
 	assert.deepEqual(signal.bundlePeerIds, [B_SESSION_PEER])
-	assert.deepEqual(signal.resetPeerIds, [B_SESSION_PEER, B_PEER])
+	assert.deepEqual(signal.resetPeerIds, [], 'valid bundle: inject-first, no reset without the identity verdict')
 	service.dispose()
 })
 

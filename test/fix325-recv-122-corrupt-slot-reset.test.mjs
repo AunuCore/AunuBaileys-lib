@@ -132,7 +132,12 @@ test('HB-636 add. 43: the corrupt candidate slot is reset, not the healthy canon
 	// corrupt alternate slot.
 	await assert.rejects(service.send(PEER_PN, { text: 'hi' }), (error) => error?.code === 'messages/no-session')
 	assert.ok(encryptCalls.some((slot) => slot.includes('123456')), 'the alternate slot was tried')
-	assert.equal(resets.length, 1)
-	assert.ok(resets[0].includes('123456'), `the corrupt alternate slot was reset, got ${resets[0]}`)
+	// 3.0.28: the recovery re-walks the candidates after
+	// the reset, so the corrupt slot may be reset once per
+	// walk — the invariant is that every reset names the
+	// corrupt alternate slot and the healthy canonical
+	// slot is never reset.
+	assert.ok(resets.length >= 1, 'the corrupt slot was reset')
+	assert.ok(resets.every((slot) => slot.includes('123456')), `only the corrupt alternate slot was reset, got ${resets.join(',')}`)
 	service.dispose()
 })

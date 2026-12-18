@@ -65,6 +65,7 @@ const tkhd = (width, height) => {
 	// HB-1073 addendum 10: the standard tkhd layout —
 	// width/height sit at payload offsets 76/80 (v0).
 	const payload = new Uint8Array(84)
+	payload[3] = 1 // track_enabled (HB-1073 add. 17)
 	payload.set(u32be(width * 65536), 76)
 	payload.set(u32be(height * 65536), 80)
 	return box('tkhd', payload)

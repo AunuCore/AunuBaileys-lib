@@ -244,6 +244,10 @@ const callBackend = async <T>(
 	// keeps the race's handlers, so a late settlement is
 	// never an orphan rejection.
 	let timer: ReturnType<typeof setTimeout> | undefined
+	// HB-1043 addendum 40: the funnel's bound is an absolute
+	// deadline from invocation — the post-race assimilation
+	// below spends only what remains of it.
+	const deadlineMs = Date.now() + timeoutMs
 	try {
 		// HB-1043 addendum 24: the raw backend promise is
 		// captured before the race so a write's real
@@ -302,7 +306,32 @@ const callBackend = async <T>(
 		// a thenable answer is assimilated inside the wrap
 		// and its settled value probed the same way.
 		if (typeof resultThen === 'function') {
-			const assimilated = await adoptThenable(result)
+			// HB-1043 addendum 40: this assimilation used to
+			// await outside the race — an answer whose `then`
+			// flipped to a never-settling function between
+			// the race's read and this one hung the call
+			// past the bound the funnel promises. Race it
+			// against the same deadline; the losing
+			// assimilation keeps its handlers through
+			// adoptThenable, so a late settlement is never
+			// an orphan rejection.
+			const remainingMs = deadlineMs - Date.now()
+			if (timer !== undefined) {
+				clearTimeout(timer)
+				timer = undefined
+			}
+
+			const assimilation = await Promise.race([
+				adoptThenable(result).then((value) => ({ ok: true as const, value })),
+				new Promise<{ ok: false }>((resolve) => {
+					timer = setTimeout(() => resolve({ ok: false }), Math.max(remainingMs, 0))
+				})
+			])
+			if (!assimilation.ok) {
+				return fail('backend-failed', `the auth-state backend ${operation} did not settle within ${timeoutMs}ms`, { operation, timeoutMs })
+			}
+
+			const assimilated = assimilation.value
 			if (assimilated !== null && (typeof assimilated === 'object' || typeof assimilated === 'function')) {
 				try {
 					void (assimilated as { then?: unknown }).then
@@ -703,8 +732,15 @@ const checkKey = (key: string): void => {
  * replace). An empty prefix stays valid: it lists everything.
  */
 const checkListPrefix = (prefix: string): void => {
-	if (typeof prefix !== 'string' || prefix.length > MAX_KEY_LENGTH) {
-		fail('invalid-key', 'a store list prefix must be a string within the length cap', { length: typeof prefix === 'string' ? prefix.length : -1 })
+	// HB-1015 addendum 39: the charset half of the key
+	// guard was missing here — a NUL/lone-surrogate/space
+	// prefix resolved (empty) while get() refused the
+	// same spelling, and the NUL rode verbatim into the
+	// Mongo filter and the SQL LIKE parameter. A prefix
+	// is a key prefix: it carries the key alphabet. The
+	// empty prefix stays valid.
+	if (typeof prefix !== 'string' || prefix.length > MAX_KEY_LENGTH || KEY_FORBIDDEN_CHARS.test(prefix)) {
+		fail('invalid-key', 'a store list prefix must be a string without whitespace or control characters, within the length cap', { length: typeof prefix === 'string' ? prefix.length : -1 })
 	}
 }
 
@@ -2227,6 +2263,7 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	let list: unknown
 	let listForTrim: unknown
 	let dispose: unknown
+	let drainSlot: unknown
 	try {
 		const usable = store && typeof store === 'object' && !Array.isArray(store)
 		get = usable ? store.get : undefined
@@ -2235,6 +2272,7 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 		list = usable ? store.list : undefined
 		listForTrim = usable ? store.listForTrim : undefined
 		dispose = usable ? store.dispose : undefined
+		drainSlot = usable ? (store as { drainBackendWrites?: unknown }).drainBackendWrites : undefined
 	} catch {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore store methods could not be read')
 	}
@@ -2261,6 +2299,19 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 		})
 	}
 
+	// HB-1043 addendum 41 (fix1245): a present-but-unusable
+	// drain slot degraded silently to no drain, so inner
+	// landings were never waited out and a late write could
+	// resurrect a cleared record. Only an absent slot is
+	// optional, like dispose/listForTrim above; a throwing
+	// getter already took the invalid-auth-store verdict in
+	// the guarded read.
+	if (drainSlot !== undefined && typeof drainSlot !== 'function') {
+		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs drainBackendWrites to be a function when present', {
+			received: typeof drainSlot
+		})
+	}
+
 	// HB-676 addenda 58/65/72: adopt every backend result at
 	// this one boundary — native await assimilation discards
 	// whatever a foreign then() returns, so a backend answering
@@ -2283,13 +2334,8 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	// in flight.
 	const writeTracker = shared.writeTracker
 	let storeDrain: (() => Promise<void>) | undefined
-	try {
-		const drainSlot = (store as { drainBackendWrites?: unknown }).drainBackendWrites
-		if (typeof drainSlot === 'function') {
-			storeDrain = () => adoptThenable((drainSlot as () => unknown).call(store)).then(() => undefined)
-		}
-	} catch {
-		storeDrain = undefined
+	if (typeof drainSlot === 'function') {
+		storeDrain = () => adoptThenable((drainSlot as () => unknown).call(store)).then(() => undefined)
 	}
 
 	const trackedWrite = (result: Promise<unknown>): void => {
@@ -2476,17 +2522,11 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	const namespace = resolveNamespace(options)
 	const sharedChains = sharedChainsFor(store, namespace)
 	const storeMethods = checkStoreShape(store, resolveBackendTimeoutMs(options), sharedChains)
-	sharedChains.instances += 1
-	if (sharedChains.instances === 1) {
-		// HB-1043 addendum 24: a fresh instance epoch
-		// re-arms the drain latch a previous epoch's
-		// dispose released.
-		let releaseDrain: () => void = () => {}
-		sharedChains.drainReleased = new Promise<void>((resolve) => {
-			releaseDrain = resolve
-		})
-		sharedChains.releaseDrain = releaseDrain
-	}
+	// HB-1043 addendum 42 (fix1246): onEvict is validated
+	// BEFORE the instance count rises — a construction that
+	// threw after the increment leaked the count forever, so
+	// dispose never reached zero and the drain latch never
+	// released for the epoch.
 	// HB-1004 add. 22: read onEvict once; validating one read and
 	// storing a later read let a getter swap the hook for a
 	// non-function whose throw was swallowed at notify time, so
@@ -2505,6 +2545,18 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	// time, counted but never delivered.
 	if (onEvict !== undefined && !isLiveFunction(onEvict)) {
 		throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict })
+	}
+
+	sharedChains.instances += 1
+	if (sharedChains.instances === 1) {
+		// HB-1043 addendum 24: a fresh instance epoch
+		// re-arms the drain latch a previous epoch's
+		// dispose released.
+		let releaseDrain: () => void = () => {}
+		sharedChains.drainReleased = new Promise<void>((resolve) => {
+			releaseDrain = resolve
+		})
+		sharedChains.releaseDrain = releaseDrain
 	}
 
 	const evictionCountsByKind = new Map<AuthStoreEvictionKind, number>()
@@ -5104,6 +5156,8 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	private closed = false
 	/** HB-631 addendum 23: wakes a lock-retry sleep at dispose so the wait refuses closed at once instead of parking on its timer past teardown. */
 	private lockRetryWake: (() => void) | undefined
+	/** HB-631 addendum 25: wakes a load-retry sleep at dispose, the loadMap twin of lockRetryWake. */
+	private loadRetryWake: (() => void) | undefined
 	/** HB-755 add. 3: overall deadline for acquiring the file lock (see FILE_LOCK_TIMEOUT_MS). */
 	private readonly fileLockTimeoutMs: number
 
@@ -5335,6 +5389,15 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			// with a structured load-timeout instead of spinning.
 			const loadStartedAt = Date.now()
 			const retryLoad = async (): Promise<void> => {
+				// HB-631 addendum 25: a load retrying under a
+				// continuously renaming sibling ignored
+				// dispose() — it re-read until the deadline
+				// and settled load-timeout a second or more
+				// after teardown, while a get issued after
+				// dispose refused closed at once. The retry
+				// judges disposal first, and its backoff
+				// sleep wakes at dispose like the lock wait.
+				this.assertOpen()
 				if (Date.now() - loadStartedAt >= this.fileLockTimeoutMs) {
 					fail(
 						'load-timeout',
@@ -5344,8 +5407,17 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				}
 
 				await new Promise<void>((resolve) => {
-					setTimeout(resolve, FILE_LOCK_RETRY_MS)
+					const timer = setTimeout(() => {
+						this.loadRetryWake = undefined
+						resolve()
+					}, FILE_LOCK_RETRY_MS)
+					this.loadRetryWake = () => {
+						clearTimeout(timer)
+						this.loadRetryWake = undefined
+						resolve()
+					}
 				})
+				this.assertOpen()
 			}
 
 			for (;;) {
@@ -5482,6 +5554,25 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					}
 
 					entries.set(entryKey, entryValue as string)
+				}
+
+				// HB-646 addendum 2: the 0600 tightening lived
+				// only on the write path — a pre-existing
+				// creds file at 0644 (host-created, restored,
+				// umask-born) stayed world-readable through
+				// every read-only session. Tighten on load,
+				// best-effort like the write path, before the
+				// closing stat so the recorded stamp describes
+				// the tightened file.
+				try {
+					const info = await stat(this.path)
+					if ((info.mode & 0o777) !== 0o600) {
+						await chmod(this.path, 0o600)
+					}
+				} catch {
+					// Best-effort, like the write path: a file
+					// that vanished or cannot be chmodded
+					// still loads; the next write tightens it.
 				}
 
 				const after = await this.statStamp()
@@ -6033,6 +6124,9 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 		// HB-631 addendum 23: interrupt a lock wait parked
 		// on its retry timer (see acquireFileLock).
 		this.lockRetryWake?.()
+		// HB-631 addendum 25: interrupt a load retry parked
+		// on its backoff timer the same way.
+		this.loadRetryWake?.()
 	}
 }
 
@@ -6092,6 +6186,59 @@ export const useSingleFileAuthState = (path: string, options: SingleFileAuthStat
 export interface SqlAuthClient {
 	execute(sql: string, params: readonly unknown[]): Promise<void>
 	query(sql: string, params: readonly unknown[]): Promise<ReadonlyArray<{ k: string; v: string }>>
+}
+
+/** Structural shape of a node:sqlite DatabaseSync handle (HB-1088 allocation: the built-in driver minor). */
+export interface NodeSqliteDatabase {
+	prepare(sql: string): {
+		run(...params: unknown[]): unknown
+		all(...params: unknown[]): unknown
+	}
+	close(): void
+}
+
+/**
+ * Adapt a node:sqlite database to the SqlAuthClient the
+ * SQL store consumes (upstream 7.2.4 parity minor: the
+ * built-in driver needs no third-party package). The
+ * database handle is host-supplied (`new DatabaseSync(path)`
+ * from 'node:sqlite') so this module keeps no hard import
+ * of an experimental built-in; prepared statements bind
+ * the store's `?` placeholders positionally.
+ */
+export const makeNodeSqliteClient = (database: NodeSqliteDatabase): SqlAuthClient => {
+	if (
+		!database ||
+		typeof database !== 'object' ||
+		typeof (database as NodeSqliteDatabase).prepare !== 'function'
+	) {
+		throw new ConfigError('invalid-sql-client', 'makeNodeSqliteClient needs a node:sqlite DatabaseSync handle')
+	}
+
+	const prepare = (sql: string) => {
+		const statement = database.prepare(sql)
+		if (!statement || typeof statement.run !== 'function' || typeof statement.all !== 'function') {
+			throw new ConfigError('invalid-sql-client', 'the node:sqlite handle returned an unusable statement')
+		}
+
+		return statement
+	}
+	return {
+		execute: async (sql: string, params: readonly unknown[]): Promise<void> => {
+			prepare(sql).run(...params)
+		},
+		query: async (sql: string, params: readonly unknown[]): Promise<ReadonlyArray<{ k: string; v: string }>> => {
+			const rows = prepare(sql).all(...params)
+			if (!Array.isArray(rows)) {
+				throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned no row array')
+			}
+
+			return rows.map((row) => {
+				const record = row as { k?: unknown; v?: unknown }
+				return { k: typeof record.k === 'string' ? record.k : '', v: typeof record.v === 'string' ? record.v : '' }
+			})
+		}
+	}
 }
 
 export interface SqlAuthStateOptions extends AuthStateOptions {
@@ -6715,6 +6862,21 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 	private readonly deleteOne: MongoAuthCollection['deleteOne']
 	private readonly find: MongoAuthCollection['find']
 	private readonly backendTimeoutMs: number
+	/** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
+	private readonly writeTracker: BackendWriteTracker = { pending: new Set() }
+
+	/**
+	 * HB-1043 addendum 39: wait for every write issued so
+	 * far to really settle. Without the drain slot a
+	 * write that lost its timeout race landed after the
+	 * delete behind it and resurrected the record — the
+	 * addendum 24 hazard on a backend the fix never
+	 * reached. The auth-state adapter drains this slot
+	 * through its write funnel.
+	 */
+	async drainBackendWrites(): Promise<void> {
+		await drainBackendWrites(this.writeTracker)
+	}
 
 	constructor(collection: MongoAuthCollection, backendTimeoutMs: number = DEFAULT_BACKEND_TIMEOUT_MS) {
 		assertBackendTimeoutMs(backendTimeoutMs)
@@ -6758,8 +6920,8 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		// bound raw — it answers a cursor synchronously — and
 		// its call site in list() wraps the throw there.
 		this.findOne = (filter) => callBackend('findOne', () => findOne.call(collection, filter), backendTimeoutMs)
-		this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options), backendTimeoutMs)
-		this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter), backendTimeoutMs)
+		this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options), backendTimeoutMs, this.writeTracker)
+		this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter), backendTimeoutMs, this.writeTracker)
 		this.find = (find as MongoAuthCollection['find']).bind(collection)
 	}
 
@@ -7340,6 +7502,16 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 	private readonly keysCommand: RedisAuthClient['keys']
 	private readonly scanCommand: RedisAuthClient['scan']
 	private readonly keyPrefix: string
+	/** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
+	private readonly writeTracker: BackendWriteTracker = { pending: new Set() }
+
+	/**
+	 * HB-1043 addendum 39: wait for every write issued so
+	 * far to really settle (see MongoKeyValueStore).
+	 */
+	async drainBackendWrites(): Promise<void> {
+		await drainBackendWrites(this.writeTracker)
+	}
 
 	constructor(client: RedisAuthClient, keyPrefix = 'auth:', backendTimeoutMs: number = DEFAULT_BACKEND_TIMEOUT_MS) {
 		assertBackendTimeoutMs(backendTimeoutMs)
@@ -7384,8 +7556,8 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 		// HB-676 addendum 91: wrap the client's own throws
 		// like the adapter boundary (see callBackend).
 		this.getCommand = (key) => callBackend('get', () => get.call(client, key), backendTimeoutMs)
-		this.setCommand = (key, value) => callBackend('set', () => set.call(client, key, value), backendTimeoutMs)
-		this.delCommand = (key) => callBackend('del', () => del.call(client, key), backendTimeoutMs)
+		this.setCommand = (key, value) => callBackend('set', () => set.call(client, key, value), backendTimeoutMs, this.writeTracker)
+		this.delCommand = (key) => callBackend('del', () => del.call(client, key), backendTimeoutMs, this.writeTracker)
 		this.keysCommand = (pattern) => callBackend('keys', () => keys.call(client, pattern), backendTimeoutMs)
 		this.scanCommand =
 			typeof scan === 'function' ? (cursor, pattern, count) => callBackend('scan', () => scan.call(client, cursor, pattern, count), backendTimeoutMs) : undefined
@@ -7803,4 +7975,200 @@ export const useRedisAuthState = (client: RedisAuthClient, options: RedisAuthSta
 	}
 	// HB-975 addendum 27: only an absent prefix defaults.
 	return buildAuthState(new RedisKeyValueStore(client, keyPrefix === undefined ? 'auth:' : keyPrefix, resolveBackendTimeoutMs(options)), options, true, ['keyPrefix'])
+}
+
+// ---- object-storage backend (HB-1089) ---------------------------------------
+
+/**
+ * HB-1089: the minimal object client an S3/R2-class
+ * backend rides. One object per auth entry, addressed by
+ * full object key; `listObjects` answers every key under
+ * the given prefix (the host client owns pagination).
+ * Values are the same stored strings every backend
+ * carries. A D1/SQL-shaped store does not need this
+ * port — the SQL backend already covers it.
+ */
+export interface ObjectStorageClient {
+	getObject(key: string): Promise<string | undefined>
+	putObject(key: string, value: string): Promise<void>
+	deleteObject(key: string): Promise<void>
+	listObjects(prefix: string): Promise<string[]>
+}
+
+export interface ObjectStorageAuthStateOptions extends AuthStateOptions {
+	/** Prefix prepended to every object key, before the namespace. Default `auth:`. */
+	keyPrefix?: string
+}
+
+const OBJECT_PREFIX_SHAPE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]{1,64}$/
+
+/**
+ * HB-1089: AuthKeyValueStore over object storage. The
+ * consistency contract is the object store's own: a
+ * single-object put is the atomic unit (S3/R2 answer
+ * read-after-write for it), there is no multi-key
+ * transaction, and there is no cross-process lock — the
+ * adapter's per-process queues serialise one process's
+ * writes, and a second process writing the same
+ * namespace needs an external lock the host owns. That
+ * residue is recorded in spec/catalog-fragments/
+ * p2-auth-proto.md beside the allocation.
+ */
+export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
+	private readonly getCommand: ObjectStorageClient['getObject']
+	private readonly putCommand: ObjectStorageClient['putObject']
+	private readonly deleteCommand: ObjectStorageClient['deleteObject']
+	private readonly listCommand: ObjectStorageClient['listObjects']
+	private readonly keyPrefix: string
+	/** HB-1043 addendum 39 shape: raw write settlements, drained like the other backends'. */
+	private readonly writeTracker: BackendWriteTracker = { pending: new Set() }
+
+	constructor(client: ObjectStorageClient, keyPrefix = 'auth:', backendTimeoutMs: number = DEFAULT_BACKEND_TIMEOUT_MS) {
+		assertBackendTimeoutMs(backendTimeoutMs)
+		// HB-1004 add. 39/131 shape: read each method once,
+		// under a guard, validate the locals, keep bound
+		// snapshots through the backend funnel.
+		let getObject: unknown
+		let putObject: unknown
+		let deleteObject: unknown
+		let listObjects: unknown
+		try {
+			const readable = client && typeof client === 'object' && !Array.isArray(client)
+			getObject = readable ? client.getObject : undefined
+			putObject = readable ? client.putObject : undefined
+			deleteObject = readable ? client.deleteObject : undefined
+			listObjects = readable ? client.listObjects : undefined
+		} catch {
+			throw new ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState ObjectStorageClient methods could not be read')
+		}
+
+		if (typeof getObject !== 'function' || typeof putObject !== 'function' || typeof deleteObject !== 'function' || typeof listObjects !== 'function') {
+			throw new ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState needs an ObjectStorageClient with getObject/putObject/deleteObject/listObjects methods')
+		}
+
+		if (typeof keyPrefix !== 'string' || !OBJECT_PREFIX_SHAPE.test(keyPrefix) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyPrefix)) {
+			throw new ConfigError('invalid-object-storage-prefix', 'object-storage keyPrefix must be 1-64 characters without whitespace or control characters', { keyPrefix: echoRejectedValue(keyPrefix) })
+		}
+
+		this.getCommand = (key) => callBackend('getObject', () => getObject.call(client, key), backendTimeoutMs)
+		this.putCommand = (key, value) => callBackend('putObject', () => putObject.call(client, key, value), backendTimeoutMs, this.writeTracker)
+		this.deleteCommand = (key) => callBackend('deleteObject', () => deleteObject.call(client, key), backendTimeoutMs, this.writeTracker)
+		this.listCommand = (prefix) => callBackend('listObjects', () => listObjects.call(client, prefix), backendTimeoutMs)
+		this.keyPrefix = keyPrefix
+	}
+
+	async get(key: string): Promise<string | undefined> {
+		checkKey(key)
+		const value: unknown = await this.getCommand(`${this.keyPrefix}${key}`)
+		if (value === null || value === undefined) {
+			return undefined
+		}
+
+		// HB-1015 shape: a non-string answer never leaks
+		// verbatim typed as a stored string.
+		return checkBackendValue(value, 'a stored object-storage value')
+	}
+
+	async set(key: string, value: string): Promise<void> {
+		checkKey(key)
+		checkValue(value)
+		const ack: unknown = await this.putCommand(`${this.keyPrefix}${key}`, value)
+		// HB-1015 addendum 28 shape: only a void ack (or an
+		// ETag string, the S3/R2 put answer) reads as
+		// landed; anything else resolved as stored while
+		// nothing was written.
+		if (ack !== undefined && typeof ack !== 'string') {
+			fail('write-failed', 'an object-storage auth-state write answered no usable acknowledgement')
+		}
+	}
+
+	async delete(key: string): Promise<void> {
+		checkKey(key)
+		const ack: unknown = await this.deleteCommand(`${this.keyPrefix}${key}`)
+		if (ack !== undefined && typeof ack !== 'boolean') {
+			fail('write-failed', 'an object-storage auth-state delete answered no usable acknowledgement')
+		}
+	}
+
+	async list(prefix: string): Promise<string[]> {
+		checkListPrefix(prefix)
+		const keys = snapshotBackendKeysForEnumeration(
+			await this.listCommand(`${this.keyPrefix}${prefix}`),
+			'an object-storage key list',
+			(entry) => entry.startsWith(this.keyPrefix) && entry.slice(this.keyPrefix.length).startsWith(prefix)
+		)
+		return assertBackendKeyCaps(keys, 'an object-storage key list', MAX_KEY_LENGTH + this.keyPrefix.length).map((entry) =>
+			entry.slice(this.keyPrefix.length)
+		)
+	}
+
+	/** HB-725 addendum 9 shape: the trim listing over the object walk, prefix stripped. */
+	async listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing> {
+		checkListPrefix(prefix)
+		const bounded = snapshotBackendKeysBounded(
+			await this.listCommand(`${this.keyPrefix}${prefix}`),
+			'an object-storage key list',
+			(entry) =>
+				entry.startsWith(this.keyPrefix) &&
+				entry.slice(this.keyPrefix.length).startsWith(prefix) &&
+				accept(entry.slice(this.keyPrefix.length))
+		)
+		return {
+			keys: bounded.keys.map((entry) => entry.slice(this.keyPrefix.length)),
+			acceptedTotal: bounded.acceptedTotal,
+			truncated: bounded.truncated
+		}
+	}
+}
+
+/**
+ * HB-1089: the in-tree reference object client — a Map
+ * with object semantics (put/get/delete by full key,
+ * prefix listing), proving the ObjectStorageClient
+ * contract offline the way MemoryAuthKeyValueStore
+ * proves AuthKeyValueStore. Hosts inject a real
+ * S3/R2 client for production.
+ */
+export class InMemoryObjectStorageClient implements ObjectStorageClient {
+	private readonly objects = new Map<string, string>()
+
+	async getObject(key: string): Promise<string | undefined> {
+		return this.objects.get(key)
+	}
+
+	async putObject(key: string, value: string): Promise<void> {
+		this.objects.set(key, value)
+	}
+
+	async deleteObject(key: string): Promise<void> {
+		this.objects.delete(key)
+	}
+
+	async listObjects(prefix: string): Promise<string[]> {
+		const keys: string[] = []
+		for (const key of this.objects.keys()) {
+			if (key.startsWith(prefix)) {
+				keys.push(key)
+			}
+		}
+
+		return keys
+	}
+}
+
+export const useObjectStorageAuthState = (client: ObjectStorageClient, options: ObjectStorageAuthStateOptions = {}): AuthState => {
+	checkOptionsShape(options, ['keyPrefix'])
+	let keyPrefix: string | undefined
+	try {
+		keyPrefix = options.keyPrefix
+	} catch {
+		throw new ConfigError('invalid-object-storage-prefix', 'object-storage keyPrefix could not be read')
+	}
+
+	return buildAuthState(
+		new ObjectStorageKeyValueStore(client, keyPrefix === undefined ? 'auth:' : keyPrefix, resolveBackendTimeoutMs(options)),
+		options,
+		true,
+		['keyPrefix']
+	)
 }

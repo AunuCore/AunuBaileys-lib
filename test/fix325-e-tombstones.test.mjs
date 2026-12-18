@@ -143,7 +143,7 @@ test('HB-627 add. 13: an encrypt-first prune after restart does not clobber dura
 	const inner = new InMemorySignalStore()
 	const { b } = await livePair(inner)
 	// A previous life's durable tombstone.
-	await inner.saveSessionPruneTombstones(`${B_PEER}.1`, [
+	await inner.saveSessionPruneTombstones(`${B_PEER}.0`, [
 		{ chainId: chainIdOf(9), evictedThrough: 99, wholeChain: true }
 	])
 	// A fresh provider life whose first operation is an
@@ -163,7 +163,7 @@ test('HB-627 add. 13: an encrypt-first prune after restart does not clobber dura
 	assert.equal(dec.decode(await b.decryptFromPeer(A_PEER, out.kind, out.body)), 'after-restart')
 	await settle()
 
-	const durable = await inner.loadSessionPruneTombstones(`${B_PEER}.1`)
+	const durable = await inner.loadSessionPruneTombstones(`${B_PEER}.0`)
 	// Pre-fix: the seeded tombstone was overwritten by the
 	// unhydrated map's fresh evictions alone.
 	assert.ok(
@@ -233,7 +233,7 @@ test('HB-1059 add. 2: a burst of prune notes coalesces into at most two tombston
 	await settle(40)
 	// Pre-fix: one queued full-list write per note (>= 5).
 	assert.ok(saveCalls <= 2, `expected coalesced writes, saw ${saveCalls}`)
-	const durable = await inner.loadSessionPruneTombstones(`${B_PEER}.1`)
+	const durable = await inner.loadSessionPruneTombstones(`${B_PEER}.0`)
 	assert.ok(durable.length > 0, 'the evictions still landed')
 })
 
@@ -241,20 +241,20 @@ test('HB-627 add. 17: non-canonical tombstone chainIds are refused at save and d
 	const store = new InMemorySignalStore()
 	assert.equal(
 		await codeOf(() =>
-			store.saveSessionPruneTombstones(`${B_PEER}.1`, [{ chainId: 'chain-a', evictedThrough: 5, wholeChain: false }])
+			store.saveSessionPruneTombstones(`${B_PEER}.0`, [{ chainId: 'chain-a', evictedThrough: 5, wholeChain: false }])
 		),
 		'signal/invalid-record'
 	)
 	assert.equal(
 		await codeOf(() =>
-			store.saveSessionPruneTombstones(`${B_PEER}.1`, [
+			store.saveSessionPruneTombstones(`${B_PEER}.0`, [
 				{ chainId: `${chainIdOf(9)}=`, evictedThrough: 5, wholeChain: false }
 			])
 		),
 		'signal/invalid-record',
 		'surplus padding is not the canonical spelling'
 	)
-	await store.saveSessionPruneTombstones(`${B_PEER}.1`, [
+	await store.saveSessionPruneTombstones(`${B_PEER}.0`, [
 		{ chainId: chainIdOf(9), evictedThrough: 5, wholeChain: false }
 	])
 
@@ -274,12 +274,12 @@ test('HB-627 add. 15: the auth-state adapter merges duplicate tombstones on save
 	const backend = new MemoryAuthKeyValueStore()
 	const auth = makeAuthStateFromStore(backend)
 	const signalStore = auth.signalStore
-	await signalStore.saveSessionPruneTombstones(`${B_PEER}.1`, [
+	await signalStore.saveSessionPruneTombstones(`${B_PEER}.0`, [
 		{ chainId: chainIdOf(9), evictedThrough: 5, wholeChain: false },
 		{ chainId: chainIdOf(9), evictedThrough: 9, wholeChain: true }
 	])
 	// Pre-fix: evictedThrough 5, wholeChain false (first-wins).
-	assert.deepEqual(await signalStore.loadSessionPruneTombstones(`${B_PEER}.1`), [
+	assert.deepEqual(await signalStore.loadSessionPruneTombstones(`${B_PEER}.0`), [
 		{ chainId: chainIdOf(9), evictedThrough: 9, wholeChain: true }
 	])
 
@@ -295,7 +295,7 @@ test('HB-627 add. 15: the auth-state adapter merges duplicate tombstones on save
 			{ chainId: chainIdOf(10), evictedThrough: 7, wholeChain: true }
 		])
 	)
-	assert.deepEqual(await signalStore.loadSessionPruneTombstones(`${B_PEER}.1`), [
+	assert.deepEqual(await signalStore.loadSessionPruneTombstones(`${B_PEER}.0`), [
 		{ chainId: chainIdOf(10), evictedThrough: 7, wholeChain: true }
 	])
 })

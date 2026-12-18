@@ -6,6 +6,7 @@
 // drops it after ~55 s (the diag. 11 field root).
 
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -62,9 +63,15 @@ test('HB-1035 add. 39: BufferJSON-shaped version records normalize into creds co
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fix896-'))
 	try {
 		await fs.cp(FIXTURE_DIR, dir, { recursive: true })
-		const hash = Buffer.from(Array.from({ length: 128 }, (_, i) => (i * 11 + 4) % 256))
 		const macKey = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 13 + 6) % 256))
 		const macValue = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 17 + 8) % 256))
+		// HB-593 add. 9 (3.0.28): the hash must fold from
+		// the index map or the creds boundary heals it away.
+		const hash = Buffer.alloc(128)
+		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', macValue).update(Buffer.from([block])).digest()))
+		for (let at = 0; at < 128; at += 2) {
+			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+		}
 		await fs.writeFile(
 			path.join(dir, 'app-state-sync-version-regular_low.json'),
 			JSON.stringify({

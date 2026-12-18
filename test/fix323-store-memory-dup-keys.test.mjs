@@ -27,7 +27,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer(B_PEER, enc.encode('seed'))
-	return sa.loadSession(`${B_PEER}.1`)
+	return sa.loadSession(`${B_PEER}.0`)
 }
 
 test('HB-1015 add. 25: memory store refuses a duplicate-key session record', async () => {

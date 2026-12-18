@@ -41,6 +41,15 @@ export declare const isZeroOrErasedFillBytes: (bytes: Uint8Array) => boolean;
  * identity, forge group messages, or derive its DH secrets.
  * Zero-filled store corruption must read as corruption, not
  * as a publicly derivable identity.
+ *
+ * HB-974 addendum 72: the same holds for a uniform-fill
+ * private key (one corruption byte repeated 32 times) —
+ * its clamped scalar is just as public, and the pair
+ * proof passed because the stored public key was the
+ * fill's own derivation. The verdict is the kernel's one
+ * publicly-derivable predicate, shared with the creds
+ * boundary (addendum 70) so every boundary refuses the
+ * same family.
  */
 export declare const isPubliclyDerivablePrivateKey: (privateKey: Uint8Array) => boolean;
 export interface StoredIdentityKeyPair {

@@ -32,8 +32,8 @@ const codeOf = async (fn) => {
 	}
 }
 
-const PEER_KEY = `peer:${GROUP}:${SENDER}.1`
-const PREV_KEY = `peer-previous:${GROUP}:${SENDER}.1`
+const PEER_KEY = `peer:${GROUP}:${SENDER}.0`
+const PREV_KEY = `peer-previous:${GROUP}:${SENDER}.0`
 
 test('item 3: a fallback copy with a different signing key is not synchronised over', async () => {
 	const sender = new EngineSignalProvider(new InMemorySignalStore())

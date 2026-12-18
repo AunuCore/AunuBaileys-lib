@@ -300,6 +300,9 @@ test('HB-982 add. 108: junk children spend the bulk scan budgets', async () => {
 test('HB-982 add. 108: approval attrs are enumerated under a budget, not materialised whole', async () => {
 	let reads = 0
 	const attrs = {}
+	// HB-849 add. 36: a record needs its jid to surface at all;
+	// enumerate it first so the budget prefix carries it.
+	Object.defineProperty(attrs, 'jid', { enumerable: true, get: () => '628111@s.whatsapp.net' })
 	for (let index = 0; index < 5000; index += 1) {
 		Object.defineProperty(attrs, `k${index}`, {
 			enumerable: true,
@@ -395,7 +398,9 @@ test('HB-1018 add. 92 + HB-849 add. 19: blank and non-user approval jids surface
 	].map((attrs) => node('membership_approval_request', attrs))
 	const port = new FakePort(() => iqResult([node('membership_approval_requests', {}, entries)]))
 	const records = await new CommunitiesService(port).communityRequestParticipantsList('111@g.us')
-	assert.deepEqual(records, [{ t: '1' }, { t: '2' }, { jid: '628111@s.whatsapp.net', t: '3' }, { jid: '628222@s.whatsapp.net', t: '6' }, { t: '7' }])
+	// HB-849 addendum 36 supersedes the requesterless surfacing:
+	// a record whose jid does not name a user is omitted whole.
+	assert.deepEqual(records, [{ jid: '628111@s.whatsapp.net', t: '3' }, { jid: '628222@s.whatsapp.net', t: '6' }])
 })
 
 // ---- 89: HB-1005 addendum 1 ---------------------------------------------------

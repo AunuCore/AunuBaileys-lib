@@ -112,7 +112,21 @@ export declare class NotificationsService implements DomainService {
     private parseNewsletterNotification;
     /** HB-713: a Mex push; only the message-capping operation has a registered event in this layer. */
     private parseMexNotification;
-    /** One capping update attempt; true when it emitted. */
+    /**
+     * One capping update attempt: 'quota' when it emitted
+     * a stated cap, 'quota-less' when it parsed as a
+     * capping update stating no quota (the caller emits
+     * the recorded empty update only if no quota wins),
+     * undefined when the candidate is unusable.
+     */
+    /**
+     * One reachout-timelock push attempt: true when it
+     * emitted the parsed state. The payload sits under
+     * data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the same
+     * envelope the capping push uses; an unusable payload
+     * emits nothing (never a fabricated state).
+     */
+    private emitMexReachoutUpdate;
     private emitMexCappingUpdate;
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
     private parseDevicesNotification;

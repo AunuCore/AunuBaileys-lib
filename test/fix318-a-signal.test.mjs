@@ -31,7 +31,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const SESSION_TEXT = await sessionSa.loadSession('628222.0')
 import { makeAuthStateFromStore, RedisKeyValueStore, SqlKeyValueStore } from '../dist/esm/store/auth-state.js'
 
 const hasCode = (code) => (err) => err && err.code === code

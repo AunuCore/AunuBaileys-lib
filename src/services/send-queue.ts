@@ -124,6 +124,30 @@ const MAX_CHAT_ID_LENGTH = 256
 const isCappedDigitSegment = (segment: string): boolean =>
 	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
+/**
+ * The keyable device index a JID carries, mirroring the
+ * send path's deviceIndexOf (HB-858 addendum 23): the bare
+ * form is device 0, a decimal suffix names its device
+ * through Number (':05' is ':5'), and a suffix past the
+ * 0..255 range names no device a frame may address.
+ */
+const deviceIndexOf = (jid: string): number | undefined => {
+	const at = jid.lastIndexOf('@')
+	const userPart = at > 0 ? jid.slice(0, at) : jid
+	const colon = userPart.lastIndexOf(':')
+	if (colon <= 0) {
+		return 0
+	}
+
+	const deviceText = userPart.slice(colon + 1)
+	if (!/^\d+$/.test(deviceText)) {
+		return undefined
+	}
+
+	const device = Number(deviceText)
+	return Number.isSafeInteger(device) && device <= 255 ? device : undefined
+}
+
 const isDigitChatAddress = (value: string): boolean => {
 	const interop = parseInteropJid(value)
 	if (interop !== undefined) {
@@ -141,10 +165,17 @@ const isDigitChatAddress = (value: string): boolean => {
 		case 'lid':
 		case 'hosted.lid':
 		case 'newsletter':
-			return isCappedDigitSegment(parsed.user)
+			// HB-858 addendum 23: this copy never took
+			// addendum 19's device verdict — a device
+			// suffix past the keyable range passed the
+			// gate, burned its pacing window, and only
+			// then earned the port's refusal.
+			return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
 		case 'g.us': {
 			const segments = parsed.user.split('-')
-			return segments.length <= 2 && segments.every(isCappedDigitSegment)
+			// HB-858 addendum 23: a group id carries no
+			// device suffix (addendum 19's group arm).
+			return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(value) === 0
 		}
 
 		case 'broadcast':
@@ -336,8 +367,17 @@ export class SendQueue {
 	private readonly now: () => number
 	private readonly sleep: ((ms: number) => Promise<void>) | undefined
 	private readonly entries: QueueEntry[] = []
-	/** Per-chat last send-start stamps, pruned as their gap window expires (HB-858 addendum 17). */
-	private readonly lastChatStartAt = new Map<string, number>()
+	/**
+	 * Per-chat last send-start stamps, pruned as their gap
+	 * window expires (HB-858 addendum 17). Each stamp
+	 * carries its origin chatId (HB-858 addendum 21): the
+	 * canonicalizer's answer can change between sends (a
+	 * LID<->PN link learned later), and a stamp keyed only
+	 * by the old answer was invisible to the next send's
+	 * lookup. Stored keys are re-canonicalised at lookup
+	 * (rekeyPacingState).
+	 */
+	private readonly lastChatStartAt = new Map<string, { chatId: string; startedAt: number }>()
 	private readonly recentStarts: number[] = []
 	private lastGlobalStartAt: number | undefined
 	private running = false
@@ -363,7 +403,7 @@ export class SendQueue {
 	 * Each value settles (never rejects) when its zombie
 	 * does; entries for other chats proceed meanwhile.
 	 */
-	private readonly zombies = new Map<string, Promise<void>>()
+	private readonly zombies = new Map<string, { chatId: string; settled: Promise<void> }>()
 	/** HB-676 addendum 123: resolved when a new entry arrives while the pump waits on zombies, so an entry for an unblocked chat is not stranded behind another chat's hung port call. Recreated per wait. */
 	private arrivalSignal: Promise<void> = Promise.resolve()
 	private resolveArrival: (() => void) | undefined
@@ -580,6 +620,66 @@ export class SendQueue {
 	}
 
 	/**
+	 * Re-canonicalise the stored pacing state (HB-858
+	 * addendum 21): stamps and zombies are written under
+	 * the canonicalizer's answer at write time, and the
+	 * addendum 15 revalidation only catches a key that
+	 * flips during an entry's own wait. A link learned
+	 * BETWEEN sends left the earlier stamp/zombie under
+	 * the old key — the next send computed the new key,
+	 * its stamp lookup missed (the per-chat gap did not
+	 * apply) and its zombie lookup missed (two port calls
+	 * for one peer overlapped). Every stored record
+	 * carries its origin chatId, so lookups re-key the
+	 * records under the canonicalizer's current answer
+	 * first: stamps merge keeping the latest start, and
+	 * zombies landing on one key settle together.
+	 */
+	private rekeyPacingState(): void {
+		if (this.canonicalizeChatId === undefined) {
+			return
+		}
+
+		for (const [key, stamp] of [...this.lastChatStartAt]) {
+			const current = this.pacingKey(stamp.chatId)
+			if (current === key) {
+				continue
+			}
+
+			this.lastChatStartAt.delete(key)
+			const existing = this.lastChatStartAt.get(current)
+			if (existing === undefined || existing.startedAt < stamp.startedAt) {
+				this.lastChatStartAt.set(current, stamp)
+			}
+		}
+
+		for (const [key, zombie] of [...this.zombies]) {
+			const current = this.pacingKey(zombie.chatId)
+			if (current === key) {
+				continue
+			}
+
+			this.zombies.delete(key)
+			const existing = this.zombies.get(current)
+			if (existing === undefined) {
+				this.zombies.set(current, zombie)
+			} else {
+				const settled = Promise.all([existing.settled, zombie.settled]).then(
+					() => undefined,
+					() => undefined
+				)
+				const merged = { chatId: zombie.chatId, settled }
+				this.zombies.set(current, merged)
+				void settled.then(() => {
+					if (this.zombies.get(current) === merged) {
+						this.zombies.delete(current)
+					}
+				})
+			}
+		}
+	}
+
+	/**
 	 * One send-port call (HB-676 addendum 99). With a port
 	 * timeout bound, the call races a queue-owned timer: the
 	 * timer is cleared the moment the port settles, fires a
@@ -631,10 +731,15 @@ export class SendQueue {
 				// the cap but never pass it, and every zombie
 				// keeps its chat's serial slot until its own
 				// settle below releases it.
-				this.zombies.set(key, settled)
+				this.zombies.set(key, { chatId: entry.chatId, settled })
 				void settled.then(() => {
-					if (this.zombies.get(key) === settled) {
-						this.zombies.delete(key)
+					// HB-858 addendum 21: the record may have
+					// been re-keyed since registration — the
+					// settle releases whichever key holds it.
+					for (const [zombieKey, zombie] of this.zombies) {
+						if (zombie.settled === settled) {
+							this.zombies.delete(zombieKey)
+						}
 					}
 				})
 				reject(
@@ -756,10 +861,18 @@ export class SendQueue {
 				// governs the wait lookup and the stamp, so a
 				// canonicalizer that learns a new spelling
 				// mid-wait cannot split the gap across keys.
+				// HB-858 addendum 21: stored stamps/zombies
+				// re-key under the canonicalizer's current
+				// answer before any lookup this round, and
+				// each candidate's key is recomputed — a
+				// key cached at an earlier consideration
+				// may name the answer from before a link
+				// was learned.
+				this.rekeyPacingState()
 				let pickedIndex = -1
 				for (let index = 0; index < this.entries.length; index += 1) {
 					const candidate = this.entries[index] as QueueEntry
-					candidate.pacingKey ??= this.pacingKey(candidate.chatId)
+					candidate.pacingKey = this.pacingKey(candidate.chatId)
 					// HB-676 addendum 138: at the zombie cap
 					// nothing new starts — a started entry
 					// that times out would need a zombie slot
@@ -792,7 +905,7 @@ export class SendQueue {
 					this.arrivalSignal = new Promise<void>((resolve) => {
 						this.resolveArrival = resolve
 					})
-					await Promise.race([...this.zombies.values(), this.disposedSignal, this.arrivalSignal])
+					await Promise.race([...this.zombies.values()].map((zombie) => zombie.settled).concat([this.disposedSignal, this.arrivalSignal]))
 					this.resolveArrival = undefined
 					continue
 				}
@@ -831,6 +944,11 @@ export class SendQueue {
 							fail('send-queue-wait-failed', 'the send queue pacing key did not stabilise across waits')
 						}
 
+						// HB-858 addendum 21: re-key the stored
+						// state before the wait lookup and the
+						// zombie recheck, so both read the
+						// canonicalizer's current answer.
+						this.rekeyPacingState()
 						await this.waitForSlot(key)
 						if (this.disposed) {
 							break
@@ -843,9 +961,10 @@ export class SendQueue {
 							continue
 						}
 
+						this.rekeyPacingState()
 						const zombie = this.zombies.get(key)
 						if (zombie !== undefined) {
-							await Promise.race([zombie, this.disposedSignal])
+							await Promise.race([zombie.settled, this.disposedSignal])
 							continue
 						}
 
@@ -875,7 +994,7 @@ export class SendQueue {
 					// at the cap without evicting a live
 					// stamp.
 					this.pruneChatStamps(startedAt)
-					this.lastChatStartAt.set(key, startedAt)
+					this.lastChatStartAt.set(key, { chatId: entry.chatId, startedAt })
 					// Start times are recorded ONLY when a per-minute cap
 					// is configured (HB-610): the rolling window is the
 					// array's only reader, and uncapped it was pushed on
@@ -943,7 +1062,7 @@ export class SendQueue {
 		}
 
 		for (const [key, stamp] of this.lastChatStartAt) {
-			if (now - stamp >= this.perChatDelayMs) {
+			if (now - stamp.startedAt >= this.perChatDelayMs) {
 				this.lastChatStartAt.delete(key)
 			}
 		}
@@ -988,15 +1107,21 @@ export class SendQueue {
 			// stamp waits for the oldest live stamp to
 			// expire, so no peer's gap is dropped by
 			// another peer's traffic.
+			// HB-858 addendum 21: stored stamps re-key
+			// under the canonicalizer's current answer
+			// before the lookup — a link learned during
+			// this very sleep moves the stamp onto the
+			// key this wait reads.
+			this.rekeyPacingState()
 			this.pruneChatStamps(now)
-			const lastChat = this.lastChatStartAt.get(key)
+			const lastChat = this.lastChatStartAt.get(key)?.startedAt
 			if (lastChat !== undefined) {
 				waitMs = Math.max(waitMs, lastChat + this.perChatDelayMs - now)
 			} else if (this.perChatDelayMs > 0 && this.lastChatStartAt.size >= MAX_CHAT_TIMESTAMPS) {
 				let oldest = Number.POSITIVE_INFINITY
 				for (const stamp of this.lastChatStartAt.values()) {
-					if (stamp < oldest) {
-						oldest = stamp
+					if (stamp.startedAt < oldest) {
+						oldest = stamp.startedAt
 					}
 				}
 

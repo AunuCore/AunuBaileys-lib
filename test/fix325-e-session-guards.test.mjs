@@ -117,7 +117,7 @@ const tamperRecord = (raw, mutate) => {
 
 test('HB-636 add. 40: a session entry without registrationId is corrupt-session at load and refused at save', async () => {
 	const { inner, tamper, a, b } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const next = await b.encryptForPeer(A_PEER, enc.encode('next'))
 
 	tamper.apply = (raw) =>
@@ -134,12 +134,12 @@ test('HB-636 add. 40: a session entry without registrationId is corrupt-session 
 		delete entry.registrationId
 	})
 	const store = new InMemorySignalStore()
-	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.1`, absent)), 'signal/invalid-record')
+	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.0`, absent)), 'signal/invalid-record')
 })
 
 test('HB-636 add. 41: baseKeyType outside {1,2} is corrupt-session at load and refused at save', async () => {
 	const { inner, tamper, a, b } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const next = await b.encryptForPeer(A_PEER, enc.encode('next'))
 
 	for (const badType of [7, '1', 0]) {
@@ -160,7 +160,7 @@ test('HB-636 add. 41: baseKeyType outside {1,2} is corrupt-session at load and r
 		entry.indexInfo.baseKeyType = 7
 	})
 	const store = new InMemorySignalStore()
-	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.1`, garbage)), 'signal/invalid-record')
+	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.0`, garbage)), 'signal/invalid-record')
 })
 
 test('HB-636 add. 41: a pending-pre-key entry flipped to baseKeyType 2 is corrupt-session', async () => {
@@ -178,7 +178,7 @@ test('HB-636 add. 41: a pending-pre-key entry flipped to baseKeyType 2 is corrup
 	const b = new EngineSignalProvider(new InMemorySignalStore())
 	await a.processPeerBundle(B_PEER, await bundleOf(b))
 	// A initiated: the entry carries pendingPreKey and type 1.
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const entry = Object.values(JSON.parse(genuine)._sessions)[0]
 	assert.equal(entry.indexInfo.baseKeyType, 1)
 	assert.ok(entry.pendingPreKey !== undefined)
@@ -196,12 +196,12 @@ test('HB-636 add. 41: a pending-pre-key entry flipped to baseKeyType 2 is corrup
 		e.indexInfo.baseKeyType = 2
 	})
 	const store = new InMemorySignalStore()
-	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.1`, flipped)), 'signal/invalid-record')
+	assert.equal(await codeOf(() => store.saveSession(`${B_PEER}.0`, flipped)), 'signal/invalid-record')
 })
 
 test('HB-905 add. 3: peerSessionInfo answers unknown when a sibling entry is outside the closed domain', async () => {
 	const { inner, a } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const info = await a.peerSessionInfo(B_PEER)
 	assert.ok(info !== undefined, 'control: the genuine record speaks')
 
@@ -226,12 +226,12 @@ test('HB-905 add. 3: peerSessionInfo answers unknown when a sibling entry is out
 
 	const store = new InMemorySignalStore()
 	const reader = new EngineSignalProvider(store)
-	await store.saveSession(`${B_PEER}.1`, genuine)
+	await store.saveSession(`${B_PEER}.0`, genuine)
 	assert.ok((await reader.peerSessionInfo(B_PEER)) !== undefined)
 	// Seed the sibling records directly (the save guard now
 	// refuses the corrupt one; peerSessionInfo reads raw).
 	const innerStore = store
-	await innerStore.saveSession(`${B_PEER}.1`, withSibling(1_700_000_000_000)).catch(() => undefined)
+	await innerStore.saveSession(`${B_PEER}.0`, withSibling(1_700_000_000_000)).catch(() => undefined)
 	// A valid closed sibling keeps the verdict.
 	const reader2 = new EngineSignalProvider(
 		wrapStore(new InMemorySignalStore(), {
@@ -271,8 +271,8 @@ test('HB-570 add. 5: our own bundle is refused as a peer bundle, leaving no sess
 	// then wedged as identity-changed.
 	const ownBundle = await bundleOf(a)
 	assert.equal(await codeOf(() => a.processPeerBundle(B_PEER, ownBundle)), 'signal/invalid-bundle')
-	assert.equal(await inner.loadSession(`${B_PEER}.1`), undefined)
-	assert.equal(await inner.loadPeerIdentity(`${B_PEER}.1`), undefined)
+	assert.equal(await inner.loadSession(`${B_PEER}.0`), undefined)
+	assert.equal(await inner.loadPeerIdentity(`${B_PEER}.0`), undefined)
 	assert.equal(await codeOf(() => a.encryptForPeer(B_PEER, enc.encode('x'))), 'signal/no-session')
 
 	// Control: the genuine peer bundle still lands and speaks.

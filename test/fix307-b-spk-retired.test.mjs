@@ -31,7 +31,7 @@ const dec = new TextDecoder()
 
 const GROUP = 'g1'
 const SENDER = 'alice'
-const STATE_KEY = `peer:${GROUP}:${SENDER}.1`
+const STATE_KEY = `peer:${GROUP}:${SENDER}.0`
 
 const hasCode = (code) => (err) => err instanceof Error && err.code === code
 
@@ -171,7 +171,7 @@ test('HB-695 add. 4: one transient retired-list load failure does not poison the
 	// HB-695 add. 8: k1 rides the fallback slot after one
 	// rotation; the retired list is still empty.
 	assert.equal(await store.loadRetiredSenderKeyIds(STATE_KEY), undefined)
-	assert.equal((await store.loadSenderKeyState(`peer-previous:${GROUP}:${SENDER}.1`))?.keyId, k1)
+	assert.equal((await store.loadSenderKeyState(`peer-previous:${GROUP}:${SENDER}.0`))?.keyId, k1)
 	// Life 2: a fresh provider whose first hydration load throws
 	// once. The failure itself surfaces as a store failure and the
 	// live state is untouched.
@@ -193,6 +193,6 @@ test('HB-695 add. 4: one transient retired-list load failure does not poison the
 	await life2.processGroupDistribution(GROUP, SENDER, dist.distributionMessage)
 	const stateAfter = await store.loadSenderKeyState(STATE_KEY)
 	assert.equal(stateAfter?.keyId, k1)
-	assert.equal((await store.loadSenderKeyState(`peer-previous:${GROUP}:${SENDER}.1`))?.keyId, k2)
+	assert.equal((await store.loadSenderKeyState(`peer-previous:${GROUP}:${SENDER}.0`))?.keyId, k2)
 	assert.equal(await store.loadRetiredSenderKeyIds(STATE_KEY), undefined)
 })

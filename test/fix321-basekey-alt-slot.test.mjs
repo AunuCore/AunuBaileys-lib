@@ -18,7 +18,7 @@ const SELF = '628111@s.whatsapp.net'
 const PEER = '628222@s.whatsapp.net'
 const PEER_LID = '100000000000001@lid'
 const PEER_ID = '628222.0'
-const PEER_LID_ID = '100000000000001.0'
+const PEER_LID_ID = 'lid-100000000000001.0'
 
 const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
 const waitFor = async (predicate, label) => {

@@ -15,7 +15,7 @@
 // node:fs and writes atomically (temp file in the same directory,
 // then rename), as the CredsStore contract requires.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.useRedisAuthState = exports.RedisKeyValueStore = exports.useMongoAuthState = exports.MongoKeyValueStore = exports.usePostgresAuthState = exports.useMysqlAuthState = exports.useSqliteAuthState = exports.SqlKeyValueStore = exports.useSingleFileAuthState = exports.SingleFileKeyValueStore = exports.makeAuthStateFromStore = exports.MemoryAuthKeyValueStore = exports.DEFAULT_BACKEND_TIMEOUT_MS = void 0;
+exports.useObjectStorageAuthState = exports.InMemoryObjectStorageClient = exports.ObjectStorageKeyValueStore = exports.useRedisAuthState = exports.RedisKeyValueStore = exports.useMongoAuthState = exports.MongoKeyValueStore = exports.usePostgresAuthState = exports.useMysqlAuthState = exports.useSqliteAuthState = exports.SqlKeyValueStore = exports.makeNodeSqliteClient = exports.useSingleFileAuthState = exports.SingleFileKeyValueStore = exports.makeAuthStateFromStore = exports.MemoryAuthKeyValueStore = exports.DEFAULT_BACKEND_TIMEOUT_MS = void 0;
 const node_crypto_1 = require("node:crypto");
 const promises_1 = require("node:fs/promises");
 const node_path_1 = require("node:path");
@@ -179,6 +179,10 @@ const callBackend = async (operation, invoke, timeoutMs = exports.DEFAULT_BACKEN
     // keeps the race's handlers, so a late settlement is
     // never an orphan rejection.
     let timer;
+    // HB-1043 addendum 40: the funnel's bound is an absolute
+    // deadline from invocation — the post-race assimilation
+    // below spends only what remains of it.
+    const deadlineMs = Date.now() + timeoutMs;
     try {
         // HB-1043 addendum 24: the raw backend promise is
         // captured before the race so a write's real
@@ -235,7 +239,30 @@ const callBackend = async (operation, invoke, timeoutMs = exports.DEFAULT_BACKEN
         // a thenable answer is assimilated inside the wrap
         // and its settled value probed the same way.
         if (typeof resultThen === 'function') {
-            const assimilated = await (0, thenable_js_1.adoptThenable)(result);
+            // HB-1043 addendum 40: this assimilation used to
+            // await outside the race — an answer whose `then`
+            // flipped to a never-settling function between
+            // the race's read and this one hung the call
+            // past the bound the funnel promises. Race it
+            // against the same deadline; the losing
+            // assimilation keeps its handlers through
+            // adoptThenable, so a late settlement is never
+            // an orphan rejection.
+            const remainingMs = deadlineMs - Date.now();
+            if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+            const assimilation = await Promise.race([
+                (0, thenable_js_1.adoptThenable)(result).then((value) => ({ ok: true, value })),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve({ ok: false }), Math.max(remainingMs, 0));
+                })
+            ]);
+            if (!assimilation.ok) {
+                return fail('backend-failed', `the auth-state backend ${operation} did not settle within ${timeoutMs}ms`, { operation, timeoutMs });
+            }
+            const assimilated = assimilation.value;
             if (assimilated !== null && (typeof assimilated === 'object' || typeof assimilated === 'function')) {
                 try {
                     void assimilated.then;
@@ -469,12 +496,15 @@ const decodeEvictedRanges = (raw, what, maxThrough) => {
     if (!Array.isArray(raw)) {
         fail('corrupt-record', `${what} must be a JSON array of evicted ranges`);
     }
-    if (raw.length > signal_store_js_1.MAX_EVICTED_RANGES) {
-        fail('corrupt-record', `${what} exceed the written range cap`);
-    }
     const decoded = [];
     let previousThrough = -1;
     for (const entry of raw) {
+        // HB-982 addendum 155: count while iterating —
+        // the length check alone let a hostile iterator
+        // yield past the cap unbounded.
+        if (decoded.length >= signal_store_js_1.MAX_EVICTED_RANGES) {
+            fail('corrupt-record', `${what} exceed the written range cap`);
+        }
         if (!isRecord(entry)) {
             fail('corrupt-record', `${what} entries must be objects`);
         }
@@ -581,8 +611,15 @@ const checkKey = (key) => {
  * replace). An empty prefix stays valid: it lists everything.
  */
 const checkListPrefix = (prefix) => {
-    if (typeof prefix !== 'string' || prefix.length > MAX_KEY_LENGTH) {
-        fail('invalid-key', 'a store list prefix must be a string within the length cap', { length: typeof prefix === 'string' ? prefix.length : -1 });
+    // HB-1015 addendum 39: the charset half of the key
+    // guard was missing here — a NUL/lone-surrogate/space
+    // prefix resolved (empty) while get() refused the
+    // same spelling, and the NUL rode verbatim into the
+    // Mongo filter and the SQL LIKE parameter. A prefix
+    // is a key prefix: it carries the key alphabet. The
+    // empty prefix stays valid.
+    if (typeof prefix !== 'string' || prefix.length > MAX_KEY_LENGTH || KEY_FORBIDDEN_CHARS.test(prefix)) {
+        fail('invalid-key', 'a store list prefix must be a string without whitespace or control characters, within the length cap', { length: typeof prefix === 'string' ? prefix.length : -1 });
     }
 };
 /**
@@ -1011,6 +1048,18 @@ class MemoryAuthKeyValueStore {
     async set(key, value) {
         checkKey(key);
         checkValue(value);
+        // HB-982 addendum 159: the entry ceiling every sibling
+        // backend enforces (the file backend's 50.000, the
+        // adapter's enumeration cap) binds here too — without
+        // it this reference backend grew without bound and
+        // every list copied the whole key set before the
+        // adapter's walk cap could judge it. Overwriting an
+        // existing entry at the ceiling stays lawful.
+        if (!this.entries.has(key) && this.entries.size >= MAX_BACKEND_KEY_ENUMERATION) {
+            fail('corrupt-record', `the in-memory auth store holds at most ${MAX_BACKEND_KEY_ENUMERATION} entries`, {
+                entries: this.entries.size
+            });
+        }
         this.entries.set(key, value);
     }
     async delete(key) {
@@ -1019,7 +1068,20 @@ class MemoryAuthKeyValueStore {
     }
     async list(prefix) {
         checkListPrefix(prefix);
-        return [...this.entries.keys()].filter((key) => key.startsWith(prefix));
+        // HB-982 addendum 159: one bounded pass over the key
+        // set instead of spreading it whole first. The walk
+        // does not refuse past the enumeration ceiling: the
+        // set ceiling stops this backend growing there, but a
+        // foreign-flooded store must stay listable or the
+        // adapter trim (HB-725 addendum 5) could never shrink
+        // it back under its caps.
+        const keys = [];
+        for (const key of this.entries.keys()) {
+            if (key.startsWith(prefix)) {
+                keys.push(key);
+            }
+        }
+        return keys;
     }
 }
 exports.MemoryAuthKeyValueStore = MemoryAuthKeyValueStore;
@@ -1795,6 +1857,7 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
     let list;
     let listForTrim;
     let dispose;
+    let drainSlot;
     try {
         const usable = store && typeof store === 'object' && !Array.isArray(store);
         get = usable ? store.get : undefined;
@@ -1803,6 +1866,7 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
         list = usable ? store.list : undefined;
         listForTrim = usable ? store.listForTrim : undefined;
         dispose = usable ? store.dispose : undefined;
+        drainSlot = usable ? store.drainBackendWrites : undefined;
     }
     catch {
         throw new errors_js_1.ConfigError('invalid-auth-store', 'makeAuthStateFromStore store methods could not be read');
@@ -1827,6 +1891,18 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
             received: typeof dispose
         });
     }
+    // HB-1043 addendum 41 (fix1245): a present-but-unusable
+    // drain slot degraded silently to no drain, so inner
+    // landings were never waited out and a late write could
+    // resurrect a cleared record. Only an absent slot is
+    // optional, like dispose/listForTrim above; a throwing
+    // getter already took the invalid-auth-store verdict in
+    // the guarded read.
+    if (drainSlot !== undefined && typeof drainSlot !== 'function') {
+        throw new errors_js_1.ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs drainBackendWrites to be a function when present', {
+            received: typeof drainSlot
+        });
+    }
     // HB-676 addenda 58/65/72: adopt every backend result at
     // this one boundary — native await assimilation discards
     // whatever a foreign then() returns, so a backend answering
@@ -1849,14 +1925,8 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
     // in flight.
     const writeTracker = shared.writeTracker;
     let storeDrain;
-    try {
-        const drainSlot = store.drainBackendWrites;
-        if (typeof drainSlot === 'function') {
-            storeDrain = () => (0, thenable_js_1.adoptThenable)(drainSlot.call(store)).then(() => undefined);
-        }
-    }
-    catch {
-        storeDrain = undefined;
+    if (typeof drainSlot === 'function') {
+        storeDrain = () => (0, thenable_js_1.adoptThenable)(drainSlot.call(store)).then(() => undefined);
     }
     const trackedWrite = (result) => {
         if (storeDrain !== undefined) {
@@ -1989,17 +2059,11 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
     const namespace = resolveNamespace(options);
     const sharedChains = sharedChainsFor(store, namespace);
     const storeMethods = checkStoreShape(store, resolveBackendTimeoutMs(options), sharedChains);
-    sharedChains.instances += 1;
-    if (sharedChains.instances === 1) {
-        // HB-1043 addendum 24: a fresh instance epoch
-        // re-arms the drain latch a previous epoch's
-        // dispose released.
-        let releaseDrain = () => { };
-        sharedChains.drainReleased = new Promise((resolve) => {
-            releaseDrain = resolve;
-        });
-        sharedChains.releaseDrain = releaseDrain;
-    }
+    // HB-1043 addendum 42 (fix1246): onEvict is validated
+    // BEFORE the instance count rises — a construction that
+    // threw after the increment leaked the count forever, so
+    // dispose never reached zero and the drain latch never
+    // released for the epoch.
     // HB-1004 add. 22: read onEvict once; validating one read and
     // storing a later read let a getter swap the hook for a
     // non-function whose throw was swallowed at notify time, so
@@ -2019,6 +2083,17 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
     // time, counted but never delivered.
     if (onEvict !== undefined && !isLiveFunction(onEvict)) {
         throw new errors_js_1.ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict });
+    }
+    sharedChains.instances += 1;
+    if (sharedChains.instances === 1) {
+        // HB-1043 addendum 24: a fresh instance epoch
+        // re-arms the drain latch a previous epoch's
+        // dispose released.
+        let releaseDrain = () => { };
+        sharedChains.drainReleased = new Promise((resolve) => {
+            releaseDrain = resolve;
+        });
+        sharedChains.releaseDrain = releaseDrain;
     }
     const evictionCountsByKind = new Map();
     const prefix = `${namespace}:`;
@@ -2294,6 +2369,17 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
     // as fresh). Pruned to the live key set on every trim, like the
     // write-order map, so it stays bounded by the collection's size.
     const baselineByCollection = new Map();
+    // HB-725 addenda 10 + 11: the clear epoch each
+    // collection's baseline was fixed under. The epoch is
+    // shared namespace state (sharedChains), so a sibling
+    // instance's clear is visible here even though this
+    // instance's maps are its own: when the epoch moves, the
+    // baseline and write order restart — every key now
+    // present arrived after the clear. Keying on the epoch
+    // also covers a collection this instance never trimmed
+    // before the clear, whose baseline the clearing
+    // instance's own reset could not reach.
+    const baselineEpochByCollection = new Map();
     let writeSequence = 0;
     const writeOrderFor = (innerPrefix) => {
         let order = writeOrderByCollection.get(innerPrefix);
@@ -2346,6 +2432,25 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         const deletedVictimValues = new Map();
         let evictionsNoted = false;
         try {
+            // HB-725 addenda 10 + 11: a clear by ANY instance
+            // of this namespace bumps the shared epoch; this
+            // instance's eviction state restarts with it. The
+            // restart runs before the just-saved key is
+            // stamped, so post-clear stamps survive it, and a
+            // collection first trimmed after a clear starts
+            // from an empty baseline instead of fixing one
+            // over post-clear keys. The one fixation that is
+            // not a restart is the first ever, under epoch 0
+            // (no clear has happened): pre-existing keys are
+            // the baseline there, as addendum 2 wrote.
+            const epoch = sharedChains.epoch;
+            if (baselineEpochByCollection.get(innerPrefix) !== epoch) {
+                if (baselineEpochByCollection.has(innerPrefix) || epoch !== 0) {
+                    baselineByCollection.set(innerPrefix, new Set());
+                    writeOrderByCollection.delete(innerPrefix);
+                }
+                baselineEpochByCollection.set(innerPrefix, epoch);
+            }
             // HB-725 addendum 1, second half: stamp the just-saved key
             // with this instance's write order BEFORE victims are
             // chosen. Serialization (serializeCollection) stops two
@@ -3484,7 +3589,32 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             // HB-1004 add. 2: encode at the head, like savePreKey.
             const encoded = encodeSenderKeyState(state);
             await serializeCollection('sender-key:', async (rescueOrigin) => {
-                await set(`sender-key:${stateKey}`, encoded);
+                // HB-982 addendum 159 interaction: a backend at its
+                // entry ceiling refuses the new key before the trim
+                // can shrink a foreign-flooded collection, so trim
+                // first (the incoming key stays protected) and
+                // retry the write once.
+                let written = false;
+                for (let attempt = 0; attempt < 64 && !written; attempt += 1) {
+                    try {
+                        await set(`sender-key:${stateKey}`, encoded);
+                        written = true;
+                    }
+                    catch (error) {
+                        if (!isKernelError(error)) {
+                            throw error;
+                        }
+                        // One trim batch may not free enough room
+                        // under a backend ceiling far above the
+                        // collection cap; keep trimming (each batch
+                        // shrinks the collection) until the write
+                        // lands.
+                        await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin);
+                    }
+                }
+                if (!written) {
+                    await set(`sender-key:${stateKey}`, encoded);
+                }
                 await enforceCap('sender-key:', MAX_ADAPTER_SENDER_KEY_STATES, false, 'senderKey', key(`sender-key:${stateKey}`), encoded, rescueOrigin);
             });
         },
@@ -3633,7 +3763,27 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             const parsed = parseJsonRecord(text, 'a stored group sender-key holders record');
             assertStoredRecordKeys(parsed, HOLDERS_SAVE_KEYS, 'a stored group sender-key holders record');
             const keyId = reqStoredId(parsed['keyId'], 'group sender-key holders keyId', 0, 0xffffffff);
-            const loadList = (raw, what) => {
+            // HB-729 addendum 47: the holder domain is the
+            // provider's canonical peer-id domain, mirrored
+            // here like the length cap — a ghost spelling
+            // stored on this backend is a record the
+            // provider refuses on every load.
+            const isCanonicalHolderId = (holder, accounts) => {
+                const match = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/.exec(holder);
+                if (!match)
+                    return false;
+                const rawName = match[1];
+                const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
+                if (/^[0-9]+$/.test(name) && (name === '0' || name.length > 32))
+                    return false;
+                if (accounts)
+                    return holder === name;
+                const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+                if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255)
+                    return false;
+                return holder === `${name}.${deviceId}`;
+            };
+            const loadList = (raw, what, accounts = false) => {
                 if (!Array.isArray(raw)) {
                     fail('corrupt-record', `${what} must be a JSON array of holder ids`);
                 }
@@ -3646,7 +3796,7 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                         fail('corrupt-record', `${what} examines more entries than the examined budget`);
                     }
                     const holder = reqStoredString(rawHolder, 'group sender-key holder');
-                    if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder)) {
+                    if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder) || !isCanonicalHolderId(holder, accounts)) {
                         fail('corrupt-record', 'a stored group sender-key holder is not a valid holder id');
                     }
                     if (seenLoaded.has(holder)) {
@@ -3670,9 +3820,20 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                     ? { previousHolders: loadList(previousRaw, 'a stored group sender-key previous holders list') }
                     : {}),
                 ...(accountsRaw !== undefined
-                    ? { holderAccounts: loadList(accountsRaw, 'a stored group sender-key holder accounts list') }
+                    ? { holderAccounts: loadList(accountsRaw, 'a stored group sender-key holder accounts list', true) }
                     : {})
             };
+            // HB-1044 addendum 15: a stored baseline missing a
+            // holder account blinds departure detection for
+            // that account — corrupt here, refused at save.
+            if (snapshot.holderAccounts !== undefined) {
+                const baseline = new Set(snapshot.holderAccounts);
+                for (const holder of snapshot.holders) {
+                    if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+                        fail('corrupt-record', 'a stored group sender-key holder accounts baseline does not cover every holder account');
+                    }
+                }
+            }
             // HB-1046 addendum 3: refresh the snapshot's
             // write-order recency on every load hit, mirroring
             // loadPeerIdentity. Holders are written once and
@@ -3707,7 +3868,27 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 fail('invalid-record', 'group sender-key holders could not be read (an accessor threw)');
             }
             const keyId = reqId(keyIdRaw, 'group sender-key holders keyId', 0, 0xffffffff);
-            const validateList = (raw, what) => {
+            // HB-729 addendum 47: the holder domain is the
+            // provider's canonical peer-id domain, mirrored
+            // here like the length cap — a ghost spelling
+            // stored on this backend is a record the
+            // provider refuses on every load.
+            const isCanonicalHolderId = (holder, accounts) => {
+                const match = /^([A-Za-z0-9_-]{1,64})(?:\.(\d{1,3}))?$/.exec(holder);
+                if (!match)
+                    return false;
+                const rawName = match[1];
+                const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
+                if (/^[0-9]+$/.test(name) && (name === '0' || name.length > 32))
+                    return false;
+                if (accounts)
+                    return holder === name;
+                const deviceId = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+                if (!Number.isInteger(deviceId) || deviceId < 0 || deviceId > 255)
+                    return false;
+                return holder === `${name}.${deviceId}`;
+            };
+            const validateList = (raw, what, accounts = false) => {
                 if (probeIsArray(raw) !== true) {
                     fail('invalid-record', `${what} must be an array`);
                 }
@@ -3724,8 +3905,8 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                             fail('invalid-record', 'a group sender-key holder must be a non-empty string of at most 256 characters');
                         }
                         const holder = rawHolder;
-                        if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder)) {
-                            fail('invalid-record', 'a group sender-key holder must be a non-empty string of at most 256 characters');
+                        if (holder.length > 256 || holder.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(holder) || !isCanonicalHolderId(holder, accounts)) {
+                            fail('invalid-record', 'a group sender-key holder must be a canonical peer id');
                         }
                         if (seen.has(holder)) {
                             continue;
@@ -3745,15 +3926,25 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 }
                 return copied;
             };
+            const validatedHolders = validateList(holdersRaw, 'group sender-key holders');
+            const validatedAccounts = accountsRaw !== undefined ? validateList(accountsRaw, 'group sender-key holder accounts', true) : undefined;
+            // HB-1044 addendum 15: the departure baseline must
+            // cover every holder account (see the load side).
+            if (validatedAccounts !== undefined) {
+                const baseline = new Set(validatedAccounts);
+                for (const holder of validatedHolders) {
+                    if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+                        fail('invalid-record', 'group sender-key holder accounts do not cover every holder account');
+                    }
+                }
+            }
             const encoded = JSON.stringify({
                 keyId,
-                holders: validateList(holdersRaw, 'group sender-key holders'),
+                holders: validatedHolders,
                 ...(previousRaw !== undefined
                     ? { previousHolders: validateList(previousRaw, 'group sender-key previous holders') }
                     : {}),
-                ...(accountsRaw !== undefined
-                    ? { holderAccounts: validateList(accountsRaw, 'group sender-key holder accounts') }
-                    : {})
+                ...(validatedAccounts !== undefined ? { holderAccounts: validatedAccounts } : {})
             });
             await serializeCollection('group-sender-key-holders:', async (rescueOrigin) => {
                 await set(`group-sender-key-holders:${groupId}`, encoded);
@@ -3810,6 +4001,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                     : decodeEvictedRanges(entry['evictedRanges'], 'session prune tombstone evicted ranges', 0xffffffff);
                 if (evictedRanges !== undefined && evictedRanges.some((range) => range.through > evictedThrough)) {
                     fail('corrupt-record', 'a stored session prune tombstone evicted range runs past its eviction watermark');
+                }
+                // HB-627 addendum 26: a partial prune's ranges
+                // must reach its watermark (see
+                // tombstoneEvictionCoherent).
+                if (!(0, signal_store_js_1.tombstoneEvictionCoherent)(evictedRanges, evictedThrough, entry['wholeChain'])) {
+                    fail('corrupt-record', 'a stored session prune tombstone evicted ranges do not reach its eviction watermark');
                 }
                 // HB-627 addendum 15: a duplicate chainId merges
                 // (max watermark, OR whole-chain) exactly like
@@ -3901,6 +4098,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                         : validateEvictedRanges(evictedRangesRaw, 'session prune tombstone evicted ranges', 0xffffffff);
                     if (validRanges !== undefined && validRanges.some((range) => range.through > validCounter)) {
                         fail('invalid-record', 'a session prune tombstone evicted range runs past its eviction watermark');
+                    }
+                    // HB-627 addendum 26: a partial prune's
+                    // ranges must reach its watermark (see
+                    // tombstoneEvictionCoherent).
+                    if (!(0, signal_store_js_1.tombstoneEvictionCoherent)(validRanges, validCounter, wholeChain)) {
+                        fail('invalid-record', 'a session prune tombstone evicted ranges do not reach its eviction watermark');
                     }
                     // HB-627 addendum 15: merge duplicates like
                     // the memory store (max watermark, OR
@@ -4144,6 +4347,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 // first. Baselines restart empty (every
                 // key now present arrived after the clear),
                 // write order and notice suppression reset.
+                // Addenda 10 + 11: this reset reaches only
+                // this instance's fixed baselines; sibling
+                // instances and collections never trimmed
+                // restart through the epoch keying in
+                // enforceCap, which the epoch bump below
+                // drives.
                 for (const innerPrefix of baselineByCollection.keys()) {
                     baselineByCollection.set(innerPrefix, new Set());
                 }
@@ -4282,6 +4491,8 @@ class SingleFileKeyValueStore {
     closed = false;
     /** HB-631 addendum 23: wakes a lock-retry sleep at dispose so the wait refuses closed at once instead of parking on its timer past teardown. */
     lockRetryWake;
+    /** HB-631 addendum 25: wakes a load-retry sleep at dispose, the loadMap twin of lockRetryWake. */
+    loadRetryWake;
     /** HB-755 add. 3: overall deadline for acquiring the file lock (see FILE_LOCK_TIMEOUT_MS). */
     fileLockTimeoutMs;
     constructor(path, options) {
@@ -4490,12 +4701,30 @@ class SingleFileKeyValueStore {
             // with a structured load-timeout instead of spinning.
             const loadStartedAt = Date.now();
             const retryLoad = async () => {
+                // HB-631 addendum 25: a load retrying under a
+                // continuously renaming sibling ignored
+                // dispose() — it re-read until the deadline
+                // and settled load-timeout a second or more
+                // after teardown, while a get issued after
+                // dispose refused closed at once. The retry
+                // judges disposal first, and its backoff
+                // sleep wakes at dispose like the lock wait.
+                this.assertOpen();
                 if (Date.now() - loadStartedAt >= this.fileLockTimeoutMs) {
                     fail('load-timeout', `timed out after ${this.fileLockTimeoutMs}ms loading the auth-state file at ${this.path}: other writers kept replacing it during every read`, { path: this.path, timeoutMs: this.fileLockTimeoutMs });
                 }
                 await new Promise((resolve) => {
-                    setTimeout(resolve, FILE_LOCK_RETRY_MS);
+                    const timer = setTimeout(() => {
+                        this.loadRetryWake = undefined;
+                        resolve();
+                    }, FILE_LOCK_RETRY_MS);
+                    this.loadRetryWake = () => {
+                        clearTimeout(timer);
+                        this.loadRetryWake = undefined;
+                        resolve();
+                    };
                 });
+                this.assertOpen();
             };
             for (;;) {
                 const before = await this.statStamp();
@@ -4620,6 +4849,25 @@ class SingleFileKeyValueStore {
                         });
                     }
                     entries.set(entryKey, entryValue);
+                }
+                // HB-646 addendum 2: the 0600 tightening lived
+                // only on the write path — a pre-existing
+                // creds file at 0644 (host-created, restored,
+                // umask-born) stayed world-readable through
+                // every read-only session. Tighten on load,
+                // best-effort like the write path, before the
+                // closing stat so the recorded stamp describes
+                // the tightened file.
+                try {
+                    const info = await (0, promises_1.stat)(this.path);
+                    if ((info.mode & 0o777) !== 0o600) {
+                        await (0, promises_1.chmod)(this.path, 0o600);
+                    }
+                }
+                catch {
+                    // Best-effort, like the write path: a file
+                    // that vanished or cannot be chmodded
+                    // still loads; the next write tightens it.
                 }
                 const after = await this.statStamp();
                 if (before !== undefined && after !== undefined && stampsDiffer(before, after)) {
@@ -5139,6 +5387,9 @@ class SingleFileKeyValueStore {
         // HB-631 addendum 23: interrupt a lock wait parked
         // on its retry timer (see acquireFileLock).
         this.lockRetryWake?.();
+        // HB-631 addendum 25: interrupt a load retry parked
+        // on its backoff timer the same way.
+        this.loadRetryWake?.();
     }
 }
 exports.SingleFileKeyValueStore = SingleFileKeyValueStore;
@@ -5160,6 +5411,45 @@ const useSingleFileAuthState = (path, options = {}) => {
     return buildAuthState(new SingleFileKeyValueStore(path, fileLockTimeoutMs === undefined ? undefined : { fileLockTimeoutMs }), options, true, ['fileLockTimeoutMs']);
 };
 exports.useSingleFileAuthState = useSingleFileAuthState;
+/**
+ * Adapt a node:sqlite database to the SqlAuthClient the
+ * SQL store consumes (upstream 7.2.4 parity minor: the
+ * built-in driver needs no third-party package). The
+ * database handle is host-supplied (`new DatabaseSync(path)`
+ * from 'node:sqlite') so this module keeps no hard import
+ * of an experimental built-in; prepared statements bind
+ * the store's `?` placeholders positionally.
+ */
+const makeNodeSqliteClient = (database) => {
+    if (!database ||
+        typeof database !== 'object' ||
+        typeof database.prepare !== 'function') {
+        throw new errors_js_1.ConfigError('invalid-sql-client', 'makeNodeSqliteClient needs a node:sqlite DatabaseSync handle');
+    }
+    const prepare = (sql) => {
+        const statement = database.prepare(sql);
+        if (!statement || typeof statement.run !== 'function' || typeof statement.all !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-sql-client', 'the node:sqlite handle returned an unusable statement');
+        }
+        return statement;
+    };
+    return {
+        execute: async (sql, params) => {
+            prepare(sql).run(...params);
+        },
+        query: async (sql, params) => {
+            const rows = prepare(sql).all(...params);
+            if (!Array.isArray(rows)) {
+                throw new errors_js_1.ConfigError('invalid-sql-client', 'the node:sqlite query returned no row array');
+            }
+            return rows.map((row) => {
+                const record = row;
+                return { k: typeof record.k === 'string' ? record.k : '', v: typeof record.v === 'string' ? record.v : '' };
+            });
+        }
+    };
+};
+exports.makeNodeSqliteClient = makeNodeSqliteClient;
 const TABLE_SHAPE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const checkSqlClient = (client, factory, backendTimeoutMs) => {
     // HB-1004 add. 18: read execute/query once, validate the
@@ -5678,6 +5968,20 @@ class MongoKeyValueStore {
     deleteOne;
     find;
     backendTimeoutMs;
+    /** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
+    writeTracker = { pending: new Set() };
+    /**
+     * HB-1043 addendum 39: wait for every write issued so
+     * far to really settle. Without the drain slot a
+     * write that lost its timeout race landed after the
+     * delete behind it and resurrected the record — the
+     * addendum 24 hazard on a backend the fix never
+     * reached. The auth-state adapter drains this slot
+     * through its write funnel.
+     */
+    async drainBackendWrites() {
+        await drainBackendWrites(this.writeTracker);
+    }
     constructor(collection, backendTimeoutMs = exports.DEFAULT_BACKEND_TIMEOUT_MS) {
         assertBackendTimeoutMs(backendTimeoutMs);
         this.backendTimeoutMs = backendTimeoutMs;
@@ -5720,8 +6024,8 @@ class MongoKeyValueStore {
         // bound raw — it answers a cursor synchronously — and
         // its call site in list() wraps the throw there.
         this.findOne = (filter) => callBackend('findOne', () => findOne.call(collection, filter), backendTimeoutMs);
-        this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options), backendTimeoutMs);
-        this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter), backendTimeoutMs);
+        this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options), backendTimeoutMs, this.writeTracker);
+        this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter), backendTimeoutMs, this.writeTracker);
         this.find = find.bind(collection);
     }
     async get(key) {
@@ -6225,6 +6529,15 @@ class RedisKeyValueStore {
     keysCommand;
     scanCommand;
     keyPrefix;
+    /** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
+    writeTracker = { pending: new Set() };
+    /**
+     * HB-1043 addendum 39: wait for every write issued so
+     * far to really settle (see MongoKeyValueStore).
+     */
+    async drainBackendWrites() {
+        await drainBackendWrites(this.writeTracker);
+    }
     constructor(client, keyPrefix = 'auth:', backendTimeoutMs = exports.DEFAULT_BACKEND_TIMEOUT_MS) {
         assertBackendTimeoutMs(backendTimeoutMs);
         // HB-1004 add. 39: read each method once, validate the
@@ -6266,8 +6579,8 @@ class RedisKeyValueStore {
         // HB-676 addendum 91: wrap the client's own throws
         // like the adapter boundary (see callBackend).
         this.getCommand = (key) => callBackend('get', () => get.call(client, key), backendTimeoutMs);
-        this.setCommand = (key, value) => callBackend('set', () => set.call(client, key, value), backendTimeoutMs);
-        this.delCommand = (key) => callBackend('del', () => del.call(client, key), backendTimeoutMs);
+        this.setCommand = (key, value) => callBackend('set', () => set.call(client, key, value), backendTimeoutMs, this.writeTracker);
+        this.delCommand = (key) => callBackend('del', () => del.call(client, key), backendTimeoutMs, this.writeTracker);
         this.keysCommand = (pattern) => callBackend('keys', () => keys.call(client, pattern), backendTimeoutMs);
         this.scanCommand =
             typeof scan === 'function' ? (cursor, pattern, count) => callBackend('scan', () => scan.call(client, cursor, pattern, count), backendTimeoutMs) : undefined;
@@ -6654,4 +6967,146 @@ const useRedisAuthState = (client, options = {}) => {
     return buildAuthState(new RedisKeyValueStore(client, keyPrefix === undefined ? 'auth:' : keyPrefix, resolveBackendTimeoutMs(options)), options, true, ['keyPrefix']);
 };
 exports.useRedisAuthState = useRedisAuthState;
+const OBJECT_PREFIX_SHAPE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]{1,64}$/;
+/**
+ * HB-1089: AuthKeyValueStore over object storage. The
+ * consistency contract is the object store's own: a
+ * single-object put is the atomic unit (S3/R2 answer
+ * read-after-write for it), there is no multi-key
+ * transaction, and there is no cross-process lock — the
+ * adapter's per-process queues serialise one process's
+ * writes, and a second process writing the same
+ * namespace needs an external lock the host owns. That
+ * residue is recorded in spec/catalog-fragments/
+ * p2-auth-proto.md beside the allocation.
+ */
+class ObjectStorageKeyValueStore {
+    getCommand;
+    putCommand;
+    deleteCommand;
+    listCommand;
+    keyPrefix;
+    /** HB-1043 addendum 39 shape: raw write settlements, drained like the other backends'. */
+    writeTracker = { pending: new Set() };
+    constructor(client, keyPrefix = 'auth:', backendTimeoutMs = exports.DEFAULT_BACKEND_TIMEOUT_MS) {
+        assertBackendTimeoutMs(backendTimeoutMs);
+        // HB-1004 add. 39/131 shape: read each method once,
+        // under a guard, validate the locals, keep bound
+        // snapshots through the backend funnel.
+        let getObject;
+        let putObject;
+        let deleteObject;
+        let listObjects;
+        try {
+            const readable = client && typeof client === 'object' && !Array.isArray(client);
+            getObject = readable ? client.getObject : undefined;
+            putObject = readable ? client.putObject : undefined;
+            deleteObject = readable ? client.deleteObject : undefined;
+            listObjects = readable ? client.listObjects : undefined;
+        }
+        catch {
+            throw new errors_js_1.ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState ObjectStorageClient methods could not be read');
+        }
+        if (typeof getObject !== 'function' || typeof putObject !== 'function' || typeof deleteObject !== 'function' || typeof listObjects !== 'function') {
+            throw new errors_js_1.ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState needs an ObjectStorageClient with getObject/putObject/deleteObject/listObjects methods');
+        }
+        if (typeof keyPrefix !== 'string' || !OBJECT_PREFIX_SHAPE.test(keyPrefix) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyPrefix)) {
+            throw new errors_js_1.ConfigError('invalid-object-storage-prefix', 'object-storage keyPrefix must be 1-64 characters without whitespace or control characters', { keyPrefix: echoRejectedValue(keyPrefix) });
+        }
+        this.getCommand = (key) => callBackend('getObject', () => getObject.call(client, key), backendTimeoutMs);
+        this.putCommand = (key, value) => callBackend('putObject', () => putObject.call(client, key, value), backendTimeoutMs, this.writeTracker);
+        this.deleteCommand = (key) => callBackend('deleteObject', () => deleteObject.call(client, key), backendTimeoutMs, this.writeTracker);
+        this.listCommand = (prefix) => callBackend('listObjects', () => listObjects.call(client, prefix), backendTimeoutMs);
+        this.keyPrefix = keyPrefix;
+    }
+    async get(key) {
+        checkKey(key);
+        const value = await this.getCommand(`${this.keyPrefix}${key}`);
+        if (value === null || value === undefined) {
+            return undefined;
+        }
+        // HB-1015 shape: a non-string answer never leaks
+        // verbatim typed as a stored string.
+        return checkBackendValue(value, 'a stored object-storage value');
+    }
+    async set(key, value) {
+        checkKey(key);
+        checkValue(value);
+        const ack = await this.putCommand(`${this.keyPrefix}${key}`, value);
+        // HB-1015 addendum 28 shape: only a void ack (or an
+        // ETag string, the S3/R2 put answer) reads as
+        // landed; anything else resolved as stored while
+        // nothing was written.
+        if (ack !== undefined && typeof ack !== 'string') {
+            fail('write-failed', 'an object-storage auth-state write answered no usable acknowledgement');
+        }
+    }
+    async delete(key) {
+        checkKey(key);
+        const ack = await this.deleteCommand(`${this.keyPrefix}${key}`);
+        if (ack !== undefined && typeof ack !== 'boolean') {
+            fail('write-failed', 'an object-storage auth-state delete answered no usable acknowledgement');
+        }
+    }
+    async list(prefix) {
+        checkListPrefix(prefix);
+        const keys = snapshotBackendKeysForEnumeration(await this.listCommand(`${this.keyPrefix}${prefix}`), 'an object-storage key list', (entry) => entry.startsWith(this.keyPrefix) && entry.slice(this.keyPrefix.length).startsWith(prefix));
+        return assertBackendKeyCaps(keys, 'an object-storage key list', MAX_KEY_LENGTH + this.keyPrefix.length).map((entry) => entry.slice(this.keyPrefix.length));
+    }
+    /** HB-725 addendum 9 shape: the trim listing over the object walk, prefix stripped. */
+    async listForTrim(prefix, accept) {
+        checkListPrefix(prefix);
+        const bounded = snapshotBackendKeysBounded(await this.listCommand(`${this.keyPrefix}${prefix}`), 'an object-storage key list', (entry) => entry.startsWith(this.keyPrefix) &&
+            entry.slice(this.keyPrefix.length).startsWith(prefix) &&
+            accept(entry.slice(this.keyPrefix.length)));
+        return {
+            keys: bounded.keys.map((entry) => entry.slice(this.keyPrefix.length)),
+            acceptedTotal: bounded.acceptedTotal,
+            truncated: bounded.truncated
+        };
+    }
+}
+exports.ObjectStorageKeyValueStore = ObjectStorageKeyValueStore;
+/**
+ * HB-1089: the in-tree reference object client — a Map
+ * with object semantics (put/get/delete by full key,
+ * prefix listing), proving the ObjectStorageClient
+ * contract offline the way MemoryAuthKeyValueStore
+ * proves AuthKeyValueStore. Hosts inject a real
+ * S3/R2 client for production.
+ */
+class InMemoryObjectStorageClient {
+    objects = new Map();
+    async getObject(key) {
+        return this.objects.get(key);
+    }
+    async putObject(key, value) {
+        this.objects.set(key, value);
+    }
+    async deleteObject(key) {
+        this.objects.delete(key);
+    }
+    async listObjects(prefix) {
+        const keys = [];
+        for (const key of this.objects.keys()) {
+            if (key.startsWith(prefix)) {
+                keys.push(key);
+            }
+        }
+        return keys;
+    }
+}
+exports.InMemoryObjectStorageClient = InMemoryObjectStorageClient;
+const useObjectStorageAuthState = (client, options = {}) => {
+    checkOptionsShape(options, ['keyPrefix']);
+    let keyPrefix;
+    try {
+        keyPrefix = options.keyPrefix;
+    }
+    catch {
+        throw new errors_js_1.ConfigError('invalid-object-storage-prefix', 'object-storage keyPrefix could not be read');
+    }
+    return buildAuthState(new ObjectStorageKeyValueStore(client, keyPrefix === undefined ? 'auth:' : keyPrefix, resolveBackendTimeoutMs(options)), options, true, ['keyPrefix']);
+};
+exports.useObjectStorageAuthState = useObjectStorageAuthState;
 //# sourceMappingURL=auth-state.js.map

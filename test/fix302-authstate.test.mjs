@@ -79,7 +79,7 @@ test('SCAN-S1: registered creds without markers roundtrip with no phantom marker
 		noiseKey: pair(),
 		registrationId: 1234,
 		me: { id: '628123456789@s.whatsapp.net', name: 'Terdaftar' },
-		advSecretKey: bytes(0x15)
+		advSecretKey: Buffer.from(Array.from({ length: 32 }, (_, i) => (0x15 + i * 7) & 0xff))
 	})
 	await auth.credsStore.save(creds)
 	const record = JSON.parse(await store.get('default:creds'))

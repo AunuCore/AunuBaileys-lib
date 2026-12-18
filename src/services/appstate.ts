@@ -430,6 +430,100 @@ const versionOfMessage = (bytes: Uint8Array | undefined, collection: string, wha
 	return version
 }
 
+/**
+ * HB-1035 addendum 45: one external snapshot reference —
+ * the ExternalBlobReference shape a large collection's
+ * snapshot node carries instead of an inline
+ * SyncdSnapshot (wire facts: mediaKey field 1, directPath
+ * field 2, fileSizeBytes field 4, fileSha256 field 5,
+ * fileEncSha256 field 6). The blob it names is the
+ * SyncdSnapshot bytes, media-encrypted under mediaKey.
+ */
+export interface ExternalSnapshotRef {
+	mediaKey: Uint8Array
+	directPath: string
+	fileSizeBytes?: number
+	fileSha256: Uint8Array
+	fileEncSha256?: Uint8Array
+}
+
+/** HB-1035 addendum 45: the download request an external snapshot reference becomes. */
+export interface ExternalSnapshotDownloadRequest {
+	directPath: string
+	mediaKey: Uint8Array
+	mediaType: 'md-app-state'
+	fileSha256: Uint8Array
+	fileEncSha256?: Uint8Array
+}
+
+/**
+ * HB-1035 addendum 45: the media-download port the
+ * patcher fetches external snapshot blobs through (the
+ * MediaService downloadMedia surface, structurally).
+ * Without it an external reference fails structured —
+ * the collection adopts nothing rather than folding the
+ * reference bytes as a snapshot.
+ */
+export interface AppStateSnapshotDownloader {
+	downloadMedia(request: ExternalSnapshotDownloadRequest): Promise<Uint8Array>
+}
+
+const isValidSnapshotDirectPath = (value: string): boolean =>
+	value.length > 0 && value.length <= 8192 && value.startsWith('/') && !/[\s\u0000-\u001f\u007f]/.test(value)
+
+/**
+ * HB-1035 addendum 45: classify a snapshot node's bytes.
+ * An inline SyncdSnapshot carries version(1) + records(2)
+ * + MAC(3) + keyId(4) and no field 5; an
+ * ExternalBlobReference carries mediaKey(1) +
+ * directPath(2) + fileSha256(5). Field 5 is the
+ * discriminator the two shapes never share. Returns the
+ * parsed reference for the external shape, undefined for
+ * anything else (the inline fold then judges it, and
+ * refuses malformed bytes structured).
+ */
+const parseExternalSnapshotRef = (fields: ProtoField[], collection: string): ExternalSnapshotRef | undefined => {
+	const fileSha256 = fieldBytesOne(fields, 5)
+	if (fileSha256 === undefined) {
+		return undefined
+	}
+
+	const mediaKey = fieldBytesOne(fields, 1)
+	const directPathBytes = fieldBytesOne(fields, 2)
+	const fileEncSha256 = fieldBytesOne(fields, 6)
+	const fileSizeBytes = fieldVarintNum(fields, 4)
+	if (mediaKey === undefined || mediaKey.length !== 32 || fileSha256.length !== 32 || directPathBytes === undefined) {
+		throw syncFailed(collection, 'the external snapshot reference is malformed')
+	}
+
+	if (fileEncSha256 !== undefined && fileEncSha256.length !== 32) {
+		throw syncFailed(collection, 'the external snapshot reference carries an unusable encrypted-blob hash')
+	}
+
+	if (fileSizeBytes !== undefined && fileSizeBytes > MAX_SYNC_PAYLOAD_BYTES) {
+		throw syncFailed(collection, 'the external snapshot reference names a blob past the payload cap')
+	}
+
+	let directPath: string
+	try {
+		directPath = new TextDecoder('utf-8', { fatal: true }).decode(directPathBytes)
+	} catch {
+		throw syncFailed(collection, 'the external snapshot reference directPath is not UTF-8')
+	}
+
+	if (!isValidSnapshotDirectPath(directPath)) {
+		throw syncFailed(collection, 'the external snapshot reference carries an unusable directPath')
+	}
+
+	return {
+		mediaKey: new Uint8Array(mediaKey),
+		directPath,
+		...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
+		fileSha256: new Uint8Array(fileSha256),
+		...(fileEncSha256 !== undefined ? { fileEncSha256: new Uint8Array(fileEncSha256) } : {})
+	}
+}
+
 interface ParsedSyncdRecord {
 	indexMac: Uint8Array
 	encValue: Uint8Array
@@ -660,9 +754,28 @@ const assertValidCollectionState = (
 		throw new KernelError('service/invalid-request', 'app-state collection state index map could not be read (an accessor threw)', { collection })
 	}
 
+	// HB-593 addendum 8: shape is not coherence. The LT
+	// hash is the unkeyed fold of the indexValueMap alone,
+	// so a state whose hash is not that fold — or a
+	// version-0 state carrying entries, which only exist
+	// after a patch — is corrupt, however well-shaped:
+	// adopting it seeded patches over a poisoned hash and
+	// fork-refused the same-version server snapshot that
+	// could heal it. Refuse it here so every adoption
+	// path (provider seeding, resync) judges coherence.
+	let folded: Uint8Array = new Uint8Array(HASH_WIDTH)
+	for (const [, valueMac] of entries) {
+		folded = mixHash(folded, expandMac(valueMac), 1)
+	}
+
+	const hashBytes = copyIntrinsicBytes(hash as Uint8Array)
+	if (((version as number) === 0 && entries.length > 0) || !timingSafeEqual(folded, hashBytes)) {
+		throw new KernelError('service/invalid-request', 'app-state collection state hash does not fold from its index map', { collection })
+	}
+
 	return {
 		version: version as number,
-		hash: copyIntrinsicBytes(hash as Uint8Array),
+		hash: hashBytes,
 		indexValueMap: new Map(entries)
 	}
 }
@@ -679,6 +792,8 @@ export class AppStatePatcher implements DomainService {
 	 * of applyPatch/fetchCollections.
 	 */
 	private readonly queryPort: SessionPort['query']
+	/** HB-1035 addendum 45: the external-snapshot download slot, snapshotted and bound at construction like queryPort. */
+	private readonly downloadSnapshotMedia: AppStateSnapshotDownloader['downloadMedia'] | undefined
 	private readonly states = new Map<string, { version: number; hash: Uint8Array; indexValueMap: Map<string, Uint8Array> }>()
 	/** Per-collection tail of the apply queue: patches to one collection run in order. */
 	private readonly applyQueue = new Map<string, Promise<void>>()
@@ -689,7 +804,8 @@ export class AppStatePatcher implements DomainService {
 
 	constructor(
 		port: SessionPort,
-		private readonly keysProvider?: AppStateKeysProvider
+		private readonly keysProvider?: AppStateKeysProvider,
+		snapshotDownloader?: AppStateSnapshotDownloader
 	) {
 		// HB-785: a null port used to be stored verbatim and surface
 		// as a raw TypeError on the first applyPatch (port.query), so
@@ -740,6 +856,30 @@ export class AppStatePatcher implements DomainService {
 			if (typeof keysSlot !== 'function' || !isLiveCallable(keysSlot)) {
 				throw new KernelError('service/invalid-request', 'AppStatePatcher keysProvider must be an object with a keys() method', {})
 			}
+		}
+
+		// HB-1035 addendum 45: the snapshot downloader is
+		// optional, but a supplied one takes the same
+		// construction verdicts as the other slots — a
+		// dead downloadMedia must not surface as a raw
+		// throw at the first external snapshot.
+		if (snapshotDownloader !== undefined) {
+			if (typeof snapshotDownloader !== 'object' || snapshotDownloader === null || isArrayValue(snapshotDownloader)) {
+				throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloader must be an object with a downloadMedia() method', {})
+			}
+
+			let downloadSlot: unknown
+			try {
+				downloadSlot = (snapshotDownloader as { downloadMedia?: unknown }).downloadMedia
+			} catch {
+				throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloader.downloadMedia could not be read', {})
+			}
+
+			if (typeof downloadSlot !== 'function' || !isLiveCallable(downloadSlot)) {
+				throw new KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloader must be an object with a downloadMedia() method', {})
+			}
+
+			this.downloadSnapshotMedia = (downloadSlot as AppStateSnapshotDownloader['downloadMedia']).bind(snapshotDownloader)
 		}
 	}
 
@@ -1165,12 +1305,12 @@ export class AppStatePatcher implements DomainService {
 				)
 				const tryList = payloadCandidates.length > 0 ? payloadCandidates : [candidates[0] as BinaryNode]
 				let entry = tryList[tryList.length - 1] as BinaryNode
-				let outcome: ReturnType<AppStatePatcher['applyFetchedCollection']> | undefined
+				let outcome: Awaited<ReturnType<AppStatePatcher['applyFetchedCollection']>> | undefined
 				let lastError: unknown
 				for (const candidate of tryList) {
 					entry = candidate
 					try {
-						outcome = this.applyFetchedCollection(name, candidate)
+						outcome = await this.applyFetchedCollection(name, candidate)
 						break
 					} catch (error) {
 						lastError = error
@@ -1343,10 +1483,66 @@ export class AppStatePatcher implements DomainService {
 		return missing
 	}
 
-	private applyFetchedCollection(
+	/**
+	 * HB-1035 addendum 45: resolve a snapshot node's bytes
+	 * to the SyncdSnapshot bytes to fold. An inline
+	 * snapshot resolves to itself; an
+	 * ExternalBlobReference downloads its blob through
+	 * the media port ('md-app-state' decryption and hash
+	 * verification live there) and resolves to the
+	 * downloaded bytes, size-checked against the
+	 * reference. A dispose landing mid-download refuses
+	 * the fold — the generation moved, and adopting into
+	 * a disposed patcher would resurrect cleared state.
+	 */
+	private async resolveSnapshotBytes(collection: string, snapshotBytes: Uint8Array, generation: number): Promise<Uint8Array> {
+		const ref = parseExternalSnapshotRef(readSyncFields(snapshotBytes, collection, 'sync snapshot'), collection)
+		if (ref === undefined) {
+			return snapshotBytes
+		}
+
+		if (this.downloadSnapshotMedia === undefined) {
+			throw syncFailed(collection, 'the snapshot is an external blob reference but no media downloader is wired')
+		}
+
+		let downloaded: Uint8Array
+		try {
+			downloaded = await adoptThenable(
+				this.downloadSnapshotMedia({
+					directPath: ref.directPath,
+					mediaKey: ref.mediaKey,
+					mediaType: 'md-app-state',
+					fileSha256: ref.fileSha256,
+					...(ref.fileEncSha256 !== undefined ? { fileEncSha256: ref.fileEncSha256 } : {})
+				})
+			)
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			throw syncFailed(collection, 'the external snapshot blob download failed')
+		}
+
+		if (generation !== this.generation) {
+			throw syncFailed(collection, 'the external snapshot download settled after dispose')
+		}
+
+		if (!isByteArray(downloaded) || downloaded.length === 0 || downloaded.length > MAX_SYNC_PAYLOAD_BYTES) {
+			throw syncFailed(collection, 'the external snapshot blob is not usable snapshot bytes')
+		}
+
+		if (ref.fileSizeBytes !== undefined && downloaded.length !== ref.fileSizeBytes) {
+			throw syncFailed(collection, 'the external snapshot blob size does not match its reference')
+		}
+
+		return new Uint8Array(downloaded)
+	}
+
+	private async applyFetchedCollection(
 		collection: string,
 		entry: BinaryNode
-	): { version: number; snapshotApplied: boolean; patchesApplied: number; actions: AppliedAppStateAction[] } {
+	): Promise<{ version: number; snapshotApplied: boolean; patchesApplied: number; actions: AppliedAppStateAction[] }> {
 		if (childOf(entry, 'error') !== undefined) {
 			throw syncFailed(collection, 'the server answered the collection with an error')
 		}
@@ -1365,7 +1561,12 @@ export class AppStatePatcher implements DomainService {
 				throw syncFailed(collection, 'the snapshot payload is not bytes')
 			}
 
-			const folded = this.foldSnapshot(collection, snapshotBytes)
+			// HB-1035 addendum 45: an external reference
+			// resolves to its downloaded SyncdSnapshot
+			// bytes first; the fold judges those, never the
+			// reference.
+			const resolvedSnapshot = await this.resolveSnapshotBytes(collection, snapshotBytes, this.generation)
+			const folded = this.foldSnapshot(collection, resolvedSnapshot)
 			// HB-593 addendum 7: adoption is monotonic. A
 			// snapshot older than live state refuses instead
 			// of regressing the collection, and a snapshot

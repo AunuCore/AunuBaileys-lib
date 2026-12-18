@@ -55,12 +55,12 @@ test('HB-1015 add. 21: one over-cap namespace key does not wedge enumerations', 
 	entries.set(`default:signed-pre-key:${OVER_CAP_SUFFIX}`, '{"foreign":true}')
 	entries.set(`default:peer-identity:${OVER_CAP_SUFFIX}`, 'AAAA')
 
-	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['628222.1'])
+	assert.deepEqual(await auth.signalStore.sessionAddresses(), ['628222.0'])
 	assert.deepEqual(await auth.signalStore.preKeyIds(), [1, 2])
 	assert.deepEqual(await auth.signalStore.signedPreKeyIds(), [1])
 	const current = await auth.signalStore.loadSignedPreKey()
 	assert.equal(current.keyId, signed.keyId)
-	assert.deepEqual(await auth.signalStore.peerIdentityIds(), ['628222.1'])
+	assert.deepEqual(await auth.signalStore.peerIdentityIds(), ['628222.0'])
 })
 
 test('HB-1015 add. 21: the enumeration walk cap is paid once, never re-listed', async () => {
@@ -107,6 +107,6 @@ test('HB-1015 add. 21 control: per-id loads keep working beside the over-cap key
 	const { backend, auth } = await seededAuth()
 	const entries = backend.entries ?? backend['entries']
 	entries.set(`default:session:${OVER_CAP_SUFFIX}`, '{"foreign":true}')
-	assert.ok(await auth.signalStore.loadSession('628222.1'))
+	assert.ok(await auth.signalStore.loadSession('628222.0'))
 	assert.ok(await auth.signalStore.loadPreKey(1))
 })

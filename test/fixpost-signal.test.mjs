@@ -207,14 +207,14 @@ test('HB-550 facet: a failed session init does not commit the TOFU pin; a later 
 	// so it classifies store-failed, not the generic init failure.
 	await assert.rejects(() => alice.processPeerBundle(B_ID, bundleV1), isSignalErrorWithCode('signal/store-failed'))
 	assert.equal(
-		await store.loadPeerIdentity(`${B_ID}.1`),
+		await store.loadPeerIdentity(`${B_ID}.0`),
 		undefined,
 		'TOFU pin was committed even though session init failed'
 	)
 	// The peer reinstalls before any session ever existed: the new
 	// identity must be pinnable now — the failed attempt owns no pin.
 	await alice.processPeerBundle(B_ID, bundleV2)
-	assert.notEqual(await store.loadPeerIdentity(`${B_ID}.1`), undefined)
+	assert.notEqual(await store.loadPeerIdentity(`${B_ID}.0`), undefined)
 })
 
 test('HB-550 facet control: after a SUCCESSFUL init the pin still fails closed against a different identity (HB-410)', async () => {
@@ -295,8 +295,8 @@ test('HB-570: resetPeer is the explicit recovery path for a reinstalled peer; ev
 
 	assert.equal(typeof alice.resetPeer, 'function', 'provider exposes no peer recovery surface')
 	await alice.resetPeer(B_ID)
-	assert.equal(await aliceStore.loadPeerIdentity(`${B_ID}.1`), undefined, 'resetPeer left the TOFU pin behind')
-	assert.equal(await aliceStore.loadSession(`${B_ID}.1`), undefined, 'resetPeer left the session behind')
+	assert.equal(await aliceStore.loadPeerIdentity(`${B_ID}.0`), undefined, 'resetPeer left the TOFU pin behind')
+	assert.equal(await aliceStore.loadSession(`${B_ID}.0`), undefined, 'resetPeer left the session behind')
 
 	// After the reset the new identity pins on success and traffic flows.
 	await bobV2.processPeerBundle(A_ID, await bundleFor(alice, 700))

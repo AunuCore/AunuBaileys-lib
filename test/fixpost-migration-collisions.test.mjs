@@ -94,7 +94,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 
 // Migration pre-validation proves serialized-session
@@ -131,14 +131,14 @@ const otherKey = { type: 'Buffer', data: [5, ...Array.from({ length: 32 }, (_, i
 
 test('HB-578: two session files decoding to one address keep one record and report the collision', async () => {
 	const dir = await copyFixtureSource({
-		'session-628333-1@s_whatsapp_net.json': JSON.stringify({ version: 99, marker: 'COLLIDER' })
+		'session-628333-0@s_whatsapp_net.json': JSON.stringify({ version: 99, marker: 'COLLIDER' })
 	})
 	try {
 		const result = await convertLegacyAuthState(dir)
-		const forAddress = result.sessions.filter((entry) => entry.address === '628333.1')
-		assert.equal(forAddress.length, 1, 'exactly one session record may claim address 628333.1')
+		const forAddress = result.sessions.filter((entry) => entry.address === '628333.0')
+		assert.equal(forAddress.length, 1, 'exactly one session record may claim address 628333.0')
 		assert.deepEqual(
-			entriesFor(result, 'session/628333.1').map((entry) => entry.status).sort(),
+			entriesFor(result, 'session/628333.0').map((entry) => entry.status).sort(),
 			['moved', 'rejected'],
 			'the collision must be visible as a rejection, not a second moved'
 		)
@@ -148,7 +148,7 @@ test('HB-578: two session files decoding to one address keep one record and repo
 		const store = new InMemorySignalStore()
 		const summary = await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: store })
 		assert.equal(summary.sessions, 2, 'summary counts only sessions that land in the store')
-		assert.equal(await store.loadSession('628333.1'), forAddress[0].serialized)
+		assert.equal(await store.loadSession('628333.0'), forAddress[0].serialized)
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true })
 	}
@@ -181,7 +181,7 @@ test('HB-578: two sender-key spellings decoding to one state key keep one state 
 	const mutated = JSON.parse(senderText)
 	mutated._senderKeyStates[0].senderKeyId = 888
 	const dir = await copyFixtureSource({
-		[`sender-key-${GROUP}__628222:1@s.whatsapp.net.json`]: JSON.stringify(mutated)
+		[`sender-key-${GROUP}__628222:0@s.whatsapp.net.json`]: JSON.stringify(mutated)
 	})
 	try {
 		const result = await convertLegacyAuthState(dir)

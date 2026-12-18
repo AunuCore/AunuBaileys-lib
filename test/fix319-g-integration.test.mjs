@@ -466,7 +466,7 @@ const migrationPair = async () => {
 		signedPreKey: { keyId: peerBundle.signedPreKey.keyId, publicKey: peerBundle.signedPreKey.keyPair.publicKey, signature: peerBundle.signedPreKey.signature },
 		oneTimePreKey: { keyId: peerBundle.preKeys[0].keyId, publicKey: peerBundle.preKeys[0].keyPair.publicKey }
 	})
-	const sessionText = await providerStore.loadSession('628222.1')
+	const sessionText = await providerStore.loadSession('628222.0')
 	return {
 		identity: { publicKey: identity.publicKey.slice(1), privateKey: identity.privateKey },
 		noise: { publicKey: bundle.preKeys[0].keyPair.publicKey.slice(1), privateKey: bundle.preKeys[0].keyPair.privateKey },

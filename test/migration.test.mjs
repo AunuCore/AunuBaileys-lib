@@ -172,7 +172,7 @@ test('migration (b): applied state loads the v3 stores and the client reaches re
 				oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
 			})
 			await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-			entry.serialized = await sa.loadSession('628222.1')
+			entry.serialized = await sa.loadSession('628222.0')
 		}
 	}
 	const credsStore = new MemoryCredsStore()
@@ -191,8 +191,8 @@ test('migration (b): applied state loads the v3 stores and the client reaches re
 	// (see makeSessionsConsistent); assert it landed genuine.
 	const swappedSession = JSON.parse(await signalStore.loadSession('628222.5'))
 	assert.ok(Object.keys(swappedSession._sessions).length > 0, 'genuine session stored under 628222.5')
-	const swappedSession2 = JSON.parse(await signalStore.loadSession('628333.1'))
-	assert.ok(Object.keys(swappedSession2._sessions).length > 0, 'genuine session stored under 628333.1')
+	const swappedSession2 = JSON.parse(await signalStore.loadSession('628333.0'))
+	assert.ok(Object.keys(swappedSession2._sessions).length > 0, 'genuine session stored under 628333.0')
 	assert.equal(b64(await signalStore.loadPeerIdentity('628222.5')), expected.peerIdentities[0].identityKey)
 	const senderState = await signalStore.loadSenderKeyState(expected.senderKeys[0].stateKey)
 	assert.equal(senderState.keyId, 777)
@@ -341,9 +341,9 @@ test('migration (c): a corrupt per-entity file is a report rejection while the r
 		const result = await convertLegacyAuthState(dir)
 		assert.equal(result.preKeys.length, 0)
 		assert.equal(reportEntry(result, 'pre-key/9').status, 'rejected')
-		assert.equal(reportEntry(result, 'session/628999.1').status, 'rejected')
+		assert.equal(reportEntry(result, 'session/628999.0').status, 'rejected')
 		assert.equal(result.sessions.length, 1)
-		assert.equal(reportEntry(result, 'session/628333.1').status, 'moved')
+		assert.equal(reportEntry(result, 'session/628333.0').status, 'moved')
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true })
 	}

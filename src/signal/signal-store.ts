@@ -11,6 +11,7 @@
 import { createHash, createPrivateKey, createPublicKey, diffieHellman, type KeyObject } from 'node:crypto'
 
 import { SignalError } from '../kernel/errors.js'
+import { isBlacklistedCurvePoint, isPubliclyDerivableX25519PrivateKey } from '../kernel/session/crypto.js'
 import { engine } from './engine-api.js'
 
 // HB-1004 addenda 66/69: an own-property `length`/`byteLength`
@@ -81,6 +82,16 @@ export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
 		// makes the measured bytes the judged bytes even for
 		// a view whose accessors lie about its contents.
 		const u = new Uint8Array(uCoordinate)
+		// HB-974 addendum 74: the twist points u=5/325/394
+		// derive a non-zero secret under the probe below,
+		// so the all-zero verdict accepted them as public
+		// keys no genuine pair can own. The canonical
+		// blacklist (field-normalised) refuses them here,
+		// before the DH probe runs.
+		if (isBlacklistedCurvePoint(u)) {
+			return true
+		}
+
 		const cacheKey = Buffer.from(u).toString('hex')
 		const cached = lowOrderVerdictCache.get(cacheKey)
 		if (cached !== undefined) {
@@ -169,21 +180,17 @@ export const isZeroOrErasedFillBytes = (bytes: Uint8Array): boolean => {
  * identity, forge group messages, or derive its DH secrets.
  * Zero-filled store corruption must read as corruption, not
  * as a publicly derivable identity.
+ *
+ * HB-974 addendum 72: the same holds for a uniform-fill
+ * private key (one corruption byte repeated 32 times) —
+ * its clamped scalar is just as public, and the pair
+ * proof passed because the stored public key was the
+ * fill's own derivation. The verdict is the kernel's one
+ * publicly-derivable predicate, shared with the creds
+ * boundary (addendum 70) so every boundary refuses the
+ * same family.
  */
-export const isPubliclyDerivablePrivateKey = (privateKey: Uint8Array): boolean => {
-	try {
-		if (intrinsicByteLength(privateKey) !== 32) return false
-		const bytes = new Uint8Array(privateKey)
-		if (((bytes[0] as number) & 0xf8) !== 0) return false
-		for (let index = 1; index < 31; index += 1) {
-			if (bytes[index] !== 0) return false
-		}
-
-		return ((bytes[31] as number) & 0x3f) === 0
-	} catch {
-		return false
-	}
-}
+export const isPubliclyDerivablePrivateKey = (privateKey: Uint8Array): boolean => isPubliclyDerivableX25519PrivateKey(privateKey)
 
 export interface StoredIdentityKeyPair {
 	publicKey: Uint8Array

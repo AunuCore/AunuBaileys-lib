@@ -29,7 +29,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 
 const rejectsWithCode = async (promise, code) => {

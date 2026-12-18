@@ -29,7 +29,7 @@ class FakeStore {
 }
 
 const issuanceResult = (t, bytes = new Uint8Array([1, 2, 3, 4])) =>
-	node('iq', { type: 'result' }, [node('tokens', {}, [node('token', { type: 'trusted_contact', t: String(t), jid: '628999@s.whatsapp.net' }, bytes)])])
+	node('iq', { type: 'result' }, [node('tokens', {}, [node('token', { type: 'trusted_contact', t: String(t), jid: PEER }, bytes)])])
 
 test('item 90: issuance sends the recorded privacy iq and stores under the fallback JID', async () => {
 	const store = new FakeStore()

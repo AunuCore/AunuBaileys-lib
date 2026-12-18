@@ -217,7 +217,7 @@ test('HB-593: a corrupt provider state is rejected, not silently normalised, whe
 test('HB-593: control — a well-formed provider state is adopted verbatim', async () => {
 	const provider = {
 		keys: () => appKeys,
-		state: () => ({ version: 5, hash: new Uint8Array(128).fill(0xab), indexValueMap: new Map() })
+		state: () => ({ version: 5, hash: new Uint8Array(128), indexValueMap: new Map() })
 	}
 	const patcher = new AppStatePatcher(okPort, provider)
 	// HB-593 addendum 4: a preview (buildPatchNode) no longer

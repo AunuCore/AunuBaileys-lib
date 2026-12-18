@@ -138,8 +138,13 @@ const canonicalChatId = (value) => {
             if (segments.length > 2) {
                 return refuse();
             }
+            // HB-849 addendum 34: a group segment of "0"
+            // (after leading zeros drop) names no group —
+            // the ghost 0@g.us indexed patches like a real
+            // chat. The group choke points refuse it; the
+            // chat binding mirrors them.
             const canonical = segments.map(canonicalChatSegment);
-            return canonical.some((segment) => segment === undefined) ? refuse() : `${canonical.join('-')}@g.us`;
+            return canonical.some((segment) => segment === undefined || segment === '0') ? refuse() : `${canonical.join('-')}@g.us`;
         }
         case 'broadcast': {
             // The one named broadcast is `status`; a broadcast
@@ -626,6 +631,18 @@ class ChatsService {
         const markRead = markReadRaw !== undefined ? requireBoolean(markReadRaw, 'markRead') : undefined;
         const deleteValue = deleteRaw !== undefined ? requireBoolean(deleteRaw, 'delete') : undefined;
         const clearValue = clearRaw !== undefined ? requireBoolean(clearRaw, 'clear') : undefined;
+        // HB-729 addendum 48: delete and clear in one
+        // modification contradict each other — the
+        // fixed apply order sent the clear patch and
+        // its chats.update {cleared:true} after the
+        // chats.delete for the same chat, announcing
+        // a change on a chat the same call deleted.
+        // The combination refuses up front, like the
+        // other boundary judgements; delete:false or
+        // clear:false beside the other stays legal.
+        if (deleteValue === true && clearValue === true) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'chatModify delete and clear cannot be combined in one modification', {});
+        }
         let star;
         if (starRaw !== undefined) {
             // HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
@@ -797,7 +814,21 @@ class ChatsService {
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.star,
                 actionInner: (0, appstate_js_1.boolAction)(star.starred)
             }, epochAtSend);
-            this.emitEvent('chats.update', { chats: [{ id: chatId }] }, epochAtSend);
+            // HB-672 addendum 10 (fix1239): the emit carries
+            // the star fact that landed — message, direction,
+            // authorship — like every sibling branch above,
+            // so a bus follower can apply it without refetch.
+            this.emitEvent('chats.update', {
+                chats: [{
+                        id: chatId,
+                        star: {
+                            messageId: star.messageId,
+                            starred: star.starred,
+                            fromMe: star.fromMe,
+                            ...(star.participant !== undefined ? { participant: star.participant } : {})
+                        }
+                    }]
+            }, epochAtSend);
             applied = true;
         }
         if (!applied) {
@@ -974,7 +1005,10 @@ class ChatsService {
                 actionField: appstate_js_1.SYNC_ACTION_FIELD.favorites,
                 actionInner: writer.finish()
             }, epochAtSend);
-            this.emitEvent('chats.update', { chats: batch.map((id) => ({ id })) }, epochAtSend);
+            // HB-672 addendum 10 (fix1239): SET and REMOVE
+            // emit the direction that landed per chat —
+            // favorites has no read API to refetch from.
+            this.emitEvent('chats.update', { chats: batch.map((id) => ({ id, favorite: operation === 'SET' })) }, epochAtSend);
         }
     }
     /**
@@ -1351,9 +1385,39 @@ class TcTokenManager {
         this.issueToLid = issueToLid ?? false;
     }
     nowSeconds() {
-        const value = this.nowFn();
-        const ms = Number.isFinite(value) ? value : Date.now();
-        return Math.floor(ms / 1000);
+        // HB-1004 addendum 320: the clock port was read
+        // without a guard — a throwing clock escaped raw
+        // without a code, and a negative or out-of-domain
+        // reading departed as the wire t, after which the
+        // unstoreable answer made every call re-issue. A
+        // reading that does not land in the strict
+        // timestamp domain (a safe integer past the epoch
+        // under the 2100 ceiling) falls back to the wall
+        // clock, like the documented non-finite case; a
+        // wall clock outside the domain is the structured
+        // refusal, never a fabricated t.
+        const domainSeconds = (ms) => {
+            if (!Number.isFinite(ms)) {
+                return undefined;
+            }
+            const seconds = Math.floor(ms / 1000);
+            return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 4_102_444_800 ? seconds : undefined;
+        };
+        let reading;
+        try {
+            reading = domainSeconds(this.nowFn());
+        }
+        catch {
+            reading = undefined;
+        }
+        if (reading !== undefined) {
+            return reading;
+        }
+        const fallback = domainSeconds(Date.now());
+        if (fallback === undefined) {
+            throw new errors_js_1.KernelError('service/send-failed', 'the tc-token clock could not be read', {});
+        }
+        return fallback;
     }
     storageKey(storageJid) {
         return `${exports.TC_TOKEN_NAMESPACE}:${storageJid}`;
@@ -1450,8 +1514,16 @@ class TcTokenManager {
                 const parsed = JSON.parse(raw);
                 if (isArrayValue(parsed)) {
                     for (const entry of parsed) {
-                        if (typeof entry === 'string' && canonicalTcUserAddressOf(entry) !== undefined && !index.includes(entry)) {
-                            index.push(entry);
+                        // HB-1069 addendum 7 (fix1240): the
+                        // index stores the canonical form —
+                        // pushing the raw entry kept a
+                        // non-canonical spelling beside its
+                        // canonical twin, two slots for one
+                        // peer, and canonical-matching sweeps
+                        // skipped the raw entry.
+                        const canonical = typeof entry === 'string' ? canonicalTcUserAddressOf(entry) : undefined;
+                        if (canonical !== undefined && !index.includes(canonical)) {
+                            index.push(canonical);
                         }
                     }
                 }
@@ -1561,7 +1633,10 @@ class TcTokenManager {
     /**
      * Store the token an issuance result carried. The
      * fallback JID (the storage JID the issuance was for)
-     * wins over the token node's own jid attribute; the
+     * wins over the token node's own jid attribute when
+     * both name the same peer (LID-vs-PN form); a token
+     * node naming a DIFFERENT peer is never stored under
+     * the fallback (HB-1069 addendum 6, fix1238). The
      * incoming timestamp is required and a newer timestamp
      * wins over the stored one. Answers whether a token
      * was stored.
@@ -1588,6 +1663,22 @@ class TcTokenManager {
             const timestamp = strictTcTimestamp((0, iq_js_1.attrOf)(tokenNode, 't'), this.nowSeconds());
             if (timestamp === undefined) {
                 continue;
+            }
+            // HB-1069 addendum 6 (fix1238): bind the token
+            // to the peer its node names. A present jid is
+            // canonicalised and resolved through the same
+            // storage resolution as the fallback; only a
+            // resolution landing on the destination
+            // storage JID may store. An absent jid keeps
+            // the fallback; a present-but-unbindable jid
+            // (non-canonical, or another peer) stores
+            // nothing.
+            const nodeJid = (0, iq_js_1.attrOf)(tokenNode, 'jid');
+            if (nodeJid !== undefined) {
+                const canonicalNodeJid = canonicalTcUserAddressOf(nodeJid);
+                if (canonicalNodeJid === undefined || (await this.storageJidOf(canonicalNodeJid)) !== storageJid) {
+                    continue;
+                }
             }
             let bytes;
             try {

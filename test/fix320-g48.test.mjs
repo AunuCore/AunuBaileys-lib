@@ -53,7 +53,7 @@ const A_LID = '100000000000001@lid'
 const A_ID = '628111.0'
 const B_ID = '628222.0'
 const C_ID = '628333.0'
-const A_LID_ID = '100000000000001.0'
+const A_LID_ID = 'lid-100000000000001.0'
 const GROUP = '120363001@g.us'
 const instantSleep = async () => {}
 const enc = new TextEncoder()

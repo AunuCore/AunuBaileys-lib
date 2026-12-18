@@ -123,7 +123,7 @@ test('HB-609 add. 80: archived closed-chain verdicts survive the re-key that arc
 	// re-keys the session and archives the old entry.
 	const aNew = new EngineSignalProvider(new InMemorySignalStore())
 	const newIdentity = await aNew.identityKeyPair()
-	await bStore.savePeerIdentity(`${A_PEER}.1`, newIdentity.publicKey)
+	await bStore.savePeerIdentity(`${A_PEER}.0`, newIdentity.publicKey)
 	await aNew.processPeerBundle(B_PEER, await bundleFor(b))
 	const pkNew = await aNew.encryptForPeer(B_PEER, enc.encode('fresh start'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_PEER, 'pkmsg', pkNew.body)), 'fresh start')

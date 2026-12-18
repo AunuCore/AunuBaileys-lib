@@ -546,7 +546,7 @@ test('HB-609 add. 72: a decrypt via the alternate slot ends the canonical stamp 
 	// (raw LID) slot decrypts — but the commit throws, so the
 	// message stays uncommitted with a recoverable record.
 	signal.decryptBehavior = (peerId) => {
-		if (peerId === '9988776655.0') {
+		if (peerId === 'lid-9988776655.0') {
 			return buildOutgoing({ text: 'pulih' }).protoBytes
 		}
 

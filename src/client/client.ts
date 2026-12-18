@@ -63,6 +63,7 @@ import {
 	type AppStateKeysProvider
 } from '../services/appstate.js'
 import { TcTokenManager, type TcTokenEntry, type TcTokenStorePort } from '../services/chats.js'
+import { MediaService } from '../services/media.js'
 import { parseInteropJid } from '../services/interop.js'
 import { GROUP_SERVER_JID, SERVER_JID, attrOf, childOf, childrenNamed, isServerJid, requireIqResult } from '../services/iq.js'
 import { lowPreKeyCountFromNotification } from '../services/notifications.js'
@@ -715,6 +716,55 @@ const DEFAULT_SEND_TIMEOUT_MS = 30_000
 const EARLY_FRAME_LIMIT = 64
 /** HB-1035 addendum 14: cap on ib stanzas queued before the session opens (see preOpenIbQueue). */
 const PRE_OPEN_IB_LIMIT = 16
+/** Total byte cap for queued pre-open ib stanzas (HB-734 addendum 1): a count cap alone lets 16 maximum-size stanzas park ~160 MiB until registration. Mirrors the early-frame byte budget. */
+const PRE_OPEN_IB_MAX_BYTES = 16 * 1024 * 1024
+/** Node budget for one pre-open ib byte estimate; past it the stanza is treated as over-budget and not queued. */
+const PRE_OPEN_IB_ESTIMATE_NODE_BUDGET = 100_000
+
+/**
+ * HB-734 addendum 1: retained-size estimate for one decoded
+ * stanza — tag, attribute keys/values, string content and
+ * byte content across the whole tree. The walk is iterative
+ * and budgeted: a tree past the node budget (or a cycle a
+ * hostile shape could smuggle) answers over-budget instead
+ * of walking without bound.
+ */
+const estimateBinaryNodeBytes = (root: BinaryNode): number => {
+	let total = 0
+	let examined = 0
+	const seen = new Set<object>()
+	const stack: BinaryNode[] = [root]
+	while (stack.length > 0) {
+		const node = stack.pop() as BinaryNode
+		examined += 1
+		if (examined > PRE_OPEN_IB_ESTIMATE_NODE_BUDGET || seen.has(node)) {
+			return Number.MAX_SAFE_INTEGER
+		}
+
+		seen.add(node)
+		total += node.tag.length
+		for (const [key, value] of Object.entries(node.attrs)) {
+			total += key.length + value.length
+		}
+
+		const content = node.content
+		if (typeof content === 'string') {
+			total += content.length
+		} else if (content instanceof Uint8Array) {
+			total += content.byteLength
+		} else if (content !== undefined) {
+			for (const child of content) {
+				stack.push(child)
+			}
+		}
+
+		if (total > PRE_OPEN_IB_MAX_BYTES) {
+			return total
+		}
+	}
+
+	return total
+}
 /** Total byte cap for parked pre-handshake frames (HB-734): a count cap alone lets 64 maximum-size frames park ~640 MiB. Mirrors the 16 MiB wire bound. */
 const EARLY_FRAME_MAX_BYTES = 16 * 1024 * 1024
 const DEFAULT_KEEP_ALIVE_MS = 25_000
@@ -1908,6 +1958,14 @@ class ClientFacade implements Client, SessionPort {
 	 * the restart charges like any failed attempt.
 	 */
 	private restart515Burst = 0
+	/**
+	 * HB-813 addendum 5: the transport whose close already
+	 * spent its one burst step. The burst counts closes,
+	 * not stanzas — four 515 frames in one chunk charged
+	 * it four times for a single close and exhausted the
+	 * cap five closes early.
+	 */
+	private restart515CountedTransport: Transport | undefined
 	/** When the current session opened (epoch ms); a 515 after a stable open starts a fresh burst. */
 	private sessionOpenedAt = 0
 	/** HB-891 addendum 6: the query whose sendNode call is on the stack — its send failure settles it before the poison close can answer transport-closed. HB-891 addendum 7: a STACK, not a single slot — a re-entrant query sent from inside an outer send (a synchronously delivered stanza whose handler queries) cleared the single slot on its own finally, and the outer query's send failure then settled transport-closed from the poison close instead of send-failed. */
@@ -2020,6 +2078,23 @@ class ClientFacade implements Client, SessionPort {
 	 */
 	private dirtyCommunitiesFetchedAt = 0
 	/**
+	 * HB-1035 addendum 44: a groups/communities mark that
+	 * arrives while its participating fetch is still
+	 * running names a change the in-flight snapshot
+	 * predates — the coalesce window (anchored at the
+	 * fetch start) folded its queued link into that
+	 * snapshot and the clean vouched for a sync the
+	 * host never received. The in-flight flags mark
+	 * the running fetch; a mark landing inside it
+	 * arms one follow-up fetch after the clean.
+	 * Marks repeating after a fetch still coalesce
+	 * inside the window (addendum 11).
+	 */
+	private dirtyGroupsFetchInFlight = false
+	private dirtyGroupsRefetchPending = false
+	private dirtyCommunitiesFetchInFlight = false
+	private dirtyCommunitiesRefetchPending = false
+	/**
 	 * HB-1035 addendum 14 (3.0.22): dirty-mark types with a
 	 * chain link already queued but not yet started. A mark
 	 * arriving while its type sits here coalesces into that
@@ -2046,6 +2121,8 @@ class ClientFacade implements Client, SessionPort {
 	 * them (close, failed attempt, end).
 	 */
 	private preOpenIbQueue: BinaryNode[] = []
+	/** HB-734 addendum 1: retained bytes of preOpenIbQueue, against PRE_OPEN_IB_MAX_BYTES. */
+	private preOpenIbBytes = 0
 	/**
 	 * HB-1035 addendum 14 (facet 4): the presence name last
 	 * announced on this connection ('' for an unnamed
@@ -2061,6 +2138,12 @@ class ClientFacade implements Client, SessionPort {
 	 * rebuilding it.
 	 */
 	private appStatePatcher: AppStatePatcher | undefined
+	/**
+	 * HB-1035 addendum 45: the media service backing the
+	 * patcher's external-snapshot downloads, built with
+	 * the patcher and disposed beside it at end().
+	 */
+	private snapshotMediaService: MediaService | undefined
 	/** HB-1035 addendum 14: the single-flight resync run; triggers arriving mid-run queue one more pass. */
 	private appStateResyncInFlight: Promise<boolean> | undefined
 	private appStateResyncQueued = false
@@ -2073,13 +2156,15 @@ class ClientFacade implements Client, SessionPort {
 	/** HB-1035 addendum 26: keyIds (base64) already requested this session — one request per id until its share lands. */
 	private readonly appStateKeyRequested = new Set<string>()
 	/**
-	 * HB-561 addendum 2: message ids whose delivery-receipt
-	 * handoff failed on this session and whose stanza ack is
-	 * still outstanding. The ack decision consults this set:
-	 * a stanza whose receipt never left must not be acked,
-	 * or the server never redelivers and the receipt is lost
-	 * for good (the HB-561 redelivery premise never fires).
-	 * A successful receipt handoff for the id clears it.
+	 * HB-561 addendum 2: (chat, participant, id) keys whose
+	 * delivery-receipt handoff failed on this session and
+	 * whose stanza ack is still outstanding (addendum 3,
+	 * fix1249: the key is chat-namespaced, never the bare
+	 * id). The ack decision consults this set: a stanza
+	 * whose receipt never left must not be acked, or the
+	 * server never redelivers and the receipt is lost for
+	 * good (the HB-561 redelivery premise never fires).
+	 * A successful receipt handoff for the key clears it.
 	 */
 	private readonly receiptHandoffFailed = new Set<string>()
 	/** HB-1035 addendum 14: bumped on close/end so a resync settling after its connection died persists and emits nothing. */
@@ -2634,20 +2719,50 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	/**
-	 * HB-561 addendum 2: record one receipt handoff outcome
-	 * against its message id. A failure stands until the
-	 * stanza's ack decision consumes it (declining the ack
-	 * so the server redelivers and the receipt retries) or
-	 * a successful handoff for the id clears it; the set is
-	 * capped FIFO and cleared with the session.
+	 * HB-561 addendum 3 (fix1249): the handoff mark key —
+	 * message ids are namespaced per chat (and per sender
+	 * inside a group), so the mark keys on the chat the
+	 * receipt names (`to`) plus its participant, matching
+	 * the inbound stanza's `from`/`participant` at the ack
+	 * decision. Device suffixes strip on both sites, so a
+	 * device-form spelling meets its primary form. Keying
+	 * on the id alone let another chat's successful
+	 * receipt clear this chat's failure mark, and the ack
+	 * sealed the lost receipt.
 	 */
-	private noteReceiptHandoff(receiptId: string | undefined, handedOff: boolean): void {
-		if (receiptId === undefined) {
+	private receiptHandoffKey(chat: string | undefined, participant: string | undefined, id: string): string {
+		const stripDevice = (jid: string | undefined): string => {
+			if (jid === undefined || jid.length === 0) {
+				return ''
+			}
+
+			const at = jid.lastIndexOf('@')
+			if (at <= 0) {
+				return jid
+			}
+
+			const user = jid.slice(0, at).split(':')[0] as string
+			return `${user}@${jid.slice(at + 1).toLowerCase()}`
+		}
+		return JSON.stringify([stripDevice(chat), stripDevice(participant), id])
+	}
+
+	/**
+	 * HB-561 addendum 2: record one receipt handoff outcome
+	 * against its (chat, participant, id) key. A failure
+	 * stands until the stanza's ack decision consumes it
+	 * (declining the ack so the server redelivers and the
+	 * receipt retries) or a successful handoff for the
+	 * same key clears it; the set is capped FIFO and
+	 * cleared with the session.
+	 */
+	private noteReceiptHandoff(receiptKey: string | undefined, handedOff: boolean): void {
+		if (receiptKey === undefined) {
 			return
 		}
 
 		if (handedOff) {
-			this.receiptHandoffFailed.delete(receiptId)
+			this.receiptHandoffFailed.delete(receiptKey)
 			return
 		}
 
@@ -2658,14 +2773,14 @@ class ClientFacade implements Client, SessionPort {
 			}
 		}
 
-		this.receiptHandoffFailed.add(receiptId)
+		this.receiptHandoffFailed.add(receiptKey)
 	}
 
 	sendNode(node: BinaryNode): void {
 		// HB-561 addendum 2: a receipt stanza's handoff
-		// outcome is recorded by message id (see
-		// noteReceiptHandoff) — the ack decision for that
-		// message consults the record.
+		// outcome is recorded by its (chat, participant, id)
+		// key (see noteReceiptHandoff) — the ack decision
+		// for that message consults the record.
 		let receiptId: string | undefined
 		try {
 			receiptId = node.tag === 'receipt' && typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined
@@ -2673,13 +2788,28 @@ class ClientFacade implements Client, SessionPort {
 			receiptId = undefined
 		}
 
+		let receiptKey: string | undefined
+		if (receiptId !== undefined) {
+			let receiptChat: string | undefined
+			let receiptParticipant: string | undefined
+			try {
+				receiptChat = typeof node.attrs?.to === 'string' && node.attrs.to.length > 0 ? node.attrs.to : undefined
+				receiptParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined
+			} catch {
+				receiptChat = undefined
+				receiptParticipant = undefined
+			}
+
+			receiptKey = this.receiptHandoffKey(receiptChat, receiptParticipant, receiptId)
+		}
+
 		if (!this.isOpen || !this.cipher || !this.transport) {
-			this.noteReceiptHandoff(receiptId, false)
+			this.noteReceiptHandoff(receiptKey, false)
 			throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`)
 		}
 
 		if (this.sendPoisoned) {
-			this.noteReceiptHandoff(receiptId, false)
+			this.noteReceiptHandoff(receiptKey, false)
 			throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established')
 		}
 
@@ -2688,14 +2818,14 @@ class ClientFacade implements Client, SessionPort {
 		try {
 			bytes = encodeNode(node)
 		} catch (err) {
-			this.noteReceiptHandoff(receiptId, false)
+			this.noteReceiptHandoff(receiptKey, false)
 			throw err
 		}
 
 		try {
 			transport.send(frameMessage(this.cipher.encrypt(bytes)))
 		} catch (err) {
-			this.noteReceiptHandoff(receiptId, false)
+			this.noteReceiptHandoff(receiptKey, false)
 			// HB-891: the frame was encrypted — its nonce is spent —
 			// but the handoff threw, so the peer never receives it
 			// and its receive counter rejects every later frame on
@@ -2714,7 +2844,7 @@ class ClientFacade implements Client, SessionPort {
 			throw failure
 		}
 
-		this.noteReceiptHandoff(receiptId, true)
+		this.noteReceiptHandoff(receiptKey, true)
 	}
 
 	async sendNodeTracked(node: BinaryNode): Promise<void> {
@@ -3772,10 +3902,13 @@ class ClientFacade implements Client, SessionPort {
 		// the generation bump keeps a settling resync from
 		// persisting past end().
 		this.preOpenIbQueue = []
+		this.preOpenIbBytes = 0
 		this.announcedPresenceName = undefined
 		this.appStateResyncGeneration += 1
 		this.appStatePatcher?.dispose()
 		this.appStatePatcher = undefined
+		this.snapshotMediaService?.dispose()
+		this.snapshotMediaService = undefined
 		this.appStateKeyRequestHandlers.clear()
 		this.appStateKeyRequested.clear()
 		// HB-734: parked pre-handshake frames are released at end(),
@@ -4421,7 +4554,22 @@ class ClientFacade implements Client, SessionPort {
 	 * this channel exactly as to the others.
 	 */
 	private chargePairingCodeFailure(err: unknown): void {
-		if (this.ended || this.machine.state !== 'awaiting-code' || !isKernelError(err)) {
+		// HB-609 addendum 120: the charge keys on the
+		// attempt's origin, not the channel the
+		// machine sits in when the failure lands —
+		// a pairingState listener switching back to
+		// scan during requestPairingCode (or a host
+		// switch mid-flight) left every 429
+		// uncharged, so the budget never spent and
+		// a host loop hit the server without bound.
+		// Either awaiting channel charges; a machine
+		// that already left the awaiting states
+		// (registered, failed, closed) does not.
+		if (
+			this.ended ||
+			(this.machine.state !== 'awaiting-code' && this.machine.state !== 'awaiting-scan') ||
+			!isKernelError(err)
+		) {
 			return
 		}
 
@@ -4978,25 +5126,28 @@ class ClientFacade implements Client, SessionPort {
 		)
 		const pairDevice = pairDevices.find((entry) => this.pairDeviceHasUsableRef(entry)) ?? pairDevices[0]
 		if (pairDevice && node.attrs?.type === 'set' && node.attrs?.xmlns === 'md') {
-			this.handlePairDevice(node, pairDevice)
+			// HB-609 addendum 123 (fix1231): selection decides
+			// only that the iq is answered — refs queue from
+			// EVERY pair-device in the stanza, in document
+			// order, so a second pair-device's fresh refs are
+			// not discarded behind the first usable one.
+			this.handlePairDevice(node, pairDevices)
 			return
 		}
 
-		const pairSuccess = children.find(
+		const pairSuccesses = children.filter(
 			(entry): entry is BinaryNode => typeof entry === 'object' && entry !== null && entry.tag === 'pair-success'
 		)
-		if (pairSuccess) {
-			// HB-609 addendum 95: only a completable
-			// pair-success stops the QR chain — the md set iq
-			// carrying device-identity bytes, in an awaiting
-			// or validating state. Any other pair-success
-			// child (a result iq, no device-identity) stopped
-			// the chain and erased the pairDeviceSeen
-			// exhaustion witness, wedging awaiting-scan with
-			// no timer and no completion the host could land.
-			const state = this.machine.state
-			const identityChildren = isArrayValue(pairSuccess.content) ? pairSuccess.content : []
-			const completable =
+		// HB-609 addendum 124 (fix1232): the first COMPLETABLE
+		// pair-success wins (the addendum 48 selection
+		// discipline) — a malformed first pair-success used
+		// to shadow a completable second one and close the
+		// attempt 408. The malformed branch below runs only
+		// when no pair-success in the stanza can complete.
+		const state = this.machine.state
+		const isCompletablePairSuccess = (candidate: BinaryNode): boolean => {
+			const identityChildren = isArrayValue(candidate.content) ? candidate.content : []
+			return (
 				node.attrs?.type === 'set' &&
 				node.attrs?.xmlns === 'md' &&
 				(state === 'awaiting-scan' || state === 'awaiting-code' || state === 'validating') &&
@@ -5008,6 +5159,19 @@ class ClientFacade implements Client, SessionPort {
 						isByteArray(entry.content) &&
 						entry.content.length > 0
 				)
+			)
+		}
+		const pairSuccess = pairSuccesses.find((entry) => isCompletablePairSuccess(entry)) ?? pairSuccesses[0]
+		if (pairSuccess) {
+			// HB-609 addendum 95: only a completable
+			// pair-success stops the QR chain — the md set iq
+			// carrying device-identity bytes, in an awaiting
+			// or validating state. Any other pair-success
+			// child (a result iq, no device-identity) stopped
+			// the chain and erased the pairDeviceSeen
+			// exhaustion witness, wedging awaiting-scan with
+			// no timer and no completion the host could land.
+			const completable = isCompletablePairSuccess(pairSuccess)
 			if (completable) {
 				// The QR chain has nothing left to do; completion itself
 				// still lands through completePairing().
@@ -5096,7 +5260,7 @@ class ClientFacade implements Client, SessionPort {
 		return false
 	}
 
-	private handlePairDevice(stanza: BinaryNode, pairDevice: BinaryNode): void {
+	private handlePairDevice(stanza: BinaryNode, pairDevices: BinaryNode[]): void {
 		this.pairDeviceSeen = true
 		// HB-1026 addendum 3: queue the refs BEFORE answering
 		// the iq. The answer used to go first, and in the
@@ -5107,7 +5271,19 @@ class ClientFacade implements Client, SessionPort {
 		// The refs queue first (the pre-open ib pattern); the
 		// iq result is owed and flushed once the session
 		// opens.
-		const refNodes = isArrayValue(pairDevice.content) ? pairDevice.content : []
+		// HB-609 addendum 123 (fix1231): every pair-device in
+		// the stanza queues its refs in document order under
+		// the same dedupe and caps — queueing only the
+		// selected pair-device's refs drained the chain into
+		// a false qr-refs-exhausted close while the stanza
+		// itself offered fresh refs.
+		const refNodes: BinaryNode[] = []
+		for (const pairDevice of pairDevices) {
+			const deviceRefs = isArrayValue(pairDevice.content) ? pairDevice.content : []
+			for (const entry of deviceRefs) {
+				refNodes.push(entry)
+			}
+		}
 		for (const entry of refNodes) {
 			if (typeof entry !== 'object' || entry === null || entry.tag !== 'ref') {
 				continue
@@ -5137,7 +5313,12 @@ class ClientFacade implements Client, SessionPort {
 		// timer. Pre-open the answer is owed, not dropped —
 		// flushPendingPairDeviceIq sends it at open.
 		const id = stanza.attrs?.id
-		if (typeof id === 'string' && id.length > 0) {
+		// HB-982 addendum 165: the iq id takes the ack path's
+		// identifier verdict (1024-char cap, no whitespace/
+		// control/lone-surrogate). An unbindable id is not
+		// parked pre-open and not echoed verbatim onto the
+		// wire at open; the refs above are still processed.
+		if (isNonBlankAttr(id)) {
 			if (this.isOpen) {
 				try {
 					this.sendNode({ tag: 'iq', attrs: { to: SERVER_JID, type: 'result', id } })
@@ -5564,8 +5745,18 @@ class ClientFacade implements Client, SessionPort {
 		// nothing is processed pre-open, and the queue replays
 		// in arrival order once the session opens.
 		if (!this.isOpen) {
+			// HB-734 addendum 1: the count cap alone let 16
+			// maximum-size stanzas park ~160 MiB for the whole
+			// pairing wait. The queue also holds a total byte
+			// budget; a stanza that would pass it is dropped
+			// like one past the count cap, keeping the first
+			// establishment signals.
 			if (this.preOpenIbQueue.length < PRE_OPEN_IB_LIMIT) {
-				this.preOpenIbQueue.push(node)
+				const nodeBytes = estimateBinaryNodeBytes(node)
+				if (this.preOpenIbBytes + nodeBytes <= PRE_OPEN_IB_MAX_BYTES) {
+					this.preOpenIbQueue.push(node)
+					this.preOpenIbBytes += nodeBytes
+				}
 			}
 
 			return
@@ -5622,6 +5813,20 @@ class ClientFacade implements Client, SessionPort {
 				if (this.dirtyAccountSyncLatestMark === undefined || mark > this.dirtyAccountSyncLatestMark) {
 					this.dirtyAccountSyncLatestMark = mark
 				}
+			}
+
+			// HB-1035 addendum 44: a mark landing
+			// while its fetch runs arms the follow-up
+			// fetch, whether or not it also queues
+			// the link below (the running link's
+			// loop consumes the arm; the queued link
+			// then coalesces into the follow-up).
+			if (type === 'groups' && this.dirtyGroupsFetchInFlight) {
+				this.dirtyGroupsRefetchPending = true
+			}
+
+			if (type === 'communities' && this.dirtyCommunitiesFetchInFlight) {
+				this.dirtyCommunitiesRefetchPending = true
 			}
 
 			if (this.dirtyMarkQueued.has(type)) {
@@ -5720,44 +5925,65 @@ class ClientFacade implements Client, SessionPort {
 			// HB-1035 addendum 11: coalesce inside the window —
 			// the fetch and clean already issued cover every
 			// mark repeating while they run or just after.
-			const now = Date.now()
-			if (now - this.dirtyGroupsFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
-				return
-			}
+			// HB-1035 addendum 44: a mark that landed
+			// DURING the fetch names a change the
+			// in-flight snapshot predates, so it arms
+			// one follow-up fetch after the clean
+			// instead of coalescing into that snapshot;
+			// the loop runs it here, and the mark's own
+			// queued link then coalesces into the
+			// follow-up through the window.
+			let again = true
+			while (again) {
+				again = false
+				const now = Date.now()
+				if (!this.dirtyGroupsRefetchPending && now - this.dirtyGroupsFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
+					return
+				}
 
-			this.dirtyGroupsFetchedAt = now
-			try {
-				// HB-520 addendum 3: only a result reply means the fetch
-				// happened — an iq error must not draw the clean.
-				const participating = await this.query({
-					tag: 'iq',
-					attrs: { to: GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
-					content: [
-						{
-							tag: 'participating',
-							attrs: {},
-							content: [
-								{ tag: 'participants', attrs: {} },
-								{ tag: 'description', attrs: {} }
-							]
-						}
-					]
-				})
-				requireIqResult(participating, 'participating')
-				// HB-1035 addendum 35: the fetched result
-				// reaches the host surface before the clean
-				// vouches for it — the fetch used to be
-				// discarded here, so the clean certified a
-				// sync no cache ever received and the host
-				// refetched what the core had just fetched.
-				this.emitParticipatingSync('groups', participating)
-				await this.sendDirtyClean('groups')
-			} catch (err) {
-				// A failed fetch re-arms the window: the
-				// server's next mark retries instead of being
-				// coalesced into a fetch that never happened.
-				this.dirtyGroupsFetchedAt = 0
-				throw err
+				this.dirtyGroupsRefetchPending = false
+				this.dirtyGroupsFetchedAt = now
+				this.dirtyGroupsFetchInFlight = true
+				try {
+					// HB-520 addendum 3: only a result reply means the fetch
+					// happened — an iq error must not draw the clean.
+					const participating = await this.query({
+						tag: 'iq',
+						attrs: { to: GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
+						content: [
+							{
+								tag: 'participating',
+								attrs: {},
+								content: [
+									{ tag: 'participants', attrs: {} },
+									{ tag: 'description', attrs: {} }
+								]
+							}
+						]
+					})
+					requireIqResult(participating, 'participating')
+					// HB-1035 addendum 35: the fetched result
+					// reaches the host surface before the clean
+					// vouches for it — the fetch used to be
+					// discarded here, so the clean certified a
+					// sync no cache ever received and the host
+					// refetched what the core had just fetched.
+					this.emitParticipatingSync('groups', participating)
+					await this.sendDirtyClean('groups')
+				} catch (err) {
+					// A failed fetch re-arms the window: the
+					// server's next mark retries instead of being
+					// coalesced into a fetch that never happened.
+					this.dirtyGroupsFetchedAt = 0
+					this.dirtyGroupsFetchInFlight = false
+					this.dirtyGroupsRefetchPending = false
+					throw err
+				}
+
+				this.dirtyGroupsFetchInFlight = false
+				if (this.dirtyGroupsRefetchPending) {
+					again = true
+				}
 			}
 
 			return
@@ -5771,33 +5997,50 @@ class ClientFacade implements Client, SessionPort {
 			// neither, so the server re-marked it on
 			// every reconnect. Coalescing follows the
 			// groups window discipline.
-			const now = Date.now()
-			if (now - this.dirtyCommunitiesFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
-				return
-			}
+			// HB-1035 addendum 44: the communities
+			// branch takes the groups follow-up
+			// discipline — a mark during the fetch
+			// arms one more fetch after the clean.
+			let again = true
+			while (again) {
+				again = false
+				const now = Date.now()
+				if (!this.dirtyCommunitiesRefetchPending && now - this.dirtyCommunitiesFetchedAt < DIRTY_GROUPS_COALESCE_MS) {
+					return
+				}
 
-			this.dirtyCommunitiesFetchedAt = now
-			try {
-				const participating = await this.query({
-					tag: 'iq',
-					attrs: { to: GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
-					content: [
-						{
-							tag: 'participating',
-							attrs: {},
-							content: [
-								{ tag: 'participants', attrs: {} },
-								{ tag: 'description', attrs: {} }
-							]
-						}
-					]
-				})
-				requireIqResult(participating, 'participating')
-				this.emitParticipatingSync('communities', participating)
-				await this.sendDirtyClean('groups')
-			} catch (err) {
-				this.dirtyCommunitiesFetchedAt = 0
-				throw err
+				this.dirtyCommunitiesRefetchPending = false
+				this.dirtyCommunitiesFetchedAt = now
+				this.dirtyCommunitiesFetchInFlight = true
+				try {
+					const participating = await this.query({
+						tag: 'iq',
+						attrs: { to: GROUP_SERVER_JID, type: 'get', xmlns: 'w:g2' },
+						content: [
+							{
+								tag: 'participating',
+								attrs: {},
+								content: [
+									{ tag: 'participants', attrs: {} },
+									{ tag: 'description', attrs: {} }
+								]
+							}
+						]
+					})
+					requireIqResult(participating, 'participating')
+					this.emitParticipatingSync('communities', participating)
+					await this.sendDirtyClean('groups')
+				} catch (err) {
+					this.dirtyCommunitiesFetchedAt = 0
+					this.dirtyCommunitiesFetchInFlight = false
+					this.dirtyCommunitiesRefetchPending = false
+					throw err
+				}
+
+				this.dirtyCommunitiesFetchInFlight = false
+				if (this.dirtyCommunitiesRefetchPending) {
+					again = true
+				}
 			}
 		}
 	}
@@ -5906,6 +6149,7 @@ class ClientFacade implements Client, SessionPort {
 
 		const queued = this.preOpenIbQueue
 		this.preOpenIbQueue = []
+		this.preOpenIbBytes = 0
 		for (const node of queued) {
 			this.handleIb(node)
 		}
@@ -6479,7 +6723,13 @@ class ClientFacade implements Client, SessionPort {
 				return { version: record.version, hash: Buffer.from(record.hash, 'base64'), indexValueMap }
 			}
 		}
-		this.appStatePatcher = new AppStatePatcher(this, provider)
+		// HB-1035 addendum 45: external snapshot blobs
+		// download through a media service over this same
+		// session port — the patcher folds the downloaded
+		// SyncdSnapshot, so a large collection's snapshot
+		// no longer dies as malformed protobuf.
+		this.snapshotMediaService = new MediaService(this)
+		this.appStatePatcher = new AppStatePatcher(this, provider, this.snapshotMediaService)
 		return this.appStatePatcher
 	}
 
@@ -6552,22 +6802,43 @@ class ClientFacade implements Client, SessionPort {
 	 * 'close' event shows why instead of a bare transport drop.
 	 */
 	private closeForServer(code: number, reason: string): void {
+		// HB-813 addendum 4: a terminal verdict (401/403/
+		// 411/440) already recorded for this close outranks
+		// every later non-terminal one. One chunk can carry
+		// a 401 and then a 515; the unconditional overwrite
+		// below resurrected the logged-out session into a
+		// reconnect loop. Terminal wins in either order:
+		// a later terminal verdict replaces a pending 515,
+		// and a later 515 never replaces a pending terminal.
+		const pendingTerminal =
+			this.pendingServerClose !== undefined && TERMINAL_SERVER_CLOSE_CODES.has(this.pendingServerClose.code)
+		const terminal = TERMINAL_SERVER_CLOSE_CODES.has(code)
+		if (terminal) {
+			this.serverRestartRequired = false
+		}
+
 		// HB-1053 addendum 1: 515 is the server asking for an
 		// immediate restart on a fresh connection — record it
 		// so neither the close path nor the attempt-failure
 		// path charges the pairing budget for it.
-		if (code === 515) {
+		if (code === 515 && !pendingTerminal) {
 			this.serverRestartRequired = true
 			// HB-1053 addendum 2: count the burst. A session
 			// that stayed open past the stability window
 			// before this 515 was a working session the
 			// server legitimately asked to restart — the
 			// burst restarts with it.
-			if (this.isOpen && Date.now() - this.sessionOpenedAt >= RESTART_515_STABLE_MS) {
-				this.restart515Burst = 0
-			}
+			// HB-813 addendum 5: one burst step per close —
+			// repeated 515 frames for the same transport
+			// close do not count again.
+			if (this.transport === undefined || this.restart515CountedTransport !== this.transport) {
+				if (this.isOpen && Date.now() - this.sessionOpenedAt >= RESTART_515_STABLE_MS) {
+					this.restart515Burst = 0
+				}
 
-			this.restart515Burst += 1
+				this.restart515Burst += 1
+				this.restart515CountedTransport = this.transport
+			}
 		}
 
 		this.stopQrChain()
@@ -6576,7 +6847,10 @@ class ClientFacade implements Client, SessionPort {
 			return
 		}
 
-		this.pendingServerClose = { code, reason }
+		if (!pendingTerminal || terminal) {
+			this.pendingServerClose = { code, reason }
+		}
+
 		this.failureClose = true
 		this.closeTransportQuietly(transport)
 	}
@@ -7281,6 +7555,18 @@ class ClientFacade implements Client, SessionPort {
 			// the server sees the result ahead of any challenge.
 			this.flushPendingPairDeviceIq()
 			this.events.emit('connection', { state: 'open' })
+			// HB-690 addendum 6: the open emit is synchronous —
+			// a listener calling end() on it started teardown
+			// (ended=true, isOpen=false in performEnd), and
+			// this block then armed the keepalive and resolved
+			// connect() on a closing client. Re-check ended
+			// before holding the session.
+			if (this.ended) {
+				throw new SessionError('client-closed', 'the client was closed while the connection was opening', {
+					state: this.machine.state
+				})
+			}
+
 			// HB-1023: the session is open — start holding it with
 			// the iq ping keepalive (registered and pairing states
 			// alike; both die idle without it).
@@ -8785,6 +9071,15 @@ class ClientFacade implements Client, SessionPort {
 				// the loss.
 				let ackNode: BinaryNode | undefined = node
 				const stanzaId = typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined
+				// HB-561 addendum 3 (fix1249): the ack decision
+				// derives the same (chat, participant, id) key
+				// the receipt handoff recorded — the stanza's
+				// `from` is the chat the receipt's `to` named.
+				// A participant-less receipt mark (a receipt
+				// that named no participant) is consumed as
+				// the fallback key for the same chat+id.
+				const stanzaChat = typeof node.attrs?.from === 'string' && node.attrs.from.length > 0 ? node.attrs.from : undefined
+				const stanzaParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined
 				const ackOnce = (): void => {
 					if (acked) {
 						return
@@ -8797,7 +9092,11 @@ class ClientFacade implements Client, SessionPort {
 						return
 					}
 
-					if (stanzaId !== undefined && this.receiptHandoffFailed.delete(stanzaId)) {
+					if (
+						stanzaId !== undefined &&
+						(this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, stanzaParticipant, stanzaId)) ||
+							this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId)))
+					) {
 						return
 					}
 
@@ -9018,9 +9317,15 @@ class ClientFacade implements Client, SessionPort {
 		// belongs to the connection that just died — the next
 		// session's first groups mark fetches afresh.
 		this.dirtyGroupsFetchedAt = 0
+		// HB-1035 addendum 44: the in-flight/refetch
+		// arms belong to the dead connection too.
+		this.dirtyGroupsFetchInFlight = false
+		this.dirtyGroupsRefetchPending = false
 		// HB-1035 addendum 36: the communities window
 		// belongs to the dead connection the same way.
 		this.dirtyCommunitiesFetchedAt = 0
+		this.dirtyCommunitiesFetchInFlight = false
+		this.dirtyCommunitiesRefetchPending = false
 		// HB-1035 addendum 14 (3.0.22): the account_sync
 		// coalesce state belongs to the dead connection too —
 		// the next session answers its first mark afresh
@@ -9034,6 +9339,7 @@ class ClientFacade implements Client, SessionPort {
 		// belong to the connection that just died — the next
 		// session queues, announces and syncs afresh.
 		this.preOpenIbQueue = []
+		this.preOpenIbBytes = 0
 		this.announcedPresenceName = undefined
 		this.appStateResyncGeneration += 1
 		// HB-1035 addendum 42: the key-request marks are
@@ -9210,6 +9516,7 @@ class ClientFacade implements Client, SessionPort {
 		// resync still settling against the dead attempt must
 		// not persist into the next one.
 		this.preOpenIbQueue = []
+		this.preOpenIbBytes = 0
 		this.announcedPresenceName = undefined
 		this.appStateResyncGeneration += 1
 		// HB-1035 addendum 42 / HB-561 addendum 2: the

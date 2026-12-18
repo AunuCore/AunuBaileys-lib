@@ -64,8 +64,7 @@ const makePort = () => {
 				},
 				xwa2_newsletter_create: { id: CHANNEL, thread_metadata: { name: { text: 'Ch' } } },
 				xwa2_newsletter_join_v2: { id: CHANNEL },
-				xwa2_newsletter_update: {},
-				xwa2_newsletter_subscribers: { subscribers: 7 }
+				xwa2_newsletter_update: {}
 			}
 			return node('iq', { type: 'result' }, [node('result', {}, JSON.stringify({ data }))])
 		},
@@ -117,7 +116,9 @@ test('HB-1018 add. 9: whitespace jid is refused by every single-channel operatio
 	assert.deepEqual(port.lastVars, { newsletter_id: CHANNEL })
 	const metadata = await newsletter.getNewsletterMetadata(CHANNEL)
 	assert.equal(metadata.id, CHANNEL)
-	assert.deepEqual(await newsletter.getSubscribers(CHANNEL), { subscribers: 7 })
+	// HB-888 addendum 4 (fix1194): the count rides the
+	// metadata binding now (subscribers_count '1' above).
+	assert.deepEqual(await newsletter.getSubscribers(CHANNEL), { subscribers: 1 })
 	await newsletter.updateNewsletterName(CHANNEL, 'New Name')
 })
 

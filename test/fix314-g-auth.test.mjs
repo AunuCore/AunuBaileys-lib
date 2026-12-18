@@ -51,7 +51,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 const SESSION_TEXT = await genuineSessionText()
 import {
@@ -658,7 +658,7 @@ test('HB-1004 add. 27: fileLockTimeoutMs is read once by the factory', async () 
 
 test('HB-1004 add. 27: snapshot optional fields and sender-key skipped list are read once', async () => {
 	const input = creds()
-	seqProp(input, 'advSecretKey', [bytes(32, 7), 'poison-string-key'])
+	seqProp(input, 'advSecretKey', [Buffer.from(Array.from({ length: 32 }, (_, i) => (7 + i * 11) & 0xff)), 'poison-string-key'])
 	const snapshot = snapshotCredentials(input)
 	assert.equal(snapshot.advSecretKey[0], 7)
 	assert.equal(snapshot.advSecretKey.length, 32)

@@ -210,6 +210,21 @@ test('HB-1045: two devices of one peer decrypt side by side without a reset', as
 	}
 })
 
+
+// HB-1057 add. 8 (3.0.28): a companion-addressed send also
+// synthesises the primary copy, so its stanza carries the
+// participants fan-out shape; read the addressed device's enc
+// from either shape.
+const encForDevice = (stanza, jid) => {
+	const direct = stanza.content.find((c) => c.tag === 'enc')
+	if (direct !== undefined) {
+		return direct
+	}
+	const participants = stanza.content.find((c) => c.tag === 'participants')
+	const entry = participants?.content?.find((c) => c.tag === 'to' && c.attrs.jid === jid)
+	return entry?.content?.find((c) => c.tag === 'enc')
+}
+
 test('HB-1045: sends encrypt under the addressed device session', async () => {
 	const rig = await makeRig()
 	const { primary, companion, port, events, service } = rig
@@ -220,13 +235,13 @@ test('HB-1045: sends encrypt under the addressed device session', async () => {
 
 		await service.send(COMPANION_JID, { text: 'untuk pendamping' }, { messageId: 'OUT-C' })
 		const companionStanza = port.messages().find((n) => n.attrs.id === 'OUT-C')
-		const companionEnc = companionStanza.content.find((c) => c.tag === 'enc')
+		const companionEnc = encForDevice(companionStanza, COMPANION_JID)
 		const companionPlain = await companion.decryptFromPeer(ME_ID, companionEnc.attrs.type, companionEnc.content)
 		assert.equal(parseMessageProto(companionPlain).content.text, 'untuk pendamping', 'the companion opens the send addressed to it')
 
 		await service.send(PRIMARY_JID, { text: 'untuk utama' }, { messageId: 'OUT-P' })
 		const primaryStanza = port.messages().find((n) => n.attrs.id === 'OUT-P')
-		const primaryEnc = primaryStanza.content.find((c) => c.tag === 'enc')
+		const primaryEnc = encForDevice(primaryStanza, PRIMARY_JID)
 		const primaryPlain = await primary.decryptFromPeer(ME_ID, primaryEnc.attrs.type, primaryEnc.content)
 		assert.equal(parseMessageProto(primaryPlain).content.text, 'untuk utama', 'the primary still opens its own send')
 	} finally {

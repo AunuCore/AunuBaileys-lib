@@ -141,7 +141,7 @@ test('HB-720: on a used tie the winner is known by identity — stale and held m
 		assert.equal((await tryDecrypt(alice, 'bob', pk2.kind, pk2.body)).ok, true)
 		const r1 = await alice.encryptForPeer('bob', enc.encode('reply-s2'))
 		assert.equal((await tryDecrypt(bob, 'alice', r1.kind, r1.body)).ok, true)
-		const pendingAfterR1 = (await sessionInfo(bobStore, 'alice.1')).pending
+		const pendingAfterR1 = (await sessionInfo(bobStore, 'alice.0')).pending
 		const m2 = await alice.encryptForPeer('bob', enc.encode('m2-under-S2'))
 		assert.equal(m2.kind, 'msg')
 
@@ -162,7 +162,7 @@ test('HB-720: on a used tie the winner is known by identity — stale and held m
 		// the redelivery succeeded (the winner was rolled back).
 		const m2again = await tryDecrypt(bob, 'alice', m2.kind, m2.body)
 		assert.equal(m2again.ok, false, 'm2 redelivery must fail: the winner was not rolled back')
-		const pendingAfterStale = (await sessionInfo(bobStore, 'alice.1')).pending
+		const pendingAfterStale = (await sessionInfo(bobStore, 'alice.0')).pending
 		// S3 was created after the r1 snapshot, so only the sessions
 		// that existed then are comparable — none of them may flip
 		// a pendingPreKey back on (that would be a winner rollback).

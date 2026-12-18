@@ -60,6 +60,7 @@ exports.SERVICE_EVENT_NAMES = Object.freeze([
     'newsletter-settings.update',
     'newsletter.status',
     'message-capping.update',
+    'reachout-timelock.update',
     'broadcast-lists.upsert',
     'broadcast-lists.delete',
     'chats.lock',

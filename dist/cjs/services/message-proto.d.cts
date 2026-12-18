@@ -1,4 +1,6 @@
 export declare const isDigitUserAddress: (value: string) => boolean;
+/** Total encoded-size ceiling of one built message proto (HB-982 addendum 142): collections are capped per dimension, but 256 capped cards of uncapped text still materialised multi-MiB protos. Two MiB sits past every recorded shape's legitimate size and well inside the writer's per-field ceiling. */
+export declare const MAX_MESSAGE_PROTO_BYTES = 2097152;
 export interface QuotedRef {
     id: string;
     chat: string;
@@ -580,6 +582,111 @@ export interface StickerPackInput extends Contextual {
     packDescription?: string;
     fileLength?: number;
     fileSha256?: Uint8Array;
+    /** Recorded StickerPackMessage upload facets (HB-1088 allocation, donor proto fields 7-9, 13-22). */
+    fileEncSha256?: Uint8Array;
+    mediaKey?: Uint8Array;
+    directPath?: string;
+    mediaKeyTimestamp?: number;
+    trayIconFileName?: string;
+    thumbnailDirectPath?: string;
+    thumbnailSha256?: Uint8Array;
+    thumbnailEncSha256?: Uint8Array;
+    thumbnailHeight?: number;
+    thumbnailWidth?: number;
+    imageDataHash?: string;
+    stickerPackSize?: number;
+    /** Recorded StickerPackOrigin enum value (USER_CREATED = 1 in the donor build). */
+    stickerPackOrigin?: number;
+}
+/** Message field 128 (HB-1088 allocation): a split-payment update naming the split and one participant. */
+export interface SplitPaymentUpdateMessageInput {
+    splitId: string;
+    participantJid?: string;
+}
+/** EmbeddedMusic sub-message of the music content (Message field 129). */
+export interface EmbeddedMusicInput {
+    musicContentMediaId?: string;
+    songId?: string;
+    author?: string;
+    title?: string;
+    artworkDirectPath?: string;
+    artworkSha256?: Uint8Array;
+    artworkEncSha256?: Uint8Array;
+    artistAttribution?: string;
+    countryBlocklist?: Uint8Array;
+    isExplicit?: boolean;
+    artworkMediaKey?: Uint8Array;
+    musicSongStartTimeInMs?: number;
+    derivedContentStartTimeInMs?: number;
+}
+export interface MusicLyricWordOffsetInput {
+    startIndex?: number;
+    endIndex?: number;
+    startOffsetMs?: number;
+    endOffsetMs?: number;
+}
+export interface MusicLyricLineInput {
+    startTimeInMs?: number;
+    endTimeInMs?: number;
+    text?: string;
+    wordOffsets?: MusicLyricWordOffsetInput[];
+}
+/** Message field 129 (HB-1088 allocation): a music share with optional embedded track data and lyrics. */
+export interface MusicInput extends Contextual {
+    embeddedMusic?: EmbeddedMusicInput;
+    songUri?: string;
+    artworkUri?: string;
+    /** Recorded MusicMessage style enum value (raw non-negative integer). */
+    style?: number;
+    lyrics?: {
+        lines: MusicLyricLineInput[];
+    };
+}
+/** Message field 130 (HB-1088 allocation): status link-preview style metadata (AUTO 0, COMPACT 1, FULL 2, IMMERSIVE 3). */
+export interface StatusLinkPreviewInput {
+    style: number;
+}
+/** Message field 131 (HB-1088 allocation): bot-platform registration success, a future-proof wrapper around one message. */
+export interface BotPlatformRegistrationSuccessInput {
+    message: ContentInput;
+}
+/** Message field 104: a bot-forwarded wrapper around one message. */
+export interface BotForwardedInput {
+    message: ContentInput;
+}
+/** Message field 113: an invite to follow a channel. */
+export interface NewsletterFollowerInviteInput extends Contextual {
+    newsletterJid: string;
+    newsletterName?: string;
+    jpegThumbnail?: Uint8Array;
+    caption?: string;
+}
+/** Message field 78: an invite to administer a channel. */
+export interface NewsletterAdminInviteInput extends Contextual {
+    newsletterJid: string;
+    newsletterName?: string;
+    jpegThumbnail?: Uint8Array;
+    caption?: string;
+    inviteExpiration?: number;
+}
+/** Message field 98: a status interaction notification (type: UNKNOWN 0, STATUS_ADD_YOURS 1, STATUS_RESHARE 2, STATUS_QUESTION_ANSWER_RESHARE 3, STATUS_GROUP_STATUS_REPLY 4). */
+export interface StatusNotificationInput {
+    responseMessageKey?: MessageKeyInput;
+    originalMessageKey?: MessageKeyInput;
+    type?: number;
+}
+/** Message field 109: a quoted status reference (type: QUESTION_ANSWER 1). */
+export interface StatusQuotedInput {
+    type?: number;
+    text?: string;
+    thumbnail?: Uint8Array;
+    originalStatusId?: MessageKeyInput;
+}
+/** Message field 110: a sticker interaction on a status (type: UNKNOWN 0, REACTION 1). */
+export interface StatusStickerInteractionInput {
+    key?: MessageKeyInput;
+    stickerKey?: string;
+    type?: number;
 }
 export interface InteractiveButtonInput {
     name: string;
@@ -713,6 +820,26 @@ export type ContentInput = {
     appStateSyncKeyShare: AppStateSyncKeyShareInput;
 } | {
     appStateSyncKeyRequest: AppStateSyncKeyRequestInput;
+} | {
+    splitPaymentUpdate: SplitPaymentUpdateMessageInput;
+} | {
+    music: MusicInput;
+} | {
+    statusLinkPreview: StatusLinkPreviewInput;
+} | {
+    botPlatformRegistrationSuccess: BotPlatformRegistrationSuccessInput;
+} | {
+    botForwarded: BotForwardedInput;
+} | {
+    newsletterFollowerInvite: NewsletterFollowerInviteInput;
+} | {
+    newsletterAdminInvite: NewsletterAdminInviteInput;
+} | {
+    statusNotification: StatusNotificationInput;
+} | {
+    statusQuoted: StatusQuotedInput;
+} | {
+    statusStickerInteraction: StatusStickerInteractionInput;
 };
 export interface SenderKeyDistributionInput {
     groupId: string;

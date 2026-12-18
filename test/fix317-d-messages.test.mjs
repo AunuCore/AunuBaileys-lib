@@ -66,7 +66,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 const SESSION_TEXT = await genuineSessionText()
 const baseResult = () => ({
@@ -163,7 +163,7 @@ test('HB-975 add. 7: a normal result (incl. 33B 0x05 public, sender at range edg
 	result.signedPreKey = { keyId: donorBundle.signedPreKey.keyId, keyPair: donorBundle.signedPreKey.keyPair, signature: donorBundle.signedPreKey.signature }
 	result.sessions = [{ address: '111.1', serialized: SESSION_TEXT }]
 	result.senderKeys = [{
-		stateKey: 'g:111.1',
+		stateKey: 'peer:120363001@g.us:111.1',
 		state: senderState({
 			keyId: 0xffffffff,
 			iteration: 0x7fffffff,
@@ -332,9 +332,9 @@ test('HB-1027: pnFor=\' \' with decrypt failing 3x still receipts, escalates and
 			await settle()
 		}
 		// HB-1045: each decrypt tries the per-device slot, then
-		// the legacy bare-name candidate — both are the real
+		// the legacy .1-slot candidate (HB-1027 add. 10) — both are the real
 		// peer, never the ghost.
-		assert.deepEqual(h.decryptCalls, ['628111.0:msg', '628111:msg', '628111.0:msg', '628111:msg', '628111.0:msg', '628111:msg'])
+		assert.deepEqual(h.decryptCalls, ['628111.0:msg', '628111.1:msg', '628111.0:msg', '628111.1:msg', '628111.0:msg', '628111.1:msg'])
 		assert.equal(h.events.filter((event) => event.startsWith('messages.decrypt-failure:')).length, 3)
 		assert.ok(h.events.some((event) => event.startsWith('messages.decrypt-failure-escalation')), `escalation expected, got ${h.events}`)
 		assert.ok(h.resets.includes('628111.0'), `session reset for the real peer expected, got ${h.resets}`)

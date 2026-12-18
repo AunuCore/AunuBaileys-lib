@@ -117,13 +117,17 @@ const isDigitChatAddress = (value) => {
     switch (classifyAddress(value)) {
         case 'user-pn':
         case 'user-lid':
-        case 'newsletter':
             // HB-858 addendum 20: this copy never took
             // addendum 19 — a user spelling whose device
             // suffix is unkeyable names no device the
             // relay may frame to, exactly as the send
             // path judges it.
             return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
+        case 'newsletter':
+            // HB-858 addendum 22: a channel address
+            // carries no device suffix (the send path's
+            // verdict, mirrored).
+            return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) === 0;
         case 'group': {
             const segments = parsed.user.split('-');
             // HB-858 addendum 20: a group id carries no
@@ -223,6 +227,28 @@ const sendViaPort = async (what, send, timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) => 
         if (timer !== undefined) {
             clearTimeout(timer);
         }
+    }
+};
+// HB-676 addenda 155/156: a sender verdict can carry the
+// may-still-deliver mark in its context (lock-timeout hold,
+// send-timeout, bounded handoff) even when its code is not
+// this relay's own timeout code. The failure entry must
+// inherit that mark — dropping it reads as a certain
+// failure a host would blindly retry into a duplicate.
+// The context read is guarded: a throwing accessor must
+// not abort the capture.
+const errorMayStillDeliver = (error, code) => {
+    if (code === 'service/broadcast-send-timeout' || code === 'service/sender-timeout') {
+        return true;
+    }
+    if (!isKernelErrorValue(error)) {
+        return false;
+    }
+    try {
+        return error.context?.['mayStillDeliver'] === true;
+    }
+    catch {
+        return false;
     }
 };
 // HB-1004 addenda 58/64: read a sender port's send method
@@ -536,8 +562,11 @@ export class BroadcastRelay {
                     // its own class — the send may still land,
                     // so the entry is marked may-still-deliver
                     // instead of reading as a certain failure
-                    // a host would blindly retry.
-                    ...(code === 'service/broadcast-send-timeout' ? { mayStillDeliver: true } : {})
+                    // a host would blindly retry. Addendum 155:
+                    // a sender verdict carrying the mark in its
+                    // context (lock-timeout hold, send-timeout)
+                    // inherits it here too.
+                    ...(errorMayStillDeliver(error, code) ? { mayStillDeliver: true } : {})
                 });
             }
         }
@@ -724,10 +753,16 @@ export class BroadcastListRelay {
                 distributedTo.push(...devices);
             }
             catch (error) {
+                const code = isKernelErrorValue(error) ? (safeErrorCode(error) ?? 'service/broadcast-list-distribution-failed') : 'service/broadcast-list-distribution-failed';
                 failures.push({
                     jid: listJid,
-                    code: isKernelErrorValue(error) ? (safeErrorCode(error) ?? 'service/broadcast-list-distribution-failed') : 'service/broadcast-list-distribution-failed',
-                    message: safeErrorMessage(error)
+                    code,
+                    message: safeErrorMessage(error),
+                    // HB-676 addendum 156: a distribution that
+                    // timed out may still land — the entry
+                    // carries the mark instead of reading as
+                    // a certain failure a retry would double.
+                    ...(errorMayStillDeliver(error, code) ? { mayStillDeliver: true } : {})
                 });
             }
         }

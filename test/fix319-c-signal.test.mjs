@@ -52,7 +52,7 @@ test('HB-1025 add. 1: skipped messageKeys in one receiving chain are pruned to t
 	await b.decryptFromPeer('111', first.kind, first.body)
 	// Simulate a sparse peer's accumulation: 500 skipped keys in the
 	// receiving chain (load cap is 2000, so this record still loads).
-	const record = JSON.parse(await storeB.loadSession('111.1'))
+	const record = JSON.parse(await storeB.loadSession('111.0'))
 	const entry = Object.values(record._sessions)[0]
 	const receiving = Object.values(entry._chains).find((chain) => chain.chainType === 2)
 	assert.ok(receiving, 'receiving chain exists')
@@ -69,7 +69,7 @@ test('HB-1025 add. 1: skipped messageKeys in one receiving chain are pruned to t
 	const planted = JSON.stringify(record)
 	const wrappedB = Object.create(storeB)
 	let plantedLive = true
-	wrappedB.loadSession = async (address) => (plantedLive && address === '111.1' ? planted : storeB.loadSession(address))
+	wrappedB.loadSession = async (address) => (plantedLive && address === '111.0' ? planted : storeB.loadSession(address))
 	wrappedB.saveSession = async (address, text) => {
 		plantedLive = false
 		return storeB.saveSession(address, text)
@@ -77,7 +77,7 @@ test('HB-1025 add. 1: skipped messageKeys in one receiving chain are pruned to t
 	const bPlanted = new EngineSignalProvider(wrappedB)
 	// Any save through the provider prunes.
 	await bPlanted.encryptForPeer('111', enc.encode('reply'))
-	const after = JSON.parse(await storeB.loadSession('111.1'))
+	const after = JSON.parse(await storeB.loadSession('111.0'))
 	const afterEntry = Object.values(after._sessions)[0]
 	const afterReceiving = Object.values(afterEntry._chains).find((chain) => chain.chainType === 2)
 	const counters = Object.keys(afterReceiving.messageKeys).map(Number)
@@ -193,7 +193,7 @@ test('HB-982 add. 7: oversized exact-length base64 fields are refused before dec
 test('HB-1025 add. 2: a session record with thousands of chains is refused at load', async () => {
 	const { a, storeA } = await makePair()
 	await a.encryptForPeer('222', enc.encode('hello'))
-	const record = JSON.parse(await storeA.loadSession('222.1'))
+	const record = JSON.parse(await storeA.loadSession('222.0'))
 	const entry = Object.values(record._sessions)[0]
 	for (let i = 0; i < 5_000; i++) {
 		const key = Buffer.alloc(33)

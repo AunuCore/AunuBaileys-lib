@@ -212,7 +212,7 @@ const patchSpec = {
 	actionInner: boolAction(true)
 }
 
-const snapshot = (version) => ({ version, hash: new Uint8Array(128).fill(3), indexValueMap: new Map() })
+const snapshot = (version) => ({ version, hash: new Uint8Array(128), indexValueMap: new Map() })
 
 /** Fake port whose query parks until resolve() is called. */
 class ParkedPort {

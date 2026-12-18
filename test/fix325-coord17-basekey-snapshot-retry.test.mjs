@@ -134,7 +134,7 @@ test('item 426: an inconclusive read at the check retry snapshots at the next co
 		await waitFor(() => limitEvents(rig.ev).length === 1, 'retry-limit')
 		await waitFor(() => rig.state.resets.length >= 2, 'stuck session reset from the late snapshot')
 		assert.ok(rig.state.resets.includes('628222.0'), 'the canonical slot resets')
-		assert.ok(rig.state.resets.includes('628222'), 'the legacy slot resets')
+		assert.ok(rig.state.resets.includes('628222.1'), 'the legacy slot resets')
 	} finally {
 		rig.service.dispose()
 	}

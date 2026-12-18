@@ -168,7 +168,7 @@ test('HB-549 addendum 16: a lock-timeout on the alternate form stays a liveness 
 		identity,
 		signal: {
 			decryptFromPeer: async (peerId) => {
-				if (peerId === '123456789.0') {
+				if (peerId === 'lid-123456789.0') {
 					throw new SignalError('lock-timeout', 'decrypt lock timed out')
 				}
 
@@ -198,7 +198,7 @@ test('HB-549 addendum 16: a lock-timeout on the alternate form stays a liveness 
 		identity: groupIdentity,
 		signal: {
 			decryptFromGroup: async (_chatId, peerId) => {
-				if (peerId === '123456789.0') {
+				if (peerId === 'lid-123456789.0') {
 					throw new SignalError('lock-timeout', 'decrypt lock timed out')
 				}
 

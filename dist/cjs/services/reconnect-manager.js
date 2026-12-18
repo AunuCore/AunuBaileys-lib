@@ -412,8 +412,17 @@ class ReconnectManagerImpl {
     /** Timestamps of recent dangerous closes, pruned to the policy window and capped at the threshold (HB-992 + addendum 2); cleared once a cooldown settles the streak. */
     dangerousCloseTimes = [];
     waitingInfo;
-    /** Consecutive injected-sleep waits that resolved without real time passing (HB-676 addendum 33 spin guard). */
+    /** Consecutive injected-sleep waits that resolved without a macrotask passing (HB-676 addendum 33 spin guard). */
     instantWaits = 0;
+    /**
+     * HB-992 addendum 3: a connect succeeded this cycle, so
+     * the HB-985 streak reset is pending. It settles once
+     * the cycle is known not to be a pure-microtask
+     * connect-drop (see settleConnectReset).
+     */
+    pendingConnectReset = false;
+    /** Whether the most recent wait() resolved without a macrotask passing (HB-992 addendum 3). */
+    lastWaitInstant = false;
     generation = 0;
     cancelWait;
     /** Sockets this manager has already ended: end() must land exactly once per socket, however many teardown paths (dispose, generation race, close handoff) reach for it. */
@@ -643,6 +652,16 @@ class ReconnectManagerImpl {
                     this.giveUp(info.code);
                     return;
                 }
+                // HB-992 addendum 3: a connected cycle any
+                // macrotask touched is a lived session —
+                // its HB-985 streak reset settles now. A
+                // pure-microtask connect-drop defers the
+                // decision to the wait that follows it
+                // (settleConnectReset in the anti-ban and
+                // backoff paths).
+                if (outcome.kind === 'connected' && !outcome.instantCycle) {
+                    this.settleConnectReset(false, info?.code);
+                }
                 // HB-1053 addendum 5: a 515 that lands before the
                 // socket opened is the same restart-required
                 // signal as one after open, but the failed
@@ -670,6 +689,12 @@ class ReconnectManagerImpl {
                         if (!waited) {
                             return;
                         }
+                        // HB-992 addendum 3: the cooldown wait
+                        // settles a pending connect reset like
+                        // the backoff wait does — an instant
+                        // cycle behind an instant cooldown
+                        // keeps its charge.
+                        this.settleConnectReset(outcome.kind === 'connected' && outcome.instantCycle, info.code);
                         // HB-992 addendum 1: the anti-ban wait must
                         // not bypass the attempt budget — when the
                         // dangerous-close threshold is reached exactly
@@ -684,7 +709,7 @@ class ReconnectManagerImpl {
                         continue;
                     }
                 }
-                if (!(await this.backoffOrGiveUp(info?.code))) {
+                if (!(await this.backoffOrGiveUp(info?.code, outcome.kind === 'connected' && outcome.instantCycle))) {
                     return;
                 }
             }
@@ -718,12 +743,15 @@ class ReconnectManagerImpl {
         // — a never-settling provider kept a ref'd timer armed
         // until the full bound elapsed, so the host process
         // could not exit after dispose returned. Disposal joins
-        // the race (the wait() addendum 2 shape) and the timer
-        // is unref'd, so no bound outlives the manager. A race
-        // entered after disposal (dispose's own endQuietly
-        // bound) keeps the plain timer bound: the disposed
-        // signal is already resolved and would cut the end()
-        // wait short instead of bounding it.
+        // the race (the wait() addendum 2 shape), so the race
+        // settles at disposal and the finally clears the
+        // timer: no bound outlives the manager (HB-496
+        // addendum 3 removed the unref that also let a live
+        // manager's verdict drain away). A race entered after
+        // disposal (dispose's own endQuietly bound) keeps the
+        // plain timer bound: the disposed signal is already
+        // resolved and would cut the end() wait short instead
+        // of bounding it.
         const disposalCutsRace = !this.disposed;
         const disposal = disposalCutsRace ? this.disposedRace({ ok: false }) : undefined;
         try {
@@ -734,8 +762,17 @@ class ReconnectManagerImpl {
                 // socket.end) cannot orphan that rejection.
                 (0, thenable_js_1.adoptThenable)(pending).then((value) => ({ ok: true, value })),
                 new Promise((resolve) => {
+                    // HB-496 addendum 3: the bound timer stays
+                    // ref'd — unref'd, a process whose only
+                    // pending work was this verdict (a factory
+                    // that never settles, a socket connect
+                    // that never settles) drained its event
+                    // loop and exited before onGiveUp. The
+                    // HB-798 addendum 3 concern (a bound
+                    // outliving dispose) is already covered:
+                    // disposal cuts the race and the finally
+                    // below clears the timer.
                     timer = setTimeout(() => resolve({ ok: false }), timeoutMs);
-                    timer.unref?.();
                 }),
                 ...(disposal !== undefined ? [disposal.promise] : [])
             ]);
@@ -752,6 +789,19 @@ class ReconnectManagerImpl {
         const generation = this.generation;
         this.attemptCount += 1;
         this.consecutiveFailures += 1;
+        // HB-992 addendum 3: mark whether any macrotask
+        // passes during this cycle. A connect-drop cycle
+        // that begins and ends inside one microtask drain
+        // never lets timers (or dispose) run; combined
+        // with a microtask sleep it spun the loop forever.
+        // A cycle any macrotask touched — a socket that
+        // stayed up across a timer turn, a close driven
+        // after real waits — is a lived session for streak
+        // purposes (HB-985), however short it was.
+        const cycleMark = { macrotaskPassed: false };
+        setImmediate(() => {
+            cycleMark.macrotaskPassed = true;
+        });
         let version;
         if (this.options.versionProvider !== undefined) {
             try {
@@ -779,8 +829,26 @@ class ReconnectManagerImpl {
             // failed attempt once the bound elapses, exactly like a
             // factory that throws — the loop retries (and eventually
             // gives up) instead of parking on the await forever.
-            const built = await this.settleWithin(this.options.connect(version !== undefined ? { version } : {}), this.connectTimeoutMs);
+            // The factory result is adopted once and shared with
+            // the late-arrival guard below, so a foreign
+            // thenable's then() runs exactly once.
+            const adopted = (0, thenable_js_1.adoptThenable)(this.options.connect(version !== undefined ? { version } : {}));
+            const built = await this.settleWithin(adopted, this.connectTimeoutMs);
             if (!built.ok) {
+                // HB-992 addendum 4: the bound elapsed (or
+                // disposal cut the race) while the factory
+                // was still building. Its socket, when it
+                // arrives, belongs to nobody — it was never
+                // stored, connected, or ended, and a live
+                // socket leaked beside the replacement
+                // cycle. End the late arrival on sight;
+                // endQuietly's once-guard and shape guard
+                // keep a non-socket or already-ended value
+                // harmless, and the rejection arm keeps a
+                // late factory failure from orphaning.
+                void adopted.then((late) => {
+                    void this.endQuietly(late);
+                }, () => { });
                 return { kind: 'failed', closeInfo: undefined };
             }
             socket = built.value;
@@ -891,8 +959,16 @@ class ReconnectManagerImpl {
         // so a session that connected and later dropped restarts at
         // the base delay with a fresh budget instead of pinning at
         // the cap — or giving up — for the rest of the run.
-        this.consecutiveFailures = 0;
-        this.instantWaits = 0;
+        // HB-992 addendum 3: the reset settles in
+        // settleConnectReset once the cycle is known not to
+        // be a pure-microtask connect-drop — that cycle used
+        // to reset the streak AND the instant-wait spin
+        // guard every round, so the loop never spent its
+        // budget, never gave up, and starved every timer in
+        // the process. An instant connect-drop followed by
+        // an instant wait keeps the charge this attempt
+        // opened with.
+        this.pendingConnectReset = true;
         // The first successful connect settles start().
         this.settleFirst?.();
         if (closeInfo !== undefined) {
@@ -905,7 +981,7 @@ class ReconnectManagerImpl {
                 this.teardownSocket();
             }
             await this.endQuietly(socket);
-            return { kind: 'connected', closeInfo };
+            return { kind: 'connected', closeInfo, instantCycle: !cycleMark.macrotaskPassed };
         }
         if (!this.running || generation !== this.generation) {
             // Dispose raced a connect() that then succeeded (HB-681
@@ -937,7 +1013,7 @@ class ReconnectManagerImpl {
         // above.
         this.teardownSocket();
         await this.endQuietly(socket);
-        return { kind: 'connected', closeInfo: info };
+        return { kind: 'connected', closeInfo: info, instantCycle: !cycleMark.macrotaskPassed };
     }
     safeIsLoggedOut(info) {
         try {
@@ -1058,16 +1134,24 @@ class ReconnectManagerImpl {
      * once. Returns false when the loop must stop — gave up, disposed,
      * or superseded during the wait.
      */
-    async backoffOrGiveUp(closeCode) {
+    async backoffOrGiveUp(closeCode, instantCycle) {
         if (!this.running) {
             return false;
         }
-        if (this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
+        // A pending connect reset means this cycle connected:
+        // its budget verdict waits for settleConnectReset
+        // below, and its delay is the base delay (HB-985).
+        // Failed cycles keep the pre-wait budget verdict.
+        if (!this.pendingConnectReset && this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
             this.giveUp(closeCode);
             return false;
         }
         const generation = this.generation;
-        const delay = Math.min((0, index_js_1.backoffDelay)(Math.max(0, this.consecutiveFailures - 1), { baseMs: exports.RECONNECT_BASE_DELAY_MS, factor: 2, maxMs: exports.RECONNECT_MAX_DELAY_MS }), MAX_TIMER_MS);
+        const delay = Math.min((0, index_js_1.backoffDelay)(this.pendingConnectReset ? 0 : Math.max(0, this.consecutiveFailures - 1), {
+            baseMs: exports.RECONNECT_BASE_DELAY_MS,
+            factor: 2,
+            maxMs: exports.RECONNECT_MAX_DELAY_MS
+        }), MAX_TIMER_MS);
         if (!(await this.wait(delay))) {
             // The injected sleep broke the backoff contract (HB-676
             // add. 6): surface it as a give-up instead of letting the
@@ -1076,7 +1160,39 @@ class ReconnectManagerImpl {
             this.giveUp(closeCode);
             return false;
         }
+        this.settleConnectReset(instantCycle, closeCode);
+        if (this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
+            this.giveUp(closeCode);
+            return false;
+        }
         return this.running && generation === this.generation;
+    }
+    /**
+     * Settle a pending HB-985 streak reset (HB-992
+     * addendum 3). The reset is refused only for the
+     * pathological cycle: a pure-microtask connect-drop
+     * followed by a wait no macrotask passed during —
+     * that cycle keeps the charge attemptOnce opened
+     * with, so the budget spends and the spin guard
+     * accumulates. Every other connected cycle resets
+     * the streak and the spin guard, exactly as HB-985
+     * prescribes. A post-open 515 always resets: it is
+     * the server's restart-required signal after a
+     * successful connect, never a failure (HB-1053
+     * addendum 5) — its exemption is code-based, not
+     * timing-based, and the wait's macrotask yield keeps
+     * even a pathological 515 cadence responsive.
+     */
+    settleConnectReset(instantCycle, closeCode) {
+        if (!this.pendingConnectReset) {
+            return;
+        }
+        this.pendingConnectReset = false;
+        if (closeCode !== 515 && instantCycle && this.lastWaitInstant) {
+            return;
+        }
+        this.consecutiveFailures = 0;
+        this.instantWaits = 0;
     }
     giveUp(code) {
         if (this.gaveUp) {
@@ -1098,6 +1214,16 @@ class ReconnectManagerImpl {
      */
     async wait(ms) {
         if (this.options.sleep !== undefined) {
+            // HB-992 addendum 3: the macrotask marker is
+            // scheduled BEFORE the sleep is invoked, so a
+            // sleep yielding through setImmediate queues
+            // its immediate behind the marker and the
+            // marker's turn is observed when the sleep
+            // resolves.
+            let macrotaskPassed = false;
+            setImmediate(() => {
+                macrotaskPassed = true;
+            });
             let pending;
             try {
                 pending = this.options.sleep(ms);
@@ -1122,7 +1248,14 @@ class ReconnectManagerImpl {
             if (!thenable) {
                 return false;
             }
-            const startedAt = Date.now();
+            // HB-992 addendum 3: instantness is judged by
+            // macrotask passage, not wall milliseconds — a
+            // sleep yielding through setImmediate consumed
+            // no wall time yet let timers run, and counting
+            // it instant charged lived sessions (HB-985)
+            // for a spin that never happened. A sleep that
+            // resolves before the marker fires never let
+            // the event loop turn.
             // HB-798 addendum 2: the fifth injected promise gets
             // the same discipline as the other four — the sleep
             // is raced against disposal and against a bound of
@@ -1158,11 +1291,14 @@ class ReconnectManagerImpl {
                 }
             }
             if (outcome === 'disposed') {
+                this.lastWaitInstant = false;
                 return true;
             }
             if (outcome !== 'slept') {
+                this.lastWaitInstant = false;
                 return false;
             }
+            this.lastWaitInstant = !macrotaskPassed;
             // HB-676 addendum 33: a sleep that resolves instantly
             // collapses every backoff/cooldown to 0 ms; with an
             // instantly-failing factory and no attempt budget the loop
@@ -1177,17 +1313,29 @@ class ReconnectManagerImpl {
             // failure loop, so an instant sleep there is a legitimate
             // fast-forward — 200 budgeted failed cycles must run to
             // the budget and give up there, not at the spin limit.
-            if (Date.now() - startedAt < 2) {
+            if (this.lastWaitInstant) {
                 this.instantWaits += 1;
                 if (this.maxAttempts === undefined && this.instantWaits > INSTANT_WAIT_LIMIT) {
                     return false;
                 }
+                // HB-992 addendum 3: an instant wait means
+                // this cycle may be running on microtasks
+                // alone — yield one macrotask so timers
+                // (including this manager's own bounds and
+                // a host dispose) keep running between
+                // cycles instead of starving behind the
+                // loop. The caller's generation check
+                // still stops the loop after the yield.
+                await new Promise((resolve) => {
+                    setTimeout(resolve, 0);
+                });
             }
             else {
                 this.instantWaits = 0;
             }
             return true;
         }
+        this.lastWaitInstant = false;
         await new Promise((resolve) => {
             const timer = setTimeout(() => {
                 this.cancelWait = undefined;

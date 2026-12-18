@@ -158,8 +158,8 @@ test('HB-570 addendum 3: a failing session removal restores the pin, so a half-f
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, hello.kind, hello.body)), 'hello')
 	const back = await b.encryptForPeer(A_ID, enc.encode('hi'))
 	assert.equal(dec.decode(await a.decryptFromPeer(B_ID, back.kind, back.body)), 'hi')
-	assert.ok(await storeA.loadSession(`${B_ID}.1`))
-	const originalPin = await storeA.loadPeerIdentity(`${B_ID}.1`)
+	assert.ok(await storeA.loadSession(`${B_ID}.0`))
+	const originalPin = await storeA.loadPeerIdentity(`${B_ID}.0`)
 	assert.ok(originalPin)
 
 	// The SECOND removal (session) fails: the pin removal is
@@ -170,13 +170,13 @@ test('HB-570 addendum 3: a failing session removal restores the pin, so a half-f
 	// pinned).
 	storeA.failRemoveSession = true
 	await assert.rejects(() => a.resetPeer(B_ID), hasCode('signal/reset-failed'))
-	assert.deepEqual(await storeA.loadPeerIdentity(`${B_ID}.1`), originalPin, 'pin was not restored after the failed session removal')
-	assert.ok(await storeA.loadSession(`${B_ID}.1`), 'session was removed before the pin')
+	assert.deepEqual(await storeA.loadPeerIdentity(`${B_ID}.0`), originalPin, 'pin was not restored after the failed session removal')
+	assert.ok(await storeA.loadSession(`${B_ID}.0`), 'session was removed before the pin')
 
 	// A retry with a healthy store completes the reset.
 	await a.resetPeer(B_ID)
-	assert.equal(await storeA.loadSession(`${B_ID}.1`), undefined)
-	assert.equal(await storeA.loadPeerIdentity(`${B_ID}.1`), undefined)
+	assert.equal(await storeA.loadSession(`${B_ID}.0`), undefined)
+	assert.equal(await storeA.loadPeerIdentity(`${B_ID}.0`), undefined)
 })
 
 test('HB-570 addendum: resetPeer failing on the pin removal changes nothing', async () => {
@@ -203,8 +203,8 @@ test('HB-570 addendum: resetPeer failing on the pin removal changes nothing', as
 	storeA.failRemovePeerIdentity = true
 	await assert.rejects(() => a.resetPeer(B_ID), hasCode('signal/reset-failed'))
 	// Fail-safe: both records are exactly as they were before the call.
-	assert.ok(await storeA.loadSession(`${B_ID}.1`), 'session changed although the pin removal failed')
-	assert.ok(await storeA.loadPeerIdentity(`${B_ID}.1`), 'pin changed although its removal failed')
+	assert.ok(await storeA.loadSession(`${B_ID}.0`), 'session changed although the pin removal failed')
+	assert.ok(await storeA.loadPeerIdentity(`${B_ID}.0`), 'pin changed although its removal failed')
 })
 
 // ---------------------------------------------------------------- HB-619 add.2
@@ -292,7 +292,7 @@ test('HB-695 add.2: retired sender-key ids survive a provider restart over the s
 	await receiver.processGroupDistribution(GROUP, A_ID, dist3.distributionMessage)
 
 	// The retired list was persisted through the store slot.
-	const stateKey = `peer:${GROUP}:${A_ID}.1`
+	const stateKey = `peer:${GROUP}:${A_ID}.0`
 	const persisted = await receiverStore.loadRetiredSenderKeyIds(stateKey)
 	assert.deepEqual(persisted, [dist1.keyId])
 

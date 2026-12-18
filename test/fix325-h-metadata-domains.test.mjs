@@ -60,6 +60,7 @@ const tkhd = (width, height, version = 0, payloadLength) => {
 	const length = payloadLength ?? (version === 1 ? 96 : 84)
 	const payload = new Uint8Array(length)
 	payload[0] = version
+	payload[3] = 1 // track_enabled (HB-1073 add. 17)
 	const widthOffset = version === 1 ? 88 : 76
 	if (length >= widthOffset + 8) {
 		payload.set(u32be(width * 65536), widthOffset)

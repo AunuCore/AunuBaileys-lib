@@ -16,6 +16,7 @@
 // Trials fail without the fixes; controls pin valid paths.
 
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -30,6 +31,19 @@ const FIXTURE_CREDS = new URL('./fixtures/migration/legacy-auth/creds.json', imp
 const GROUP = '120363012345678901@g.us'
 const b64 = (bytes) => Buffer.from(bytes).toString('base64')
 const pattern = (seed) => Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + seed) % 256)
+// HB-593 add. 9 (3.0.28): the collection hash must fold
+// from its index map or the creds boundary heals it away.
+const foldHash = (valueMacs) => {
+	const hash = Buffer.alloc(128)
+	for (const valueMac of valueMacs) {
+		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', valueMac).update(Buffer.from([block])).digest()))
+		for (let at = 0; at < 128; at += 2) {
+			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+		}
+	}
+
+	return hash
+}
 
 const genuineProvider = new EngineSignalProvider(new InMemorySignalStore())
 const genuineIdentity = await genuineProvider.identityKeyPair()
@@ -217,7 +231,7 @@ test('fix1089 (HB-975 add. 81): a leading-zero peer name lands at the canonical 
 		}
 	)
 	assert.equal(result.senderKeys.length, 1)
-	assert.equal(result.senderKeys[0].stateKey, `peer:${GROUP}:628222.1`)
+	assert.equal(result.senderKeys[0].stateKey, `peer:${GROUP}:628222.0`)
 	assert.deepEqual(
 		result.peerIdentities.map((pin) => pin.identifier),
 		['628222.5']
@@ -225,7 +239,7 @@ test('fix1089 (HB-975 add. 81): a leading-zero peer name lands at the canonical 
 })
 
 test('fix1152 (HB-975 add. 82): same version+hash with a divergent indexValueMap refuses the apply', async () => {
-	const hash = b64(Uint8Array.from({ length: 128 }, (_, i) => (i * 3 + 1) % 256))
+	const hash = b64(foldHash([pattern(11)]))
 	const mapKey = b64(pattern(9))
 	const result = genuineResult()
 	result.creds = {
@@ -248,7 +262,7 @@ test('fix1152 (HB-975 add. 82): same version+hash with a divergent indexValueMap
 })
 
 test('fix1152 control: an identical indexValueMap under the same version+hash applies', async () => {
-	const hash = b64(Uint8Array.from({ length: 128 }, (_, i) => (i * 3 + 1) % 256))
+	const hash = b64(foldHash([pattern(11)]))
 	const mapKey = b64(pattern(9))
 	const map = { [mapKey]: b64(pattern(11)) }
 	const result = genuineResult()

@@ -4,7 +4,7 @@ import type { BinaryNode } from '../kernel/codec/index.js';
 import type { ServiceEventMap } from './events-config.js';
 import type { DomainService } from './host.js';
 import { type ContentInput } from './message-proto.js';
-import type { NewsletterMetadata } from './newsletter.js';
+import { type NewsletterMetadata } from './newsletter.js';
 export interface NewsletterStatusInput {
     jid: string;
     /** Status content: any content value the tree message encoder supports (text included). */
@@ -264,4 +264,22 @@ export interface NewsletterStatusSender {
     publishChannelStatus(input: ChannelStatusPublishInput): Promise<BinaryNode>;
 }
 export declare const makeNewsletterStatusSender: (port: SessionPort) => NewsletterStatusSender;
+/** The wired channel-status composite: post + receive behind one lifecycle. */
+export interface ChannelStatusHandle extends DomainService {
+    readonly service: ChannelStatusService;
+    readonly receiver: ChannelStatusReceiver;
+}
+/**
+ * Wire the channel-status send and receive surfaces in one
+ * call (batch 3.0.28 feature allocation): the status
+ * service's metadata gate is fed by a NewsletterService
+ * over the same session port, and the receiver subscribes
+ * to inbound channel-status stanzas. start()/dispose()
+ * drive both halves; the two halves stay reachable for
+ * hosts that want only one direction.
+ */
+export declare const makeChannelStatus: (port: SessionPort, options?: {
+    bus?: TypedBus<ServiceEventMap>;
+    receiverBus?: TypedBus<ChannelStatusEventMap>;
+}) => ChannelStatusHandle;
 //# sourceMappingURL=newsletter-status.d.ts.map

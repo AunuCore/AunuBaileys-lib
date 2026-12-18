@@ -124,7 +124,7 @@ test('SCAN-X1: a truncated migrated state passes the provider load assertion and
 	await sender.encryptForGroup(GROUP, enc.encode('group secret 0'))
 	const ciphertext = await sender.encryptForGroup(GROUP, enc.encode('group secret after truncation'))
 
-	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628222.1`)
+	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628222.0`)
 	assert.ok(state)
 	// A GENUINE over-cap skipped set, derived by stepping the
 	// sender chain the way the provider does (message key =
@@ -165,7 +165,7 @@ test('SCAN-X1: a truncated migrated state passes the provider load assertion and
 		const result = await convertLegacyAuthState(dir)
 		const migratedStore = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore: migratedStore })
-		const stored = await migratedStore.loadSenderKeyState(`peer:${GROUP}:628222.1`)
+		const stored = await migratedStore.loadSenderKeyState(`peer:${GROUP}:628222.0`)
 		assert.equal(stored.skippedMessageKeys.length, 200)
 		const migratedReceiver = new EngineSignalProvider(migratedStore)
 		// Iteration 1 is inside the retained newest 200 (1..200).

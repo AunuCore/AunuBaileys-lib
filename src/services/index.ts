@@ -62,7 +62,10 @@ export {
 	validateBroadcastListId,
 	validateBroadcastListRecord,
 	type AppliedAppStateAction,
+	type AppStateSnapshotDownloader,
 	type BroadcastListRecord,
+	type ExternalSnapshotDownloadRequest,
+	type ExternalSnapshotRef,
 	type BroadcastListRecordedAction,
 	type LabelScheduleAction,
 	type LabelScheduleWindow,
@@ -180,6 +183,8 @@ export {
 	type ParsedInteropJid
 } from './interop.js'
 export { MexTransportService } from './mex-transport.js'
+export { REACHOUT_ENFORCEMENT_TYPES, REACHOUT_TIMELOCK_FETCH_PATH, REACHOUT_TIMELOCK_NOTIFY_OPERATION, REACHOUT_TIMELOCK_NOTIFY_PATH, REACHOUT_TIMELOCK_QUERY_ID, ReachoutTimelockService, parseReachoutTimelockPayload, type ReachoutEnforcementType, type ReachoutTimelockState } from './reachout.js'
+export { STICKER_PACK_MAX_COVER_BYTES, STICKER_PACK_MAX_STICKER_BYTES, STICKER_PACK_MAX_STICKERS, STICKER_PACK_MAX_THUMBNAIL_BYTES, buildStickerPack, buildStoredZip, type StickerPackBuildPorts, type StickerPackBuildRequest, type StickerPackConvertPort, type StickerPackStickerSource, type StickerPackThumbnailPort, type StickerPackUploadPort } from './sticker-pack.js'
 export {
 	EXCLUDED_CONFIG_OPTIONS,
 	SERVICE_EVENT_NAMES,
@@ -274,6 +279,19 @@ export {
 	type StickerInput,
 	type StatusMentionInput as StatusMentionNoticeInput,
 	type StickerPackInput,
+	type SplitPaymentUpdateMessageInput,
+	type MusicInput,
+	type EmbeddedMusicInput,
+	type MusicLyricLineInput,
+	type MusicLyricWordOffsetInput,
+	type StatusLinkPreviewInput,
+	type BotPlatformRegistrationSuccessInput,
+	type BotForwardedInput,
+	type NewsletterFollowerInviteInput,
+	type NewsletterAdminInviteInput,
+	type StatusNotificationInput,
+	type StatusQuotedInput,
+	type StatusStickerInteractionInput,
 	type VideoInput,
 	type ViewOnceVersion,
 	type ButtonReplyInput
@@ -452,7 +470,7 @@ export {
 
 // Phase 2 feature-delta modules (fix-all session, post-3.0.1 batch).
 export { REVEAL_KEY_LENGTH, SCHEDULED_CHAT_MAX_DELAY_SECONDS, SCHEDULED_MAX_MEDIA_ATTACHMENTS, SCHEDULED_MIN_DELAY_SECONDS, SCHEDULED_NACK_CODE, SCHEDULED_NEWSLETTER_MAX_DELAY_SECONDS, SCHEDULED_PER_CHAT_CAP, ScheduledMessageRegistry, buildConditionalRevealMessage, buildScheduledMsgMetaNode, buildUnscheduleProtocolMessage, countScheduledMedia, decodeScheduledMessage, decryptWithRevealKey, encodeScheduledMessage, encryptWithRevealKey, generateRevealKey, isScheduledNack419, scheduledErrorFromNack, scheduledTargetKindOf, validateScheduleWindow, type ConditionalRevealMessage, type DecodedScheduledMessage, type EncryptWithRevealKeyOptions, type ScheduleMessageInput, type ScheduleWindow, type ScheduledEntry, type ScheduledEnvelope, type ScheduledMeta, type ScheduledTargetKind, type UnscheduleDescriptor } from './scheduled.js'
-export { NEWSLETTER_STATUS_ATTRIBUTION_TYPE, applyChannelStatusAttribution, buildChannelStatusAckNode, buildChannelStatusAttribution, buildChannelStatusListNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, ChannelStatusService, makeNewsletterStatusSender, parseChannelStatusList, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusAttribution, type ChannelStatusEventMap, type ChannelStatusListEntry, type ChannelStatusPostInput, type ChannelStatusPostResult, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
+export { NEWSLETTER_STATUS_ATTRIBUTION_TYPE, applyChannelStatusAttribution, buildChannelStatusAckNode, buildChannelStatusAttribution, buildChannelStatusListNode, buildChannelStatusPublishNode, buildNewsletterStatusNode, buildNewsletterStatusReactionNode, buildNewsletterStatusRevokeNode, ChannelStatusReceiver, ChannelStatusService, makeChannelStatus, makeNewsletterStatusSender, parseChannelStatusList, parseChannelStatusNode, parseNewsletterStatusAck, type ChannelStatusAttribution, type ChannelStatusHandle, type ChannelStatusEventMap, type ChannelStatusListEntry, type ChannelStatusPostInput, type ChannelStatusPostResult, type ChannelStatusPublishInput, type ChannelStatusReceived, type NewsletterStatusAck, type NewsletterStatusInput, type NewsletterStatusReactionInput, type NewsletterStatusRevokeInput, type NewsletterStatusSender } from './newsletter-status.js'
 export { oggOpusDurationSamples, parseOggOpusPackets, repacketizeOggOpusToCode3, type OggOpusParse } from './ogg-opus.js'
 export { PDO_MAX_AGE_SECONDS, buildPdoResendKeys, buildPdoUnrecoverableEvent, classifyPdoResponse, correlatePdoResponse, isPdoMessageWithinAge, isPdoResponseFromPrimary, type PdoResendKey, type PdoResendKeyInput, type PdoResponseInput, type PdoResponseVerdict, type PdoUnrecoverableEvent, type PdoUnrecoverableReason } from './pdo-resend.js'
 export { MAX_MODERN_LIST_ENTRIES, MODERN_CONSTRUCTOR_DEFERRED_REASON, buildCommentMessage, buildEventInviteMessage, buildPollAddOptionMessage, buildQuestionMessage, buildScheduledCallMessage, buildStatusAddYoursMessage, buildStatusAudienceMetadata, buildStatusMentionMessage, buildStatusMetadata, buildStatusQuestionAnswerMessage, isDeferredModernConstructor, listDeferredModernConstructors, type CommentInput, type DeferredModernConstructor, type EventInviteInput, type ModernConstructorKind, type PollAddOptionInput, type QuestionAnswerInput, type QuestionInput, type ScheduledCallInput, type StatusAddYoursInput, type StatusAudienceInput, type StatusMentionBuild,
@@ -477,6 +495,7 @@ export { ANTI_DELETE_DEFAULT_MAX_MESSAGES, ANTI_DELETE_DEFAULT_TTL_MS, AntiDelet
 export { MAX_PHOTO_REACTIONS, PHOTO_REACTION_CACHE_TTL_MS, PhotoReactions, REACTION_TAP_MAX_AGE_MS, ReactionTapWatcher, isAnimatedWebp, isWebp, type PhotoReactionsOptions, type ReactionSendPort, type ReactionTapEvent, type ReactionTapOptions, type ReactionTapSource, type StickerConvertPort, type StickerReactionOptions, type StickerUploadPort } from './photo-reactions.js'
 export { POLL_POLTYPE_CREATION, QUIZ_POLTYPE, QuizPollTracker, buildQuizPoll, buildQuizPollSendPlan, type QuizGrade, type QuizPollDescriptor, type QuizPollInput, type QuizPollResults, type QuizPollSendPlan } from './quiz-poll.js'
 export { NewsletterVotePoll, type NewsletterPollVote, type NewsletterPollVoteInput, type NewsletterVotePort, type NewsletterVotePortResult, type NewsletterVoteReceipt } from './newsletter-vote-poll.js'
+export { UNALLOCATED_NEWSLETTER_SURFACES, assertNewsletterSurfaceAllocated, newsletterSurfaceStatus, type NewsletterSurfaceEvidence, type UnallocatedNewsletterSurface } from './newsletter-surfaces.js'
 export { MAX_STATUS_ENTRIES, MAX_STATUS_FETCH_RESULT_BYTES, STATUS_BROADCAST_JID, extractStatusEntry, makeStatusStore, type StatusEntry, type StatusStore } from './status-store.js'
 export { buildStatusReactionPlan, buildStatusViewReceiptNode, makeUserStatusInteractor, type StatusReactionInput, type StatusReactionPlan, type StatusViewInput, type UserStatusInteractor } from './status-interactions.js'
 export { buildExternalAdReplyContext, type ExternalAdReplyContext, type ExternalAdReplyOptions } from './external-ad-reply.js'

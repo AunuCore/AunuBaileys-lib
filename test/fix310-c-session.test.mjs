@@ -62,6 +62,7 @@
 // Every test fails when its fix is neutralized (toggle-verified).
 
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { payloadIsLogin, SUCCESS_STANZA } from './helpers/login-payload.mjs'
 import { stubSignalProvider } from './helpers/signal-provider.mjs'
 import { createHash } from 'node:crypto'
@@ -486,8 +487,8 @@ test('HB-913: a reseed sweep removal lands behind an in-flight peer session save
 	await pairFromBundle(a, b, await bundleFor(b))
 	const hello1 = await a.encryptForPeer(B_ID, enc.encode('hello-1'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_ID, hello1.kind, hello1.body)), 'hello-1')
-	assert.ok(await storeB.loadSession('628111.1'), 'session exists before the race')
-	assert.ok(await storeB.loadPeerIdentity('628111.1'), 'pin exists before the race')
+	assert.ok(await storeB.loadSession('628111.0'), 'session exists before the race')
+	assert.ok(await storeB.loadPeerIdentity('628111.0'), 'pin exists before the race')
 
 	// The second message's decrypt saves the advanced session —
 	// park that save mid-flight, holding the peer chain.
@@ -523,8 +524,8 @@ test('HB-913: a reseed sweep removal lands behind an in-flight peer session save
 	// read must wait for the queued removals to land.
 	const removalDeadline = Date.now() + 5000
 	while (
-		(await storeB.loadSession('628111.1')) !== undefined ||
-		(await storeB.loadPeerIdentity('628111.1')) !== undefined
+		(await storeB.loadSession('628111.0')) !== undefined ||
+		(await storeB.loadPeerIdentity('628111.0')) !== undefined
 	) {
 		if (Date.now() > removalDeadline) {
 			break
@@ -533,8 +534,8 @@ test('HB-913: a reseed sweep removal lands behind an in-flight peer session save
 		await sleep(5)
 	}
 
-	assert.equal(await storeB.loadSession('628111.1'), undefined, 'the swept session stays gone after the in-flight save lands')
-	assert.equal(await storeB.loadPeerIdentity('628111.1'), undefined, 'the swept pin stays gone')
+	assert.equal(await storeB.loadSession('628111.0'), undefined, 'the swept session stays gone after the in-flight save lands')
+	assert.equal(await storeB.loadPeerIdentity('628111.0'), undefined, 'the swept pin stays gone')
 })
 
 // ---- HB-913 + add. 1 (auth-state adapter) --------------------------------------
@@ -800,7 +801,7 @@ const genuineSessionText = async () => {
 		signedPreKey: { keyId: bundle.signedPreKey.keyId, publicKey: bundle.signedPreKey.keyPair.publicKey, signature: bundle.signedPreKey.signature },
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 
 // HB-795 add. 43 / HB-625 add. 22: fixture pairs are genuine key pairs (the creds boundary proves them).
@@ -1553,12 +1554,25 @@ const valueMac = (markers) => {
 	mac.set(markers)
 	return mac
 }
+// HB-593 add. 9 (3.0.28): the collection hash must fold
+// from its index map or adoption refuses the state.
+const foldHash = (valueMacs) => {
+	const hash = Buffer.alloc(128)
+	for (const mac of valueMacs) {
+		const expanded = Buffer.concat([0, 1, 2, 3].map((block) => createHmac('sha256', mac).update(Buffer.from([block])).digest()))
+		for (let at = 0; at < 128; at += 2) {
+			hash.writeUInt16BE((hash.readUInt16BE(at) + expanded.readUInt16BE(at)) & 0xffff, at)
+		}
+	}
+
+	return new Uint8Array(hash)
+}
 
 test('HB-928: resyncCollection deep-copies the snapshot index values', () => {
 	const patcher = new AppStatePatcher(appOkPort, { keys: () => appKeys })
 	const snapshot = {
 		version: 3,
-		hash: new Uint8Array(128),
+		hash: foldHash([valueMac([1, 2, 3])]),
 		indexValueMap: new Map([['k1', valueMac([1, 2, 3])]])
 	}
 	patcher.resyncCollection('regular_low', snapshot)
@@ -1571,7 +1585,7 @@ test('HB-928: collectionState returns a deep copy — mutating it does not corru
 	const patcher = new AppStatePatcher(appOkPort, { keys: () => appKeys })
 	patcher.resyncCollection('regular_low', {
 		version: 3,
-		hash: new Uint8Array(128),
+		hash: foldHash([valueMac([1, 2, 3])]),
 		indexValueMap: new Map([['k1', valueMac([1, 2, 3])]])
 	})
 	const snapshot = patcher.collectionState('regular_low')
@@ -1582,7 +1596,7 @@ test('HB-928: collectionState returns a deep copy — mutating it does not corru
 test('HB-928: a keys-provider state is deep-copied when adopted', async () => {
 	const provided = {
 		version: 5,
-		hash: new Uint8Array(128).fill(0xab),
+		hash: foldHash([valueMac([9, 9])]),
 		indexValueMap: new Map([['k9', valueMac([9, 9])]])
 	}
 	const provider = { keys: () => appKeys, state: () => provided }
@@ -1657,7 +1671,14 @@ test('HB-930: WsTransport retries resume when connect() is called after close() 
 		// timer never fires again and exactly one error exists.
 		await assert.rejects(() => transport.connect(), (err) => err.code !== undefined)
 		const afterManual = errors.length
-		await sleep(250)
+		// Poll instead of a fixed sleep: one retry attempt's
+		// wall time stretches under suite CPU contention,
+		// but the resumed cadence must still accrue errors.
+		const deadline = Date.now() + 5000
+		while (errors.length < afterManual + 2 && Date.now() < deadline) {
+			await sleep(10)
+		}
+
 		assert.ok(errors.length >= afterManual + 2, `retries must resume after the manual connect, got ${errors.length} errors`)
 	} finally {
 		transport.dispose()

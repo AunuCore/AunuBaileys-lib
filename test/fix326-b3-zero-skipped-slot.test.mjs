@@ -162,7 +162,7 @@ const sessionRig = async () => {
 	await a.encryptForPeer(B_PEER, enc.encode('m2'))
 	const m3 = await a.encryptForPeer(B_PEER, enc.encode('m3'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_PEER, 'msg', m3.body)), 'm3')
-	const genuine = await bBase.loadSession(`${A_PEER}.1`)
+	const genuine = await bBase.loadSession(`${A_PEER}.0`)
 	assert.ok(genuine)
 	const zeroSlotRecord = () => {
 		const record = JSON.parse(genuine)

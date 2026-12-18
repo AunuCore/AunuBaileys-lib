@@ -112,7 +112,7 @@ test('HB-660 add. 12: an owed identity pin cannot be discarded by an impostor de
 	// The decrypt wins its plaintext; the pin commit fails
 	// twice and the pin becomes owed.
 	assert.equal(dec.decode(await a.decryptFromPeer(B_PEER, first.kind, first.body)), 'first')
-	assert.equal(await inner.loadPeerIdentity(`${B_PEER}.1`), undefined)
+	assert.equal(await inner.loadPeerIdentity(`${B_PEER}.0`), undefined)
 
 	// An impostor identity for the same peer decrypts
 	// against the staged pin: the mismatch arm must not
@@ -135,7 +135,7 @@ test('HB-660 add. 12: an owed identity pin cannot be discarded by an impostor de
 	fail.pinSave = false
 	const impostorBundle = await bundleOf(impostor)
 	assert.equal(await codeOf(() => a.processPeerBundle(B_PEER, impostorBundle)), 'signal/identity-changed')
-	assert.ok((await inner.loadPeerIdentity(`${B_PEER}.1`)) !== undefined, 'the genuine pin landed durably')
+	assert.ok((await inner.loadPeerIdentity(`${B_PEER}.0`)) !== undefined, 'the genuine pin landed durably')
 
 	// A restart sees the same pin.
 	const restarted = new EngineSignalProvider(inner)
@@ -283,8 +283,8 @@ test('HB-913 add. 5: a reseed removal queued behind a parked decrypt still remov
 	// removal removed it afterwards. Pre-fix: the removal
 	// was cancelled by its start deadline and the corpse
 	// session survived the reseed.
-	assert.equal(await inner.loadSession(`${B_PEER}.1`), undefined)
-	assert.equal(await inner.loadPeerIdentity(`${B_PEER}.1`), undefined)
+	assert.equal(await inner.loadSession(`${B_PEER}.0`), undefined)
+	assert.equal(await inner.loadPeerIdentity(`${B_PEER}.0`), undefined)
 })
 
 test('HB-676 add. 127: the store-failure seam settles a single-read thenable', async () => {
@@ -355,8 +355,8 @@ test('HB-609 add. 91: non-canonical public keys are refused at bundle, distribut
 	const store = new InMemorySignalStore()
 	const bitSet = new Uint8Array(genuine.identityKey)
 	bitSet[32] |= 0x80
-	assert.equal(await codeOf(() => store.savePeerIdentity(`${B_PEER}.1`, bitSet)), 'signal/invalid-record')
-	await store.savePeerIdentity(`${B_PEER}.1`, genuine.identityKey)
+	assert.equal(await codeOf(() => store.savePeerIdentity(`${B_PEER}.0`, bitSet)), 'signal/invalid-record')
+	await store.savePeerIdentity(`${B_PEER}.0`, genuine.identityKey)
 
 	// Group distribution boundary.
 	const sender = new EngineSignalProvider(new InMemorySignalStore())

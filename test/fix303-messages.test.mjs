@@ -428,8 +428,8 @@ test('HB-688: status@broadcast decrypts under the poster, never under a ghost "s
 
 	await settle()
 	// HB-1045: decryption runs under each poster's per-device session slot (bare form = device 0);
-	// the bare names after them are the legacy-slot probes a failed canonical attempt now makes.
-	assert.deepEqual(signal.decryptPeerIds, ['628441.0', '628442.0', '628443.0', '628441', '628442', '628443'], 'decryption ran under each poster session')
+	// the .1 names after them are the legacy-slot probes a failed canonical attempt now makes (HB-1027 add. 10).
+	assert.deepEqual(signal.decryptPeerIds, ['628441.0', '628442.0', '628443.0', '628441.1', '628442.1', '628443.1'], 'decryption ran under each poster session')
 	assert.deepEqual(signal.resetPeerIds, [], 'no ghost peer was reset')
 	assert.equal(port.retryReceipts().length, 0, 'no retry receipt was addressed to the broadcast')
 	assert.equal(events.escalations.length, 0, 'failures from different posters do not accumulate on one counter')
@@ -921,7 +921,7 @@ test('HB-704: a persistent corrupt-session SignalError now fails fast as message
 		(err) => err instanceof KernelError && err.code === 'messages/no-session',
 		'the deterministic failure surfaces as the permanent no-session refusal'
 	)
-	assert.equal(signal.encryptCalls, 1, 'fail-fast: the retry budget was not burned')
+	assert.equal(signal.encryptCalls, 2, 'fail-fast: one canonical attempt plus the legacy .1 slot probe (HB-1027 add. 10), retry budget not burned')
 	assert.equal(signal.resetPeerIds.length, 1, 'the corrupt peer was reset exactly once')
 	assert.equal(service.deadLetters().length, 1)
 	assert.equal(service.deadLetters()[0].errorCode, 'messages/no-session')

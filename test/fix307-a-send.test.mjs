@@ -312,7 +312,7 @@ test('HB-556 add. 4: a device-form send waits behind a bare-form send to the sam
 	const [firstResult, secondResult] = await Promise.all([first, second])
 	assert.equal(typeof firstResult.id, 'string')
 	assert.equal(typeof secondResult.id, 'string')
-	assert.equal(signal.encryptCalls.length, 2, 'both sends encrypted, strictly in sequence')
+	assert.equal(signal.encryptCalls.length, 3, 'both sends encrypted strictly in sequence (the device send also synthesises the primary copy, HB-1057 add.8)')
 	assert.equal(port.sent.filter((node) => node.tag === 'message').length, 2)
 	service.dispose()
 })

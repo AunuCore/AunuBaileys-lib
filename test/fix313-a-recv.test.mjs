@@ -129,7 +129,7 @@ test('HB-609 add. 39: a genuine message after a >2000 burst is not vetoed by an 
 	// base key, an old closing timestamp, and chains frozen at
 	// this moment, so its last-remote receiving chain sits at
 	// counter 0 forever while the live session moves on.
-	const raw = await bStore.loadSession(`${A_PEER}.1`)
+	const raw = await bStore.loadSession(`${A_PEER}.0`)
 	assert.ok(raw)
 	const record = JSON.parse(raw)
 	const openEntry = Object.values(record._sessions).find((s) => s.indexInfo.baseKeyType === 2)
@@ -142,7 +142,7 @@ test('HB-609 add. 39: a genuine message after a >2000 burst is not vetoed by an 
 	clone.indexInfo.baseKey = fakeBaseId
 	clone.indexInfo.closed = 1_111_111_111_111
 	record._sessions[fakeBaseId] = clone
-	await bStore.saveSession(`${A_PEER}.1`, JSON.stringify(record))
+	await bStore.saveSession(`${A_PEER}.0`, JSON.stringify(record))
 
 	const reply = await b.encryptForPeer(A_PEER, enc.encode('reply'))
 	await a.decryptFromPeer(B_PEER, reply.kind, reply.body)

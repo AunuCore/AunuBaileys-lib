@@ -361,7 +361,10 @@ test('HB-704 add. 4 (item 10): corruption after a fresh establish fails fast as 
 		)
 		assert.ok(err !== undefined)
 		assert.equal(err.code, 'messages/no-session', 'post-establish corruption is the permanent verdict')
-		assert.equal(encryptCalls, 3, 'one walk, one establish, one refusal — no retry loop over a corrupt fresh session')
+		// 3.0.28 candidate walk (.0 + legacy .1) × two
+		// walks (pre/post establish) = 4 bounded calls —
+		// still no retry loop over a corrupt fresh session.
+		assert.equal(encryptCalls, 4, 'two bounded walks, one establish, one refusal — no retry loop over a corrupt fresh session')
 	} finally {
 		s.service.dispose()
 	}

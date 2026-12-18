@@ -33,9 +33,9 @@ import { startFakeServer } from './helpers/fake-server.mjs'
 const ME_DEVICE_JID = '628111:1@s.whatsapp.net'
 const PHONE_JID = '628111:0@s.whatsapp.net'
 const KEY_ID = Buffer.from('appstate-key-1', 'utf8')
-const KEY_DATA = Buffer.alloc(32, 0x2a)
+const KEY_DATA = Buffer.from(Array.from({ length: 32 }, (_, i) => (0x2a + i * 13) & 0xff))
 const GOLDEN_HEX =
-	'624210073a3e0a3c0a100a0e61707073746174652d6b65792d3112280a202a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a18c086cfc906'
+	'624210073a3e0a3c0a100a0e61707073746174652d6b65792d3112280a202a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bd18c086cfc906'
 
 const waitFor = async (predicate, label, timeoutMs = 30000) => {
 	const deadline = Date.now() + timeoutMs
@@ -248,7 +248,7 @@ test('HB-1035 add.14 facet 2: key records, collection state and companion_enc_st
 		...registeredCreds(),
 		appStateSyncKeys: [{ keyId: KEY_ID.toString('base64'), keyData: KEY_DATA.toString('base64'), timestamp: 1765000000 }],
 		appStateCollections: {
-			regular: { version: 3, hash: Buffer.alloc(128, 9).toString('base64'), indexValueMap: {} }
+			regular: { version: 3, hash: Buffer.alloc(128).toString('base64'), indexValueMap: {} }
 		},
 		companionEncStatic: 'static-blob-1'
 	})
@@ -266,6 +266,6 @@ test('HB-1035 add.14 facet 2: key records, collection state and companion_enc_st
 	const second = makeAuthStateFromStore(backend)
 	const adapterLoaded = await second.credsStore.load()
 	assert.equal(adapterLoaded.appStateSyncKeys?.[0]?.keyId, KEY_ID.toString('base64'))
-	assert.equal(adapterLoaded.appStateCollections?.regular?.hash, Buffer.alloc(128, 9).toString('base64'))
+	assert.equal(adapterLoaded.appStateCollections?.regular?.hash, Buffer.alloc(128).toString('base64'))
 	assert.equal(adapterLoaded.companionEncStatic, 'static-blob-1')
 })

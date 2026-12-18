@@ -39,7 +39,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 import { makeAuthStateFromStore, MemoryAuthKeyValueStore } from '../dist/esm/store/index.js'
 
@@ -155,11 +155,11 @@ test('HB-890 (adapter): a reseed over the auth-state store drops the stored sess
 	})
 	const hello = await a.encryptForPeer('628222', enc.encode('hello'))
 	assert.equal(dec.decode(await b.decryptFromPeer('628111', hello.kind, hello.body)), 'hello')
-	assert.ok(await storeB.loadSession('628111.1'), 'session exists before the reseed')
-	assert.ok(await storeB.loadPeerIdentity('628111.1'), 'pin exists before the reseed')
+	assert.ok(await storeB.loadSession('628111.0'), 'session exists before the reseed')
+	assert.ok(await storeB.loadPeerIdentity('628111.0'), 'pin exists before the reseed')
 
 	const donor = new EngineSignalProvider(new InMemorySignalStore())
 	await b.reseedIdentity({ identity: await donor.identityKeyPair(), registrationId: await donor.registrationId() })
-	assert.equal(await storeB.loadSession('628111.1'), undefined, 'the reseed dropped the session record')
-	assert.equal(await storeB.loadPeerIdentity('628111.1'), undefined, 'the reseed dropped the peer pin')
+	assert.equal(await storeB.loadSession('628111.0'), undefined, 'the reseed dropped the session record')
+	assert.equal(await storeB.loadPeerIdentity('628111.0'), undefined, 'the reseed dropped the peer pin')
 })

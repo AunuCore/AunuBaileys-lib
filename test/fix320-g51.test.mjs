@@ -315,7 +315,7 @@ test('HB-924 addendum 2: snapshot equality covers every persisted field', async 
 		noiseKey: pair(0x21),
 		registrationId: 4242,
 		me: { id: '6212345@s.whatsapp.net', name: 'Rig User' },
-		advSecretKey: Buffer.alloc(32, 0x31),
+		advSecretKey: Buffer.from(Array.from({ length: 32 }, (_, i) => (0x31 + i * 7) & 0xff)),
 		accountDetails: Buffer.from([1, 2, 3]),
 		lastAccountSyncTimestamp: 111,
 		lastPropHash: 'hash-1'
@@ -326,7 +326,7 @@ test('HB-924 addendum 2: snapshot equality covers every persisted field', async 
 		'me.id': { ...base, me: { id: '62867890@s.whatsapp.net', name: 'Rig User' } },
 		'me.name': { ...base, me: { id: '6212345@s.whatsapp.net', name: 'Other Name' } },
 		'me absent': { ...base, me: undefined },
-		advSecretKey: { ...base, advSecretKey: Buffer.alloc(32, 0x32) },
+		advSecretKey: { ...base, advSecretKey: Buffer.from(Array.from({ length: 32 }, (_, i) => (0x32 + i * 7) & 0xff)) },
 		'advSecretKey absent': { ...base, advSecretKey: undefined },
 		accountDetails: { ...base, accountDetails: Buffer.from([1, 2, 4]) },
 		lastAccountSyncTimestamp: { ...base, lastAccountSyncTimestamp: 222 },

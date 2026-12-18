@@ -642,9 +642,9 @@ test('HB-636 add. 18: records without exactly one usable open session are corrup
 	assert.equal(new TextDecoder().decode(await a.decryptFromPeer('222', reply.kind, reply.body)), 'back')
 
 	const mutate = async (fn) => {
-		const record = JSON.parse(await storeB.loadSession('111.1'))
+		const record = JSON.parse(await storeB.loadSession('111.0'))
 		fn(Object.values(record._sessions)[0])
-		await storeB.saveSession('111.1', JSON.stringify(record))
+		await storeB.saveSession('111.0', JSON.stringify(record))
 	}
 	// A-T1: every entry closed. HB-636 addendum 24: the
 	// archived all-closed record is legitimate (decrypt
@@ -656,7 +656,7 @@ test('HB-636 add. 18: records without exactly one usable open session are corrup
 	const pair2 = await makePair()
 	const hello2 = await pair2.a.encryptForPeer('222', enc.encode('hello'))
 	await pair2.b.decryptFromPeer('111', hello2.kind, hello2.body)
-	const rec2 = JSON.parse(await pair2.storeB.loadSession('111.1'))
+	const rec2 = JSON.parse(await pair2.storeB.loadSession('111.0'))
 	const entry2 = Object.values(rec2._sessions)[0]
 	for (const [key, chain] of Object.entries(entry2._chains)) {
 		if (chain.chainType === 1) delete entry2._chains[key]
@@ -670,7 +670,7 @@ test('HB-636 add. 18: records without exactly one usable open session are corrup
 	const pair3 = await makePair()
 	const hello3 = await pair3.a.encryptForPeer('222', enc.encode('hello'))
 	await pair3.b.decryptFromPeer('111', hello3.kind, hello3.body)
-	const rec3 = JSON.parse(await pair3.storeB.loadSession('111.1'))
+	const rec3 = JSON.parse(await pair3.storeB.loadSession('111.0'))
 	const entry3 = Object.values(rec3._sessions)[0]
 	const sending = Object.values(entry3._chains).find((chain) => chain.chainType === 1)
 	sending.chainKey.key = false
@@ -753,7 +753,7 @@ test('HB-905 add. 2: peerSessionInfo speaks only for exactly one valid open sess
 	await a.encryptForPeer('222', enc.encode('hello'))
 	const control = await a.peerSessionInfo('222')
 	assert.ok(control, 'control: the open session speaks')
-	const record = JSON.parse(await storeA.loadSession('222.1'))
+	const record = JSON.parse(await storeA.loadSession('222.0'))
 	const [realKey, realEntry] = Object.entries(record._sessions)[0]
 	assert.equal(control.baseKey, realKey)
 	// C-T1: a second open clone with higher used + reg 9999.

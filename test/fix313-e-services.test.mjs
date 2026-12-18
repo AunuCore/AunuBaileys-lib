@@ -402,7 +402,13 @@ test('HB-961: controls — valid calls still depart, resolve and emit', async ()
 			xwa2_newsletter_create: { id: CHANNEL, thread_metadata: { name: { text: 'Kanal' } } }
 		},
 		'24250201037901610': { xwa2_newsletter_update: {} },
-		'9783111038412085': { xwa2_newsletter_subscribers: { subscribers: 42 } }
+		// HB-888 addendum 4 (fix1194): getSubscribers reads
+		// the count through the metadata binding — the old
+		// subscribers query id is the pending-admin-invites
+		// query in the current bundle.
+		'6563316087068696': {
+			xwa2_newsletter: { id: CHANNEL, thread_metadata: { name: { text: 'Kanal' }, subscribers_count: '42' } }
+		}
 	})
 	const bus = new TypedBus()
 	const events = []

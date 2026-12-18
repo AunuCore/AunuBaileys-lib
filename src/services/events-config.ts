@@ -58,6 +58,7 @@ export const SERVICE_EVENT_NAMES = Object.freeze([
 	'newsletter-settings.update',
 	'newsletter.status',
 	'message-capping.update',
+	'reachout-timelock.update',
 	'broadcast-lists.upsert',
 	'broadcast-lists.delete',
 	'chats.lock',
@@ -174,6 +175,7 @@ export type ServiceEventMap = {
 	'newsletter-settings.update': { jid: string; settings?: Record<string, unknown> }
 	'newsletter.status': { jid: string; status?: string }
 	'message-capping.update': { cap?: number }
+	'reachout-timelock.update': { isActive: boolean; timeEnforcementEndsMs?: number; enforcementType: string }
 	// HB-1062: business broadcast-list app-state changes.
 	'broadcast-lists.upsert': { lists: unknown[] }
 	'broadcast-lists.delete': { ids: string[] }

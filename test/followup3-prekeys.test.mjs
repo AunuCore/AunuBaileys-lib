@@ -100,7 +100,7 @@ test('HB-528 facet 2: minting past MAX_KEY_ID fails structured instead of mintin
 		() => withTimeout(e.ownPreKeyBundle({ oneTimeCount: 1 }), 10000, 'bundle after max'),
 		(err) => {
 			assert.ok(err instanceof SignalError, `expected a SignalError, got ${err?.constructor?.name}: ${err?.message}`)
-			assert.equal(err.code, 'signal/invalid-argument')
+			assert.equal(err.code, 'signal/pre-key-id-exhausted')
 			return true
 		}
 	)

@@ -48,11 +48,11 @@ test('item 65: a 33-digit peer-id user is refused', () => {
 })
 
 test('item 65 control: canonical peer ids still parse', () => {
-	assert.equal(parsePeerId('628222').address, '628222.1')
+	assert.equal(parsePeerId('628222').address, '628222.0')
 	assert.equal(parsePeerId('628222.5').address, '628222.5')
-	assert.equal(parsePeerId('12345678901234567890123456789012').address, '12345678901234567890123456789012.1')
+	assert.equal(parsePeerId('12345678901234567890123456789012').address, '12345678901234567890123456789012.0')
 	assert.equal(parsePeerId('00628222.1').address, '628222.1')
-	assert.equal(parsePeerId('peer_name-1').address, 'peer_name-1.1')
+	assert.equal(parsePeerId('peer_name-1').address, 'peer_name-1.0')
 })
 
 test('item 65: no ghost session can be built for user "0"', async () => {

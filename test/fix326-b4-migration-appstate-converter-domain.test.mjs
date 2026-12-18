@@ -45,7 +45,7 @@ test('item 136: the 17th app-state key rejects at the creds cap', async () => {
 			const keyId = Buffer.from([n + 1, 2, 3]).toString('base64')
 			await fs.writeFile(
 				path.join(dir, `app-state-sync-key-${keyId}.json`),
-				JSON.stringify({ keyData: Buffer.alloc(32, n + 1).toString('base64') })
+				JSON.stringify({ keyData: Buffer.from(Array.from({ length: 32 }, (_, i) => ((n + 1) * 37 + i * 13 + 7) & 0xff)).toString('base64') })
 			)
 		}
 	})

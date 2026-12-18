@@ -170,14 +170,14 @@ test('HB-670: device-0 and bare peer pins migrate to the canonical name.device k
 		const result = await convertLegacyAuthState(dir)
 		assert.deepEqual(
 			result.peerIdentities.map((entry) => entry.identifier).sort(),
-			['628222.5', '628333.0', '628444.1'],
-			'device-0 keeps .0, a bare name defaults to .1, device 5 is preserved'
+			['628222.5', '628333.0', '628444.0'],
+			'device-0 keeps .0, a bare name defaults to .0 (HB-1027 add.10), device 5 is preserved'
 		)
 
 		const signalStore = new InMemorySignalStore()
 		await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore })
 		assert.ok(await signalStore.loadPeerIdentity('628333.0'), 'pin stored under the key the provider queries for device 0')
-		assert.ok(await signalStore.loadPeerIdentity('628444.1'), 'pin stored under the key the provider queries for a bare identifier')
+		assert.ok(await signalStore.loadPeerIdentity('628444.0'), 'pin stored under the key the provider queries for a bare identifier')
 		assert.equal(await signalStore.loadPeerIdentity('628333'), undefined, 'no orphaned bare-name pin')
 		assert.equal(await signalStore.loadPeerIdentity('628444'), undefined, 'no orphaned bare-name pin')
 	} finally {

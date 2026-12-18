@@ -69,7 +69,7 @@ async function genuineSession() {
 	const { alice, bob, bobStore } = await makePair()
 	const pk = await alice.encryptForPeer('bob', enc('hello'))
 	await bob.decryptFromPeer('alice', pk.kind, pk.body)
-	const genuine = await bobStore.loadSession('alice.1')
+	const genuine = await bobStore.loadSession('alice.0')
 	assert.equal(typeof genuine, 'string')
 	return { alice, bob, bobStore, genuine }
 }
@@ -328,18 +328,18 @@ test('HB-982 addendum 72 fix320-sweep-examined-filter: invalid head entries do n
 	}
 
 	const invalid = Array.from({ length: 10001 }, () => 42)
-	const starved = await sweepRun([...invalid, 'bob.1'], [...invalid, 'alice.1'])
-	assert.deepEqual(starved.removedSessions, ['bob.1'])
-	assert.deepEqual(starved.removedPins, ['alice.1'])
+	const starved = await sweepRun([...invalid, 'bob.0'], [...invalid, 'alice.0'])
+	assert.deepEqual(starved.removedSessions, ['bob.0'])
+	assert.deepEqual(starved.removedPins, ['alice.0'])
 
-	const validFirst = await sweepRun(['bob.1'], ['alice.1'])
-	assert.deepEqual(validFirst.removedSessions, ['bob.1'])
-	assert.deepEqual(validFirst.removedPins, ['alice.1'])
+	const validFirst = await sweepRun(['bob.0'], ['alice.0'])
+	assert.deepEqual(validFirst.removedSessions, ['bob.0'])
+	assert.deepEqual(validFirst.removedPins, ['alice.0'])
 
 	const invalid9999 = Array.from({ length: 9999 }, () => 42)
-	const withinBudget = await sweepRun([...invalid9999, 'bob.1'], [...invalid9999, 'alice.1'])
-	assert.deepEqual(withinBudget.removedSessions, ['bob.1'])
-	assert.deepEqual(withinBudget.removedPins, ['alice.1'])
+	const withinBudget = await sweepRun([...invalid9999, 'bob.0'], [...invalid9999, 'alice.0'])
+	assert.deepEqual(withinBudget.removedSessions, ['bob.0'])
+	assert.deepEqual(withinBudget.removedPins, ['alice.0'])
 })
 
 test('HB-982 addendum 72 fix320-loadsession-parse-cap: oversize stored records refuse before parse', async () => {
@@ -366,16 +366,16 @@ test('HB-625 addendum 19 fix320-savesession-deep-shape: deep shapes the load gua
 
 	async function expectRefused(label, serialized) {
 		await assert.rejects(
-			bobStore.saveSession('alice.1', serialized),
+			bobStore.saveSession('alice.0', serialized),
 			(err) => codeOf(err) === 'signal/invalid-record',
 			label
 		)
 		// The healthy slot survives every refused save.
-		assert.equal(await bobStore.loadSession('alice.1'), genuine, label)
+		assert.equal(await bobStore.loadSession('alice.0'), genuine, label)
 		const result = await bob.encryptForPeer('alice', enc('x'))
 		assert.equal(result.kind, 'msg', label)
 		// Encrypt advanced the ratchet; restore the captured record.
-		await bobStore.saveSession('alice.1', genuine)
+		await bobStore.saveSession('alice.0', genuine)
 	}
 
 	await expectRefused('entry-empty', JSON.stringify({ _sessions: { AAAA: {} } }))
@@ -393,22 +393,22 @@ test('HB-625 addendum 19 fix320-savesession-deep-shape: deep shapes the load gua
 	await expectRefused('counter-fraction', JSON.stringify(frac))
 
 	// Control: the genuine record re-saves and encrypts.
-	await bobStore.saveSession('alice.1', genuine)
+	await bobStore.saveSession('alice.0', genuine)
 	const control = await bob.encryptForPeer('alice', enc('ok'))
 	assert.equal(control.kind, 'msg')
 
 	// The auth-state adapter refuses the same shapes.
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	await assert.rejects(
-		auth.signalStore.saveSession('alice.1', JSON.stringify({ _sessions: { AAAA: {} } })),
+		auth.signalStore.saveSession('alice.0', JSON.stringify({ _sessions: { AAAA: {} } })),
 		(err) => codeOf(err) === 'auth-state/invalid-record'
 	)
 	await assert.rejects(
-		auth.signalStore.saveSession('alice.1', JSON.stringify(closed0)),
+		auth.signalStore.saveSession('alice.0', JSON.stringify(closed0)),
 		(err) => codeOf(err) === 'auth-state/invalid-record'
 	)
-	await auth.signalStore.saveSession('alice.1', genuine)
-	assert.equal(await auth.signalStore.loadSession('alice.1'), genuine)
+	await auth.signalStore.saveSession('alice.0', genuine)
+	assert.equal(await auth.signalStore.loadSession('alice.0'), genuine)
 })
 
 // ---- HB-1027 addendum 5 -----------------------------------------------------
@@ -418,7 +418,7 @@ test('HB-1027 addendum 5 fix320-reuse-slot-canonical: reuse slot keys by canonic
 	const options = { oneTimeCount: 1, reuseUnconsumedOneTimeKey: true }
 
 	const b1 = await provider.ownPreKeyBundle({ ...options, reusePeerId: 'bob' })
-	const b2 = await provider.ownPreKeyBundle({ ...options, reusePeerId: 'bob.1' })
+	const b2 = await provider.ownPreKeyBundle({ ...options, reusePeerId: 'bob.0' })
 	assert.equal(b2.preKeys[0].keyId, b1.preKeys[0].keyId)
 	const b3 = await provider.ownPreKeyBundle({ ...options, reusePeerId: 'bob' })
 	assert.equal(b3.preKeys[0].keyId, b1.preKeys[0].keyId)

@@ -103,7 +103,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: raw.preKeys[0].keyId, publicKey: raw.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	return sa.loadSession('628222.1')
+	return sa.loadSession('628222.0')
 }
 
 // Migration pre-validation proves serialized-session
@@ -183,20 +183,20 @@ test('HB-560: device-1 sessions and group sender keys convert to the name.1 form
 	const result = await convertLegacyAuthState(FIXTURE_DIR)
 	assert.deepEqual(
 		result.sessions.map((session) => session.address).sort(),
-		['628222.5', '628333.1']
+		['628222.5', '628333.0']
 	)
 	assert.deepEqual(
 		result.senderKeys.map((entry) => entry.stateKey),
-		[`peer:${GROUP}:628222.1`]
+		[`peer:${GROUP}:628222.0`]
 	)
 
 	await makeMigrationKeysConsistent(result)
 		await makeSenderKeysConsistent(result) // HB-625 add. 12: genuine signing pair (see helper)
 	const signalStore = new InMemorySignalStore()
 	await applyMigration(result, { credsStore: new MemoryCredsStore(), signalStore })
-	assert.ok(await signalStore.loadSession('628333.1'), 'session stored under the provider key')
+	assert.ok(await signalStore.loadSession('628333.0'), 'session stored under the provider key')
 	assert.equal(await signalStore.loadSession('628333'), undefined, 'no orphaned bare session key')
-	assert.ok(await signalStore.loadSenderKeyState(`peer:${GROUP}:628222.1`), 'sender key stored under the provider key')
+	assert.ok(await signalStore.loadSenderKeyState(`peer:${GROUP}:628222.0`), 'sender key stored under the provider key')
 	assert.equal(await signalStore.loadSenderKeyState(`peer:${GROUP}:628222`), undefined, 'no orphaned bare sender-key')
 })
 
@@ -216,7 +216,7 @@ test('HB-560 round-trip: a migrated 1:1 session continues through the provider a
 	const first = await a.encryptForPeer('628333', enc.encode('before migration'))
 	assert.equal(dec.decode(await b.decryptFromPeer('628111', first.kind, first.body)), 'before migration')
 
-	const serialized = await storeA.loadSession('628333.1')
+	const serialized = await storeA.loadSession('628333.0')
 	assert.ok(serialized, 'provider stored the session under the normalized key')
 
 	const dir = await copyFixtureSource({ 'session-628333@s_whatsapp_net.json': serialized })
@@ -247,7 +247,7 @@ test('HB-560 round-trip: a migrated group sender key lets the provider decrypt a
 	await receiver.processGroupDistribution(GROUP, '628222', dist.distributionMessage)
 	const ciphertext = await sender.encryptForGroup(GROUP, enc.encode('group secret after migration'))
 
-	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628222.1`)
+	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628222.0`)
 	assert.ok(state, 'provider stored the sender-key state under the normalized key')
 	const legacyState = {
 		_senderKeyStates: [

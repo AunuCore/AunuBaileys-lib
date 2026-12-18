@@ -136,7 +136,11 @@ test('item 370: a communities dirty mark draws the participating fetch and the g
 		assert.equal(rig.receivedNodes.some((node) => cleanType(node) === 'communities'), false, 'the clean type is groups, as recorded')
 
 		// A repeat mark inside the coalesce window draws no
-		// second fetch.
+		// second fetch. HB-1035 add. 44: a mark landing while
+		// the fetch is still in flight arms a follow-up fetch
+		// instead, so the repeat must land after the first
+		// fetch fully settles (clean answered and processed).
+		await new Promise((resolve) => setTimeout(resolve, 300))
 		await pushNode(rig, {
 			tag: 'ib',
 			attrs: { from: '@s.whatsapp.net' },

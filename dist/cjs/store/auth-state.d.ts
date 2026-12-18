@@ -155,6 +155,8 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private closed;
     /** HB-631 addendum 23: wakes a lock-retry sleep at dispose so the wait refuses closed at once instead of parking on its timer past teardown. */
     private lockRetryWake;
+    /** HB-631 addendum 25: wakes a load-retry sleep at dispose, the loadMap twin of lockRetryWake. */
+    private loadRetryWake;
     /** HB-755 add. 3: overall deadline for acquiring the file lock (see FILE_LOCK_TIMEOUT_MS). */
     private readonly fileLockTimeoutMs;
     constructor(path: string, options?: SingleFileKeyValueStoreOptions);
@@ -258,6 +260,24 @@ export interface SqlAuthClient {
         v: string;
     }>>;
 }
+/** Structural shape of a node:sqlite DatabaseSync handle (HB-1088 allocation: the built-in driver minor). */
+export interface NodeSqliteDatabase {
+    prepare(sql: string): {
+        run(...params: unknown[]): unknown;
+        all(...params: unknown[]): unknown;
+    };
+    close(): void;
+}
+/**
+ * Adapt a node:sqlite database to the SqlAuthClient the
+ * SQL store consumes (upstream 7.2.4 parity minor: the
+ * built-in driver needs no third-party package). The
+ * database handle is host-supplied (`new DatabaseSync(path)`
+ * from 'node:sqlite') so this module keeps no hard import
+ * of an experimental built-in; prepared statements bind
+ * the store's `?` placeholders positionally.
+ */
+export declare const makeNodeSqliteClient: (database: NodeSqliteDatabase) => SqlAuthClient;
 export interface SqlAuthStateOptions extends AuthStateOptions {
     /** Table name; a plain SQL identifier, validated strictly because it is interpolated. */
     table?: string;
@@ -356,6 +376,18 @@ export declare class MongoKeyValueStore implements AuthKeyValueStore {
     private readonly deleteOne;
     private readonly find;
     private readonly backendTimeoutMs;
+    /** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
+    private readonly writeTracker;
+    /**
+     * HB-1043 addendum 39: wait for every write issued so
+     * far to really settle. Without the drain slot a
+     * write that lost its timeout race landed after the
+     * delete behind it and resurrected the record — the
+     * addendum 24 hazard on a backend the fix never
+     * reached. The auth-state adapter drains this slot
+     * through its write funnel.
+     */
+    drainBackendWrites(): Promise<void>;
     constructor(collection: MongoAuthCollection, backendTimeoutMs?: number);
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
@@ -401,6 +433,13 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
     private readonly keysCommand;
     private readonly scanCommand;
     private readonly keyPrefix;
+    /** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
+    private readonly writeTracker;
+    /**
+     * HB-1043 addendum 39: wait for every write issued so
+     * far to really settle (see MongoKeyValueStore).
+     */
+    drainBackendWrites(): Promise<void>;
     constructor(client: RedisAuthClient, keyPrefix?: string, backendTimeoutMs?: number);
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
@@ -419,5 +458,68 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
     private scanKeys;
 }
 export declare const useRedisAuthState: (client: RedisAuthClient, options?: RedisAuthStateOptions) => AuthState;
+/**
+ * HB-1089: the minimal object client an S3/R2-class
+ * backend rides. One object per auth entry, addressed by
+ * full object key; `listObjects` answers every key under
+ * the given prefix (the host client owns pagination).
+ * Values are the same stored strings every backend
+ * carries. A D1/SQL-shaped store does not need this
+ * port — the SQL backend already covers it.
+ */
+export interface ObjectStorageClient {
+    getObject(key: string): Promise<string | undefined>;
+    putObject(key: string, value: string): Promise<void>;
+    deleteObject(key: string): Promise<void>;
+    listObjects(prefix: string): Promise<string[]>;
+}
+export interface ObjectStorageAuthStateOptions extends AuthStateOptions {
+    /** Prefix prepended to every object key, before the namespace. Default `auth:`. */
+    keyPrefix?: string;
+}
+/**
+ * HB-1089: AuthKeyValueStore over object storage. The
+ * consistency contract is the object store's own: a
+ * single-object put is the atomic unit (S3/R2 answer
+ * read-after-write for it), there is no multi-key
+ * transaction, and there is no cross-process lock — the
+ * adapter's per-process queues serialise one process's
+ * writes, and a second process writing the same
+ * namespace needs an external lock the host owns. That
+ * residue is recorded in spec/catalog-fragments/
+ * p2-auth-proto.md beside the allocation.
+ */
+export declare class ObjectStorageKeyValueStore implements AuthKeyValueStore {
+    private readonly getCommand;
+    private readonly putCommand;
+    private readonly deleteCommand;
+    private readonly listCommand;
+    private readonly keyPrefix;
+    /** HB-1043 addendum 39 shape: raw write settlements, drained like the other backends'. */
+    private readonly writeTracker;
+    constructor(client: ObjectStorageClient, keyPrefix?: string, backendTimeoutMs?: number);
+    get(key: string): Promise<string | undefined>;
+    set(key: string, value: string): Promise<void>;
+    delete(key: string): Promise<void>;
+    list(prefix: string): Promise<string[]>;
+    /** HB-725 addendum 9 shape: the trim listing over the object walk, prefix stripped. */
+    listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing>;
+}
+/**
+ * HB-1089: the in-tree reference object client — a Map
+ * with object semantics (put/get/delete by full key,
+ * prefix listing), proving the ObjectStorageClient
+ * contract offline the way MemoryAuthKeyValueStore
+ * proves AuthKeyValueStore. Hosts inject a real
+ * S3/R2 client for production.
+ */
+export declare class InMemoryObjectStorageClient implements ObjectStorageClient {
+    private readonly objects;
+    getObject(key: string): Promise<string | undefined>;
+    putObject(key: string, value: string): Promise<void>;
+    deleteObject(key: string): Promise<void>;
+    listObjects(prefix: string): Promise<string[]>;
+}
+export declare const useObjectStorageAuthState: (client: ObjectStorageClient, options?: ObjectStorageAuthStateOptions) => AuthState;
 export {};
 //# sourceMappingURL=auth-state.d.ts.map

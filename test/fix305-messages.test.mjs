@@ -535,7 +535,7 @@ test('HB-549 add.6: a 1:1 decrypt falls back to the pre-link form when the canon
 	signal.decryptFailForPeerIds.add(`${B_ID}.0`)
 	port.inject(incomingTextNode(B_LID, 'P6-1'))
 	await waitFor(() => events.upserts.length === 1, 'message committed via the alternate-form session')
-	assert.deepEqual(signal.decryptPeerIds, [`${B_ID}.0`, '100000000000002.0'], 'canonical tried first, raw form second (HB-1045: per-device slots)')
+	assert.deepEqual(signal.decryptPeerIds, [`${B_ID}.0`, 'lid-100000000000002.0'], 'canonical tried first, qualified raw form second (HB-684 add.7 class-qualified slot)')
 	assert.equal(events.escalations.length, 0)
 	service.dispose()
 })
@@ -546,7 +546,7 @@ test('HB-549 add.7: a group decrypt falls back to the pre-link sender form on no
 	signal.decryptGroupFailForSenderIds.add(`${B_ID}.0`)
 	port.inject(incomingGroupNode(B_LID, 'P7-1'))
 	await waitFor(() => events.upserts.length === 1, 'group message committed via the pre-link sender-key state')
-	assert.deepEqual(signal.decryptGroupSenderIds, [`${B_ID}.0`, '100000000000002.0'])
+	assert.deepEqual(signal.decryptGroupSenderIds, [`${B_ID}.0`, 'lid-100000000000002.0'])
 	assert.equal(events.escalations.length, 0)
 	service.dispose()
 })
@@ -737,7 +737,7 @@ test('HB-556 add.2: the multi-form lock HOLD is re-armed once every form is held
 	port.identity.link(B_JID, B_LID)
 	let releaseB
 	signal.gateByPeer.set(
-		'100000000000002.0',
+		'lid-100000000000002.0',
 		new Promise((resolve) => {
 			releaseB = resolve
 		})
@@ -768,7 +768,7 @@ test('HB-556 add.3: a send whose entry resolution failed refuses when re-resolut
 	)
 	let releaseLid
 	signal.gateByPeer.set(
-		'100000000000002.0',
+		'lid-100000000000002.0',
 		new Promise((resolve) => {
 			releaseLid = resolve
 		})

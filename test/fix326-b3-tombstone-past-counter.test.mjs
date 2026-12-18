@@ -121,7 +121,7 @@ test('item 154: a past-counter message on a pruned whole chain keeps the veto ve
 	// Grow the record past the 64-chain prune budget with
 	// closed clone chains (counter 5, no material), oldest
 	// first.
-	const genuine = await bStore.loadSession(`${A_PEER}.1`)
+	const genuine = await bStore.loadSession(`${A_PEER}.0`)
 	assert.ok(genuine)
 	const record = JSON.parse(genuine)
 	const open = Object.values(record._sessions).find((entry) => entry.indexInfo.closed === -1)
@@ -136,7 +136,7 @@ test('item 154: a past-counter message on a pruned whole chain keeps the veto ve
 			messageKeys: {}
 		}
 	}
-	await bStore.saveSession(`${A_PEER}.1`, JSON.stringify(record))
+	await bStore.saveSession(`${A_PEER}.0`, JSON.stringify(record))
 	const oldestClone = clonePubs[0]
 	const pastCounterBody = craftBody(m1.body, oldestClone, 6)
 
@@ -152,7 +152,7 @@ test('item 154: a past-counter message on a pruned whole chain keeps the veto ve
 	// tombstones.
 	const m2 = await a.encryptForPeer(B_PEER, enc.encode('m2'))
 	assert.equal(dec.decode(await b.decryptFromPeer(A_PEER, 'msg', m2.body)), 'm2')
-	const tombstones = await bStore.loadSessionPruneTombstones(`${A_PEER}.1`)
+	const tombstones = await bStore.loadSessionPruneTombstones(`${A_PEER}.0`)
 	const tombstone = (tombstones ?? []).find((entry) => entry.chainId === Buffer.from(oldestClone).toString('base64'))
 	assert.ok(tombstone !== undefined && tombstone.wholeChain && tombstone.evictedThrough === 5, 'a real prune tombstone exists')
 

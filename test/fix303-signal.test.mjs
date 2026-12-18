@@ -92,7 +92,7 @@ test('HB-660: a failing TOFU pin commit does not lose an already-decrypted plain
 	// next commit to be the failing one by resetting the counter and
 	// dropping the stored pin, so the decrypt below stages a fresh pin.
 	storeB.failuresLeft = 2
-	await storeB.removePeerIdentity(`${A_ID}.1`)
+	await storeB.removePeerIdentity(`${A_ID}.0`)
 	const message = await a.encryptForPeer(B_ID, enc.encode('plaintext that must survive'))
 	const plaintext = await b.decryptFromPeer(A_ID, message.kind, message.body)
 	assert.equal(dec.decode(plaintext), 'plaintext that must survive')
@@ -100,7 +100,7 @@ test('HB-660: a failing TOFU pin commit does not lose an already-decrypted plain
 	// staged; the next successful operation commits it.
 	assert.equal(storeB.failuresLeft, 0)
 	const reply = await b.encryptForPeer(A_ID, enc.encode('reply'))
-	assert.ok(await storeB.loadPeerIdentity(`${A_ID}.1`), 'staged pin is committed by the next successful operation')
+	assert.ok(await storeB.loadPeerIdentity(`${A_ID}.0`), 'staged pin is committed by the next successful operation')
 	assert.equal(dec.decode(await a.decryptFromPeer(B_ID, reply.kind, reply.body)), 'reply')
 })
 
@@ -292,7 +292,7 @@ test('HB-693: one never-settling store call in a hinted op does not wedge other 
 			this.hangAlice = false
 		}
 		async loadSession(address) {
-			if (this.hangAlice && address === `${HA}.1`) {
+			if (this.hangAlice && address === `${HA}.0`) {
 				return new Promise(() => {})
 			}
 			return super.loadSession(address)

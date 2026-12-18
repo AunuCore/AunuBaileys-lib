@@ -938,8 +938,8 @@ test('HB-660 add. 7 control: a healthy store commits the pin with no seam call',
 	assert.equal(dec.decode(plaintext), 'hello-bob')
 	assert.equal(failures.length, 0)
 	const pinIds = await bStore.peerIdentityIds()
-	assert.deepEqual(pinIds, ['628111.1'], 'the pin is durable in the store under the canonical address')
-	assert.ok(await bStore.loadPeerIdentity('628111.1'))
+	assert.deepEqual(pinIds, ['628111.0'], 'the pin is durable in the store under the canonical address')
+	assert.ok(await bStore.loadPeerIdentity('628111.0'))
 })
 
 // ---- HB-915: pre-key upload refuses key ids above 2^24 --------------------------

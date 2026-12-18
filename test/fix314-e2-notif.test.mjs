@@ -41,6 +41,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHmac } from 'node:crypto'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
 import { KernelError } from '../dist/esm/kernel/errors.js'
@@ -54,6 +55,26 @@ import { NotificationsService } from '../dist/esm/services/notifications.js'
 import { PresenceService } from '../dist/esm/services/presence.js'
 import { makeStatusStore } from '../dist/esm/services/status-store.js'
 import { UsernameService, buildUsernameQueryNode, parseUsernameList } from '../dist/esm/services/username.js'
+
+
+// HB-593 add. 9 (3.0.28): resync adoption judges hash/index-map
+// coherence, so fixtures carrying entries must fold their hash
+// the way the patcher does (HMAC-expanded MACs, limb-wise sum).
+const foldHash = (macs) => {
+	const out = new Uint8Array(128)
+	for (const mac of macs) {
+		const expanded = new Uint8Array(128)
+		for (let block = 0; block < 4; block++) {
+			expanded.set(createHmac('sha256', mac).update(new Uint8Array([block])).digest(), block * 32)
+		}
+		for (let limb = 0; limb < 64; limb++) {
+			const value = (((out[limb * 2] << 8) | out[limb * 2 + 1]) + ((expanded[limb * 2] << 8) | expanded[limb * 2 + 1])) & 0xffff
+			out[limb * 2] = value >> 8
+			out[limb * 2 + 1] = value & 0xff
+		}
+	}
+	return out
+}
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
 const node = (tag, attrs = {}, content) => {
@@ -353,7 +374,7 @@ test('HB-593 add. 1: indexValueMap entries must name full 32-byte MACs', () => {
 		() => patcher.resyncCollection('regular_low', { ...base, indexValueMap: new Map([['', new Uint8Array(32)]]) }),
 		hasCode('service/invalid-request')
 	)
-	patcher.resyncCollection('regular_low', { ...base, indexValueMap: new Map([['k', new Uint8Array(32).fill(9)]]) })
+	patcher.resyncCollection('regular_low', { version: 3, hash: foldHash([new Uint8Array(32).fill(9)]), indexValueMap: new Map([['k', new Uint8Array(32).fill(9)]]) })
 	assert.equal(patcher.collectionState('regular_low').indexValueMap.get('k').length, 32)
 })
 

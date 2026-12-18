@@ -117,7 +117,7 @@ const freshChainMsg = async () => {
 	assert.equal(dec.decode(await b.decryptFromPeer(A_PEER, m1.kind, m1.body)), 'm1')
 	const reply = await b.encryptForPeer(A_PEER, enc.encode('reply'))
 	assert.equal(dec.decode(await a.decryptFromPeer(B_PEER, reply.kind, reply.body)), 'reply')
-	const raw = await storeA.loadSession(`${B_PEER}.1`)
+	const raw = await storeA.loadSession(`${B_PEER}.0`)
 	const record = JSON.parse(raw)
 	const open = Object.values(record._sessions).find((session) => session.indexInfo.closed === -1)
 	const sending = Object.values(open._chains).find((chain) => chain.chainType === 1)

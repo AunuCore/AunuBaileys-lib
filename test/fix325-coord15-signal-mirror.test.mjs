@@ -380,7 +380,7 @@ const zeroReceivingChainKey = (entry) => {
 
 test('item 408: a zeroed root key is corrupt-session at load and refused at save', async () => {
 	const { inner, tamper, a, b } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const next = await b.encryptForPeer(A_PEER, enc.encode('next'))
 	tamper.apply = (raw) => tamperRecord(raw, zeroRootKey)
 	assert.equal(await codeOf(() => a.decryptFromPeer(B_PEER, next.kind, next.body)), 'signal/corrupt-session')
@@ -395,7 +395,7 @@ test('item 408: a zeroed root key is corrupt-session at load and refused at save
 
 test('item 408: a zeroed receiving chain key is corrupt-session at load and refused at save', async () => {
 	const { inner, tamper, a, b } = await livePair()
-	const genuine = await inner.loadSession(`${B_PEER}.1`)
+	const genuine = await inner.loadSession(`${B_PEER}.0`)
 	const next = await b.encryptForPeer(A_PEER, enc.encode('next'))
 	tamper.apply = (raw) => tamperRecord(raw, zeroReceivingChainKey)
 	assert.equal(await codeOf(() => a.decryptFromPeer(B_PEER, next.kind, next.body)), 'signal/corrupt-session')

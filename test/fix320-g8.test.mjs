@@ -289,7 +289,7 @@ test('HB-975 add. 14: 33-byte keys without the 0x05 prefix are rejected per entr
 		assert.equal(result.senderKeys.length, 0)
 		assert.deepEqual(
 			result.peerIdentities.map((entry) => entry.identifier),
-			['628333.1']
+			['628333.0']
 		)
 		assert.ok(result.report.some((entry) => entry.component.startsWith('sender-key/') && entry.status === 'rejected'))
 		assert.ok(result.report.some((entry) => entry.component === 'creds/signal-identities' && entry.status === 'rejected'))
@@ -315,7 +315,7 @@ test('HB-975 add. 16: malformed legacy identifiers and signing material reject p
 		oneTimePreKey: { keyId: sessionBundle.preKeys[0].keyId, publicKey: sessionBundle.preKeys[0].keyPair.publicKey }
 	})
 	await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	const sessionRecord = JSON.parse(await sessionStoreA.loadSession('628222.1'))
+	const sessionRecord = JSON.parse(await sessionStoreA.loadSession('628222.0'))
 	const dir = await makeLegacyDir({
 		'session-123.evil.json': sessionRecord,
 		'session-!!!_1.json': sessionRecord,

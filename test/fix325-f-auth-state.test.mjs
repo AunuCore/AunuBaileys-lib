@@ -296,18 +296,18 @@ test('HB-1015 add.29: a session record with a foreign envelope key is corrupt on
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	const sessionText = await sa.loadSession('628222.1')
+	const sessionText = await sa.loadSession('628222.0')
 	assert.ok(sessionText)
 
 	const backend = new MemoryAuthKeyValueStore()
 	const auth = makeAuthStateFromStore(backend)
-	await auth.signalStore.saveSession('628222.1', sessionText)
-	assert.equal(await auth.signalStore.loadSession('628222.1'), sessionText, 'the honest envelope round-trips')
+	await auth.signalStore.saveSession('628222.0', sessionText)
+	assert.equal(await auth.signalStore.loadSession('628222.0'), sessionText, 'the honest envelope round-trips')
 
 	const tampered = JSON.stringify({ ...JSON.parse(sessionText), foreignEnvelope: true })
-	await rejectsWithCode(auth.signalStore.saveSession('628222.1', tampered), 'auth-state/invalid-record')
-	await backend.set('default:session:628222.1', tampered)
-	await rejectsWithCode(auth.signalStore.loadSession('628222.1'), 'auth-state/corrupt-record')
+	await rejectsWithCode(auth.signalStore.saveSession('628222.0', tampered), 'auth-state/invalid-record')
+	await backend.set('default:session:628222.0', tampered)
+	await rejectsWithCode(auth.signalStore.loadSession('628222.0'), 'auth-state/corrupt-record')
 	auth.dispose()
 })
 

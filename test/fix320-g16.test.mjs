@@ -295,7 +295,7 @@ const establishedPair = async () => {
 // loadSession override on a fresh provider.
 const providerWithRecord = (sb, text) => {
 	const wrapped = Object.create(sb)
-	wrapped.loadSession = async (address) => (address === '628111.1' ? text : sb.loadSession(address))
+	wrapped.loadSession = async (address) => (address === '628111.0' ? text : sb.loadSession(address))
 	return new EngineSignalProvider(wrapped)
 }
 
@@ -352,7 +352,7 @@ test('HB-1027 add. 2: IdentityMap refuses leading-zero user parts instead of key
 test('HB-1027 add. 4: a leading-zero numeric peer name addresses the canonical session slot', async () => {
 	assert.equal(parsePeerId('00628222.1').address, '628222.1')
 	assert.equal(parsePeerId('628222.1').address, '628222.1')
-	assert.equal(parsePeerId('00628222').address, '628222.1')
+	assert.equal(parsePeerId('00628222').address, '628222.0')
 
 	const { a, b, enc, dec } = await signalPair()
 	const first = await enc(a, '628222', 'm0')
@@ -368,7 +368,7 @@ test('HB-1027 add. 4: a leading-zero numeric peer name addresses the canonical s
 test('HB-636 add. 21: a non-canonical session map key takes the corrupt-session diagnosis', async () => {
 	const { a, b, sb, enc, dec } = await establishedPair()
 	const message = await enc(a, '628222', 'm2')
-	const original = await sb.loadSession('628111.1')
+	const original = await sb.loadSession('628111.0')
 
 	const padded = JSON.parse(original)
 	padded._sessions = Object.fromEntries(
@@ -382,7 +382,7 @@ test('HB-636 add. 21: a non-canonical session map key takes the corrupt-session 
 	)
 	await assert.rejects(() => dec(providerWithRecord(sb, JSON.stringify(spaced)), '628111', message), hasCode('signal/corrupt-session'))
 
-	await sb.saveSession('628111.1', original)
+	await sb.saveSession('628111.0', original)
 	assert.equal(await dec(b, '628111', message), 'm2')
 })
 
@@ -391,7 +391,7 @@ test('HB-636 add. 21: a non-canonical session map key takes the corrupt-session 
 test('HB-636 add. 23: a flipped ephemeral private key is corrupt-session at load, not a dead ratchet', async () => {
 	const { a, b, sb, enc, dec } = await establishedPair()
 	const message = await enc(a, '628222', 'm2')
-	const original = await sb.loadSession('628111.1')
+	const original = await sb.loadSession('628111.0')
 
 	const flipped = JSON.parse(original)
 	for (const entry of Object.values(flipped._sessions)) {
@@ -402,7 +402,7 @@ test('HB-636 add. 23: a flipped ephemeral private key is corrupt-session at load
 
 	await assert.rejects(() => dec(providerWithRecord(sb, JSON.stringify(flipped)), '628111', message), hasCode('signal/corrupt-session'))
 
-	await sb.saveSession('628111.1', original)
+	await sb.saveSession('628111.0', original)
 	assert.equal(await dec(b, '628111', message), 'm2')
 })
 

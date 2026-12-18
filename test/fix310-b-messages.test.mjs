@@ -369,6 +369,8 @@ test('HB-549 add. 11: a group bundle keyed by the member\u2019s LID form is foun
 	// before bundle establishment — mark the LID slot
 	// sessionless too so this test still pins the bundle
 	// lookup it exists for.
+	signal.noSessionPeers.add(`${B_ID}.1`)
+	signal.noSessionPeers.add(`lid-${B_LID_ID}.0`)
 	signal.noSessionPeers.add(`${B_LID_ID}.0`)
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID], groupPeerBundles: { [B_LID_ID]: { registrationId: 7 } } })
 	assert.deepEqual(signal.bundlePeerIds, [`${B_ID}.0`], 'the alternate-keyed bundle was consumed for the canonical peer')
@@ -383,9 +385,10 @@ test('HB-549 add. 12: a 1:1 stanza arriving under the canonical form falls back 
 	port.identity.link(B_JID, B_LID)
 	signal.decryptFailForPeerIds.add(B_ID)
 	signal.decryptFailForPeerIds.add(`${B_ID}.0`)
+	signal.decryptFailForPeerIds.add(`${B_ID}.1`)
 	port.inject(incomingTextNode(B_JID, 'A12-1'))
 	await waitFor(() => events.upserts.length === 1, 'message committed via the alternate-form session')
-	assert.deepEqual(signal.decryptPeerIds, [`${B_ID}.0`, `${B_LID_ID}.0`], 'canonical tried first, linked alternate second')
+	assert.deepEqual(signal.decryptPeerIds, [`${B_ID}.0`, `lid-${B_LID_ID}.0`], 'canonical tried first, linked alternate second')
 	assert.equal(events.escalations.length, 0)
 	service.dispose()
 })
@@ -407,8 +410,9 @@ test('HB-549 add. 13 mirror: a 1:1 send to PN falls back to a session held only 
 	port.identity.link(B_JID, B_LID)
 	signal.noSessionPeers.add(B_ID)
 	signal.noSessionPeers.add(`${B_ID}.0`)
+	signal.noSessionPeers.add(`${B_ID}.1`)
 	await service.send(B_JID, { text: 'halo' }, { messageId: 'A13-2' })
-	assert.deepEqual(signal.encryptPeerIds, [`${B_ID}.0`, `${B_LID_ID}.0`], 'canonical tried first, alternate form second')
+	assert.deepEqual(signal.encryptPeerIds, [`${B_ID}.0`, `lid-${B_LID_ID}.0`], 'canonical tried first, alternate form second')
 	assert.equal(port.messagesTo(B_JID).length, 1)
 	service.dispose()
 })
@@ -663,6 +667,7 @@ test('HB-932: an invalid 1:1 peer bundle is permanent — one attempt, no dead l
 	const { signal, events, service } = makeService()
 	signal.noSessionPeers.add(B_ID)
 	signal.noSessionPeers.add(`${B_ID}.0`)
+	signal.noSessionPeers.add(`${B_ID}.1`)
 	const outcome = await outcomeOf(service.send(B_JID, { text: 'halo' }, { peerBundle: { invalidBundle: true } }))
 	assert.equal(outcome, 'signal/invalid-bundle')
 	// HB-1045: both session candidates refuse before the one bundle attempt.
@@ -677,6 +682,7 @@ test('HB-932: an invalid group bundle is permanent — no distribution-loop burn
 	const { signal, events, service } = makeService()
 	signal.noSessionPeers.add(B_ID)
 	signal.noSessionPeers.add(`${B_ID}.0`)
+	signal.noSessionPeers.add(`${B_ID}.1`)
 	const outcome = await outcomeOf(
 		service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID], groupPeerBundles: { [B_ID]: { invalidBundle: true } } })
 	)

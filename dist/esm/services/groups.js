@@ -659,7 +659,12 @@ export const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'g
     // twice surfaced twice. Requests dedupe by their
     // jid when stated, else by the whole copied record;
     // first copy wins.
-    const seenRequests = new Set();
+    // HB-795 addendum 68: "wins" is per attribute — a
+    // sparse first record ({jid} alone) used to shadow
+    // the rich copy's request_method/t behind it. A
+    // duplicate completes only the attributes the first
+    // copy left unstated.
+    const seenRequests = new Map();
     examinedBudget = bindExaminedBudget(examinedBudget, errorCode);
     let examinedRequests = 0;
     for (const { tag: requestTag, node: entry } of iterateChildren(node)) {
@@ -775,18 +780,31 @@ export const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'g
         // canonical capped user address like every other
         // surfaced identity in this file; a present jid
         // naming no user omits the record.
-        if (record['jid'] !== undefined) {
-            const boundJid = userAddressOf(canonicalParticipantSpelling(record['jid']));
-            if (boundJid === undefined) {
-                continue;
-            }
-            record['jid'] = boundJid;
-        }
-        const requestKey = record['jid'] ?? JSON.stringify(record);
-        if (seenRequests.has(requestKey)) {
+        // HB-849 addendum 36: an approval record's identity
+        // IS its jid — a record without one surfaced as a
+        // requester no approve/reject call could act on,
+        // inflating the requester count. The emptier shape
+        // stated the stronger fact; a jid-less record is
+        // omitted like a garbage-jid one.
+        if (record['jid'] === undefined) {
             continue;
         }
-        seenRequests.add(requestKey);
+        const boundJid = userAddressOf(canonicalParticipantSpelling(record['jid']));
+        if (boundJid === undefined) {
+            continue;
+        }
+        record['jid'] = boundJid;
+        const requestKey = record['jid'];
+        const existingRequest = seenRequests.get(requestKey);
+        if (existingRequest !== undefined) {
+            for (const [name, value] of Object.entries(record)) {
+                if (existingRequest[name] === undefined) {
+                    existingRequest[name] = value;
+                }
+            }
+            continue;
+        }
+        seenRequests.set(requestKey, record);
         records.push(record);
         if (records.length >= MAX_APPROVAL_REQUESTS) {
             break;
@@ -859,6 +877,58 @@ const normalizeGroupId = (id, errorCode = 'service/invalid-request') => {
  * every later fetch. GroupMetadata is a flat record plus a flat
  * participant list, so a two-level copy is a complete copy.
  */
+/**
+ * Complete a bulk record from a duplicate copy (HB-795
+ * addendum 68): the first copy of an id wins every field
+ * it stated, and fields it left unstated are completed
+ * from the later copy — a sparse first copy ({id} alone:
+ * blank subject, no creator, empty roster) used to shadow
+ * the rich copy behind it, so facts the server stated
+ * never reached return, cache or emit. Boolean settings
+ * carry defaults indistinguishable from a stated false,
+ * so they stay first-stated. Returns the participants
+ * the completion added, so the caller spends the shared
+ * budget only on roster actually completed.
+ */
+const completeGroupMetadataFrom = (target, source) => {
+    const fill = (field) => {
+        if (target[field] === undefined && source[field] !== undefined) {
+            target[field] = source[field];
+        }
+    };
+    if (target.subject === '' && source.subject !== '') {
+        target.subject = source.subject;
+    }
+    fill('subjectAuthor');
+    fill('subjectAuthorPn');
+    fill('subjectAuthorUsername');
+    fill('subjectSetAt');
+    fill('owner');
+    fill('ownerPn');
+    fill('ownerUsername');
+    fill('creation');
+    fill('size');
+    fill('ephemeralDuration');
+    fill('description');
+    fill('descriptionId');
+    fill('descriptionAuthor');
+    fill('descriptionAuthorPn');
+    fill('descriptionAuthorUsername');
+    fill('descriptionSetAt');
+    fill('memberAddMode');
+    fill('linkedParent');
+    if (target.encryptionKeys === undefined && source.encryptionKeys !== undefined) {
+        const copiedKeys = copyGroupMetadata(source).encryptionKeys;
+        if (copiedKeys !== undefined) {
+            target.encryptionKeys = copiedKeys;
+        }
+    }
+    if (target.participants.length === 0 && source.participants.length > 0) {
+        target.participants = source.participants.map((participant) => ({ ...participant }));
+        return target.participants.length;
+    }
+    return 0;
+};
 export const copyGroupMetadata = (metadata) => {
     // HB-1004 addenda 136/143: a throwing field/participants/key
     // getter on the record being copied is a malformed metadata
@@ -1205,6 +1275,13 @@ examinedBudget) => {
     // stored) for every unique participant under the
     // examined budget.
     const seenIdentities = new Map();
+    // HB-795 addendum 71: the PN/LID claims each roster slot
+    // stands on, keyed by every identity the slot is known
+    // under (counted-not-stored slots included). A later
+    // entry whose same-class claim contradicts the slot's
+    // is a cross-entry pairing conflict, not the same
+    // person — see the match below.
+    const slotClaims = new Map();
     let seenParticipantCount = 0;
     // HB-982 addendum 108: the examined budget counted only
     // participant children, so junk-tag children never spent
@@ -1224,17 +1301,28 @@ examinedBudget) => {
     // arithmetic looks (junk ahead of the participants
     // spends the budget with seen=0, so no size trace of
     // the truncation survives).
+    // HB-897 addendum 14: junk BEHIND a provably complete
+    // roster is the mirror case — the unique participants
+    // seen already equal the stated size and every one is
+    // stored, so the budget stop behind them truncates
+    // nothing the roster still owes; marking it truncated
+    // made the record uncacheable and every read repeated
+    // the query. The stated size is pinned once here and
+    // reused by the size floor below, so the completeness
+    // proof and the published size judge one read.
+    const statedSize = strictGroupSize(attrOf(group, 'size'));
+    const rosterProvablyComplete = () => statedSize !== undefined && seenParticipantCount === statedSize && participants.length === seenParticipantCount;
     let rosterTruncated = false;
     for (const { tag, node: entry } of iterateChildren(group)) {
         childrenExamined += 1;
         if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
-            rosterTruncated = true;
+            rosterTruncated = !rosterProvablyComplete();
             break;
         }
         if (examinedBudget !== undefined) {
             examinedBudget.remaining -= 1;
             if (examinedBudget.remaining < 0) {
-                rosterTruncated = true;
+                rosterTruncated = !rosterProvablyComplete();
                 break;
             }
         }
@@ -1336,10 +1424,20 @@ examinedBudget) => {
                     // a community (group-domain) address —
                     // a user jid or bare name there is not
                     // surfaced as one.
+                    // HB-865 addendum 9: a group naming
+                    // ITSELF as its parent community states
+                    // a relation that cannot exist — the
+                    // self candidate used to win and settle
+                    // the field, hiding the real parent
+                    // behind it. A self candidate states
+                    // nothing; a later one may.
                     const raw = nonBlankId(attrOf(entry, 'jid'));
                     if (raw !== undefined) {
                         try {
-                            linkedParentWinner = normalizeGroupId(raw, 'groups/invalid-response');
+                            const candidate = normalizeGroupId(raw, 'groups/invalid-response');
+                            if (candidate !== id) {
+                                linkedParentWinner = candidate;
+                            }
                         }
                         catch {
                             // An unusable candidate; a later one may state the parent.
@@ -1383,24 +1481,74 @@ examinedBudget) => {
                 // and the person rostered twice. pnAddressOf
                 // binds both forms itself.
                 const phoneCandidate = pnAddressOf(attrOf(entry, 'phone_number'));
-                const phoneNumber = phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate;
+                let phoneNumber = phoneCandidate !== undefined && !idIsLid && phoneCandidate.split('@')[0] !== idUser ? undefined : phoneCandidate;
                 const lidCandidate = lidAddressOf(nonBlankId(attrOf(entry, 'lid')));
-                const lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate;
+                let lid = lidCandidate !== undefined && idIsLid && lidCandidate.split('@')[0] !== idUser ? undefined : lidCandidate;
                 const adminCandidate = nonBlankId(attrOf(entry, 'type'));
                 const admin = adminCandidate !== undefined && RECORDED_PARTICIPANT_ADMIN.has(adminCandidate) ? adminCandidate : undefined;
                 const botCandidate = attrOf(entry, 'bot_product');
                 const botProduct = botCandidate !== undefined && GROUP_BOT_PRODUCT_SET.has(botCandidate) ? botCandidate : undefined;
                 const identities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
+                // HB-795 addendum 71: this entry's pairing
+                // claims, one per identity class. PN<->LID
+                // pairing is bijective per account, so a
+                // same-class claim differing from the matched
+                // slot's claim is a contradiction between
+                // entries — not evidence of one person.
+                const entryPn = idIsLid ? phoneNumber?.split('@')[0] : idUser;
+                const entryLid = idIsLid ? idUser : lid?.split('@')[0];
                 let matched = false;
+                let matchedIdentity;
                 let existing;
                 for (const identity of identities) {
                     if (seenIdentities.has(identity)) {
                         matched = true;
+                        matchedIdentity = identity;
                         existing = seenIdentities.get(identity);
                         break;
                     }
                 }
+                let standAlone = false;
                 if (matched) {
+                    const claims = slotClaims.get(matchedIdentity);
+                    const pnConflict = claims?.pn !== undefined && entryPn !== undefined && claims.pn !== entryPn;
+                    const lidConflict = claims?.lid !== undefined && entryLid !== undefined && claims.lid !== entryLid;
+                    if (pnConflict || lidConflict) {
+                        if (matchedIdentity === participantId) {
+                            // The entry's primary identity is
+                            // already the slot's: same person,
+                            // contradictory pairing field. Omit
+                            // the field of the conflicting
+                            // class (the addendum 16
+                            // discipline) and merge the rest.
+                            if (pnConflict) {
+                                phoneNumber = undefined;
+                            }
+                            if (lidConflict) {
+                                lid = undefined;
+                            }
+                        }
+                        else {
+                            // The entry matched only through
+                            // its pairing field while its
+                            // primary identity names a
+                            // different person claiming the
+                            // slot's pairing identity. The
+                            // entry stands alone; the
+                            // contradictory pairing field is
+                            // omitted and the matched slot is
+                            // left untouched.
+                            standAlone = true;
+                            if (matchedIdentity === lid) {
+                                lid = undefined;
+                            }
+                            if (matchedIdentity === phoneNumber) {
+                                phoneNumber = undefined;
+                            }
+                        }
+                    }
+                }
+                if (matched && !standAlone) {
                     // HB-795 addendum 44: the first form wins
                     // the id; fields the first entry lacks
                     // merge in from the later form. An exact
@@ -1423,8 +1571,23 @@ examinedBudget) => {
                             existing.botProduct = botProduct;
                         }
                     }
-                    for (const identity of identities) {
+                    const keptIdentities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
+                    const claims = slotClaims.get(matchedIdentity) ?? {};
+                    if (claims.pn === undefined && phoneNumber !== undefined) {
+                        claims.pn = phoneNumber.split('@')[0];
+                    }
+                    if (claims.lid === undefined && lid !== undefined) {
+                        claims.lid = lid.split('@')[0];
+                    }
+                    if (claims.pn === undefined && !idIsLid) {
+                        claims.pn = idUser;
+                    }
+                    if (claims.lid === undefined && idIsLid) {
+                        claims.lid = idUser;
+                    }
+                    for (const identity of keptIdentities) {
                         seenIdentities.set(identity, existing);
+                        slotClaims.set(identity, claims);
                     }
                 }
                 else {
@@ -1446,8 +1609,14 @@ examinedBudget) => {
                         }
                         participants.push(stored);
                     }
-                    for (const identity of identities) {
+                    const keptIdentities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
+                    const claims = {
+                        ...(!idIsLid ? { pn: idUser } : phoneNumber !== undefined ? { pn: phoneNumber.split('@')[0] } : {}),
+                        ...(idIsLid ? { lid: idUser } : lid !== undefined ? { lid: lid.split('@')[0] } : {})
+                    };
+                    for (const identity of keptIdentities) {
                         seenIdentities.set(identity, stored);
+                        slotClaims.set(identity, claims);
                     }
                 }
             }
@@ -1478,7 +1647,7 @@ examinedBudget) => {
     // budget, not the cap-truncated stored roster.
     // Addendum 5: a size beyond the membership ceiling is
     // unstated, like a garbage one.
-    const size = Math.max(strictGroupSize(attrOf(group, 'size')) ?? 0, seenParticipantCount);
+    const size = Math.max(statedSize ?? 0, seenParticipantCount);
     // HB-1078 addendum 1: the stated subject is pinned
     // once — the attribution below pairs with it, so a
     // blank/bidi/absent subject must not publish its
@@ -3240,7 +3409,13 @@ export class GroupsService {
         // after a dispose -> start cycle must not publish
         // its pre-dispose record into the new lifecycle
         // while the cache refuses it (three answers).
-        if (this.metadataCacheEpoch === epochAtSend) {
+        // HB-897 addendum 13: the emit takes the cache's
+        // truncation judgement too — a truncated create
+        // roster upserted whole replaced a host's
+        // complete roster with the partial one while
+        // the cache refetched. The return value keeps
+        // the record.
+        if (!createRosterTruncated && this.metadataCacheEpoch === epochAtSend) {
             this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] });
         }
         return metadata;
@@ -4676,6 +4851,17 @@ export class GroupsService {
         // merging the emit into its store must not regress a newer
         // value it already applied from a notification.
         let staleIds = new Set();
+        // HB-897 addendum 13: records whose roster a
+        // budget truncated are kept out of the bulk
+        // emit too — the cache already refuses them
+        // (addendum 8), but the emit published the
+        // partial roster whole, so a host applying
+        // it replaced a complete roster with
+        // participants: [] beside size: 2. The
+        // return value keeps the record (the
+        // caller's own answer); the next read
+        // refetches it whole.
+        let truncatedIds = new Set();
         let sawGroupsNode = false;
         // HB-609 addendum 115: the first container won as
         // soon as it parsed one group, even when a budget
@@ -4691,8 +4877,13 @@ export class GroupsService {
         // conservative — the merged present set only ever
         // names more ids than that container alone).
         const seenIds = new Set();
+        // HB-795 addendum 68: per-id roster-truncation memory,
+        // so a duplicate copy completing a sparse first copy
+        // re-caches only when the combined roster is whole.
+        const rosterTruncatedById = new Map();
         let participantBudget = MAX_TOTAL_PARTICIPANTS;
         let groupsParsed = 0;
+        let sawGroupElement = false;
         let lastCandidateComplete = false;
         let candidateScanTruncated = false;
         // HB-982 addendum 108: the candidate scan counts
@@ -4716,6 +4907,10 @@ export class GroupsService {
             // return, cache and emit gave three answers. The first
             // copy of an id wins everywhere; later duplicates are
             // skipped before they can touch any of the three.
+            // HB-795 addendum 68: "wins" is per field — a later
+            // duplicate completes only the fields the first copy
+            // left unstated, never overwriting a stated one, so
+            // return, cache and emit still give one answer.
             // HB-982 addendum 10: one total participant budget for the
             // whole bulk pass (return + cache copy + emit copy).
             // HB-982 addendum 49: the group cap counts successfully
@@ -4738,11 +4933,10 @@ export class GroupsService {
                 if (groupTag !== 'group') {
                     continue;
                 }
+                sawGroupElement = true;
                 try {
-                    // A duplicate id is skipped before parsing, so it
-                    // cannot spend the shared budget either.
                     const rawId = attrOf(groupNode, 'id');
-                    if (!rawId || seenIds.has(normalizeGroupId(rawId, 'groups/invalid-response'))) {
+                    if (!rawId) {
                         continue;
                     }
                     const { metadata: meta, rosterTruncated } = parseGroupNodeWithTruncation(groupNode, participantBudget, rawId);
@@ -4750,11 +4944,32 @@ export class GroupsService {
                     // PARSED id — a getter-backed attrs.id answering one
                     // id to the pre-check and another to the parse let a
                     // duplicate through under the second id.
+                    // HB-795 addendum 68: a duplicate copy is no
+                    // longer skipped before parsing — it completes
+                    // the fields the first copy left unstated
+                    // (first stated per field wins), so a sparse
+                    // first copy cannot shadow the rich copy's
+                    // subject/creator/roster. The completion spends
+                    // the shared budget only on roster it actually
+                    // adds, and a stale first copy (its record
+                    // already replaced by the fresher cache answer)
+                    // completes nothing.
                     if (seenIds.has(meta.id)) {
+                        const existing = data[meta.id];
+                        if (existing !== undefined && !staleIds.has(meta.id)) {
+                            const addedParticipants = completeGroupMetadataFrom(existing, meta);
+                            participantBudget -= addedParticipants;
+                            const combinedTruncated = rosterTruncatedById.get(meta.id) === true || (addedParticipants > 0 && rosterTruncated);
+                            rosterTruncatedById.set(meta.id, combinedTruncated);
+                            if (!combinedTruncated) {
+                                this.cacheMetadata(copyGroupMetadata(existing));
+                            }
+                        }
                         continue;
                     }
                     groupsParsed += 1;
                     seenIds.add(meta.id);
+                    rosterTruncatedById.set(meta.id, rosterTruncated);
                     data[meta.id] = meta;
                     // HB-795: this bulk result is newer than a single
                     // fetch that was already in flight when the bulk
@@ -4815,6 +5030,9 @@ export class GroupsService {
                     if (!rosterTruncated) {
                         this.cacheMetadata(copyGroupMetadata(meta));
                     }
+                    else {
+                        truncatedIds.add(meta.id);
+                    }
                 }
                 catch {
                     // One malformed group node must not kill the whole fetch.
@@ -4832,6 +5050,15 @@ export class GroupsService {
         bulkComplete = !candidateScanTruncated && lastCandidateComplete;
         if (!sawGroupsNode) {
             throw new KernelError('groups/invalid-response', 'participating response carried no groups node', {});
+        }
+        // HB-795 addendum 70 (fix1237): group elements were
+        // seen but not one record parsed — no participating
+        // list is proven, so the empty success (and the
+        // absence eviction it would drive over an empty
+        // present set) is refused. A container with no
+        // group elements stays the lawful empty answer.
+        if (sawGroupElement && groupsParsed === 0) {
+            throw new KernelError('groups/invalid-response', 'participating response carried group records but none could be parsed', {});
         }
         // HB-795 addendum 54: a complete bulk answer that
         // does not name a cached group proves this account
@@ -4861,6 +5088,17 @@ export class GroupsService {
                     continue;
                 }
                 this.invalidateGroupMetadata(key);
+                // HB-795 addendum 69: the eviction was
+                // silent on the bus — the emit below
+                // names only records present, so a
+                // bus-following host kept the departed
+                // group forever. Name the departure
+                // with the recorded leave announcement
+                // (group-participants.update remove,
+                // the leaveGroup pattern), under the
+                // same freshness snapshot as the
+                // eviction itself.
+                this.emitEvent('group-participants.update', { id: key, action: 'remove' });
             }
         }
         // HB-1004 add. 49: emit copies so a listener cannot poison
@@ -4868,7 +5106,7 @@ export class GroupsService {
         // its own copies).
         this.emitEvent('groups.update', {
             groups: Object.values(data)
-                .filter((meta) => !staleIds.has(meta.id))
+                .filter((meta) => !staleIds.has(meta.id) && !truncatedIds.has(meta.id))
                 .map(copyGroupMetadata)
         });
         return data;

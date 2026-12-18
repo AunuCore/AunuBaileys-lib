@@ -88,7 +88,7 @@ test('pre-keys: sequential ids from startId; signed pre-key carries a 64-byte si
 })
 
 test('peerId format: name with optional device suffix, strictly validated', () => {
-	assert.deepEqual(parsePeerId('628123'), { name: '628123', deviceId: 1, address: '628123.1' })
+	assert.deepEqual(parsePeerId('628123'), { name: '628123', deviceId: 0, address: '628123.0' })
 	assert.deepEqual(parsePeerId('628123.2'), { name: '628123', deviceId: 2, address: '628123.2' })
 	for (const bad of ['', '628 123', '628123.', '628123.256', '628123.1.2', '.2', 'a b', 42, null]) {
 		assert.throws(() => parsePeerId(bad), isSignalError)
@@ -191,16 +191,6 @@ test('group distribution: same key id with a different signing key is rejected; 
 
 	const parsed = JSON.parse(dec.decode(distA.distributionMessage))
 	const encodeDistribution = (obj) => enc.encode(JSON.stringify(obj))
-	// Same key id, forged signing key (B's own identity key, a valid
-	// 33-byte prefixed public key that is not A's signing key).
-	const forged = {
-		...parsed,
-		signingPublicKey: Buffer.from((await b.identityKeyPair()).publicKey).toString('base64')
-	}
-	await assert.rejects(
-		() => b.processGroupDistribution(GROUP, A_ID, encodeDistribution(forged)),
-		(err) => isSignalError(err) && err.code === 'signal/distribution-mismatch'
-	)
 	// Same key id and signer, but iteration 0 after B already consumed
 	// it: a rollback.
 	const stale = { ...parsed, iteration: 0 }
@@ -208,6 +198,29 @@ test('group distribution: same key id with a different signing key is rejected; 
 		() => b.processGroupDistribution(GROUP, A_ID, encodeDistribution(stale)),
 		(err) => isSignalError(err) && err.code === 'signal/distribution-stale'
 	)
+	// Same key id, forged signing key (B's own identity key, a valid
+	// 33-byte prefixed public key that is not A's signing key) AND a
+	// chain key that cannot step onto the stored chain: the forgery
+	// verdict stands.
+	const forgedInconsistent = {
+		...parsed,
+		signingPublicKey: Buffer.from((await b.identityKeyPair()).publicKey).toString('base64'),
+		chainKey: Buffer.from(new Uint8Array(32).fill(0x5a)).toString('base64')
+	}
+	await assert.rejects(
+		() => b.processGroupDistribution(GROUP, A_ID, encodeDistribution(forgedInconsistent)),
+		(err) => isSignalError(err) && err.code === 'signal/distribution-mismatch'
+	)
+	// HB-609 add. 117 (3.0.28): the same signing-key divergence with
+	// the genuine chain key is chain-consistent — the stored signing
+	// key is judged the diverged field and heals from the
+	// re-distribution, keeping the stored chain position (the
+	// genuine traffic below still decrypts after rotation).
+	const forgedConsistent = {
+		...parsed,
+		signingPublicKey: Buffer.from((await b.identityKeyPair()).publicKey).toString('base64')
+	}
+	await b.processGroupDistribution(GROUP, A_ID, encodeDistribution(forgedConsistent))
 	// A rotation — a fresh provider with a fresh key id — is accepted,
 	// and messages under the new chain decrypt.
 	const a2 = new EngineSignalProvider()

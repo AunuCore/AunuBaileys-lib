@@ -124,7 +124,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundle.preKeys[0].keyId, publicKey: bundle.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('628222', enc.encode('seed'))
-	return storeA.loadSession('628222.1')
+	return storeA.loadSession('628222.0')
 }
 const GENUINE_SESSION = await genuineSessionText()
 const FIXTURE_CREDS = new URL('./fixtures/migration/legacy-auth/creds.json', import.meta.url)
@@ -180,9 +180,9 @@ test('HB-982 add. 38: duplicate-heavy id enumerations dedupe instead of wedging'
 	}
 	const bob = new EngineSignalProvider(new DupRetiredStore())
 	const dist = await alice.createGroupSession(GROUP)
-	await bob.processGroupDistribution(GROUP, '628111.1', dist.distributionMessage)
+	await bob.processGroupDistribution(GROUP, '628111.0', dist.distributionMessage)
 	const body = await alice.encryptForGroup(GROUP, enc.encode('halo'))
-	assert.equal(dec.decode(await bob.decryptFromGroup(GROUP, '628111.1', body)), 'halo')
+	assert.equal(dec.decode(await bob.decryptFromGroup(GROUP, '628111.0', body)), 'halo')
 
 	// Store save facet: duplicates collapse, distinct overflow still refuses.
 	const store = new InMemorySignalStore()
@@ -200,21 +200,21 @@ test('HB-982 add. 39: padded or unknown-field group envelopes are refused', asyn
 	const alice = new EngineSignalProvider(new InMemorySignalStore())
 	const bob = new EngineSignalProvider(new InMemorySignalStore())
 	const dist = await alice.createGroupSession(GROUP)
-	await bob.processGroupDistribution(GROUP, '628111.1', dist.distributionMessage)
+	await bob.processGroupDistribution(GROUP, '628111.0', dist.distributionMessage)
 	const body = await alice.encryptForGroup(GROUP, enc.encode('hello'))
-	assert.equal(dec.decode(await bob.decryptFromGroup(GROUP, '628111.1', body)), 'hello', 'control decrypts')
+	assert.equal(dec.decode(await bob.decryptFromGroup(GROUP, '628111.0', body)), 'hello', 'control decrypts')
 
 	const parsed = JSON.parse(dec.decode(body))
 	const withPadField = enc.encode(JSON.stringify({ ...parsed, pad: 'x'.repeat(1_000_000) }))
-	await assert.rejects(bob.decryptFromGroup(GROUP, '628111.1', withPadField), hasCode('signal/invalid-ciphertext'))
+	await assert.rejects(bob.decryptFromGroup(GROUP, '628111.0', withPadField), hasCode('signal/invalid-ciphertext'))
 	const smallUnknown = enc.encode(JSON.stringify({ ...parsed, extra: 1 }))
-	await assert.rejects(bob.decryptFromGroup(GROUP, '628111.1', smallUnknown), hasCode('signal/invalid-ciphertext'))
+	await assert.rejects(bob.decryptFromGroup(GROUP, '628111.0', smallUnknown), hasCode('signal/invalid-ciphertext'))
 	const whitespacePadded = enc.encode(`{${' '.repeat(5000)}${dec.decode(body).slice(1)}`)
-	await assert.rejects(bob.decryptFromGroup(GROUP, '628111.1', whitespacePadded), hasCode('signal/invalid-ciphertext'))
+	await assert.rejects(bob.decryptFromGroup(GROUP, '628111.0', whitespacePadded), hasCode('signal/invalid-ciphertext'))
 
 	// A genuinely large plaintext carries little overhead and still decrypts.
 	const big = await alice.encryptForGroup(GROUP, enc.encode('y'.repeat(200_000)))
-	assert.equal(dec.decode(await bob.decryptFromGroup(GROUP, '628111.1', big)).length, 200_000)
+	assert.equal(dec.decode(await bob.decryptFromGroup(GROUP, '628111.0', big)).length, 200_000)
 })
 
 // ---- HB-982 addendum 40: group/community display text caps ----

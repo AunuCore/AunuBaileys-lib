@@ -81,6 +81,10 @@ const mvhdV1 = (timescale, duration) => {
 
 const tkhd = (width, height) => {
 	const payload = new Uint8Array(84)
+	// HB-1073 addendum 17 (fix1177): the track_enabled flag
+	// (flags byte 3, bit 0) — a flags-0 tkhd is a disabled
+	// track and yields no dimensions.
+	payload[3] = 1
 	payload.set(u32be(width * 65536), 76)
 	payload.set(u32be(height * 65536), 80)
 	return box('tkhd', payload)

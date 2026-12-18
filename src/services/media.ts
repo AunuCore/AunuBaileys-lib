@@ -36,6 +36,9 @@ export type MediaType =
 	| 'thumbnail-video'
 	| 'group-history'
 	| 'md-msg-hist'
+	| 'md-app-state'
+	| 'sticker-pack'
+	| 'thumbnail-sticker-pack'
 
 /**
  * Box a body operation's result for bodyWithTimeout. A native
@@ -78,20 +81,33 @@ const HKDF_INFO: Record<MediaType, string> = {
 	'group-history': 'Group History',
 	// The history-sync blob download derives with the full info
 	// string `WhatsApp History Keys`, like every other type.
-	'md-msg-hist': 'History'
+	'md-msg-hist': 'History',
+	// HB-1035 addendum 45: the external app-state snapshot
+	// blob derives with `WhatsApp App State Keys` (wire
+	// fact, recorded from the donor's media table).
+	'md-app-state': 'App State',
+	// HB-1088 allocation: the sticker-pack upload derives
+	// with `WhatsApp Sticker Pack Keys` (and its thumbnail
+	// with `WhatsApp Sticker Pack Thumbnail Keys`) — donor
+	// media-table facts.
+	'sticker-pack': 'Sticker Pack',
+	'thumbnail-sticker-pack': 'Sticker Pack Thumbnail'
 }
 
 /** Upload path per media type (wire facts). */
 const MEDIA_PATH: Partial<Record<MediaType, string>> = {
 	// The history-sync blob is served from the app-state media path.
 	'md-msg-hist': '/mms/md-app-state',
+	'md-app-state': '/mms/md-app-state',
 	image: '/mms/image',
 	video: '/mms/video',
 	audio: '/mms/audio',
 	document: '/mms/document',
 	sticker: '/mms/image',
 	gif: '/mms/video',
-	ptt: '/mms/audio'
+	ptt: '/mms/audio',
+	'sticker-pack': '/mms/sticker-pack',
+	'thumbnail-sticker-pack': '/mms/thumbnail-sticker-pack'
 }
 
 /**
@@ -2515,6 +2531,15 @@ export class MediaService implements DomainService {
 							// only at proto encode.
 							mediaUrl.length <= MAX_MEDIA_LOCATOR_LENGTH &&
 							parsedUrl !== undefined &&
+							// HB-878 addendum 29 (fix1241): the
+							// url's pathname is judged here too —
+							// a root or empty-segment pathname
+							// counted usable and then condemned
+							// a valid direct_path companion at
+							// the agreement check, orphaning the
+							// stored blob the addendum 27 drop
+							// exists to save.
+							isValidMediaDirectPath(parsedUrl.pathname) &&
 							parsedUrl.protocol === 'https:' &&
 							// HB-878 addendum 5: an explicit
 							// non-default port is refused too —
@@ -2831,7 +2856,7 @@ export class MediaService implements DomainService {
 			// unlisted host back to the default).
 			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation)
 		} else {
-			downloaded = await this.downloadWithFailover(request, generation)
+			downloaded = await this.downloadWithFailover(request, generation, allowedDownloadHosts)
 		}
 
 		// HB-698 addendum 34: bytes fetched across a dispose
@@ -3607,14 +3632,49 @@ export class MediaService implements DomainService {
 	 * decrypt is a property of the blob, not of the host, so those
 	 * errors propagate immediately.
 	 */
-	private async downloadWithFailover(request: DownloadRequest, generation: number): Promise<Uint8Array> {
+	private async downloadWithFailover(request: DownloadRequest, generation: number, allowedHosts: ReadonlySet<string>): Promise<Uint8Array> {
 		const directPath = request.directPath
 		if (!directPath) {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {})
 		}
 
 		// Validation only: the resolved url is rebuilt per host below.
-		this.resolveDownloadUrl(request)
+		this.resolveDownloadUrl(request, allowedHosts)
+		// HB-878 addendum 29 (fix1243): the failover
+		// candidates include the caller-allowed hosts
+		// (custom upload hosts first, the upload order)
+		// and the host a valid, directPath-agreeing url
+		// names — the natural UploadResult round-trip
+		// used to fail over only across media_conn hosts
+		// while the blob sat on the custom host this
+		// service uploaded it to. The url host is judged
+		// like the url branch (https, allowlist or
+		// caller-allowed, no port/userinfo, pathname in
+		// agreement); an unjudged url names no candidate.
+		const extraHosts: string[] = []
+		for (const host of allowedHosts) {
+			extraHosts.push(host === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : host)
+		}
+		if (typeof request.url === 'string' && request.url.length <= MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(request.url)) {
+			let parsedUrl: URL | undefined
+			try {
+				parsedUrl = new URL(request.url)
+			} catch {
+				parsedUrl = undefined
+			}
+			if (
+				parsedUrl !== undefined &&
+				parsedUrl.protocol === 'https:' &&
+				parsedUrl.port.length === 0 &&
+				parsedUrl.username.length === 0 &&
+				parsedUrl.password.length === 0 &&
+				parsedUrl.pathname === directPath &&
+				(isAllowedMediaHost(parsedUrl.hostname) || allowedHosts.has(parsedUrl.hostname.toLowerCase()))
+			) {
+				extraHosts.push(parsedUrl.hostname === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : parsedUrl.hostname)
+			}
+		}
+		const mergeHosts = (connHosts: string[]): string[] => [...new Set([...extraHosts, ...connHosts])]
 		let conn: MediaConnInfo | undefined
 		try {
 			conn = await this.refreshMediaConn(false)
@@ -3630,7 +3690,7 @@ export class MediaService implements DomainService {
 		// across a dispose+restart during the refresh.
 		this.assertNotDisposed(generation)
 
-		let hostnames = dedupHostnames(conn)
+		let hostnames = mergeHosts(dedupHostnames(conn))
 		if (hostnames.length === 0) {
 			hostnames = [DEFAULT_MEDIA_HOST]
 		}
@@ -3704,7 +3764,7 @@ export class MediaService implements DomainService {
 						conn = await this.refreshMediaConn(true)
 						const refreshed = dedupHostnames(conn)
 						if (refreshed.length > 0) {
-							hostnames = refreshed
+							hostnames = mergeHosts(refreshed)
 						}
 
 						// HB-900: a refresh that changed the

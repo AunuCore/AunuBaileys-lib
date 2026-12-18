@@ -87,6 +87,27 @@ const hostRead = (read, fail) => {
  * pass. One target, one verdict, at every gate.
  */
 const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+/**
+ * The keyable device index a JID carries, mirroring the
+ * send path's deviceIndexOf (HB-858 addendum 20): the bare
+ * form is device 0, a decimal suffix names its device
+ * through Number (':05' is ':5'), and a suffix past the
+ * 0..255 range names no device a frame may address.
+ */
+const deviceIndexOf = (jid) => {
+    const at = jid.lastIndexOf('@');
+    const userPart = at > 0 ? jid.slice(0, at) : jid;
+    const colon = userPart.lastIndexOf(':');
+    if (colon <= 0) {
+        return 0;
+    }
+    const deviceText = userPart.slice(colon + 1);
+    if (!/^\d+$/.test(deviceText)) {
+        return undefined;
+    }
+    const device = Number(deviceText);
+    return Number.isSafeInteger(device) && device <= 255 ? device : undefined;
+};
 const isDigitChatAddress = (value) => {
     const interop = (0, interop_js_1.parseInteropJid)(value);
     if (interop !== undefined) {
@@ -99,11 +120,22 @@ const isDigitChatAddress = (value) => {
     switch ((0, identity_js_1.classifyAddress)(value)) {
         case 'user-pn':
         case 'user-lid':
+            // HB-858 addendum 20: this copy never took
+            // addendum 19 — a user spelling whose device
+            // suffix is unkeyable names no device the
+            // relay may frame to, exactly as the send
+            // path judges it.
+            return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
         case 'newsletter':
-            return isCappedDigitSegment(parsed.user);
+            // HB-858 addendum 22: a channel address
+            // carries no device suffix (the send path's
+            // verdict, mirrored).
+            return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) === 0;
         case 'group': {
             const segments = parsed.user.split('-');
-            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+            // HB-858 addendum 20: a group id carries no
+            // device suffix (addendum 19's group arm).
+            return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(value) === 0;
         }
         case 'broadcast':
             return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
@@ -198,6 +230,28 @@ const sendViaPort = async (what, send, timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) => 
         if (timer !== undefined) {
             clearTimeout(timer);
         }
+    }
+};
+// HB-676 addenda 155/156: a sender verdict can carry the
+// may-still-deliver mark in its context (lock-timeout hold,
+// send-timeout, bounded handoff) even when its code is not
+// this relay's own timeout code. The failure entry must
+// inherit that mark — dropping it reads as a certain
+// failure a host would blindly retry into a duplicate.
+// The context read is guarded: a throwing accessor must
+// not abort the capture.
+const errorMayStillDeliver = (error, code) => {
+    if (code === 'service/broadcast-send-timeout' || code === 'service/sender-timeout') {
+        return true;
+    }
+    if (!isKernelErrorValue(error)) {
+        return false;
+    }
+    try {
+        return error.context?.['mayStillDeliver'] === true;
+    }
+    catch {
+        return false;
     }
 };
 // HB-1004 addenda 58/64: read a sender port's send method
@@ -512,8 +566,11 @@ class BroadcastRelay {
                     // its own class — the send may still land,
                     // so the entry is marked may-still-deliver
                     // instead of reading as a certain failure
-                    // a host would blindly retry.
-                    ...(code === 'service/broadcast-send-timeout' ? { mayStillDeliver: true } : {})
+                    // a host would blindly retry. Addendum 155:
+                    // a sender verdict carrying the mark in its
+                    // context (lock-timeout hold, send-timeout)
+                    // inherits it here too.
+                    ...(errorMayStillDeliver(error, code) ? { mayStillDeliver: true } : {})
                 });
             }
         }
@@ -559,7 +616,9 @@ const isDigitDeviceAddress = (value) => {
         return false;
     }
     const parsed = (0, jid_js_1.parseJid)(value);
-    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+    // HB-858 addendum 20: a member device past the keyable
+    // range names no device the distribution may address.
+    return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
 };
 /**
  * Validate the member-device list of one broadcast-list
@@ -701,10 +760,16 @@ class BroadcastListRelay {
                 distributedTo.push(...devices);
             }
             catch (error) {
+                const code = isKernelErrorValue(error) ? ((0, safe_render_js_1.safeErrorCode)(error) ?? 'service/broadcast-list-distribution-failed') : 'service/broadcast-list-distribution-failed';
                 failures.push({
                     jid: listJid,
-                    code: isKernelErrorValue(error) ? ((0, safe_render_js_1.safeErrorCode)(error) ?? 'service/broadcast-list-distribution-failed') : 'service/broadcast-list-distribution-failed',
-                    message: safeErrorMessage(error)
+                    code,
+                    message: safeErrorMessage(error),
+                    // HB-676 addendum 156: a distribution that
+                    // timed out may still land — the entry
+                    // carries the mark instead of reading as
+                    // a certain failure a retry would double.
+                    ...(errorMayStillDeliver(error, code) ? { mayStillDeliver: true } : {})
                 });
             }
         }
@@ -759,6 +824,15 @@ class BroadcastListRelay {
         }
         if (protoLength <= 0) {
             return serviceFail('broadcast-list-invalid-retry', 'a broadcast-list retry needs the non-empty proto bytes of the original send');
+        }
+        // HB-982 addendum 163: bytes past the tree's own
+        // message proto cap cannot be a build of this tree —
+        // refuse before the copy instead of allocating an
+        // unbounded duplicate for an impossible stanza.
+        if (protoLength > message_proto_js_1.MAX_MESSAGE_PROTO_BYTES) {
+            return serviceFail('broadcast-list-invalid-retry', `a broadcast-list retry proto must be at most ${message_proto_js_1.MAX_MESSAGE_PROTO_BYTES} bytes`, {
+                length: protoLength
+            });
         }
         await sendViaPort('broadcast-list retry', () => retryToDevice.call(sender, listJid, participant, new Uint8Array(protoBytesInput)), timeoutMs);
         return { listJid, participant: participant };
@@ -912,11 +986,15 @@ const isKeepChatAddress = (jid) => {
         case 'user-pn':
         case 'user-lid':
         case 'newsletter':
+            // HB-858 addendum 20: the keep bindings take
+            // addendum 19's device arms with the relay
+            // gate above — one target, one verdict.
+            return isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
         case 'broadcast':
             return isCappedDigitSegment(parsed.user);
         case 'group': {
             const segments = parsed.user.split('-');
-            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+            return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(jid) === 0;
         }
         default:
             return false;
@@ -928,7 +1006,7 @@ const isKeepParticipantAddress = (jid) => {
         return false;
     }
     const parsed = (0, jid_js_1.parseJid)(jid);
-    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+    return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
 };
 const validateKeepMessageKey = (input) => {
     if (!isRecord(input)) {
@@ -1077,6 +1155,16 @@ const buildLocationButtonCard = (specInput) => {
         latitude: hostRead(() => record['latitude'], specFail),
         longitude: hostRead(() => record['longitude'], specFail)
     };
+    // HB-1018 addendum 112: the card's display texts take
+    // the builder text class (control/C1/bidi/zero-width
+    // refused) beside the trim-empty and lone-surrogate
+    // arms — an ESC-bearing location name rode out as
+    // display text, the escape-injection class the media
+    // caption gate already refuses.
+    const isCardText = (value) => typeof value === 'string' &&
+        value.trim().length > 0 &&
+        !(0, safe_render_js_1.hasLoneSurrogate)(value) &&
+        !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/.test(value);
     const name = hostRead(() => record['name'], specFail);
     if (name !== undefined) {
         // HB-1018 add. 6: whitespace-only name/buttonId (and the
@@ -1085,31 +1173,34 @@ const buildLocationButtonCard = (specInput) => {
         // Addendum 64: a lone surrogate is not text either — the
         // encoder mangles it to U+FFFD while the built content
         // record keeps the original.
-        if (typeof name !== 'string' || name.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(name)) {
+        if (!isCardText(name)) {
             return contentFail('location-card-invalid-spec', 'location card name must be a non-empty string when present');
         }
         location.name = name;
     }
     const address = hostRead(() => record['address'], specFail);
     if (address !== undefined) {
-        if (typeof address !== 'string' || address.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(address)) {
+        if (!isCardText(address)) {
             return contentFail('location-card-invalid-spec', 'location card address must be a non-empty string when present');
         }
         location.address = address;
     }
     const bodyText = hostRead(() => record['bodyText'], specFail) ?? address ?? name;
-    if (typeof bodyText !== 'string' || bodyText.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(bodyText)) {
+    if (!isCardText(bodyText)) {
         return contentFail('location-card-missing-text', 'a location button card needs at least a name, an address or a body text');
     }
     // HB-1004 addendum 64: one read — presence check plus value
     // read let a getter answer 'open' then throw raw.
     const rawButtonId = hostRead(() => record['buttonId'], specFail);
     const buttonId = rawButtonId === undefined ? 'open-location' : rawButtonId;
-    if (typeof buttonId !== 'string' || buttonId.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(buttonId)) {
+    // HB-1018 addendum 112: the button id is an identifier —
+    // whitespace anywhere refuses beside the text class, or
+    // the tap reports an id no reply matcher can name.
+    if (!isCardText(buttonId) || /\s/.test(buttonId)) {
         return contentFail('location-card-invalid-spec', 'location card buttonId must be a non-empty string when present');
     }
     const footerText = hostRead(() => record['footerText'], specFail);
-    if (footerText !== undefined && (typeof footerText !== 'string' || footerText.trim().length === 0 || (0, safe_render_js_1.hasLoneSurrogate)(footerText))) {
+    if (footerText !== undefined && !isCardText(footerText)) {
         return contentFail('location-card-invalid-spec', 'location card footerText must be a non-empty string when present');
     }
     const card = {
@@ -1380,6 +1471,11 @@ const sendStickerReaction = async (sender, jidInput, key, text, senderTimestampM
     // device-stripped AND leading-zero-normalised. Stripping
     // the device alone judged '00123@…' and '123@…' different
     // chats and refused a reaction naming its own chat.
+    // HB-914 addendum 18: the hosted spelling class folds
+    // with it — 'hosted' and 's.whatsapp.net' are one PN
+    // class, 'hosted.lid' and 'lid' one LID class, so a
+    // reaction naming its chat under the twin spelling was
+    // refused as a mismatch although both name one chat.
     const bareOf = (address) => {
         const parsed = (0, jid_js_1.parseJid)(address);
         if (parsed === undefined) {
@@ -1389,7 +1485,8 @@ const sendStickerReaction = async (sender, jidInput, key, text, senderTimestampM
             .split('-')
             .map((part) => (/^\d+$/.test(part) ? part.replace(/^0+(?=\d)/, '') : part))
             .join('-');
-        return `${user}@${parsed.server}`;
+        const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
+        return `${user}@${server}`;
     };
     const builtKey = built.content.reaction.key;
     if (bareOf(builtKey.chat) !== bareOf(jid)) {

@@ -51,6 +51,8 @@ const mvhdV0 = (timescale, duration) => {
 }
 const tkhd = (width, height) => {
 	const payload = new Uint8Array(84)
+	// HB-1073 addendum 17 (fix1177): track_enabled flag.
+	payload[3] = 1
 	payload.set(u32be(width * 65536), 76)
 	payload.set(u32be(height * 65536), 80)
 	return box('tkhd', payload)

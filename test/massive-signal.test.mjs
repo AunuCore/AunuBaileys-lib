@@ -40,7 +40,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const SESSION_TEXT = await sessionSa.loadSession('628222.0')
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -138,11 +138,11 @@ test('corrupt stored sender-key state fails decryptFromGroup with a structured S
 	const receiverStore = new InMemorySignalStore()
 	const receiver = new EngineSignalProvider(receiverStore)
 	await receiver.processGroupDistribution('corrupt-recv', SENDER_ID, distributionMessage)
-	const healthy = await receiverStore.loadSenderKeyState(`peer:corrupt-recv:${SENDER_ID}.1`)
+	const healthy = await receiverStore.loadSenderKeyState(`peer:corrupt-recv:${SENDER_ID}.0`)
 	assert.ok(healthy)
 	const corrupt = { ...healthy, chainKey: 'not-bytes-at-all' }
 	const store = rawStore(new InMemorySignalStore(), {
-		loadSenderKeyState: async (key) => (key === `peer:corrupt-recv:${SENDER_ID}.1` ? corrupt : undefined),
+		loadSenderKeyState: async (key) => (key === `peer:corrupt-recv:${SENDER_ID}.0` ? corrupt : undefined),
 		saveSenderKeyState: async () => {}
 	})
 	const provider = new EngineSignalProvider(store)

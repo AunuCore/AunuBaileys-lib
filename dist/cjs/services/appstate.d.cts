@@ -117,6 +117,41 @@ export interface AppStatePatchSpec {
      */
     deviceIndex?: number;
 }
+/**
+ * HB-1035 addendum 45: one external snapshot reference —
+ * the ExternalBlobReference shape a large collection's
+ * snapshot node carries instead of an inline
+ * SyncdSnapshot (wire facts: mediaKey field 1, directPath
+ * field 2, fileSizeBytes field 4, fileSha256 field 5,
+ * fileEncSha256 field 6). The blob it names is the
+ * SyncdSnapshot bytes, media-encrypted under mediaKey.
+ */
+export interface ExternalSnapshotRef {
+    mediaKey: Uint8Array;
+    directPath: string;
+    fileSizeBytes?: number;
+    fileSha256: Uint8Array;
+    fileEncSha256?: Uint8Array;
+}
+/** HB-1035 addendum 45: the download request an external snapshot reference becomes. */
+export interface ExternalSnapshotDownloadRequest {
+    directPath: string;
+    mediaKey: Uint8Array;
+    mediaType: 'md-app-state';
+    fileSha256: Uint8Array;
+    fileEncSha256?: Uint8Array;
+}
+/**
+ * HB-1035 addendum 45: the media-download port the
+ * patcher fetches external snapshot blobs through (the
+ * MediaService downloadMedia surface, structurally).
+ * Without it an external reference fails structured —
+ * the collection adopts nothing rather than folding the
+ * reference bytes as a snapshot.
+ */
+export interface AppStateSnapshotDownloader {
+    downloadMedia(request: ExternalSnapshotDownloadRequest): Promise<Uint8Array>;
+}
 export declare class AppStatePatcher implements DomainService {
     private readonly keysProvider?;
     readonly name = "appstate";
@@ -130,6 +165,8 @@ export declare class AppStatePatcher implements DomainService {
      * of applyPatch/fetchCollections.
      */
     private readonly queryPort;
+    /** HB-1035 addendum 45: the external-snapshot download slot, snapshotted and bound at construction like queryPort. */
+    private readonly downloadSnapshotMedia;
     private readonly states;
     /** Per-collection tail of the apply queue: patches to one collection run in order. */
     private readonly applyQueue;
@@ -137,7 +174,7 @@ export declare class AppStatePatcher implements DomainService {
     private readonly applyQueueDepth;
     /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
     private generation;
-    constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined);
+    constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined, snapshotDownloader?: AppStateSnapshotDownloader);
     start(): void;
     dispose(): void;
     /** True when key material is available and patches can be sent. */
@@ -254,6 +291,19 @@ export declare class AppStatePatcher implements DomainService {
      * unparseable bytes would ask for garbage.
      */
     private missingKeyIdsOf;
+    /**
+     * HB-1035 addendum 45: resolve a snapshot node's bytes
+     * to the SyncdSnapshot bytes to fold. An inline
+     * snapshot resolves to itself; an
+     * ExternalBlobReference downloads its blob through
+     * the media port ('md-app-state' decryption and hash
+     * verification live there) and resolves to the
+     * downloaded bytes, size-checked against the
+     * reference. A dispose landing mid-download refuses
+     * the fold — the generation moved, and adopting into
+     * a disposed patcher would resurrect cleared state.
+     */
+    private resolveSnapshotBytes;
     private applyFetchedCollection;
     /**
      * HB-1035 addendum 14: fold a SyncdSnapshot from a fresh

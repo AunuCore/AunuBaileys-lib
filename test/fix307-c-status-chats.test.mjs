@@ -166,7 +166,7 @@ test('HB-857: favorites refuse an empty or non-string chat id before any patch i
 	// Control: a valid id patches and emits exactly as before.
 	await chats.addToFavorites(['628222@s.whatsapp.net'])
 	assert.equal(port.queries.length, 1)
-	assert.deepEqual(events, [{ chats: [{ id: '628222@s.whatsapp.net' }] }])
+	assert.deepEqual(events, [{ chats: [{ id: '628222@s.whatsapp.net', favorite: true }] }])
 })
 
 test('HB-858: chatModify and every derived method refuse an empty chat JID', async () => {

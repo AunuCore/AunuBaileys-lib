@@ -338,6 +338,23 @@ const assertFieldWire = (fields, field, wire, code, message) => {
         }
     }
 };
+/**
+ * HB-609 addendum 114: a known field arriving twice is
+ * malformed input, not a first-wins choice — silently
+ * keeping the first copy lets a peer smuggle a second
+ * interpretation of the same message past the decoder.
+ */
+const assertSingleField = (fields, field, code, message) => {
+    let seen = 0;
+    for (const entry of fields) {
+        if (entry.field === field) {
+            seen += 1;
+            if (seen > 1) {
+                throw new errors_js_1.SessionError(code, `${message}: field ${field} arrived more than once`);
+            }
+        }
+    }
+};
 // HB-1020: the outer HandshakeMessage variant fields are 2/3/4 on
 // the wire (clientHello/serverHello/clientFinish), not 1/2/3 — the
 // shifted numbers made the live server see no client hello at all
@@ -371,9 +388,30 @@ const encodeClientFinish = (finish) => {
 exports.encodeClientFinish = encodeClientFinish;
 const decodeHandshakeMessage = (data) => {
     const fields = (0, exports.readProtoFields)(data);
+    // HB-609 addenda 113/114: the handshake envelope takes
+    // the same wire discipline as the certificate decoders
+    // below. A variant field with the wrong wire type used
+    // to be skipped silently (or, for wire 1/5, read as
+    // bytes), two variant kinds decoded as whichever
+    // branch ran first, and a duplicate known field
+    // decoded first-wins — each lets a peer smuggle a
+    // second interpretation of the handshake past the
+    // decoder. Known fields must arrive once, length-
+    // delimited, and exactly one variant may be present.
+    for (const variantField of [2, 3, 4]) {
+        assertFieldWire(fields, variantField, 2, 'bad-handshake', 'handshake variant field has the wrong wire type');
+        assertSingleField(fields, variantField, 'bad-handshake', 'handshake message carries a duplicate variant field');
+    }
+    const variantsPresent = [2, 3, 4].filter((variantField) => fieldBytes(fields, variantField) !== undefined);
+    if (variantsPresent.length > 1) {
+        throw new errors_js_1.SessionError('bad-handshake', 'handshake message carries more than one variant');
+    }
     const helloBytes = fieldBytes(fields, 2);
     if (helloBytes) {
-        const ephemeral = fieldBytes((0, exports.readProtoFields)(helloBytes), 1);
+        const inner = (0, exports.readProtoFields)(helloBytes);
+        assertFieldWire(inner, 1, 2, 'bad-handshake', 'client hello ephemeral has the wrong wire type');
+        assertSingleField(inner, 1, 'bad-handshake', 'client hello carries a duplicate ephemeral field');
+        const ephemeral = fieldBytes(inner, 1);
         if (!ephemeral) {
             throw new errors_js_1.SessionError('bad-handshake', 'client hello without an ephemeral key');
         }
@@ -382,6 +420,10 @@ const decodeHandshakeMessage = (data) => {
     const serverBytes = fieldBytes(fields, 3);
     if (serverBytes) {
         const inner = (0, exports.readProtoFields)(serverBytes);
+        for (const innerField of [1, 2, 3]) {
+            assertFieldWire(inner, innerField, 2, 'bad-handshake', 'server hello field has the wrong wire type');
+            assertSingleField(inner, innerField, 'bad-handshake', 'server hello carries a duplicate field');
+        }
         const ephemeral = fieldBytes(inner, 1);
         const encryptedStatic = fieldBytes(inner, 2);
         const encryptedPayload = fieldBytes(inner, 3);
@@ -393,6 +435,10 @@ const decodeHandshakeMessage = (data) => {
     const finishBytes = fieldBytes(fields, 4);
     if (finishBytes) {
         const inner = (0, exports.readProtoFields)(finishBytes);
+        for (const innerField of [1, 2]) {
+            assertFieldWire(inner, innerField, 2, 'bad-handshake', 'client finish field has the wrong wire type');
+            assertSingleField(inner, innerField, 'bad-handshake', 'client finish carries a duplicate field');
+        }
         const encryptedStatic = fieldBytes(inner, 1);
         const encryptedPayload = fieldBytes(inner, 2);
         if (!encryptedStatic || !encryptedPayload) {

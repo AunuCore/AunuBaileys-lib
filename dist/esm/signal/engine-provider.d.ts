@@ -779,11 +779,46 @@ export declare class EngineSignalProvider implements SignalProvider {
      * demotion just healed. Copies are chain-consistent:
      * stepping the earlier chain key to the later iteration
      * lands on the later chain key. The stepping is bounded
-     * by one decrypt advance; a copy lagging further is
-     * left unsynchronised, the same residue a failed sync
-     * already leaves.
+     * by one decrypt advance; a copy lagging further used
+     * to stay unsynchronised forever (addendum 5 below
+     * advances it in bounded chunks until this check can
+     * prove it).
      */
     private senderKeyChainsConsistent;
+    /** HB-1048 addendum 4: one key id, one signing identity — the identity gate every duplicate synchronisation shares. */
+    private senderKeySameIdentity;
+    /**
+     * HB-1048 addendum 5: advance a lagging duplicate
+     * copy toward the live chain by at most one decrypt
+     * advance of chain steps, deriving the skipped keys
+     * for the stepped iterations exactly as a decrypt
+     * advance does (bounded store, evictions noted).
+     * Keys the live chain already consumed are pruned
+     * from the copy's skipped set instead of buffered:
+     * every iteration behind the live chain is either
+     * still buffered there, evicted there, or consumed
+     * there, and only the consumed ones would resurrect
+     * a delivered message if the live slot were lost
+     * before the next sync completes. Stepping the
+     * copy's own chain key is chain-local, so a genuine
+     * chain sharing the key id (the addendum 2 fork
+     * case) advances as itself, never overwritten.
+     */
+    private advanceSenderKeyCopyToward;
+    /**
+     * HB-1048 addendum 5: judge one duplicate-slot
+     * synchronisation. 'synced' — the copy is proven
+     * the same chain; the caller overwrites its slot
+     * with the live state. 'advanced' — the copy lagged
+     * past the consistency bound and was stepped toward
+     * the live chain (mutated in place); the caller
+     * persists the advanced copy so the next sync
+     * resumes closer instead of re-proving from the
+     * frozen position forever. 'left' — a different
+     * identity, or a copy not behind the live chain:
+     * nothing may overwrite it.
+     */
+    private synchroniseSenderKeyCopy;
     /**
      * HB-695 addenda 7/8: retire a sender-key id whose chain has
      * left both slots, now that the replacement is durable. One

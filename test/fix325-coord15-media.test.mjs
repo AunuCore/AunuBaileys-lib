@@ -64,6 +64,9 @@ const mvhdV0 = (timescale, duration) => {
 const tkhdStandard = (width, height, version = 0) => {
 	const payload = new Uint8Array(version === 1 ? 96 : 84)
 	payload[0] = version
+	// HB-1073 add. 17: a disabled track contributes no
+	// dimensions; the standard fixture is an enabled track.
+	payload[3] = 1
 	const at = version === 1 ? 88 : 76
 	payload.set(u32be(width * 65536), at)
 	payload.set(u32be(height * 65536), at + 4)
@@ -74,6 +77,7 @@ const tkhdStandard = (width, height, version = 0) => {
 // 8 bytes past the standard width slot.
 const tkhdShifted = (width, height) => {
 	const payload = new Uint8Array(92)
+	payload[3] = 1
 	payload.set(u32be(width * 65536), 84)
 	payload.set(u32be(height * 65536), 88)
 	return box('tkhd', payload)

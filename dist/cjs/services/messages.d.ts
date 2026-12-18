@@ -572,9 +572,11 @@ export interface MessagesServiceOptions {
      * answers the member JIDs of one group, used to
      * expand a mentioned group into a status post's
      * audience and to address its status-mention
-     * notice. A failing or malformed answer expands
-     * to nobody; the mention itself still rides the
-     * status stanza's mentioned-users meta.
+     * notice. An undefined answer expands to nobody;
+     * a failing, hanging or malformed answer fails
+     * the send with the lookup's own structured code
+     * (addendum 1) instead of silently emptying the
+     * audience.
      */
     groupParticipants?: (groupJid: string) => string[] | undefined | Promise<string[] | undefined>;
 }
@@ -1067,6 +1069,28 @@ export declare class MessagesService implements DomainService {
     private readonly groupLoadFailuresEvicted;
     private readonly groupLoadFailures;
     /**
+     * Per-message group load-phase decline counts (HB-609
+     * addendum 121): the ack verdict spends THIS message's
+     * decline budget, keyed channel + message id, while
+     * the channel run above keeps the escalation verdict.
+     * Keyed and tiered like the runs above; a successful
+     * decrypt of the message clears its own count.
+     */
+    private readonly groupDeclineCountsEvicted;
+    private readonly groupDeclineCounts;
+    /**
+     * Consecutive group signature-failure counts per (chat,
+     * canonical peer) channel (HB-609 addendum 117): the
+     * persistence accounting for the validation-class group
+     * signature failures the plain validation surface never
+     * escalated — a diverged stored signing key fails every
+     * genuine message identically. Keyed and tiered exactly
+     * like the group load-phase counts above, and reset by
+     * the same successful decrypt.
+     */
+    private readonly groupSignatureFailuresEvicted;
+    private readonly groupSignatureFailures;
+    /**
      * Ids of messages that DECRYPTED but failed to parse (HB-609
      * addendum 4), keyed chat + canonical sender + id. A parse
      * failure is never committed and draws no receipt, so the
@@ -1469,11 +1493,19 @@ export declare class MessagesService implements DomainService {
     private rosterAnswer;
     /**
      * The validated participants of one group (HB-1082),
-     * from the host's groupParticipants option: the same
-     * bounded, degrading discipline as the device
-     * roster — a failing, hanging or malformed answer
-     * expands to nobody, and only digit user addresses
-     * (never ourselves) survive validation.
+     * from the host's groupParticipants option: bounded
+     * like the device roster, and only digit user
+     * addresses (never ourselves) survive validation.
+     *
+     * HB-1082 addendum 1: a failing, hanging or malformed
+     * answer no longer expands to nobody in silence — the
+     * swallowed empty list failed a status post as a
+     * misleading broadcast-unsupported dead letter and
+     * reported its group notice as group-members-required.
+     * The lookup failure now surfaces with its own code
+     * (the timeout keeps its dedicated code); an absent
+     * option or an explicit undefined answer still expands
+     * to nobody, which is the host stating it has no list.
      */
     private groupParticipantsOf;
     /**
@@ -1675,6 +1707,10 @@ export declare class MessagesService implements DomainService {
     private groupLoadFailureRunOf;
     /** Write the group load-phase run onto the canonical key, canonicalising the other forms away like the MAC run. */
     private setGroupLoadFailureRun;
+    /** The channel's consecutive group signature-failure count across every linked form (HB-609 addendum 117). */
+    private groupSignatureFailureRunOf;
+    /** Write the group signature run onto the canonical key, canonicalising the other forms away like the load-phase run. */
+    private setGroupSignatureFailureRun;
     /**
      * Every address form of one JID known RIGHT NOW (HB-556
      * addenda 1 + 4 + 5): the JID itself, the identity map's
@@ -1962,6 +1998,8 @@ export declare class MessagesService implements DomainService {
     private historyRefusalCountOf;
     private setHistoryRefusalCount;
     private deleteHistoryRefusalCount;
+    /** Fold a hosted server spelling onto its plain class twin (HB-1038 addendum 12). */
+    private foldHostedServerClass;
     /** The sender-namespaced pending-bot key for one stanza (HB-1038 addendum 1). */
     private botPendingKeyOf;
     private retryPendingBotMsmsg;
@@ -2218,6 +2256,44 @@ export declare class MessagesService implements DomainService {
      */
     private noteGroupLoadPhaseFailure;
     /**
+     * HB-609 addendum 121: the ack verdict for a group
+     * load-phase failure spends the MESSAGE's decline
+     * budget, not the channel run's. The run conflated a
+     * redelivery of one message with distinct messages:
+     * in a burst ahead of the distribution, the third
+     * distinct message acked away although it had never
+     * been redelivered once, and the ack-away point sent
+     * the sender no signal and left no dead letter. Each
+     * message now declines while its own budget lasts;
+     * at the ack-away point the sender draws the
+     * participant-named recovery receipt (the addendum 89
+     * machinery, stamp-capped) and the message
+     * dead-letters once, observably. Returns true when
+     * the stanza declines its ack.
+     */
+    private groupLoadPhaseDeclines;
+    /**
+     * A group signature failure (HB-609 addendum 117):
+     * surfaced like a validation failure, but counted for
+     * PERSISTENCE on its own per-channel run, mirroring the
+     * MAC accounting (addendum 79). One signature failure
+     * is a content failure and must never strike — that is
+     * the addendum 28 premise this accounting preserves. A
+     * stored signing key diverged from the sender's fails
+     * the signature of EVERY following genuine group
+     * message, though, and the plain validation surface
+     * wedged that channel forever: no run, no escalation,
+     * no recovery signal, and the genuine re-distribution
+     * that heals the stored key was never provoked. At the
+     * escalation threshold of consecutive signature
+     * failures the escalation event therefore fires — the
+     * host's group-recovery surface, exactly like a group
+     * load-phase run — and re-arms at every multiple. A
+     * successful decrypt breaks the run at the same site
+     * that breaks the MAC run.
+     */
+    private noteGroupSignatureFailure;
+    /**
      * Threshold recovery for one 1:1 peer (O-1470-A facet a): build
      * the recovery bundle FIRST, drop the stale session and identity
      * pin via resetPeer SECOND, and publish the retry receipt for the
@@ -2454,10 +2530,18 @@ export declare class MessagesService implements DomainService {
     private macFailureCountOf;
     private setMacFailureCount;
     private deleteMacFailureCount;
+    /** Per-message group decline count across both tiers (HB-609 addendum 121). */
+    private groupDeclineCountOf;
+    private setGroupDeclineCount;
+    private deleteGroupDeclineCount;
     /** Group load-phase persistence count across both tiers (HB-609 addendum 83). */
     private groupLoadFailureCountOf;
     private setGroupLoadFailureCount;
     private deleteGroupLoadFailureCount;
+    /** Group signature-failure persistence count across both tiers (HB-609 addendum 117). */
+    private groupSignatureFailureCountOf;
+    private setGroupSignatureFailureCount;
+    private deleteGroupSignatureFailureCount;
     /** Retry re-send count across both tiers (HB-825). */
     private retryCountOf;
     /** Retry-receipt stamp across both tiers (HB-609 addendum 87). */
@@ -2633,17 +2717,18 @@ export declare class MessagesService implements DomainService {
      * re-send went out under the stale session only the old
      * peer could read, burning the whole cap before the
      * limit-branch reset. The engine names resetPeer as the
-     * recovery, so on positive evidence of an identity
-     * change — the bundle's registration id disagreeing with
-     * the stored session's, or the engine's identity-changed
-     * refusal itself — every session candidate is reset
-     * (the stale-registration reset's own candidate set,
-     * HB-1045) and the bundle is injected once more, before
-     * the caller's re-send. Any other injection failure
-     * keeps the historical verdict (no injection, the
-     * existing path runs); a failed reset is best-effort and
-     * the single re-injection simply meets the pin again.
-     * Answers whether the bundle landed.
+     * recovery, so on the engine's identity-changed
+     * refusal — positive evidence of an identity change
+     * from a bundle that already passed signature
+     * validation (HB-614 addendum 22) — every session
+     * candidate is reset (the stale-registration reset's
+     * own candidate set, HB-1045) and the bundle is
+     * injected once more, before the caller's re-send.
+     * Any other injection failure keeps the historical
+     * verdict (no injection, the existing path runs); a
+     * failed reset is best-effort and the single
+     * re-injection simply meets the pin again. Answers
+     * whether the bundle landed.
      */
     private injectRetryBundle;
     private resetPeerOnStaleRegistration;

@@ -136,7 +136,7 @@ test('item 350: an inconclusive session-info read at the limit keeps the snapsho
 		await waitFor(() => limitEvents(rig.ev).length === 2, 'second retry-limit')
 		await waitFor(() => rig.state.resets.length >= 2, 'stuck session reset')
 		assert.ok(rig.state.resets.includes('628222.0'), 'the canonical slot resets')
-		assert.ok(rig.state.resets.includes('628222'), 'the legacy slot resets')
+		assert.ok(rig.state.resets.includes('628222.1'), 'the legacy slot resets')
 	} finally {
 		rig.service.dispose()
 	}

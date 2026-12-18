@@ -112,7 +112,7 @@ test('HB-625 add.1: InMemorySignalStore rejects a non-string session record at t
 	})
 	const pk = await alice.encryptForPeer('bob', new TextEncoder().encode('hello'))
 	await bob.decryptFromPeer('alice', pk.kind, pk.body)
-	const genuine = await bobStore.loadSession('alice.1')
+	const genuine = await bobStore.loadSession('alice.0')
 	await store.saveSession('peer@s.whatsapp.net', genuine)
 	assert.equal(await store.loadSession('peer@s.whatsapp.net'), genuine, 'valid session record roundtrips')
 })

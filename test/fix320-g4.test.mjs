@@ -77,7 +77,7 @@ const genuineSessionText = async () => {
 		oneTimePreKey: { keyId: bundleB.preKeys[0].keyId, publicKey: bundleB.preKeys[0].keyPair.publicKey }
 	})
 	await a.encryptForPeer('222', new TextEncoder().encode('hello'))
-	return storeA.loadSession('222.1')
+	return storeA.loadSession('222.0')
 }
 
 // HB-795 add. 43 (3.0.22): normalization proves pair consistency,

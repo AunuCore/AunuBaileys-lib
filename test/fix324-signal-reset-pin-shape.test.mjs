@@ -109,15 +109,15 @@ test('HB-570 add. 4: a failed reset over a malformed pin leaves pin and session 
 	// Pre-fix the pin was already removed here and its
 	// rollback save refused the malformed snapshot.
 	assert.equal(flags.pinRemoved, false, 'the pin must not be removed before the session removal succeeds')
-	assert.ok(await inner.loadSession('628222.1'), 'the session is still stored')
+	assert.ok(await inner.loadSession('628222.0'), 'the session is still stored')
 
 	// The retry completes the reset: session and pin both go.
 	flags.failSessionRemoval = false
 	await a.resetPeer('628222')
 	assert.equal(flags.pinRemoved, true)
-	assert.equal(await inner.loadSession('628222.1'), undefined)
+	assert.equal(await inner.loadSession('628222.0'), undefined)
 	flags.malformedPin = false
-	assert.equal(await inner.loadPeerIdentity('628222.1'), undefined)
+	assert.equal(await inner.loadPeerIdentity('628222.0'), undefined)
 
 	// Recovery works: a fresh bundle builds a session again.
 	await a.processPeerBundle('628222', await bundleOf(b))
@@ -138,15 +138,15 @@ test('HB-570 add. 4 control: a valid pin still rolls back when the session remov
 	)
 	const b = new EngineSignalProvider(new InMemorySignalStore())
 	await a.processPeerBundle('628222', await bundleOf(b))
-	const pinBefore = await inner.loadPeerIdentity('628222.1')
+	const pinBefore = await inner.loadPeerIdentity('628222.0')
 	assert.ok(pinBefore)
 
 	assert.equal(await codeOf(() => a.resetPeer('628222')), 'signal/reset-failed')
-	assert.deepEqual([...(await inner.loadPeerIdentity('628222.1'))], [...pinBefore])
-	assert.ok(await inner.loadSession('628222.1'))
+	assert.deepEqual([...(await inner.loadPeerIdentity('628222.0'))], [...pinBefore])
+	assert.ok(await inner.loadSession('628222.0'))
 
 	flags.failSessionRemoval = false
 	await a.resetPeer('628222')
-	assert.equal(await inner.loadPeerIdentity('628222.1'), undefined)
-	assert.equal(await inner.loadSession('628222.1'), undefined)
+	assert.equal(await inner.loadPeerIdentity('628222.0'), undefined)
+	assert.equal(await inner.loadSession('628222.0'), undefined)
 })

@@ -42,6 +42,7 @@ exports.buildPdoUnrecoverableEvent = exports.classifyPdoResponse = exports.corre
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 /** Own identities accepted per enumeration (HB-982 addendum 13). */
 const MAX_OWN_JIDS = 64;
 // HB-1004 addendum 240: `instanceof` runs getPrototypeOf on
@@ -596,11 +597,16 @@ const snapshotPdoResendKey = (value) => {
             !isDigitUserAddress(participant))) {
         return undefined;
     }
+    // HB-1063 addendum 4: the snapshot canonicalises like
+    // the enumeration — a pending entry spelled
+    // '0123@hosted' returned verbatim, and a host matching
+    // the verdict key against its canonical store missed
+    // the record the key names.
     return {
-        ...(remoteJid !== undefined ? { remoteJid } : {}),
+        ...(remoteJid !== undefined ? { remoteJid: canonicalPdoJid(remoteJid) } : {}),
         id,
         fromMe,
-        ...(participant !== undefined ? { participant } : {})
+        ...(participant !== undefined ? { participant: canonicalPdoJid(participant) } : {})
     };
 };
 /**
@@ -646,15 +652,27 @@ const classifyPdoResponse = (input) => {
     if (key === undefined) {
         return { kind: 'unrecoverable', reason: 'unknown-request' };
     }
-    if (decodeFailed === true) {
+    // HB-1063 addendum 5: decodeFailed is a boundary
+    // boolean — a truthy non-boolean (1, 'yes') read as
+    // "not failed" and the payload the caller declared
+    // undecodable was accepted as recovered content. A
+    // malformed flag fails closed like the payload shape
+    // below.
+    if (decodeFailed === true || (decodeFailed !== undefined && typeof decodeFailed !== 'boolean')) {
         return { kind: 'unrecoverable', reason: 'decode-failed', key };
     }
     if (payloadBytes === undefined || payloadBytes === null) {
         return { kind: 'unrecoverable', reason: 'empty-response', key };
     }
+    // HB-1063 addenda 6+7: the payload is judged and
+    // copied intrinsically — a shadowed length claim
+    // fabricated an accepted verdict over zero bytes (or
+    // discarded real ones), and the plain copy
+    // constructor let a proxy index trap escape raw. An
+    // unmeasurable view takes the decode-failed verdict.
     let payloadLength = -1;
     try {
-        payloadLength = payloadBytes instanceof Uint8Array ? payloadBytes.length : -1;
+        payloadLength = payloadBytes instanceof Uint8Array ? (0, safe_render_js_1.intrinsicByteLength)(payloadBytes) : -1;
     }
     catch {
         payloadLength = -1;
@@ -665,7 +683,7 @@ const classifyPdoResponse = (input) => {
     if (payloadLength === 0) {
         return { kind: 'unrecoverable', reason: 'empty-response', key };
     }
-    return { kind: 'accepted', key, payloadBytes: new Uint8Array(payloadBytes) };
+    return { kind: 'accepted', key, payloadBytes: (0, safe_render_js_1.copyIntrinsicBytes)(payloadBytes) };
 };
 exports.classifyPdoResponse = classifyPdoResponse;
 /**
@@ -674,24 +692,33 @@ exports.classifyPdoResponse = classifyPdoResponse;
  * host-visible fate carries the reason it died with.
  */
 const buildPdoUnrecoverableEvent = (verdict, requestId) => {
-    if (!verdict || typeof verdict !== 'object' || verdict.kind !== 'unrecoverable') {
+    if (!verdict || typeof verdict !== 'object') {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'only an unrecoverable PDO verdict builds an unrecoverable event', {});
     }
     // HB-1063 addendum 1: the reason and key ride the same
     // boundary validation as the correlation — a garbage
     // reason passed through verbatim and an empty key
     // object surfaced as a message identity.
+    // HB-1004 addendum 324: the kind read rides the same
+    // guard — a revoked verdict or a throwing kind getter
+    // escaped raw ahead of the structured verdict.
+    let kind;
     let reason;
     let verdictKey;
     try {
-        reason = verdict.reason;
-        verdictKey = verdict.key;
+        const record = verdict;
+        kind = record['kind'];
+        reason = record['reason'];
+        verdictKey = record['key'];
     }
     catch (error) {
         if (isKernelErrorValue(error)) {
             throw error;
         }
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO verdict could not be read (an accessor threw)', {});
+    }
+    if (kind !== 'unrecoverable') {
+        throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'only an unrecoverable PDO verdict builds an unrecoverable event', {});
     }
     if (reason !== 'empty-response' && reason !== 'decode-failed' && reason !== 'unknown-request') {
         throw new errors_js_1.KernelError('pdo-resend/invalid-input', 'a PDO unrecoverable verdict needs a recorded reason', {});

@@ -148,7 +148,7 @@ test('HB-695 add. 12: a shape-corrupt retired-id slot heals on the next distribu
 	const keys = await inner.senderKeyStateKeys()
 	const peerKey = keys.find((key) => key.startsWith('peer:'))
 	assert.ok(peerKey !== undefined)
-	assert.deepEqual(await inner.loadRetiredSenderKeyIds(peerKey), [])
+	assert.deepEqual(await inner.loadRetiredSenderKeyIds(peerKey), [42], 'HB-695 add. 17: the heal salvages the valid retired id and drops the corrupt entry')
 
 	// A rotation still retires the replaced id afterwards.
 	const distB = await sender.rotateGroupSession(GROUP)

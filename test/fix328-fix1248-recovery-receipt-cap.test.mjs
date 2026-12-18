@@ -1,0 +1,120 @@
+// fix1248 (HB-1038 add. 13): the recovery-receipt send was uncapped —
+// every redelivery of one undecryptable message reset the session
+// and sent another retry receipt with a rising count stamp, forever.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { TypedBus } from '../dist/esm/bus/index.js'
+import { SignalError } from '../dist/esm/kernel/errors.js'
+import { buildMessageProto } from '../dist/esm/services/message-proto.js'
+import { MessagesService } from '../dist/esm/services/messages.js'
+
+const PEER = '628222@s.whatsapp.net'
+const ME = '628111@s.whatsapp.net'
+const err = (suffix) => new SignalError(suffix, suffix)
+
+const makeSvc = (signal) => {
+	const bus = new TypedBus()
+	const events = { upserts: [], decryptFailure: [], escalation: [], deadLetter: [] }
+	bus.on('messages.upsert', (p) => events.upserts.push(p))
+	bus.on('messages.decrypt-failure', (p) => events.decryptFailure.push(p))
+	bus.on('messages.decrypt-failure-escalation', (p) => events.escalation.push(p))
+	bus.on('messages.dead-letter', (p) => events.deadLetter.push(p))
+	const handlers = new Map()
+	const sent = []
+	const port = {
+		signal,
+		identity: { pnFor: () => undefined, lidFor: () => undefined, linkAltClaim: () => false },
+		sendNode: (n) => { sent.push(n) },
+		query: async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] }),
+		onNode: (tag, handler) => {
+			if (!handlers.has(tag)) handlers.set(tag, new Set())
+			handlers.get(tag).add(handler)
+			return () => handlers.get(tag).delete(handler)
+		},
+		creds: () => ({ me: { id: ME } })
+	}
+	const svc = new MessagesService(port, bus, { sleep: async () => {}, now: () => 1700000000000 })
+	svc.start()
+	const inject = async (stanza) => {
+		for (const h of [...(handlers.get(stanza.tag) ?? [])]) await h(stanza)
+	}
+	return { svc, events, sent, inject }
+}
+
+const baseSignal = (over) => ({
+	encryptForPeer: async () => ({ kind: 'msg', body: new Uint8Array([1]) }),
+	encryptForGroup: async () => new Uint8Array([1]),
+	createGroupSession: async () => ({ distributionMessage: new Uint8Array([1]), keyId: 7 }),
+	processPeerBundle: async () => {},
+	decryptFromPeer: async () => buildMessageProto({ text: 'halo' }),
+	decryptFromGroup: async () => buildMessageProto({ text: 'halo' }),
+	processGroupDistribution: async () => {},
+	resetPeer: async () => {},
+	ownPreKeyBundle: async () => ({}),
+	identityKeyPair: async () => ({}),
+	registrationId: async () => 1,
+	peerSessionInfo: async () => undefined,
+	...over
+})
+
+const validBundleSignal = (decryptImpl, counter) => baseSignal({
+	decryptFromPeer: decryptImpl,
+	resetPeer: async () => { counter.resets += 1 },
+	ownPreKeyBundle: async () => ({
+		signedPreKey: { keyId: 11, keyPair: { publicKey: new Uint8Array(32).fill(3) }, signature: new Uint8Array(64).fill(5) },
+		preKeys: [{ keyId: 12, keyPair: { publicKey: new Uint8Array(32).fill(4) } }]
+	}),
+	identityKeyPair: async () => ({ publicKey: new Uint8Array(32).fill(2) }),
+	registrationId: async () => 42
+})
+
+const msgStanza = (id, content) => ({ tag: 'message', attrs: { from: PEER, id, type: 'text' }, content })
+const enc = (type, body) => ({ tag: 'enc', attrs: { type }, content: body })
+const retryReceipts = (sent) => sent.filter((n) => n.tag === 'receipt' && n.attrs?.type === 'retry')
+const stampsOf = (sent) => retryReceipts(sent).map((n) => n.content.find((c) => c.tag === 'retry')?.attrs?.count)
+
+const runFailures = async (decryptImpl, id, times) => {
+	const counter = { resets: 0 }
+	const h = makeSvc(validBundleSignal(decryptImpl, counter))
+	try {
+		for (let i = 0; i < times; i++) await h.inject(msgStanza(id, [enc('msg', new Uint8Array([9]))]))
+		return {
+			receipts: retryReceipts(h.sent).length,
+			stamps: stampsOf(h.sent),
+			resets: counter.resets,
+			escalations: h.events.escalation.length,
+			deadLetters: h.svc.deadLetters().map((d) => d.errorCode)
+		}
+	} finally {
+		h.svc.dispose()
+	}
+}
+
+test('fix1248 strike path caps recovery receipts at five and dead-letters once', async () => {
+	const r = await runFailures(async () => { throw err('decrypt-failed') }, 'F1248M1', 18)
+	assert.equal(r.receipts, 5)
+	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
+	assert.equal(r.resets, 5)
+	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
+	assert.equal(r.escalations, 6)
+})
+
+test('fix1248 MAC path caps recovery receipts at five and dead-letters once', async () => {
+	const r = await runFailures(async () => { throw err('mac-failed') }, 'F1248M2', 18)
+	assert.equal(r.receipts, 5)
+	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
+	assert.equal(r.resets, 5)
+	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
+	assert.equal(r.escalations, 6)
+})
+
+test('fix1248 control: load-phase failures keep their existing receipt path', async () => {
+	const r = await runFailures(async () => { throw err('no-session') }, 'F1248C1', 8)
+	assert.equal(r.receipts, 5)
+	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
+	assert.equal(r.resets, 0)
+	// The load-phase cap (HB-1038 add. 10) already dead-lettered
+	// with this code before fix1248; the control pins that the
+	// load-phase path is unchanged.
+	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
+})

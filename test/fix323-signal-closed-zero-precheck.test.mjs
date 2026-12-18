@@ -120,7 +120,7 @@ test('HB-636 add. 32: a closed=0 clone cannot veto a genuine message; the load g
 	const m1 = await a.encryptForPeer(B_PEER, enc.encode('m1'))
 	assert.equal(m1.kind, 'msg')
 	await b.decryptFromPeer(A_PEER, m1.kind, m1.body)
-	const genuine = await bBase.loadSession(`${A_PEER}.1`)
+	const genuine = await bBase.loadSession(`${A_PEER}.0`)
 	assert.ok(genuine)
 	const m2 = await a.encryptForPeer(B_PEER, enc.encode('m2'))
 

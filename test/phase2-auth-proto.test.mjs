@@ -30,7 +30,7 @@ import {
 
 // ---- fixtures ---------------------------------------------------------------
 
-const bytes = (fill, length = 32) => Buffer.alloc(length, fill)
+const bytes = (fill, length = 32) => Buffer.from(Array.from({ length }, (_, i) => (fill * 37 + i * 13 + 7) & 0xff))
 
 // HB-625 addendum 19 / HB-795 addendum 30: save boundaries
 // prove pair consistency and identity != noise.
@@ -51,7 +51,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-const SESSION_TEXT = await sessionSa.loadSession('628222.1')
+const SESSION_TEXT = await sessionSa.loadSession('628222.0')
 const sampleCreds = () =>
 	normalizeCredentials({
 		identityKey: { public: Buffer.from(genuineIdentity.publicKey.slice(1)), private: Buffer.from(genuineIdentity.privateKey) },
@@ -90,8 +90,8 @@ const exerciseRoundtrip = async (auth, label) => {
 	await auth.signalStore.saveSession('628222.0', SESSION_TEXT)
 	assert.equal(await auth.signalStore.loadSession('628222.0'), SESSION_TEXT, `${label}: session roundtrip`)
 
-	await auth.signalStore.savePeerIdentity('628222', bytes(0x05, 33))
-	assert.deepEqual(await auth.signalStore.loadPeerIdentity('628222'), bytes(0x05, 33), `${label}: peer identity roundtrip`)
+	await auth.signalStore.savePeerIdentity('628222', Buffer.from(genuineIdentity.publicKey))
+	assert.deepEqual(await auth.signalStore.loadPeerIdentity('628222'), Buffer.from(genuineIdentity.publicKey), `${label}: peer identity roundtrip`)
 
 	// HB-625 add. 12: the save boundary refuses an inconsistent
 	// sender-key state, so the round-trip fixture is a genuine

@@ -179,6 +179,52 @@ const bytesFromJsonValue = (value) => {
     }
     return undefined;
 };
+/**
+ * HB-975 addendum 84: a genuine 2.x app-state version file
+ * stores the LT hash double-encoded — BufferJSON whose
+ * decoded bytes are the 172-byte base64 TEXT of the hash,
+ * not the raw 128 bytes (both the data-string and
+ * data-array BufferJSON forms carry it). Decode the text
+ * layer before the 128-byte domain test; a 172-byte value
+ * that is not base64 text decoding to 128 bytes stays
+ * refused.
+ */
+const appStateHashBytes = (value) => {
+    const bytes = bytesFromJsonValue(value);
+    if (bytes === undefined) {
+        return undefined;
+    }
+    if (bytes.length === 128) {
+        return bytes;
+    }
+    if (bytes.length === 172) {
+        const text = bytes.toString('ascii');
+        if (/^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
+            const decoded = Buffer.from(text, 'base64');
+            if (decoded.length === 128 && decoded.toString('base64') === text) {
+                return decoded;
+            }
+        }
+    }
+    return undefined;
+};
+/**
+ * HB-975 addendum 84: a genuine 2.x indexValueMap value is
+ * the LTHash record shape `{ valueMac: ... }`, not the
+ * bare MAC. Unwrap the single-key wrapper before the
+ * canonical MAC test; a wrapper carrying anything beside
+ * valueMac is not the recorded shape and stays refused.
+ */
+const appStateMacBytes = (value) => {
+    if (isRecord(value) && 'valueMac' in value) {
+        const keys = Object.keys(value);
+        if (keys.length !== 1) {
+            return undefined;
+        }
+        return bytesFromJsonValue(value['valueMac']);
+    }
+    return bytesFromJsonValue(value);
+};
 /** Convert a JSON-carried key value to a normalization-boundary input, or undefined when the shape is unusable. */
 const keyMaterialInput = (value) => {
     if (typeof value === 'string') {
@@ -247,11 +293,13 @@ const normalizePeerIdentityIdentifier = (rawName, explicitDevice) => {
     // The pin must land under the exact identifier the provider
     // queries (HB-670): its canonical form is always `name.device` —
     // an explicit device (including device 0) is preserved, and a
-    // missing device defaults to device 1, the same default the
-    // provider applies to bare identifiers. Rendering the bare name
-    // here stored the pin under a key no provider lookup ever uses,
-    // so a migrated device-0 / bare pin silently did nothing.
-    return `${name}.${device ?? 1}`;
+    // missing device defaults to device 0, the same default the
+    // provider applies to bare identifiers (HB-1027 addendum 10:
+    // the bare spelling and an explicit .0 name the primary
+    // device). Rendering the bare name here stored the pin under
+    // a key no provider lookup ever uses, so a migrated
+    // device-0 / bare pin silently did nothing.
+    return `${name}.${device ?? 0}`;
 };
 /** Decode + length-check key bytes through the shared normalization utility; undefined when invalid. */
 const checkedKeyBytes = (value, expectedLength, label) => {
@@ -762,9 +810,10 @@ const convertCreds = async (dir, report) => {
 /**
  * Reverse the predecessor session-file identifier encoding, then render
  * the v3 peer address. The device is always explicit (`name.device`,
- * defaulting to device 1): the signal provider normalizes every peer
- * id to that form before querying the store, so a bare `name` key
- * would never be found.
+ * defaulting to device 0 — the primary device a bare legacy
+ * identifier names, HB-1027 addendum 10): the signal provider
+ * normalizes every peer id to that form before querying the
+ * store, so a bare `name` key would never be found.
  */
 // The device separator may be ':', '.', or the '-' the legacy
 // file-name encoding writes for ':' (session-628222-5@... is
@@ -794,7 +843,7 @@ const peerAddressFromUserPart = (userPart) => {
     // provider lookup ever queries.
     const rawName = match[1];
     const name = /^[0-9]+$/.test(rawName) ? rawName.replace(/^0+(?=[0-9])/, '') : rawName;
-    let device = 1;
+    let device = 0;
     if (match[2] !== undefined) {
         // The device is range-sanitised at this boundary: an
         // out-of-range device would render an address the provider
@@ -812,7 +861,15 @@ const sessionAddressFromIdentifier = (identifier) => {
     const atIndex = decoded.indexOf('@');
     if (atIndex >= 0) {
         const suffix = decoded.slice(atIndex + 1);
-        if (suffix !== 's.whatsapp.net' && suffix !== 'lid') {
+        // HB-975 addendum 83: hosted accounts name the same
+        // user classes under 'hosted'/'hosted.lid' servers
+        // (the fold canonicalLidMappingKey already applies)
+        // — refusing those suffixes lost every hosted
+        // user's session in migration. The rendered
+        // address derives from the user part alone, so
+        // the hosted forms fold onto the same provider
+        // address as their plain twins.
+        if (suffix !== 's.whatsapp.net' && suffix !== 'lid' && suffix !== 'hosted' && suffix !== 'hosted.lid') {
             return undefined;
         }
     }
@@ -1097,6 +1154,14 @@ const senderKeyStateFromRecord = (value) => {
         // of reporting the state moved and letting applyMigration
         // refuse the whole migration over one repeated iteration.
         const seenSkippedIterations = new Set();
+        // HB-627 addendum 29: a skipped entry with a valid
+        // iteration behind the chain whose seed is unusable
+        // (truncated, wrong shape) was dropped in silence —
+        // the redelivery at that iteration then classified
+        // as a replay instead of drawing redistribution.
+        // Record those iterations as evicted, exactly like
+        // the cap truncation below records its drops.
+        const corruptDroppedIterations = [];
         for (const entry of messageKeysRaw) {
             if (!isRecord(entry)) {
                 continue;
@@ -1113,12 +1178,23 @@ const senderKeyStateFromRecord = (value) => {
                 Number.isInteger(entryIteration) &&
                 entryIteration >= 0 &&
                 entryIteration < iterationRaw &&
-                messageKey &&
                 !seenSkippedIterations.has(entryIteration)) {
                 seenSkippedIterations.add(entryIteration);
-                state.skippedMessageKeys.push({ iteration: entryIteration, messageKey });
+                if (messageKey) {
+                    state.skippedMessageKeys.push({ iteration: entryIteration, messageKey });
+                }
+                else {
+                    corruptDroppedIterations.push(entryIteration);
+                }
             }
         }
+        // HB-975 addendum 86: the provider's consistency
+        // guard demands ascending iterations, but only the
+        // over-cap branch below sorted — an unsorted list
+        // within the cap rejected the whole state although
+        // the same entries sorted salvage cleanly. Sort
+        // before the guard, like the truncation branch.
+        state.skippedMessageKeys.sort((a, b) => a.iteration - b.iteration);
         if (state.skippedMessageKeys.length > MAX_PROVIDER_SKIPPED_MESSAGE_KEYS) {
             // Keep the newest skipped keys (highest iterations): they
             // cover the most recent out-of-order deliveries, and the
@@ -1127,19 +1203,83 @@ const senderKeyStateFromRecord = (value) => {
             // recorded as evicted — without the watermark a
             // redelivery at a dropped iteration classified as
             // a replay and vanished with no recovery signal.
-            state.skippedMessageKeys.sort((a, b) => a.iteration - b.iteration);
             const dropped = state.skippedMessageKeys.slice(0, state.skippedMessageKeys.length - MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
             state.skippedMessageKeys = state.skippedMessageKeys.slice(-MAX_PROVIDER_SKIPPED_MESSAGE_KEYS);
+            for (const entry of dropped) {
+                corruptDroppedIterations.push(entry.iteration);
+            }
+        }
+        if (corruptDroppedIterations.length > 0) {
             // HB-627 addendum 25: sparse dropped iterations
             // built one range each — past the 256-range cap
             // the consistency guard rejected the whole state
             // although mergeEvictedRanges coarsens ranges to
-            // the cap by bridging the smallest gaps. The
-            // watermark still names the last dropped entry,
-            // never a coarsened range width.
-            const ranges = mergeEvictedRanges(dropped.map((entry) => ({ from: entry.iteration, through: entry.iteration })));
-            state.skippedEvictedThrough = dropped[dropped.length - 1].iteration;
-            state.skippedEvictedRanges = ranges;
+            // the cap by bridging the smallest gaps.
+            // HB-627 addendum 29: the corrupt-seed drops join
+            // the same record. A coarsened bridge may span a
+            // retained slot, which the guard refuses, so the
+            // merged ranges split back around retained
+            // iterations; the watermark is the largest range
+            // end behind the oldest retained entry (the
+            // addendum 26 coherence rule), and ranges alone
+            // carry the record when no end sits behind it.
+            const merged = mergeEvictedRanges(corruptDroppedIterations.map((iteration) => ({ from: iteration, through: iteration })));
+            const ranges = [];
+            for (const range of merged) {
+                let from = range.from;
+                for (const entry of state.skippedMessageKeys) {
+                    if (entry.iteration > range.through) {
+                        break;
+                    }
+                    if (entry.iteration >= from) {
+                        if (from <= entry.iteration - 1) {
+                            ranges.push({ from, through: entry.iteration - 1 });
+                        }
+                        from = entry.iteration + 1;
+                    }
+                }
+                if (from <= range.through) {
+                    ranges.push({ from, through: range.through });
+                }
+            }
+            // Splitting around retained slots can push the
+            // count back past the guard's range cap; coarsen
+            // again over gaps that hold no retained slot
+            // (at most 200 retained slots leave such a gap
+            // whenever the count exceeds the cap).
+            while (ranges.length > 256) {
+                let bestAt = -1;
+                let bestGap = Number.POSITIVE_INFINITY;
+                for (let at = 0; at + 1 < ranges.length; at += 1) {
+                    const left = ranges[at];
+                    const right = ranges[at + 1];
+                    const gap = right.from - left.through - 1;
+                    const bridgeCoversRetained = state.skippedMessageKeys.some((entry) => entry.iteration > left.through && entry.iteration < right.from);
+                    if (!bridgeCoversRetained && gap < bestGap) {
+                        bestGap = gap;
+                        bestAt = at;
+                    }
+                }
+                if (bestAt < 0) {
+                    break;
+                }
+                const left = ranges[bestAt];
+                const right = ranges[bestAt + 1];
+                ranges.splice(bestAt, 2, { from: left.from, through: right.through });
+            }
+            if (ranges.length > 0) {
+                state.skippedEvictedRanges = ranges;
+                const oldestRetained = state.skippedMessageKeys[0]?.iteration;
+                let watermark;
+                for (const range of ranges) {
+                    if (oldestRetained === undefined || range.through < oldestRetained) {
+                        watermark = watermark === undefined ? range.through : Math.max(watermark, range.through);
+                    }
+                }
+                if (watermark !== undefined) {
+                    state.skippedEvictedThrough = watermark;
+                }
+            }
         }
     }
     // HB-975 addendum 61: shape is not consistency. A signing
@@ -1189,8 +1329,13 @@ const convertSenderKeyFile = async (dir, name, rest, ownUsers, result, report, s
     }
     const senderAtIndex = sender.indexOf('@');
     if (senderAtIndex >= 0) {
-        const senderSuffix = sender.slice(senderAtIndex + 1);
-        if (senderSuffix !== 's.whatsapp.net' && senderSuffix !== 'lid') {
+        // HB-975 addendum 83: the legacy file encoding
+        // writes '.' as '_' (hosted_lid), decoded here
+        // like sessionAddressFromIdentifier decodes it —
+        // hosted sender spellings fold onto the same
+        // provider address as their plain twins.
+        const senderSuffix = sender.slice(senderAtIndex + 1).replace(/_/g, '.');
+        if (senderSuffix !== 's.whatsapp.net' && senderSuffix !== 'lid' && senderSuffix !== 'hosted' && senderSuffix !== 'hosted.lid') {
             report.add(`sender-key/${groupId}`, 'rejected', 'sender-key sender does not name a user address', name);
             return;
         }
@@ -1335,29 +1480,51 @@ const convertAppStateVersionFile = async (dir, name, collection, result, report)
     // absent version keeps the version-less carry-over only
     // when the rest of the record is in domain; apply
     // refuses a version-less record, so it rejects here.
-    const hashBytes = bytesFromJsonValue(read.value['hash']);
+    // HB-975 addendum 84: judge the donor shapes decoded
+    // (double-encoded hash, valueMac-wrapped map values)
+    // and carry the record across NORMALISED — the
+    // verbatim serialized record would hand applyMigration
+    // the same shapes its canonical gate refuses.
+    const hashBytes = appStateHashBytes(read.value['hash']);
     const indexValueMapRaw = read.value['indexValueMap'];
     let indexValueMapValid = isRecord(indexValueMapRaw) && Object.keys(indexValueMapRaw).length <= 16_384;
+    const normalizedMap = {};
     if (indexValueMapValid) {
         for (const mapKey of Object.keys(indexValueMapRaw)) {
             const mapKeyBytes = bytesFromJsonValue(mapKey);
-            const mapValueBytes = bytesFromJsonValue(indexValueMapRaw[mapKey]);
+            const mapValueBytes = appStateMacBytes(indexValueMapRaw[mapKey]);
             if (!mapKeyBytes || mapKeyBytes.length !== 32 || mapKeyBytes.toString('base64') !== mapKey || !mapValueBytes || mapValueBytes.length !== 32) {
                 indexValueMapValid = false;
                 break;
             }
+            normalizedMap[mapKey] = mapValueBytes.toString('base64');
         }
     }
+    // HB-975 addendum 84: the normalised record carries
+    // only version/hash/indexValueMap — a foreign key is
+    // refused here by name rather than dropped in silence
+    // (applyMigration's closed key set, judged at convert
+    // time like the rest of the domain).
+    const hasForeignKey = Object.keys(read.value).some((recordKey) => recordKey !== 'version' && recordKey !== 'hash' && recordKey !== 'indexValueMap');
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(collection) ||
         version === undefined ||
         !hashBytes ||
         hashBytes.length !== 128 ||
-        !indexValueMapValid) {
+        !indexValueMapValid ||
+        hasForeignKey) {
         report.add(`app-state-sync-version/${collection}`, 'rejected', 'app-state version record is outside the creds app-state domain (collection name, version, 128-byte hash, canonical MAC map)', name);
         return;
     }
     // HB-982 addendum 52: same depth guard as the session record.
-    const serializedVersion = serializeRecord(read.value);
+    // HB-975 addendum 84: the serialized record is the
+    // normalised one (canonical base64 hash + bare MAC
+    // values) so applyMigration's gate judges the same
+    // bytes this gate accepted.
+    const serializedVersion = serializeRecord({
+        version,
+        hash: hashBytes.toString('base64'),
+        indexValueMap: normalizedMap
+    });
     if (serializedVersion === undefined) {
         report.add(`app-state-sync-version/${collection}`, 'rejected', 'app-state version record nests deeper than the conversion depth cap', name);
         return;
@@ -1973,7 +2140,12 @@ export const applyMigration = async (result, targets) => {
         // strings or BufferJSON objects; both decode through
         // the same bytesFromJsonValue the converter uses, and
         // the creds record carries canonical base64.
-        const hashBytes = bytesFromJsonValue(record['hash']);
+        // HB-975 addendum 84: the donor's double-encoded
+        // hash and valueMac-wrapped map values decode
+        // through the same helpers the converter uses, so a
+        // hand-built result carrying genuine 2.x shapes
+        // applies instead of vetoing.
+        const hashBytes = appStateHashBytes(record['hash']);
         const indexValueMap = record['indexValueMap'];
         if (typeof version !== 'number' ||
             !Number.isSafeInteger(version) ||
@@ -1986,7 +2158,7 @@ export const applyMigration = async (result, targets) => {
         }
         const mapEntries = [];
         for (const mapKey of Object.keys(indexValueMap)) {
-            const mapValueBytes = bytesFromJsonValue(indexValueMap[mapKey]);
+            const mapValueBytes = appStateMacBytes(indexValueMap[mapKey]);
             const keyBytes = bytesFromJsonValue(mapKey);
             if (!mapValueBytes || mapValueBytes.length !== 32 || !keyBytes || keyBytes.length !== 32 || keyBytes.toString('base64') !== mapKey) {
                 badResult('applyMigration needs every result.appStateSyncVersions indexValueMap entry to pair canonical base64 32-byte MACs', 'appStateSyncVersions');
@@ -2120,6 +2292,49 @@ export const applyMigration = async (result, targets) => {
     // no NUL) under every allowed namespace, or the adapter refuses
     // it with auth-state/invalid-key after earlier writes landed.
     const fitsStoreKey = (collectionPrefix, part) => part.length + collectionPrefix.length + MAX_STORE_NAMESPACE_PREFIX <= MAX_STORE_KEY_LENGTH && !STORE_KEY_FORBIDDEN_CHARS.test(part);
+    // HB-975 addendum 85: fitting the store key is not
+    // landing where the provider looks. The provider
+    // queries sessions and pins only under the canonical
+    // `name.device` spelling (numeric names without
+    // leading zeros, device 0-255 in canonical digits),
+    // and sender-key state only under `own:<group>` /
+    // `peer:<group>:<address>` — a hand-built result
+    // naming '00628222.5', a bare name, or a bogus state
+    // key applied cleanly, counted in the summary, and
+    // was never found again (the pin facet silently
+    // dropped identity-change protection). Mirror the
+    // canonical domain here, before any write.
+    const isCanonicalPeerAddress = (value) => {
+        const match = /^([A-Za-z0-9_-]{1,64})\.(\d{1,3})$/.exec(value);
+        if (!match) {
+            return false;
+        }
+        const name = match[1];
+        const deviceDigits = match[2];
+        const device = deviceFromDigits(deviceDigits);
+        if (device === undefined || String(device) !== deviceDigits) {
+            return false;
+        }
+        if (/^[0-9]+$/.test(name) && (name !== name.replace(/^0+(?=[0-9])/, '') || name === '0' || name.length > 32)) {
+            return false;
+        }
+        return true;
+    };
+    const isCanonicalGroupId = (value) => value.length > 0 &&
+        value.length <= 256 &&
+        !STORE_KEY_FORBIDDEN_CHARS.test(value) &&
+        (!value.includes('@') || /^(?:0|[1-9][0-9]{0,31})(?:-(?:0|[1-9][0-9]{0,31}))?@g\.us$/.test(value));
+    const isCanonicalSenderKeyStateKey = (value) => {
+        if (value.startsWith('own:')) {
+            return isCanonicalGroupId(value.slice('own:'.length));
+        }
+        if (value.startsWith('peer:')) {
+            const rest = value.slice('peer:'.length);
+            const separator = rest.lastIndexOf(':');
+            return separator > 0 && isCanonicalGroupId(rest.slice(0, separator)) && isCanonicalPeerAddress(rest.slice(separator + 1));
+        }
+        return false;
+    };
     const sessions = [];
     for (const entry of sessionEntries) {
         const address = isRecord(entry) ? readResult(() => entry['address'], 'sessions') : undefined;
@@ -2130,6 +2345,7 @@ export const applyMigration = async (result, targets) => {
         if (typeof address !== 'string' ||
             address.trim().length === 0 ||
             !fitsStoreKey('session:', address) ||
+            !isCanonicalPeerAddress(address) ||
             typeof serialized !== 'string' ||
             serialized.trim().length === 0 ||
             serialized.length > MAX_STORE_VALUE_LENGTH) {
@@ -2162,6 +2378,7 @@ export const applyMigration = async (result, targets) => {
         if (typeof identifier !== 'string' ||
             identifier.trim().length === 0 ||
             !fitsStoreKey('peer-identity:', identifier) ||
+            !isCanonicalPeerAddress(identifier) ||
             !identityKey ||
             identityKey.length !== 33 ||
             identityKey[0] !== 0x05 ||
@@ -2185,7 +2402,7 @@ export const applyMigration = async (result, targets) => {
     for (const entry of senderKeyEntries) {
         const stateKey = isRecord(entry) ? readResult(() => entry['stateKey'], 'senderKeys') : undefined;
         const stateRaw = isRecord(entry) ? readResult(() => entry['state'], 'senderKeys') : undefined;
-        if (typeof stateKey !== 'string' || stateKey.trim().length === 0 || !fitsStoreKey('sender-key:', stateKey) || !isRecord(stateRaw)) {
+        if (typeof stateKey !== 'string' || stateKey.trim().length === 0 || !fitsStoreKey('sender-key:', stateKey) || !isCanonicalSenderKeyStateKey(stateKey) || !isRecord(stateRaw)) {
             badResult('applyMigration needs every result.senderKeys entry to carry a non-empty stateKey and a state object', 'senderKeys');
         }
         const state = stateRaw;

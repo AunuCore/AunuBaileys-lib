@@ -443,7 +443,7 @@ test('HB-636 add. 17: an inconsistent ephemeral ratchet pair is refused as corru
 	const first = await a.encryptForPeer('222', enc.encode('hello'))
 	await b.decryptFromPeer('111', first.kind, first.body)
 
-	const record = JSON.parse(await storeB.loadSession('111.1'))
+	const record = JSON.parse(await storeB.loadSession('111.0'))
 	const entry = Object.values(record._sessions)[0]
 	entry.currentRatchet.ephemeralKeyPair.privKey = Buffer.from(new Uint8Array(32).fill(0x5a)).toString('base64')
 	// HB-625 addendum 19: the save guard refuses this record

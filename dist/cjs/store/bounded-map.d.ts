@@ -30,6 +30,10 @@ export declare class BoundedMap<K, V> {
     private notifyingEvictions;
     private evictionNoticeSuppressed;
     private lastNotifiedEvicted;
+    private rescueWindowGeneration;
+    private rescueWindowOpen;
+    private chainNotifiedPairs;
+    private suppressionGeneration;
     private earliestExpiry;
     constructor(options: BoundedMapOptions<K, V>);
     get size(): number;
@@ -55,6 +59,10 @@ export declare class BoundedMap<K, V> {
      * those.
      */
     private isRescueHop;
+    /** Whether a value carries identity a write-back can prove (HB-759 addendum 7): objects and functions do; primitives and null do not. */
+    private isIdentityValue;
+    /** A primitive set matching the notified batch outside the rescue window: fresh, but rescue-shaped (HB-759 addendum 7). */
+    private isPrimitiveRescueShape;
     has(key: K): boolean;
     delete(key: K): boolean;
     clear(): void;

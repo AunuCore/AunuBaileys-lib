@@ -351,7 +351,7 @@ test('HB-570 add. 3: a half-failed reset restores the pin instead of silently re
 	const b = new EngineSignalProvider()
 	await a.processPeerBundle(B_ID, await bundleFor(b))
 	await b.processPeerBundle(A_ID, await bundleFor(a, 600))
-	const oldPin = await storeA.loadPeerIdentity(`${B_ID}.1`)
+	const oldPin = await storeA.loadPeerIdentity(`${B_ID}.0`)
 	assert.ok(oldPin)
 
 	// The peer reinstalls under a new identity; the reset's
@@ -361,7 +361,7 @@ test('HB-570 add. 3: a half-failed reset restores the pin instead of silently re
 	fault.armed = true
 	await assert.rejects(() => a.resetPeer(B_ID), hasCode('signal/reset-failed'))
 	// The pin was rolled back: the new identity is still refused.
-	assert.deepEqual(await storeA.loadPeerIdentity(`${B_ID}.1`), oldPin)
+	assert.deepEqual(await storeA.loadPeerIdentity(`${B_ID}.0`), oldPin)
 	await assert.rejects(() => a.processPeerBundle(B_ID, b2Bundle), hasCode('signal/identity-changed'))
 	// A healthy retry reset clears the way.
 	await a.resetPeer(B_ID)

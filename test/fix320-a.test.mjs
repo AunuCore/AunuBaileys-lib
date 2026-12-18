@@ -356,7 +356,7 @@ test('HB-676 add. 43: then() results from onStoreFailure and onEvict stay isolat
 	})
 	const evictPk = await evictAlice.encryptForPeer('bob', new TextEncoder().encode('hello'))
 	await evictBob.decryptFromPeer('alice', evictPk.kind, evictPk.body)
-	const genuine = await evictBobStore.loadSession('alice.1')
+	const genuine = await evictBobStore.loadSession('alice.0')
 	for (let index = 0; index <= 2000; index += 1) {
 		await evictStore.saveSession(`a${index}.1`, genuine)
 	}
@@ -407,7 +407,9 @@ test('HB-982 add. 24: Mex payloads are length-capped and approval attrs are budg
 	assert.equal(emits.length, 1)
 	notifications.dispose()
 
-	const attrs = {}
+	// HB-849 add. 36: a jid-less approval record is omitted, so
+	// the budgeted entry states its requester first.
+	const attrs = { jid: '628111@s.whatsapp.net' }
 	for (let index = 0; index < 5000; index += 1) {
 		attrs[`k${index}`] = 'v'
 	}

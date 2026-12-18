@@ -42,10 +42,10 @@ export interface MediaDownloadInspection {
 export declare const getMediaType: (input: unknown) => MediaType | undefined;
 export declare const inspectMediaDownload: (input: unknown) => MediaDownloadInspection;
 export interface ComputedVideoMetadata {
-    /** Whole seconds for stamping (the exact duration rounded up, never understated). */
-    seconds: number;
-    /** Exact duration in seconds from the container's timescale. */
-    durationSeconds: number;
+    /** Whole seconds for stamping (the exact duration rounded up, never understated), when a stampable duration computed. */
+    seconds?: number;
+    /** Exact duration in seconds from the container's timescale, when a stampable duration computed. */
+    durationSeconds?: number;
     width: number;
     height: number;
 }
@@ -73,6 +73,11 @@ export declare const computeAudioDurationSeconds: (input: unknown) => number | u
  * dimensions — the facts a video builder stamps as
  * seconds/width/height. Undefined when the bytes
  * carry no usable moov or no dimensioned track.
+ * HB-1073 addendum 14: a duration that is absent or
+ * leaves the uint32 stamp domain is omitted (the
+ * addendum 1 discipline), never a reason to discard
+ * dimensions the same bytes prove — the two
+ * exported metadata answers must agree.
  */
 export declare const computeVideoMetadata: (input: unknown) => ComputedVideoMetadata | undefined;
 /**

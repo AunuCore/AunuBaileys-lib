@@ -61,7 +61,7 @@ const genuineSenderState = async () => {
 	const receiver = new EngineSignalProvider(receiverStore)
 	const { distributionMessage } = await sender.createGroupSession(GROUP)
 	await receiver.processGroupDistribution(GROUP, '628111', distributionMessage)
-	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628111.1`)
+	const state = await receiverStore.loadSenderKeyState(`peer:${GROUP}:628111.0`)
 	assert.ok(state)
 	return state
 }

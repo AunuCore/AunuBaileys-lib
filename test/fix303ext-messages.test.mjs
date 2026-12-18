@@ -321,11 +321,11 @@ test('HB-549 add.4: a group send to a LID-only member encrypts under the live PN
 	const { signal, port, service } = makeStubService()
 	port.identity.link(PN_JID, LID_JID)
 	// The only live 1:1 session is under the canonical PN peer id.
-	signal.sessionPeerIds = new Set([PN_ID])
+	signal.sessionPeerIds = new Set([`${PN_ID}.0`])
 	const sent = await service.send(GROUP, { text: 'grup' }, { groupMembers: [LID_JID] })
 	assert.equal(sent.chatId, GROUP)
 	assert.equal(port.messagesTo(LID_JID).length, 1, 'the distribution stanza left for the LID-named member')
-	assert.ok(signal.encryptPeerIds.includes(PN_ID), 'the distribution was encrypted under the canonical peer id')
+	assert.ok(signal.encryptPeerIds.includes(`${PN_ID}.0`), 'the distribution was encrypted under the canonical peer id')
 	assert.ok(!signal.encryptPeerIds.includes('111222333'), 'the raw LID peer id was never used for a session lookup')
 	assert.equal(service.deadLetters().length, 0, 'no dead letter for a member whose canonical session is alive')
 	service.dispose()

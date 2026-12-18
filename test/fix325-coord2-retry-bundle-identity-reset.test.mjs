@@ -223,16 +223,21 @@ test('item 278: an identity-changed bundle resets the session and injects before
 	service.dispose()
 })
 
-test('item 278: a bundle registration mismatch resets before the first injection', async () => {
+test('item 278: a bundle registration mismatch injects first and resets only on the identity verdict (HB-614 add. 22)', async () => {
 	const { signal, port, service } = makeService()
 	signal.storedRegistrationId = 1111
 	const sent = await service.send(B_JID, { text: 'tersimpan' })
 	const framesBefore = port.messagesTo(B_JID).length
 	port.inject(retryReceiptWithBundle(sent.id, 4242))
 	await waitFor(() => port.messagesTo(B_JID).length === framesBefore + 1, 'the re-send leaves')
-	assert.ok(signal.resetPeerIds.includes(B_SLOT), 'the mismatched session was reset')
+	// HB-614 add. 22 (3.0.28): the bundle is injected first;
+	// a registration disagreement alone no longer resets —
+	// the engine rebuilds the session from the validated
+	// bundle, and only its identity-changed verdict (the
+	// sibling test below) draws the reset + re-injection.
+	assert.deepEqual(signal.resetPeerIds, [], 'no pre-reset on unvalidated registration evidence')
 	assert.deepEqual(signal.bundleLanded, [B_SLOT], 'the bundle landed')
-	assert.equal(signal.bundleAttempts.length, 1, 'the reset ran first, so the single injection landed')
+	assert.equal(signal.bundleAttempts.length, 1, 'the single injection landed')
 	service.dispose()
 })
 

@@ -91,7 +91,7 @@ const providerWithMutated = async (store, address, mutate) => {
 test('HB-636 add. 24: closed-only record is no-session for encrypt, unknown to peerSessionInfo, still decrypts', async () => {
 	const { a, b, sa } = await signalPair()
 	const first = await encPeer(a, '628222', 'm0')
-	await mutateSession(sa, '628222.1', (record) => {
+	await mutateSession(sa, '628222.0', (record) => {
 		for (const entry of Object.values(record._sessions)) {
 			entry.indexInfo.closed = 1700000000000
 		}
@@ -130,14 +130,14 @@ test('HB-636 add. 25: non-canonical base64 in a group distribution is refused', 
 
 test('HB-636 add. 26: peerSessionInfo binds indexInfo.baseKey; fractional closed is corrupt', async () => {
 	const mismatched = await signalPair()
-	const mismatchedA = await providerWithMutated(mismatched.sa, '628222.1', (record) => {
+	const mismatchedA = await providerWithMutated(mismatched.sa, '628222.0', (record) => {
 		const entry = Object.values(record._sessions)[0]
 		entry.indexInfo.baseKey = Buffer.from(new Uint8Array(33).fill(9)).toString('base64')
 	})
 	assert.equal(await mismatchedA.peerSessionInfo('628222'), undefined)
 
 	const fractional = await signalPair()
-	const fractionalA = await providerWithMutated(fractional.sa, '628222.1', (record) => {
+	const fractionalA = await providerWithMutated(fractional.sa, '628222.0', (record) => {
 		for (const entry of Object.values(record._sessions)) {
 			entry.indexInfo.closed = 1.5
 		}
@@ -181,7 +181,7 @@ test('HB-636 add. 27: non-canonical base64 in a group envelope is refused', asyn
 
 test('HB-636 add. 28: non-canonical session map keys and distribution snapshots are refused', async () => {
 	const { sa } = await signalPair()
-	const a = await providerWithMutated(sa, '628222.1', (record) => {
+	const a = await providerWithMutated(sa, '628222.0', (record) => {
 		const [key, entry] = Object.entries(record._sessions)[0]
 		record._sessions = { [key + '=']: entry }
 	})
@@ -215,12 +215,12 @@ test('HB-1015 add. 11: memory-store load/remove mirror the save identifier guard
 	await assert.rejects(() => store.loadSession(' '), hasCode('signal/invalid-record'))
 	await assert.rejects(() => store.loadPreKey('1'), hasCode('signal/invalid-record'))
 	const { sa } = await signalPair()
-	await store.saveSession('628222.1', await sa.loadSession('628222.1'))
+	await store.saveSession('628222.0', await sa.loadSession('628222.0'))
 	await assert.rejects(() => store.removeSession({}), hasCode('signal/invalid-record'))
-	assert.ok((await store.loadSession('628222.1')) !== undefined)
+	assert.ok((await store.loadSession('628222.0')) !== undefined)
 	await assert.rejects(() => store.loadPeerIdentity(''), hasCode('signal/invalid-record'))
-	await store.removeSession('628222.1')
-	assert.equal(await store.loadSession('628222.1'), undefined)
+	await store.removeSession('628222.0')
+	assert.equal(await store.loadSession('628222.0'), undefined)
 })
 
 test('HB-1015 add. 14: memory-store signed/sender load-remove residue mirrors save guards', async () => {
@@ -280,9 +280,9 @@ test('HB-1015 add. 15: adapter load/remove mirror the save identifier guards', a
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	await assert.rejects(() => auth.signalStore.loadSession(' '), hasCode('auth-state/invalid-id'))
 	const { sa } = await signalPair()
-	await auth.signalStore.saveSession('628222.1', await sa.loadSession('628222.1'))
+	await auth.signalStore.saveSession('628222.0', await sa.loadSession('628222.0'))
 	await assert.rejects(() => auth.signalStore.removeSession(''), hasCode('auth-state/invalid-id'))
-	assert.ok((await auth.signalStore.loadSession('628222.1')) !== undefined)
+	assert.ok((await auth.signalStore.loadSession('628222.0')) !== undefined)
 	await assert.rejects(() => auth.signalStore.loadPeerIdentity('x'.repeat(2000)), hasCode('auth-state/invalid-id'))
 	await assert.rejects(() => auth.signalStore.loadSenderKeyState(' '), hasCode('auth-state/invalid-id'))
 	await assert.rejects(() => auth.signalStore.loadRetiredSenderKeyIds(''), hasCode('auth-state/invalid-id'))
@@ -290,8 +290,8 @@ test('HB-1015 add. 15: adapter load/remove mirror the save identifier guards', a
 	// bogus ids keep the add. 15 refusal.
 	await auth.signalStore.removePreKey(0)
 	await assert.rejects(() => auth.signalStore.removePreKey(-1), hasCode('auth-state/invalid-id'))
-	await auth.signalStore.removeSession('628222.1')
-	assert.equal(await auth.signalStore.loadSession('628222.1'), undefined)
+	await auth.signalStore.removeSession('628222.0')
+	assert.equal(await auth.signalStore.loadSession('628222.0'), undefined)
 })
 
 test('HB-1015 add. 16: stored pre-key records outside the save id domain never load', async () => {

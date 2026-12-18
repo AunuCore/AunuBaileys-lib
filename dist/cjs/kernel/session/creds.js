@@ -9,6 +9,7 @@
 // is designed out by this boundary.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.MemoryCredsStore = exports.isFarFuturePairingWindowStart = exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = exports.sameCredentialsSnapshot = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = exports.MAX_PAIRING_ATTEMPTS = exports.MAX_EPOCH_SECONDS = exports.MAX_APP_STATE_COLLECTIONS = exports.MAX_APP_STATE_SYNC_KEYS = void 0;
+const node_crypto_1 = require("node:crypto");
 const jid_js_1 = require("../codec/jid.js");
 const errors_js_1 = require("../errors.js");
 const safe_render_js_1 = require("../safe-render.js");
@@ -232,14 +233,44 @@ const requireCanonicalBase64 = (value, label, minBytes, maxBytes) => {
 // boundary and persist; zero material is refused as the
 // corruption it is. Compared by index over the intrinsic
 // view, like sameKeyBytes below.
-const assertMaterialNotAllZero = (bytes, label) => {
+// HB-974 addendum 71: the symmetric-secret guard
+// refused only the all-zero fill, but a uniform fill of
+// ANY byte (0x07 × 32, say) is the same public constant
+// — an advSecretKey or app-state keyData of one repeated
+// byte derives its working keys from a value anyone can
+// compute, exactly like the zero fill. Symmetric secrets
+// at this boundary refuse every all-same-byte fill, in
+// normalize and snapshot alike (the signal boundary's
+// addendum 68 family, closed there for signal material
+// only).
+const assertSymmetricSecretNotUniformFill = (bytes, label) => {
     const length = intrinsicByteLength(bytes);
-    for (let index = 0; index < length; index += 1) {
-        if (bytes[index] !== 0) {
+    if (length === 0) {
+        return;
+    }
+    const first = bytes[0];
+    for (let index = 1; index < length; index += 1) {
+        if (bytes[index] !== first) {
             return;
         }
     }
-    throw new errors_js_1.SessionError('bad-credentials', `credentials.${label} must not be all-zero key material`);
+    throw new errors_js_1.SessionError('bad-credentials', `credentials.${label} must not be uniform-fill key material`);
+};
+// HB-974 addendum 70: the all-zero refusal above judges
+// private keys by exact zeros, but X25519 clamps before
+// it derives — the zero key's clamp twins (byte 0 in
+// 1..7, byte 31 in {0x40, 0x80, 0xc0}) derive the zero
+// key's own public key, and a uniform-fill private key
+// derives a public key from a public constant. Both
+// passed pair consistency and persisted as identities
+// anyone can impersonate. Private keys at this boundary
+// take the kernel's publicly-derivable verdict (the
+// signal boundary's addendum 67/72 family), in
+// normalizePair and requirePairShape alike.
+const assertPrivateKeyNotPubliclyDerivable = (bytes, label) => {
+    if ((0, crypto_js_1.isPubliclyDerivableX25519PrivateKey)(bytes)) {
+        throw new errors_js_1.SessionError('bad-credentials', `credentials.${label} is publicly derivable key material, not a private key`);
+    }
 };
 /** HB-1035 addendum 14: validate and copy the app-state sync key records. */
 const normalizeAppStateSyncKeys = (raw) => {
@@ -276,8 +307,8 @@ const normalizeAppStateSyncKeys = (raw) => {
         const keyData = requireCanonicalBase64(hostRead(() => entry.keyData), `appStateSyncKeys[${index}].keyData`, APP_STATE_KEY_DATA_BYTES, APP_STATE_KEY_DATA_BYTES);
         // HB-974 addendum 58: canonical length is not
         // secrecy — a zero keyData derives public working
-        // keys (see assertMaterialNotAllZero).
-        assertMaterialNotAllZero(Buffer.from(keyData, 'base64'), `appStateSyncKeys[${index}].keyData`);
+        // keys (see assertSymmetricSecretNotUniformFill).
+        assertSymmetricSecretNotUniformFill(Buffer.from(keyData, 'base64'), `appStateSyncKeys[${index}].keyData`);
         const fingerprintRaw = hostRead(() => entry.fingerprint);
         const timestampRaw = hostRead(() => entry.timestamp);
         if (seenKeyIds.has(keyId)) {
@@ -297,6 +328,30 @@ const normalizeAppStateSyncKeys = (raw) => {
         keys.push(record);
     }
     return keys;
+};
+/**
+ * HB-593 addendum 8: the LT-hash fold over one collection's
+ * indexValueMap — each value MAC expanded with HMAC-SHA256
+ * blocks and added limb-wise (uint16, mod 2^16), mirroring
+ * the patcher's expandMac/mixHash. The fold is unkeyed (the
+ * HMAC key is the value MAC itself), so hash↔map coherence
+ * is decidable at this boundary without key material.
+ */
+const foldAppStateIndexValueMap = (mapEntries) => {
+    const hash = new Uint8Array(APP_STATE_HASH_BYTES);
+    const hashView = new DataView(hash.buffer);
+    for (const [, valueMac] of mapEntries) {
+        const mac = Buffer.from(valueMac, 'base64');
+        for (let block = 0; block < APP_STATE_HASH_BYTES / 32; block += 1) {
+            const expanded = (0, node_crypto_1.createHmac)('sha256', mac).update(new Uint8Array([block])).digest();
+            const expandedView = new DataView(expanded.buffer, expanded.byteOffset, expanded.byteLength);
+            for (let limb = 0; limb < 16; limb += 1) {
+                const at = block * 32 + limb * 2;
+                hashView.setUint16(at, (hashView.getUint16(at, false) + expandedView.getUint16(limb * 2, false)) & 0xffff, false);
+            }
+        }
+    }
+    return Buffer.from(hash);
 };
 /** HB-1035 addendum 14: validate and copy the app-state collection records. */
 const normalizeAppStateCollections = (raw) => {
@@ -362,6 +417,22 @@ const normalizeAppStateCollections = (raw) => {
             const indexMac = requireCanonicalBase64(mapKey, `appStateCollections.${name}.indexValueMap key`, APP_STATE_MAC_BYTES, APP_STATE_MAC_BYTES);
             const valueMac = requireCanonicalBase64(hostRead(() => mapRaw[mapKey]), `appStateCollections.${name}.indexValueMap value`, APP_STATE_MAC_BYTES, APP_STATE_MAC_BYTES);
             mapEntries.push([indexMac, valueMac]);
+        }
+        // HB-593 addendum 8: shape is not coherence. A hash
+        // that is not the fold of its own indexValueMap
+        // (store corruption, a migration artefact, a
+        // host-assembled record) seeded the patcher, whose
+        // next patch folded over the poisoned hash — and
+        // the same-version server snapshot that could heal
+        // it fork-refused against that hash, wedging the
+        // collection until another device advanced the
+        // server version. A version-0 record with entries
+        // is incoherent the same way (entries only exist
+        // after a patch). Heal like the ceiling base
+        // above: drop the entry so the next sync resyncs
+        // the collection from the server.
+        if ((version === 0 && mapEntries.length > 0) || !foldAppStateIndexValueMap(mapEntries).equals(Buffer.from(hash, 'base64'))) {
+            continue;
         }
         entries.push([name, { version, hash, indexValueMap: Object.fromEntries(mapEntries) }]);
     }
@@ -492,7 +563,10 @@ const normalizePair = (pair, label) => {
     // HB-974 addendum 58: a consistent pair can still be a
     // public one — the zero private key derives its own
     // matching public key, so consistency alone accepts it.
-    assertMaterialNotAllZero(normalized.privateKey, `${label}.private`);
+    // Addendum 70 widens the refusal to the whole
+    // publicly derivable family (clamp twins, uniform
+    // fill), which subsumes the exact-zero case.
+    assertPrivateKeyNotPubliclyDerivable(normalized.privateKey, `${label}.private`);
     assertPairConsistent(normalized, label);
     return normalized;
 };
@@ -672,8 +746,8 @@ const normalizeCredentials = (raw) => {
     if (advSecretKeyRaw !== undefined) {
         creds.advSecretKey = (0, exports.normalizeKeyMaterial)(advSecretKeyRaw, 32, 'advSecretKey');
         // HB-974 addendum 58: a zero adv secret is a public
-        // pairing secret (see assertMaterialNotAllZero).
-        assertMaterialNotAllZero(creds.advSecretKey, 'advSecretKey');
+        // pairing secret (see assertSymmetricSecretNotUniformFill).
+        assertSymmetricSecretNotUniformFill(creds.advSecretKey, 'advSecretKey');
     }
     if (accountDetailsRaw !== undefined) {
         // HB-717 add. 2: a 0-byte blob encoded to an empty base64
@@ -801,8 +875,10 @@ const requirePairShape = (pair, label) => {
     // HB-974 addendum 58: the snapshot boundary refuses the
     // zero private key normalizePair refuses — a rollback
     // snapshot must not carry material the normalization
-    // boundary rejects (the addendum 30 shape).
-    assertMaterialNotAllZero(pairCopy.privateKey, `${label}.private`);
+    // boundary rejects (the addendum 30 shape). Addendum
+    // 70: the same publicly-derivable family, judged on
+    // the copies handed back.
+    assertPrivateKeyNotPubliclyDerivable(pairCopy.privateKey, `${label}.private`);
     assertPairConsistent(pairCopy, label);
     return pairCopy;
 };
@@ -890,6 +966,34 @@ const snapshotCredentials = (creds) => {
             intrinsicByteLength(accountDetailsRaw) > MAX_ACCOUNT_DETAILS_BYTES)) {
         throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes within the size cap');
     }
+    if (pairingCodeRefRaw !== undefined &&
+        (!isByteArray(pairingCodeRefRaw) ||
+            intrinsicByteLength(pairingCodeRefRaw) === 0 ||
+            intrinsicByteLength(pairingCodeRefRaw) > MAX_ACCOUNT_DETAILS_BYTES)) {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
+    }
+    // HB-1004 addendum 339: the byte fields are copied at
+    // validation time, before the me getters below run —
+    // a host getter shrinking a resizable buffer between
+    // the length verdict above and the copy further down
+    // made the snapshot return a field its own boundary
+    // refuses (a 32-byte advSecretKey validating, then
+    // copying as 16). The copies are judged, never the
+    // live views again.
+    const advSecretKeyCopy = advSecretKeyRaw !== undefined ? copyBytes(advSecretKeyRaw) : undefined;
+    if (advSecretKeyCopy !== undefined && intrinsicByteLength(advSecretKeyCopy) !== 32) {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials.advSecretKey must be 32 bytes');
+    }
+    const accountDetailsCopy = accountDetailsRaw !== undefined ? copyBytes(accountDetailsRaw) : undefined;
+    if (accountDetailsCopy !== undefined &&
+        (intrinsicByteLength(accountDetailsCopy) === 0 || intrinsicByteLength(accountDetailsCopy) > MAX_ACCOUNT_DETAILS_BYTES)) {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials.accountDetails must be non-empty bytes within the size cap');
+    }
+    const pairingCodeRefCopy = pairingCodeRefRaw !== undefined ? copyBytes(pairingCodeRefRaw) : undefined;
+    if (pairingCodeRefCopy !== undefined &&
+        (intrinsicByteLength(pairingCodeRefCopy) === 0 || intrinsicByteLength(pairingCodeRefCopy) > MAX_ACCOUNT_DETAILS_BYTES)) {
+        throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
+    }
     const copy = {
         identityKey: {
             publicKey: copyBytes(identityPair.publicKey),
@@ -930,14 +1034,14 @@ const snapshotCredentials = (creds) => {
         }
         copy.me = { id: meId, ...(meName !== undefined ? { name: meName } : {}) };
     }
-    if (advSecretKeyRaw) {
-        copy.advSecretKey = copyBytes(advSecretKeyRaw);
-        // HB-974 addendum 58: the snapshot boundary refuses
-        // the zero adv secret normalize refuses.
-        assertMaterialNotAllZero(copy.advSecretKey, 'advSecretKey');
+    if (advSecretKeyCopy !== undefined) {
+        copy.advSecretKey = advSecretKeyCopy;
+        // HB-974 addenda 58/71: the snapshot boundary refuses
+        // the uniform-fill adv secret normalize refuses.
+        assertSymmetricSecretNotUniformFill(copy.advSecretKey, 'advSecretKey');
     }
-    if (accountDetailsRaw) {
-        copy.accountDetails = copyBytes(accountDetailsRaw);
+    if (accountDetailsCopy !== undefined) {
+        copy.accountDetails = accountDetailsCopy;
     }
     if (pairingCodeRaw !== undefined) {
         // HB-982 addendum 27: a pairing code is a short code, not a blob.
@@ -964,13 +1068,8 @@ const snapshotCredentials = (creds) => {
     // normalization boundary rejects (the addendum 30
     // shape).
     assertAdvSecretNotPrivateKey(copy.advSecretKey, [identityPair, noisePair, copy.pairingEphemeralKeyPair]);
-    if (pairingCodeRefRaw !== undefined) {
-        if (!isByteArray(pairingCodeRefRaw) ||
-            intrinsicByteLength(pairingCodeRefRaw) === 0 ||
-            intrinsicByteLength(pairingCodeRefRaw) > MAX_ACCOUNT_DETAILS_BYTES) {
-            throw new errors_js_1.SessionError('bad-credentials', 'credentials.pairingCodeRef must be non-empty bytes within the size cap');
-        }
-        copy.pairingCodeRef = copyBytes(pairingCodeRefRaw);
+    if (pairingCodeRefCopy !== undefined) {
+        copy.pairingCodeRef = pairingCodeRefCopy;
     }
     if (pairingCodeGeneratedAtRaw !== undefined) {
         if (!isEpochMs(pairingCodeGeneratedAtRaw)) {
@@ -1241,7 +1340,16 @@ class MemoryCredsStore {
     stored;
     pairingWindow;
     async loadPairingWindow() {
-        return this.pairingWindow ? { ...this.pairingWindow } : undefined;
+        if (!this.pairingWindow) {
+            return undefined;
+        }
+        // HB-907 addendum 4: the load domain mirrors the save
+        // domain — a window stored lawfully becomes far-future
+        // when the clock rolls back past the skew bound, and
+        // returning it verbatim handed the machine a start the
+        // save boundary refuses as corrupt. The adapter load
+        // already refuses it (addendum 3); this store does too.
+        return assertPairingWindowShape({ ...this.pairingWindow });
     }
     async savePairingWindow(window) {
         const snapshot = assertPairingWindowShape(window);

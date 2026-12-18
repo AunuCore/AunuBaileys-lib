@@ -30,7 +30,7 @@ const validRaw = () => {
 
 const syncKey = (index) => ({
 	keyId: Buffer.from([index]).toString('base64'),
-	keyData: Buffer.alloc(32, index).toString('base64')
+	keyData: Buffer.from(Array.from({ length: 32 }, (_, i) => (index + i * 7) & 0xff)).toString('base64')
 })
 
 test('HB-1004 add.265: a length getter flipping past the cap cannot smuggle extra sync keys', () => {

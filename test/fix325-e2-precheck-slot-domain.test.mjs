@@ -187,7 +187,7 @@ const slotRig = async (mutate) => {
 	assert.equal(m3.kind, 'msg')
 	// Decrypting m3 first buffers slots 0 and 1 at counter 2.
 	assert.equal(dec.decode(await b.decryptFromPeer(A_PEER, 'msg', m3.body)), 'm3')
-	const genuine = await bBase.loadSession(`${A_PEER}.1`)
+	const genuine = await bBase.loadSession(`${A_PEER}.0`)
 	assert.ok(genuine)
 	const record = JSON.parse(genuine)
 	const chain = receivingChainOf(record)

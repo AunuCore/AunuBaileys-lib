@@ -113,6 +113,86 @@ export const deriveX25519PublicKey = (privateKey) => {
         throw new SessionError('bad-key-material', 'an X25519 private key could not be used to derive its public key');
     }
 };
+/**
+ * HB-974 addenda 67/70/72: an X25519 private key whose
+ * clamped scalar is publicly known derives a public key
+ * anyone can compute, so its pair proof proves nothing.
+ * Two families qualify: the clamp-zero family (byte 0's
+ * low three bits and every bit but 254 clear — the clamp
+ * lands on 2^254, the all-zero key and its twins) and
+ * uniform fill (all 32 bytes one repeated corruption
+ * byte). A genuine random key lands in neither family
+ * with overwhelming probability, so refusing both never
+ * refuses healthy material. One predicate, judged on an
+ * intrinsic copy, so the creds, signal and provider
+ * boundaries all take the same verdict.
+ */
+export const isPubliclyDerivableX25519PrivateKey = (privateKey) => {
+    try {
+        if (intrinsicLength(privateKey) !== 32)
+            return false;
+        const bytes = copyKeyBytes(privateKey);
+        const first = bytes[0];
+        if (bytes.every((byte) => byte === first)) {
+            return true;
+        }
+        if ((first & 0xf8) !== 0)
+            return false;
+        for (let index = 1; index < 31; index += 1) {
+            if (bytes[index] !== 0)
+                return false;
+        }
+        return (bytes[31] & 0x3f) === 0;
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * HB-974 addenda 73/74: the twist u-coordinates 5, 325
+ * and 394 are points no genuine X25519 key pair owns —
+ * they sit on the quadratic twist, not the curve — yet
+ * DH against them answers a non-zero secret, so the
+ * all-zero rejection never fires. A peer naming one as
+ * its public key is not holding a private half; the
+ * canonical blacklist refuses the point itself. The
+ * verdict normalises first (bit 255 masked, u >= p
+ * reduced by p — the same reduction X25519 applies), so
+ * non-canonical spellings of a blacklisted point take
+ * the same verdict as the canonical one.
+ */
+const BLACKLISTED_U_COORDINATES = new Set([5, 325, 394]);
+export const isBlacklistedCurvePoint = (uCoordinate) => {
+    try {
+        if (intrinsicLength(uCoordinate) !== 32)
+            return false;
+        const u = copyKeyBytes(uCoordinate);
+        u[31] = u[31] & 0x7f;
+        // p = 2^255 - 19, little-endian 0xed, 0xff.., 0x7f.
+        // u >= p reduces to u - p, which is below 19, so
+        // only byte 0 survives the subtraction.
+        let atOrAboveP = u[31] === 0x7f;
+        if (atOrAboveP) {
+            for (let index = 30; index >= 1; index -= 1) {
+                if (u[index] !== 0xff) {
+                    atOrAboveP = false;
+                    break;
+                }
+            }
+        }
+        if (atOrAboveP && u[0] >= 0xed) {
+            return BLACKLISTED_U_COORDINATES.has(u[0] - 0xed);
+        }
+        for (let index = 2; index < 32; index += 1) {
+            if (u[index] !== 0)
+                return false;
+        }
+        return BLACKLISTED_U_COORDINATES.has(u[0] | (u[1] << 8));
+    }
+    catch {
+        return false;
+    }
+};
 const privateKeyObject = (crv, pair) => {
     return createPrivateKey({ key: jwkFromRaw(crv, pair.publicKey, pair.privateKey), format: 'jwk' });
 };
@@ -169,10 +249,22 @@ export const x25519SharedSecret = (own, peerPublic) => {
     if (!consistent) {
         throw new SessionError('bad-key-material', 'the own X25519 private key is not the pair of its public key');
     }
+    // HB-974 addendum 73: the twist points u=5/325/394
+    // complete DH with a non-zero secret, so the
+    // OpenSSL rejection below never fires for them — a
+    // peer ephemeral naming one finished the handshake
+    // over a point nobody holds the private half of.
+    // Refuse the canonical blacklist on the judged copy
+    // before any DH runs, with the same dh-failed
+    // verdict an invalid point takes.
+    const peerCopy = copyKeyBytes(peerPublic);
+    if (isBlacklistedCurvePoint(peerCopy)) {
+        throw new SessionError('dh-failed', 'X25519 key agreement failed — the peer public key is not a valid curve point');
+    }
     try {
         return diffieHellman({
             privateKey: privateKeyObject('X25519', ownCopy),
-            publicKey: publicKeyObject('X25519', copyKeyBytes(peerPublic))
+            publicKey: publicKeyObject('X25519', peerCopy)
         });
     }
     catch {

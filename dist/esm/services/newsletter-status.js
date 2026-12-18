@@ -35,6 +35,7 @@ import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { SERVER_JID, assertIqOk, attrOf, childOf, isCleanIdentifier, iterateChildren, stanzaErrorOf, textOf } from './iq.js';
 import { buildMessageProto, contentKindOf, parseMessageProto } from './message-proto.js';
 import { assertSendableMedia, generateMessageId } from './messages.js';
+import { NewsletterService } from './newsletter.js';
 // ---- guards -----------------------------------------------------------------
 const fail = (code, message, context) => {
     throw new KernelError(`newsletter-status/${code}`, message, context);
@@ -1176,6 +1177,35 @@ export const makeNewsletterStatusSender = (port) => {
             const node = buildChannelStatusPublishNode(input);
             await handoff(() => port.sendNode(node));
             return node;
+        }
+    };
+};
+/**
+ * Wire the channel-status send and receive surfaces in one
+ * call (batch 3.0.28 feature allocation): the status
+ * service's metadata gate is fed by a NewsletterService
+ * over the same session port, and the receiver subscribes
+ * to inbound channel-status stanzas. start()/dispose()
+ * drive both halves; the two halves stay reachable for
+ * hosts that want only one direction.
+ */
+export const makeChannelStatus = (port, options = {}) => {
+    const newsletters = new NewsletterService(port);
+    const service = new ChannelStatusService(port, (jid) => newsletters.getNewsletterMetadata(jid), options.bus);
+    const receiver = new ChannelStatusReceiver(port, options.receiverBus);
+    return {
+        name: 'channel-status',
+        service,
+        receiver,
+        start: () => {
+            newsletters.start();
+            service.start();
+            receiver.start();
+        },
+        dispose: () => {
+            receiver.dispose();
+            service.dispose();
+            newsletters.dispose();
         }
     };
 };

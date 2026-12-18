@@ -137,7 +137,7 @@ await sessionA.processPeerBundle('628222', {
 		oneTimePreKey: { keyId: rawBundle.preKeys[0].keyId, publicKey: rawBundle.preKeys[0].keyPair.publicKey }
 	})
 	await sessionA.encryptForPeer('628222', new TextEncoder().encode('seed'))
-	result.sessions = [{ address: '62812.1', serialized: await sessionSa.loadSession('628222.1') }]
+	result.sessions = [{ address: '62812.1', serialized: await sessionSa.loadSession('628222.0') }]
 	result.peerIdentities = [{ identifier: '62812.1', identityKey: pub33() }]
 	// HB-625 add. 12: a normal migration carries a consistent
 	// sender-key state, so the signing pair is a genuine one (a
@@ -146,7 +146,7 @@ await sessionA.processPeerBundle('628222', {
 	const signing = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 	result.senderKeys = [
 		{
-			stateKey: 'g:62812.1',
+			stateKey: 'peer:120363001@g.us:62812.1',
 			state: senderState({ signingPublicKey: signing.publicKey, signingPrivateKey: signing.privateKey })
 		}
 	]
