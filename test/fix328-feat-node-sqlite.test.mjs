@@ -6,12 +6,22 @@
 // with no third-party package.
 
 import assert from 'node:assert/strict'
-import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+
+// node:sqlite ships with Node >= 22.5; the library keeps
+// no hard import (the handle is injected), so on older
+// runtimes this end-to-end test skips instead of failing
+// module resolution.
+let DatabaseSync
+try {
+	;({ DatabaseSync } = await import('node:sqlite'))
+} catch {
+	DatabaseSync = undefined
+}
 
 import { makeNodeSqliteClient, useSqliteAuthState } from '../dist/esm/store/index.js'
 
-test('feat: makeNodeSqliteClient drives the sqlite auth state end to end', async () => {
+test('feat: makeNodeSqliteClient drives the sqlite auth state end to end', { skip: DatabaseSync === undefined ? 'node:sqlite unavailable on this runtime' : false }, async () => {
 	const database = new DatabaseSync(':memory:')
 	try {
 		const auth = useSqliteAuthState(makeNodeSqliteClient(database))
