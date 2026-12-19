@@ -50,6 +50,54 @@ const FILE_NAME_CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e
 const fail = (code, message, details = {}) => {
     throw new errors_js_1.KernelError(`sticker-pack/${code}`, message, details);
 };
+// HB-1004 addendum 350: typeof alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — a dead
+// upload/convert port reported a port failure where an absent
+// port takes the invalid-request / invalid-sticker verdict.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+// HB-1004 addendum 350: the shape probes ran unguarded —
+// Array.isArray and instanceof run a revoked proxy's
+// getPrototypeOf trap and throw raw, past every structured
+// verdict this builder owes.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+const isBytesValue = (value) => {
+    try {
+        return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+/** One host-object field read under guard: a throwing accessor answers the site's structured refusal, never a raw throw (HB-1004 addendum 350). */
+const hostRead = (read, what) => {
+    try {
+        return read();
+    }
+    catch (error) {
+        if (error instanceof errors_js_1.KernelError) {
+            throw error;
+        }
+        return fail('invalid-request', `${what} could not be read (an accessor threw)`);
+    }
+};
 const sanitizePortTimeoutMs = (value) => {
     if (value === undefined) {
         return DEFAULT_PORT_TIMEOUT_MS;
@@ -129,6 +177,28 @@ const crc32 = (bytes) => {
     }
     return (crc ^ 0xffffffff) >>> 0;
 };
+/** Plain-file-name domain ceiling for a ZIP entry name, the tree's shared file-name bound. */
+const MAX_ENTRY_NAME_LENGTH = 255;
+/** General-purpose bit 11: the entry name is UTF-8, not CP437 (HB-982 addendum 184). */
+const ZIP_UTF8_NAME_FLAG = 0x0800;
+/**
+ * HB-982 addendum 183: an entry name takes the
+ * plain-file-name domain the pack id already takes — an
+ * empty, duplicate, separator-bearing or control-bearing
+ * name used to ride into the archive, where a naive
+ * extractor writes a traversal entry outside its target
+ * directory or picks one of two same-named entries. A
+ * lone surrogate is not well-formed text a file name can
+ * carry (the run-3047 note absorbed here).
+ */
+const isPlainEntryName = (name) => name.trim().length > 0 &&
+    name.length <= MAX_ENTRY_NAME_LENGTH &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    !FILE_NAME_CONTROL.test(name) &&
+    !(0, safe_render_js_1.hasLoneSurrogate)(name);
 /**
  * Bundle named entries into a stored-method (uncompressed)
  * ZIP — the recorded pack container. Entry order is the
@@ -139,9 +209,9 @@ const crc32 = (bytes) => {
  * over-domain value used to wrap into a corrupt header.
  */
 const buildStoredZip = (entries) => {
-    if (!Array.isArray(entries) || entries.length > 0xffff) {
+    if (!isArrayValue(entries) || entries.length > 0xffff) {
         return fail('invalid-zip', 'a stored ZIP carries at most 65535 entries', {
-            count: Array.isArray(entries) ? entries.length : 'unknown'
+            count: isArrayValue(entries) ? entries.length : 'unknown'
         });
     }
     const encoder = new TextEncoder();
@@ -155,17 +225,42 @@ const buildStoredZip = (entries) => {
             fail('invalid-zip', 'a stored ZIP offset exceeds the uint32 header domain');
         }
     };
+    const seenNames = new Set();
     for (const entry of entries) {
-        if (!entry || typeof entry.name !== 'string' || !(entry.bytes instanceof Uint8Array)) {
+        // HB-1004 addendum 350: entry fields are read under
+        // guard — a revoked entry or bytes proxy threw raw
+        // out of the name/bytes probes.
+        let entryNameRaw;
+        let entryBytesRaw;
+        try {
+            entryNameRaw = entry?.name;
+            entryBytesRaw = entry?.bytes;
+        }
+        catch {
             return fail('invalid-zip', 'stored ZIP entries need a name and bytes');
         }
-        const nameBytes = encoder.encode(entry.name);
+        if (typeof entryNameRaw !== 'string' || !isBytesValue(entryBytesRaw)) {
+            return fail('invalid-zip', 'stored ZIP entries need a name and bytes');
+        }
+        const entryName = entryNameRaw;
+        if (!isPlainEntryName(entryName) || seenNames.has(entryName)) {
+            return fail('invalid-zip', 'a stored ZIP entry name must be a distinct plain file name');
+        }
+        seenNames.add(entryName);
+        const nameBytes = encoder.encode(entryName);
         if (nameBytes.byteLength > 0xffff) {
             return fail('invalid-zip', 'a stored ZIP entry name exceeds the uint16 header domain', {
                 nameBytes: nameBytes.byteLength
             });
         }
-        const entryBytes = (0, safe_render_js_1.copyIntrinsicBytes)(entry.bytes);
+        // HB-982 addendum 184: without bit 11 a ZIP reader
+        // decodes the name as CP437 — a UTF-8 name written
+        // without the flag surfaced as mojibake, so the
+        // tray entry the proto names was never found. The
+        // flag is per entry: a pure-ASCII name keeps the
+        // plain header its bytes already describe.
+        const nameFlags = nameBytes.some((byte) => byte >= 0x80) ? ZIP_UTF8_NAME_FLAG : 0;
+        const entryBytes = (0, safe_render_js_1.copyIntrinsicBytes)(entryBytesRaw);
         if (entryBytes.byteLength > 0xffffffff) {
             return fail('invalid-zip', 'a stored ZIP entry exceeds the uint32 header domain');
         }
@@ -173,6 +268,7 @@ const buildStoredZip = (entries) => {
         const local = new DataView(new ArrayBuffer(30));
         local.setUint32(0, 0x04034b50, true);
         local.setUint16(4, 20, true);
+        local.setUint16(6, nameFlags, true);
         local.setUint16(8, 0, true);
         local.setUint16(10, 0, true);
         local.setUint16(12, 0x21, true);
@@ -188,6 +284,7 @@ const buildStoredZip = (entries) => {
         header.setUint32(0, 0x02014b50, true);
         header.setUint16(4, 20, true);
         header.setUint16(6, 20, true);
+        header.setUint16(8, nameFlags, true);
         header.setUint16(12, 0x21, true);
         header.setUint32(16, crc, true);
         header.setUint32(20, entryBytes.byteLength, true);
@@ -259,11 +356,14 @@ const toWebP = async (snapshot, convert, timeoutMs, what) => {
     if ((0, sticker_exif_js_1.isWebPBuffer)(snapshot)) {
         return snapshot;
     }
-    if (convert === undefined) {
+    // HB-1004 addendum 350: a present-but-dead conversion
+    // port is no conversion port — it used to surface as a
+    // port failure instead of the absent-port verdict.
+    if (!isLiveFunction(convert)) {
         return fail('invalid-sticker', `${what} is not WebP and no conversion port was supplied`);
     }
     const convertedRaw = await awaitPortBounded(() => convert((0, safe_render_js_1.copyIntrinsicBytes)(snapshot)), timeoutMs, `${what} conversion`);
-    if (!(convertedRaw instanceof Uint8Array)) {
+    if (!isBytesValue(convertedRaw)) {
         return fail('invalid-sticker', `${what} conversion did not produce WebP bytes`);
     }
     // HB-1004 addendum 342: the port's answer is snapshotted
@@ -276,7 +376,7 @@ const toWebP = async (snapshot, convert, timeoutMs, what) => {
     return converted;
 };
 const reqUploadBytes = (value, what) => {
-    if (!(value instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(value) !== 32) {
+    if (!isBytesValue(value) || (0, safe_render_js_1.intrinsicByteLength)(value) !== 32) {
         return fail('invalid-upload', `${what} must be exactly 32 bytes`);
     }
     return (0, safe_render_js_1.copyIntrinsicBytes)(value);
@@ -324,36 +424,64 @@ const buildStickerPack = async (request, ports) => {
     if (!request || typeof request !== 'object') {
         return fail('invalid-request', 'buildStickerPack requires a request object');
     }
-    if (!ports || typeof ports !== 'object' || !ports.upload || typeof ports.upload.uploadMedia !== 'function') {
+    // HB-1004 addendum 350: the port and request fields are
+    // snapshotted under guard and the upload method pinned
+    // once — a revoked ports object threw raw out of the
+    // typeof gate, and a revoked uploadMedia passed typeof
+    // only to report a port failure at call time. A dead
+    // upload callable is no upload port.
+    const uploadPort = hostRead(() => ports?.upload, 'stickerPack ports');
+    const uploadMedia = hostRead(() => (uploadPort && typeof uploadPort === 'object' ? uploadPort.uploadMedia : undefined), 'stickerPack ports');
+    if (!ports || typeof ports !== 'object' || !isLiveFunction(uploadMedia)) {
         return fail('invalid-request', 'buildStickerPack requires an upload port');
     }
-    const timeoutMs = sanitizePortTimeoutMs(ports.portTimeoutMs);
-    const name = reqPackText(request.name, 'stickerPack.name');
-    const publisher = reqPackText(request.publisher, 'stickerPack.publisher');
-    if (!Array.isArray(request.stickers) || request.stickers.length === 0) {
+    const pinnedUpload = uploadMedia;
+    const convertPort = hostRead(() => ports.convert, 'stickerPack ports');
+    const thumbnailPort = hostRead(() => ports.thumbnail, 'stickerPack ports');
+    const nowSecondsPort = hostRead(() => ports.nowSeconds, 'stickerPack ports');
+    const timeoutMs = sanitizePortTimeoutMs(hostRead(() => ports.portTimeoutMs, 'stickerPack ports'));
+    const name = reqPackText(hostRead(() => request.name, 'stickerPack request'), 'stickerPack.name');
+    const publisher = reqPackText(hostRead(() => request.publisher, 'stickerPack request'), 'stickerPack.publisher');
+    const stickersInput = hostRead(() => request.stickers, 'stickerPack request');
+    if (!isArrayValue(stickersInput) || stickersInput.length === 0) {
         return fail('invalid-request', 'stickerPack.stickers must be a non-empty array');
     }
-    if (request.stickers.length > exports.STICKER_PACK_MAX_STICKERS) {
+    if (stickersInput.length > exports.STICKER_PACK_MAX_STICKERS) {
         return fail('invalid-request', `a sticker pack carries at most ${exports.STICKER_PACK_MAX_STICKERS} stickers`, {
-            count: request.stickers.length
+            count: stickersInput.length
         });
     }
-    if (!(request.cover instanceof Uint8Array) || (0, safe_render_js_1.intrinsicByteLength)(request.cover) === 0) {
+    const coverInput = hostRead(() => request.cover, 'stickerPack request');
+    if (!isBytesValue(coverInput) || (0, safe_render_js_1.intrinsicByteLength)(coverInput) === 0) {
         return fail('invalid-request', 'stickerPack.cover (the tray icon) is required');
     }
     // HB-1004 addendum 342: every source is snapshotted
     // before the first judgement or await — caller or
     // port mutation during a later lane cannot split a
     // sticker's sha256 name from its ZIP entry.
-    const coverSnapshot = (0, safe_render_js_1.copyIntrinsicBytes)(request.cover);
+    const coverSnapshot = (0, safe_render_js_1.copyIntrinsicBytes)(coverInput);
     if (coverSnapshot.byteLength > exports.STICKER_PACK_MAX_COVER_BYTES) {
         return fail('invalid-request', `the tray icon exceeds the ${exports.STICKER_PACK_MAX_COVER_BYTES}-byte cap`);
     }
-    const stickerSources = request.stickers.map((source) => ({
-        bytes: source && source.bytes instanceof Uint8Array ? (0, safe_render_js_1.copyIntrinsicBytes)(source.bytes) : undefined,
-        emojis: source?.emojis
-    }));
-    const stickerPackId = request.stickerPackId === undefined ? (0, messages_js_1.generateMessageId)() : reqPackId(request.stickerPackId);
+    const stickerSources = stickersInput.map((source) => {
+        // HB-1004 addendum 350: a revoked sticker source reads
+        // as an unusable sticker (skipped), never a raw throw.
+        let sourceBytes;
+        let sourceEmojis;
+        try {
+            sourceBytes = source?.bytes;
+            sourceEmojis = source?.emojis;
+        }
+        catch {
+            return { bytes: undefined, emojis: undefined };
+        }
+        return {
+            bytes: isBytesValue(sourceBytes) ? (0, safe_render_js_1.copyIntrinsicBytes)(sourceBytes) : undefined,
+            emojis: sourceEmojis
+        };
+    });
+    const stickerPackIdInput = hostRead(() => request.stickerPackId, 'stickerPack request');
+    const stickerPackId = stickerPackIdInput === undefined ? (0, messages_js_1.generateMessageId)() : reqPackId(stickerPackIdInput);
     const trayIconFileName = `${stickerPackId}.webp`;
     // HB-1043 addendum 47: the clock is read and judged
     // before the first upload — a throwing or
@@ -361,7 +489,7 @@ const buildStickerPack = async (request, ports) => {
     // blob landed, orphaning it without a retry input.
     let mediaKeyTimestamp;
     try {
-        mediaKeyTimestamp = ports.nowSeconds !== undefined ? ports.nowSeconds() : Math.floor(Date.now() / 1000);
+        mediaKeyTimestamp = nowSecondsPort !== undefined ? nowSecondsPort() : Math.floor(Date.now() / 1000);
     }
     catch (error) {
         return fail('port-failed', 'the sticker pack clock failed', { reason: (0, errors_js_1.safeErrorMessage)(error) });
@@ -369,7 +497,7 @@ const buildStickerPack = async (request, ports) => {
     if (!Number.isSafeInteger(mediaKeyTimestamp) || mediaKeyTimestamp < 0 || mediaKeyTimestamp > MAX_EPOCH_SECONDS) {
         return fail('invalid-request', 'stickerPack.nowSeconds must return epoch seconds in the encoder domain');
     }
-    const cover = await toWebP(coverSnapshot, ports.convert, timeoutMs, 'stickerPack.cover');
+    const cover = await toWebP(coverSnapshot, convertPort, timeoutMs, 'stickerPack.cover');
     if (cover.byteLength > exports.STICKER_PACK_MAX_COVER_BYTES) {
         return fail('invalid-request', `the converted tray icon exceeds the ${exports.STICKER_PACK_MAX_COVER_BYTES}-byte cap`);
     }
@@ -384,7 +512,7 @@ const buildStickerPack = async (request, ports) => {
                 if (source.bytes === undefined || source.bytes.byteLength === 0) {
                     return undefined;
                 }
-                const webp = await toWebP(source.bytes, ports.convert, timeoutMs, 'stickerPack.stickers[]');
+                const webp = await toWebP(source.bytes, convertPort, timeoutMs, 'stickerPack.stickers[]');
                 if (webp.byteLength > exports.STICKER_PACK_MAX_STICKER_BYTES) {
                     return undefined;
                 }
@@ -407,18 +535,28 @@ const buildStickerPack = async (request, ports) => {
         }));
         for (const entry of settled) {
             if (entry !== undefined) {
-                prepared.push(entry);
+                // fix1417 (HB-795 addendum 86): dedupe by fileName
+                // first-wins, matching the wire encoder, so the ZIP
+                // never carries two entries under one name.
+                if (!prepared.some((kept) => kept.fileName === entry.fileName)) {
+                    prepared.push(entry);
+                }
             }
         }
     }
     if (prepared.length === 0) {
         return fail('invalid-sticker', 'no sticker survived validation or conversion');
     }
+    // fix1417 (HB-795 addendum 86): a tray icon named like a
+    // sticker would make the archive ambiguous on extraction.
+    if (prepared.some((entry) => entry.fileName === trayIconFileName)) {
+        return fail('invalid-sticker', 'sticker pack tray icon name collides with a sticker file name');
+    }
     const zip = (0, exports.buildStoredZip)([
         ...prepared.map((entry) => ({ name: entry.fileName, bytes: entry.bytes })),
         { name: trayIconFileName, bytes: cover }
     ]);
-    const uploadedRaw = await awaitPortBounded(() => ports.upload.uploadMedia((0, safe_render_js_1.copyIntrinsicBytes)(zip), { mediaType: 'sticker-pack' }), timeoutMs, 'sticker pack upload');
+    const uploadedRaw = await awaitPortBounded(() => pinnedUpload.call(uploadPort, (0, safe_render_js_1.copyIntrinsicBytes)(zip), { mediaType: 'sticker-pack' }), timeoutMs, 'sticker pack upload');
     const uploaded = verifyUploadDescriptor(uploadedRaw, zip, 'sticker-pack', 'stickerPack');
     const input = {
         stickerPackId,
@@ -439,13 +577,18 @@ const buildStickerPack = async (request, ports) => {
         // StickerPackOrigin.USER_CREATED (recorded enum).
         stickerPackOrigin: 2
     };
-    if (request.packDescription !== undefined) {
-        input.packDescription = request.packDescription;
+    const packDescriptionInput = hostRead(() => request.packDescription, 'stickerPack request');
+    if (packDescriptionInput !== undefined) {
+        input.packDescription = packDescriptionInput;
     }
-    if (request.caption !== undefined) {
-        input.caption = request.caption;
+    const captionInput = hostRead(() => request.caption, 'stickerPack request');
+    if (captionInput !== undefined) {
+        input.caption = captionInput;
     }
-    if (ports.thumbnail !== undefined) {
+    // HB-1004 addendum 350: a present-but-dead thumbnail port
+    // is no thumbnail port (the soft-absent outcome, judged
+    // up front instead of by a failed call).
+    if (isLiveFunction(thumbnailPort)) {
         // The recorded builder treats thumbnail failure as
         // non-fatal: the pack ships without thumbnail
         // facets rather than refusing whole. The port
@@ -453,15 +596,15 @@ const buildStickerPack = async (request, ports) => {
         // and a descriptor that fails verification is a
         // failure like any other — never stamped.
         try {
-            const thumbnailRaw = await awaitPortBounded(() => ports.thumbnail((0, safe_render_js_1.copyIntrinsicBytes)(cover)), timeoutMs, 'sticker pack thumbnail');
-            if (thumbnailRaw && thumbnailRaw.bytes instanceof Uint8Array && (0, safe_render_js_1.intrinsicByteLength)(thumbnailRaw.bytes) > 0) {
+            const thumbnailRaw = await awaitPortBounded(() => thumbnailPort((0, safe_render_js_1.copyIntrinsicBytes)(cover)), timeoutMs, 'sticker pack thumbnail');
+            if (thumbnailRaw && isBytesValue(thumbnailRaw.bytes) && (0, safe_render_js_1.intrinsicByteLength)(thumbnailRaw.bytes) > 0) {
                 const thumbnailBytes = (0, safe_render_js_1.copyIntrinsicBytes)(thumbnailRaw.bytes);
                 if (thumbnailBytes.byteLength > exports.STICKER_PACK_MAX_THUMBNAIL_BYTES) {
                     return fail('invalid-sticker', `the pack thumbnail exceeds the ${exports.STICKER_PACK_MAX_THUMBNAIL_BYTES}-byte cap`);
                 }
                 const height = reqThumbnailDimension(thumbnailRaw.height, 'stickerPack.thumbnailHeight');
                 const width = reqThumbnailDimension(thumbnailRaw.width, 'stickerPack.thumbnailWidth');
-                const thumbUploadedRaw = await awaitPortBounded(() => ports.upload.uploadMedia((0, safe_render_js_1.copyIntrinsicBytes)(thumbnailBytes), {
+                const thumbUploadedRaw = await awaitPortBounded(() => pinnedUpload.call(uploadPort, (0, safe_render_js_1.copyIntrinsicBytes)(thumbnailBytes), {
                     mediaType: 'thumbnail-sticker-pack',
                     mediaKey: (0, safe_render_js_1.copyIntrinsicBytes)(uploaded.mediaKey)
                 }), timeoutMs, 'sticker pack thumbnail upload');

@@ -22,6 +22,42 @@ export declare const isAllowedMediaHost: (hostname: string) => boolean;
 export declare const MAX_MEDIA_LOCATOR_LENGTH = 8192;
 export declare const isValidMediaDirectPath: (value: unknown) => value is string;
 /**
+ * HB-1035 addendum 50: a server-issued directPath carries its
+ * auth query (`?ccb=11-4&oh=...&oe=...`) — the media host
+ * refuses the bare path without it, and the donor concatenates
+ * the locator verbatim onto the allowlisted host. The plain
+ * predicate above rejects '?' outright (HB-1021 anti-smuggling
+ * for host-supplied locators), which refused every genuine
+ * external snapshot reference before any download. This variant
+ * judges the pathname by the plain rule and the query by a
+ * strict parameter shape: no fragment, no control/space, no
+ * backslash, well-formed percent-escapes, and no encoded
+ * separator/dot smuggling. The host stays allowlisted by the
+ * caller, so the query can neither move the fetch nor reshape
+ * the path.
+ */
+export declare const isValidMediaDirectPathWithQuery: (value: unknown) => value is string;
+/**
+ * HB-1035 addendum 52: the addendum-50 predicate still refused
+ * the genuine server-issued snapshot directPath on the live
+ * server (diag.16: same rejection, downloader never called).
+ * Its query-value alphabet excluded the base64 alphabet's '='
+ * padding and '/', and it had no full-URL form. The donor
+ * accepts any locator starting with '/' and concatenates it
+ * verbatim onto the allowlisted host; the fetch cannot leave
+ * that host. This server-issued variant keeps every
+ * anti-smuggling rejection that protects the fetch (control,
+ * space, backslash, fragment, empty/dot segments, encoded
+ * separator/dot in the pathname, malformed escapes, second
+ * '?') and widens only the query-value alphabet to base64,
+ * plus a full-URL form judged on the media-host allowlist and
+ * normalized to pathname+search. Host-supplied locators keep
+ * the plain HB-1021 predicate; this variant is for locators
+ * the server issued.
+ */
+export declare const normalizeServerIssuedDirectPath: (value: unknown) => string | undefined;
+export declare const isValidServerIssuedDirectPath: (value: unknown) => value is string;
+/**
  * Whether a download url is shaped the way the downloader accepts
  * (HB-633 addendum 5 / HB-853 addendum 4): parseable, https, and on
  * an allowlisted media host — the resolveDownloadUrl url branch,

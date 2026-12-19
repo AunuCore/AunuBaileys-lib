@@ -158,6 +158,19 @@ export declare class ChannelStatusReceiver implements DomainService {
     readonly name = "newsletter-status";
     private unsubscribe;
     private readonly seenStatuses;
+    /**
+     * fix1327 (HB-1051 addendum 3): emits in flight per
+     * dedupe key. The handler runs concurrently per node,
+     * and the dedupe mark lands only after a successful
+     * emit (addendum 2) — two concurrent deliveries of
+     * one status both passed the seen check before
+     * either marked it and emitted twice. A concurrent
+     * delivery now waits for the in-flight emit, then
+     * re-reads the mark: marked, it acks without
+     * emitting; unmarked (the emit failed), it takes
+     * over the emit itself.
+     */
+    private readonly statusEmitsInFlight;
     private subscribed;
     /**
      * HB-899 addendum 13: the subscription generation. A

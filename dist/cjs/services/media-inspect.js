@@ -129,13 +129,32 @@ const finiteNumber = (value) => (typeof value === 'number' && Number.isFinite(va
 const MAX_STUB_PARAMETERS_SCANNED = 64;
 /** HB-982 addendum 57: raw stub entries examined per node — the scanned cap counts string parameters actually tested, so non-string entries ahead of a real stub no longer spend it; this separate budget keeps the scan bounded. */
 const MAX_STUB_PARAMETERS_EXAMINED = 8192;
-/** The unavailable-stub reason a node declares through its stub parameters, when it declares one. */
-const stubReason = (node) => {
+// HB-1004 addendum 343: `Array.isArray` runs a revoked
+// proxy's getPrototypeOf trap and throws — the memo probes
+// below sat outside the stub walk's guard, so the raw throw
+// degraded the whole inspection to message-absent. A value
+// that cannot answer its own shape is not an array here.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
+/** The unavailable-stub reason a node declares through its stub parameters, when it declares one. fix1273 (HB-982 addendum 167): a descent probe passes its shared budget so the entries this scan examines are charged to it — uncharged, the per-node stub cap multiplied by the descent node cap into tens of millions of iterations inside one inspection. */
+const stubReason = (node, budget) => {
     // HB-1004 addendum 182: the stub read is guarded per field —
     // a throwing messageStubParameters getter (or a proxy array
     // whose iteration throws) used to discard the whole
     // inspection; an unreadable stub declares no reason.
     const raw = readField(node, 'messageStubParameters');
+    // fix1273: one inspection scans a shared stub array
+    // once — the memo is keyed on the array itself, so
+    // nodes sharing it share the verdict.
+    if (budget !== undefined && isArrayValue(raw) && budget.stubMemo.has(raw)) {
+        return budget.stubMemo.get(raw);
+    }
     const params = [];
     try {
         if (Array.isArray(raw)) {
@@ -145,6 +164,12 @@ const stubReason = (node) => {
             let examined = 0;
             for (const entry of raw) {
                 examined += 1;
+                if (budget !== undefined) {
+                    if (budget.examined >= MAX_DESCENT_EXAMINED) {
+                        break;
+                    }
+                    budget.examined += 1;
+                }
                 if (examined > MAX_STUB_PARAMETERS_EXAMINED || params.length >= MAX_STUB_PARAMETERS_SCANNED) {
                     break;
                 }
@@ -160,6 +185,7 @@ const stubReason = (node) => {
     catch {
         return undefined;
     }
+    let reason;
     for (const param of params) {
         if (typeof param !== 'string') {
             continue;
@@ -170,13 +196,18 @@ const stubReason = (node) => {
             continue;
         }
         if (VIEW_ONCE_STUB_PATTERN.test(param)) {
-            return 'view-once-unavailable';
+            reason = 'view-once-unavailable';
+            break;
         }
         if (ABSENT_STUB_PATTERN.test(param)) {
-            return 'message-absent';
+            reason = 'message-absent';
+            break;
         }
     }
-    return undefined;
+    if (budget !== undefined && isArrayValue(raw)) {
+        budget.stubMemo.set(raw, reason);
+    }
+    return reason;
 };
 /** The recorded context spoiler flag of one node (D-1506-A), shape-guarded. */
 const spoilerOf = (node) => {
@@ -385,7 +416,7 @@ const isCompleteFound = (found) => {
  * branch carrying complete media. For the media-type walk a
  * location names no type, so only media tiers count there.
  */
-const nodeVerdictTier = (node, forMediaType) => {
+const nodeVerdictTier = (node, forMediaType, budget) => {
     const found = findMedia(node);
     if (found !== undefined && isCompleteFound(found)) {
         return 2;
@@ -396,7 +427,7 @@ const nodeVerdictTier = (node, forMediaType) => {
     if (found !== undefined) {
         return 1;
     }
-    if (!forMediaType && stubReason(node) !== undefined) {
+    if (!forMediaType && stubReason(node, budget) !== undefined) {
         return 1;
     }
     return 0;
@@ -423,7 +454,7 @@ const leadsToVerdictTier = (node, budget, memo, minTier, forMediaType, descentBu
         return false;
     }
     descentBudget.examined += 1;
-    if (nodeVerdictTier(node, forMediaType) >= minTier) {
+    if (nodeVerdictTier(node, forMediaType, descentBudget) >= minTier) {
         return true;
     }
     if (budget === 0) {
@@ -462,7 +493,7 @@ const getMediaTypeWalk = (visited, start) => {
     // the descent looks for a complete candidate, exactly as
     // the inspection keeps its incomplete verdict pending.
     let incompleteType;
-    const descentBudget = { examined: 0 };
+    const descentBudget = { examined: 0, stubMemo: new Map() };
     for (let depth = 0; depth <= MAX_UNWRAP_DEPTH; depth++) {
         if (!isRecord(current) || visited.has(current)) {
             return incompleteType;
@@ -627,7 +658,7 @@ const extractMedia = (record, mediaType) => {
     // companion locator is what a host hands the downloader —
     // the downloader gives directPath absolute priority, and an
     // invalid one riding along would shadow a valid url.
-    const directPath = (0, media_js_1.isValidMediaDirectPath)(directPathInput) ? directPathInput : undefined;
+    const directPath = (0, media_js_1.isValidMediaDirectPathWithQuery)(directPathInput) ? directPathInput : undefined; // fix1416 (HB-878 addendum 31)
     if (directPath !== undefined) {
         media.directPath = directPath;
     }
@@ -725,7 +756,7 @@ const inspectMediaDownload = (input) => {
     // stops cycles). getMediaType already counts all descents.
     let descents = 0;
     const visited = new Set();
-    const descentBudget = { examined: 0 };
+    const descentBudget = { examined: 0, stubMemo: new Map() };
     let current = input;
     const unavailable = (reason, mediaType) => {
         const result = { status: 'unavailable', reason, viewOnce, spoiler, wrappers: [...wrappers] };
@@ -786,7 +817,7 @@ const inspectMediaDownload = (input) => {
             // within one node — complete media or a location
             // on the stub's own node outranks the stub
             // verdict below instead of being discarded by it.
-            const stub = stubReason(current);
+            const stub = stubReason(current, descentBudget);
             if (stub !== undefined) {
                 pending ??= { reason: stub };
             }
@@ -927,17 +958,72 @@ const mp4BoxAt = (bytes, offset, limit) => {
     }
     return { type, start: offset + headerLength, end: offset + size };
 };
-/** Duration in seconds from an mvhd payload, when it carries a usable timescale. */
-const mp4MvhdDurationSeconds = (bytes, box) => {
+const readI32BE = (bytes, offset) => readU32BE(bytes, offset) | 0;
+/**
+ * The a/b/c/d entries of the 36-byte matrix at `offset`
+ * (HB-1073 addendum 25). Undefined when the box ends
+ * before the matrix does — a truncated matrix claims
+ * nothing about display orientation.
+ */
+const mp4MatrixAt = (bytes, offset, box) => {
+    if (offset + 36 > box.end) {
+        return undefined;
+    }
+    return {
+        a: readI32BE(bytes, offset),
+        b: readI32BE(bytes, offset + 4),
+        c: readI32BE(bytes, offset + 12),
+        d: readI32BE(bytes, offset + 16)
+    };
+};
+const MP4_IDENTITY_MATRIX = { a: 65536, b: 0, c: 0, d: 65536 };
+/**
+ * Whether movie∘track is an exact axis quarter-turn
+ * (HB-1073 addendum 25): the composition transposes the
+ * display dimensions exactly when its linear part is
+ * (a, d) = (0, 0) with |b| = |c| = 1. The product is
+ * judged in 32.32 fixed point with exact integer
+ * arithmetic, so a near-quarter-turn (a scaled or skewed
+ * matrix) claims no transpose. Any other composition —
+ * identity, 180 degrees, a non-axis matrix — leaves the
+ * coded dimensions standing.
+ */
+const mp4CompositionTransposes = (movie, track) => {
+    const ma = BigInt(movie.a);
+    const mb = BigInt(movie.b);
+    const mc = BigInt(movie.c);
+    const md = BigInt(movie.d);
+    const ta = BigInt(track.a);
+    const tb = BigInt(track.b);
+    const tc = BigInt(track.c);
+    const td = BigInt(track.d);
+    const unit = 4294967296n;
+    const a = ma * ta + mb * tc;
+    const b = ma * tb + mb * td;
+    const c = mc * ta + md * tc;
+    const d = mc * tb + md * td;
+    return a === 0n && d === 0n && (b === unit || b === -unit) && (c === unit || c === -unit);
+};
+/**
+ * What an mvhd payload proves: its timescale, its
+ * duration in seconds when the duration field proves
+ * one (a fragmented file lawfully carries 0 here,
+ * HB-1073 addendum 24), and its movie matrix when the
+ * payload reaches it. Undefined when the payload's
+ * version or length names no readable mvhd.
+ */
+const mp4MvhdFacts = (bytes, box) => {
     const version = bytes[box.start] ?? 0;
     let timescale;
     let duration;
+    let matrixOffset;
     if (version === 1) {
         if (box.start + 32 > box.end) {
             return undefined;
         }
         timescale = readU32BE(bytes, box.start + 20);
         duration = readU64BE(bytes, box.start + 24);
+        matrixOffset = box.start + 48;
     }
     else if (version === 0) {
         if (box.start + 20 > box.end) {
@@ -945,15 +1031,51 @@ const mp4MvhdDurationSeconds = (bytes, box) => {
         }
         timescale = readU32BE(bytes, box.start + 12);
         duration = BigInt(readU32BE(bytes, box.start + 16));
+        matrixOffset = box.start + 36;
     }
     else {
         return undefined;
     }
-    if (timescale <= 0 || duration <= 0n) {
+    if (timescale <= 0) {
         return undefined;
     }
+    const matrix = mp4MatrixAt(bytes, matrixOffset, box);
+    if (duration <= 0n) {
+        return { timescale, ...(matrix !== undefined ? { matrix } : {}) };
+    }
     const seconds = Number(duration) / timescale;
-    return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+    return {
+        timescale,
+        ...(Number.isFinite(seconds) && seconds > 0 ? { durationSeconds: seconds } : {}),
+        ...(matrix !== undefined ? { matrix } : {})
+    };
+};
+/**
+ * The fragment duration an mehd payload proves, in mvhd
+ * timescale units (HB-1073 addendum 24): version 0
+ * carries a 32-bit field, version 1 a 64-bit one.
+ * Undefined when the payload is too short, names an
+ * unread version, or proves no positive duration.
+ */
+const mp4MehdFragmentDuration = (bytes, box) => {
+    const version = bytes[box.start] ?? 0;
+    let duration;
+    if (version === 1) {
+        if (box.start + 12 > box.end) {
+            return undefined;
+        }
+        duration = readU64BE(bytes, box.start + 4);
+    }
+    else if (version === 0) {
+        if (box.start + 8 > box.end) {
+            return undefined;
+        }
+        duration = BigInt(readU32BE(bytes, box.start + 4));
+    }
+    else {
+        return undefined;
+    }
+    return duration > 0n ? duration : undefined;
 };
 /**
  * Track dimensions from a tkhd payload (16.16 fixed
@@ -972,17 +1094,20 @@ const mp4TkhdDimensions = (bytes, box) => {
     const payloadLength = box.end - box.start;
     const version = bytes[box.start] ?? 0;
     let widthOffset;
+    let matrixOffset;
     if (version === 0) {
         if (payloadLength < 84) {
             return undefined;
         }
         widthOffset = box.start + 76;
+        matrixOffset = box.start + 40;
     }
     else if (version === 1) {
         if (payloadLength < 96) {
             return undefined;
         }
         widthOffset = box.start + 88;
+        matrixOffset = box.start + 52;
     }
     else {
         return undefined;
@@ -1000,7 +1125,17 @@ const mp4TkhdDimensions = (bytes, box) => {
     }
     const width = readU32BE(bytes, widthOffset) >>> 16;
     const height = readU32BE(bytes, widthOffset + 4) >>> 16;
-    return width > 0 && height > 0 ? { width, height } : undefined;
+    if (width <= 0 || height <= 0) {
+        return undefined;
+    }
+    // HB-1073 addendum 25: the track matrix rides with the
+    // coded dimensions — the display dimensions are the
+    // movie∘track composition's verdict, judged where the
+    // movie matrix is known. The judged payload length
+    // already reaches the matrix, so it is always readable
+    // here; the identity fallback only names that fact.
+    const matrix = mp4MatrixAt(bytes, matrixOffset, box) ?? MP4_IDENTITY_MATRIX;
+    return { width, height, matrix };
 };
 /**
  * What an mdia's hdlr names (HB-1073 addendum 13):
@@ -1048,9 +1183,12 @@ const mp4TrackHandler = (bytes, mdia, budget) => {
 };
 /**
  * MP4 (ISO-BMFF) metadata from the moov box: duration
- * from mvhd, dimensions from the video track's tkhd
- * (the first track with dimensions when no hdlr names
- * one). Undefined when the bytes carry no usable moov.
+ * from mvhd (the mvex/mehd fragment duration when no
+ * mvhd proves one, HB-1073 addendum 24), display
+ * dimensions from the video track's tkhd under the
+ * movie∘track matrix composition (addendum 25; the
+ * first track with dimensions when no hdlr names one).
+ * Undefined when the bytes carry no usable moov.
  */
 const computeMp4Metadata = (bytes) => {
     const budget = { examined: 0 };
@@ -1075,6 +1213,9 @@ const computeMp4Metadata = (bytes) => {
         return undefined;
     }
     let durationSeconds;
+    let mvhdTimescale;
+    let fragmentDuration;
+    let movieMatrix;
     let fallbackDimensions;
     let videoDimensions;
     offset = moov.start;
@@ -1102,9 +1243,36 @@ const computeMp4Metadata = (bytes) => {
             // later mvhd this walk cannot read (a version
             // outside {0, 1}) must not erase the duration
             // an earlier readable mvhd already proved.
-            const foundDuration = mp4MvhdDurationSeconds(bytes, box);
-            if (foundDuration !== undefined && durationSeconds === undefined) {
-                durationSeconds = foundDuration;
+            const facts = mp4MvhdFacts(bytes, box);
+            if (facts !== undefined) {
+                mvhdTimescale ??= facts.timescale;
+                movieMatrix ??= facts.matrix;
+                if (facts.durationSeconds !== undefined && durationSeconds === undefined) {
+                    durationSeconds = facts.durationSeconds;
+                }
+            }
+        }
+        else if (box.type === 'mvex') {
+            // HB-1073 addendum 24: the mehd walk shares the
+            // moov box budget, and a malformed box inside
+            // the mvex stops this walk without erasing
+            // what the moov already proved (addendum 6).
+            // First complete wins: the first mehd proving
+            // a positive fragment duration stands.
+            let mvexOffset = box.start;
+            while (mvexOffset + 8 <= box.end) {
+                budget.examined += 1;
+                if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
+                    break;
+                }
+                const child = mp4BoxAt(bytes, mvexOffset, box.end);
+                if (child === undefined) {
+                    break;
+                }
+                if (child.type === 'mehd' && fragmentDuration === undefined) {
+                    fragmentDuration = mp4MehdFragmentDuration(bytes, child);
+                }
+                mvexOffset = child.end;
             }
         }
         else if (box.type === 'trak') {
@@ -1186,13 +1354,38 @@ const computeMp4Metadata = (bytes) => {
         }
         offset = box.end;
     }
+    // HB-1073 addendum 24: mehd answers only when no mvhd
+    // proved a duration — a fragmented file's mvhd
+    // duration 0 used to swallow the total its mehd
+    // proves. The fragment duration is denominated in
+    // the mvhd timescale, so without a readable mvhd
+    // timescale it converts to nothing; the result takes
+    // the same stampable domain every mvhd duration
+    // takes at the exported surface.
+    if (durationSeconds === undefined && fragmentDuration !== undefined && mvhdTimescale !== undefined) {
+        const seconds = Number(fragmentDuration) / mvhdTimescale;
+        if (Number.isFinite(seconds) && seconds > 0) {
+            durationSeconds = seconds;
+        }
+    }
     const dimensions = videoDimensions ?? fallbackDimensions;
     if (durationSeconds === undefined && dimensions === undefined) {
         return undefined;
     }
+    // HB-1073 addendum 25: the stamped dimensions are the
+    // display dimensions — under an exact axis
+    // quarter-turn of movie∘track the coded width/height
+    // transpose. An unreadable movie matrix claims
+    // nothing (identity), so the track verdict stands on
+    // its own.
+    const transposed = dimensions !== undefined && mp4CompositionTransposes(movieMatrix ?? MP4_IDENTITY_MATRIX, dimensions.matrix);
     return {
         ...(durationSeconds !== undefined ? { durationSeconds } : {}),
-        ...(dimensions !== undefined ? { width: dimensions.width, height: dimensions.height } : {})
+        ...(dimensions !== undefined
+            ? transposed
+                ? { width: dimensions.height, height: dimensions.width }
+                : { width: dimensions.width, height: dimensions.height }
+            : {})
     };
 };
 // MP3 frame tables (MPEG audio): bitrates in kbps by

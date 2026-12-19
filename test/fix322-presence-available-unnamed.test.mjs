@@ -122,17 +122,18 @@ test('HB-1035 add. 14: a named session announces presence with its name, in reco
 		const presence = presences(rig)[0]
 		assert.equal(presence.attrs.type, 'available')
 		assert.equal(presence.attrs.name, 'Rig User')
-		// Flight order: props, blocklist, privacy, count,
-		// passive, presence, digest.
+		// Flight order (HB-1035 addendum 57): count, passive,
+		// digest, then the announcements — props, blocklist,
+		// privacy, presence.
 		await waitFor(() => iqIndex(rig, 'encrypt', 'digest') >= 0, 'digest iq')
 		const order = [
+			['count', iqIndex(rig, 'encrypt', 'count')],
+			['passive', iqIndex(rig, 'passive')],
+			['digest', iqIndex(rig, 'encrypt', 'digest')],
 			['props', iqIndex(rig, 'abt', 'props')],
 			['blocklist', iqIndex(rig, 'blocklist')],
 			['privacy', iqIndex(rig, 'privacy')],
-			['count', iqIndex(rig, 'encrypt', 'count')],
-			['passive', iqIndex(rig, 'passive')],
-			['presence', rig.receivedNodes.findIndex((node) => node.tag === 'presence')],
-			['digest', iqIndex(rig, 'encrypt', 'digest')]
+			['presence', rig.receivedNodes.findIndex((node) => node.tag === 'presence')]
 		]
 		for (const [label, index] of order) {
 			assert.ok(index >= 0, `${label} reached the rig`)

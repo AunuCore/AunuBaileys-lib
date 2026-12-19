@@ -918,11 +918,28 @@ export const classifyNodeError = (input: unknown): SessionError | undefined => {
  * completion path replaces the whole creds object, markers included,
  * and QR-flow registrations never carry markers at all.
  */
-export const hasProvisionalPairingMarkers = (creds: Credentials): boolean =>
-	creds.pairingCode !== undefined ||
-	creds.pairingEphemeralKeyPair !== undefined ||
-	creds.pairingCodeRef !== undefined ||
-	creds.pairingCodeGeneratedAt !== undefined
+export const hasProvisionalPairingMarkers = (creds: Credentials): boolean => {
+	// HB-1004 addendum 358: a null (or otherwise
+	// non-record) creds value from a JS host dereferenced
+	// raw here — every sibling boundary answers a
+	// structured verdict, and a value that cannot answer
+	// whether it carries markers must not be read as
+	// carrying none.
+	if (!creds || typeof creds !== 'object' || isArrayValue(creds)) {
+		throw new SessionError('bad-credentials', 'credentials must be an object to judge provisional pairing markers')
+	}
+
+	try {
+		return (
+			creds.pairingCode !== undefined ||
+			creds.pairingEphemeralKeyPair !== undefined ||
+			creds.pairingCodeRef !== undefined ||
+			creds.pairingCodeGeneratedAt !== undefined
+		)
+	} catch {
+		throw new SessionError('bad-credentials', 'credentials could not be read (an accessor threw)')
+	}
+}
 
 // ---- the manager ------------------------------------------------------------------
 
@@ -954,9 +971,12 @@ export interface PairingCodeCredsHost {
 	onCodeIssuing?: () => void
 	/**
 	 * Called when an issuance that passed the onCodeIssuing gate
-	 * is definitively refused by the server (a classified error
-	 * reply, thrown or returned, or an answer with no usable
-	 * pairing reference): nothing was emitted, so the host
+	 * births no pending pairing — a definitive server refusal
+	 * (a classified error reply, thrown or returned, or an
+	 * answer with no usable pairing reference), a query
+	 * timeout or transport failure, or a local staging,
+	 * clock, save, or timer failure (HB-1028 addendum 3):
+	 * no code stands emitted for this attempt, so the host
 	 * refunds the budget charge the gate made. Transport throws
 	 * (server state unknown), host cancellation, and intervening
 	 * registration do not call it — an emission may have landed.
@@ -1011,6 +1031,8 @@ export class PairingCodeManager {
 	private resetRollback: Promise<void> | undefined
 	/** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
 	private inFlightRequest: Promise<string> | undefined
+	/** HB-948 addendum 10: the running expiry pass, tracked so dispose() can join it — an untracked expiry's post-rollback repair save landed after dispose() resolved. */
+	private expiryInFlight: Promise<void> | undefined
 	/** HB-721 addendum 6: monotonic ms until which a classified 429 cooldown refuses new requests locally, before any query leaves (fix1342: the deadline is performance.now()-based — a wall-clock jump must neither kill the cooldown into hammering nor stretch it past the server's retryAfter). */
 	private rateLimitCooldownMonoUntil = 0
 	/** Wall-clock companion of the monotonic cooldown deadline: a wall reading landing just past it is observed passage and expires the cooldown; landing far past it is a clock correction the monotonic deadline overrules (CLOCK_CORRECTION_OVERSHOOT_MS). */
@@ -1127,6 +1149,19 @@ export class PairingCodeManager {
 		if (hostOnCodeIssuing !== undefined && !isLiveFunction(hostOnCodeIssuing)) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuing must be a function when supplied', {
 				received: hostOnCodeIssuing === null ? 'null' : typeof hostOnCodeIssuing
+			})
+		}
+		// HB-1004 addendum 353: the refund hook took the
+		// silent drop its sibling hooks refuse — a
+		// present-but-non-function onCodeIssuanceRefused
+		// vanished in the isLiveFunction snapshot below,
+		// so every definitive server refusal kept the
+		// gate's budget charge and repeated refusals
+		// wedged the attempt the refund exists to free.
+		// Only an absent hook defaults to none.
+		if (hostOnCodeIssuanceRefused !== undefined && !isLiveFunction(hostOnCodeIssuanceRefused)) {
+			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuanceRefused must be a function when supplied', {
+				received: hostOnCodeIssuanceRefused === null ? 'null' : typeof hostOnCodeIssuanceRefused
 			})
 		}
 		// HB-1004 addendum 327: a present-but-non-function
@@ -1606,6 +1641,18 @@ export class PairingCodeManager {
 			// caller with no code. A structured error keeps
 			// its identity; anything else becomes this
 			// boundary's verdict.
+			// HB-1028 addendum 3: a query that produced no
+			// pending pairing spent no reissue budget —
+			// the gate's charge refunds on every failure
+			// that births no pending state, timeout and
+			// transport failure included, and the attempt
+			// budget (which charges these verdicts) is
+			// what bounds repetition. Spending the
+			// reissue budget here wedged the code channel
+			// in awaiting-code: four failures exhausted
+			// initial+3, the exhausted refusal charged no
+			// attempt, and no reset edge existed.
+			this.hostOnCodeIssuanceRefused()
 			if (isKernelError(err)) {
 				throw err
 			}
@@ -1663,6 +1710,10 @@ export class PairingCodeManager {
 		try {
 			generatedAt = this.nowOrThrow()
 		} catch (error) {
+			// HB-1028 addendum 3: no pending state is
+			// born — the gate's charge refunds (the
+			// attempt budget charges the clock verdict).
+			this.hostOnCodeIssuanceRefused()
 			await this.rollbackUnlessRegistered(snapshot, code)
 			throw error
 		}
@@ -1678,12 +1729,19 @@ export class PairingCodeManager {
 		try {
 			this.hostSetCreds(withRef)
 		} catch (error) {
+			// HB-1028 addendum 3: no pending state is
+			// born — the gate's charge refunds.
+			this.hostOnCodeIssuanceRefused()
 			await this.rollbackUnlessRegistered(snapshot, code)
 			throw error
 		}
 		try {
 			await this.saveCredsBounded(snapshotCredentials(withRef))
 		} catch (err) {
+			// HB-1028 addendum 3: no pending state is
+			// born — the gate's charge refunds (the
+			// attempt budget charges the save verdict).
+			this.hostOnCodeIssuanceRefused()
 			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${safeErrorMessage(err)}`)
 		}
@@ -1745,20 +1803,58 @@ export class PairingCodeManager {
 		// record, no expiry and no rollback, behind a raw throw.
 		// Roll back like every other pre-pending failure and surface
 		// a structured timer error instead.
+		let timerFired = false
 		try {
 			pending.timer = this.setTimer(() => {
-				void this.expirePending(pending).catch(() => {
-					// Expiry is timer-driven housekeeping: expirePending
-					// guards each of its own steps (HB-841), and this
-					// catch is the final guarantee that nothing escapes
-					// the timer callback as an unhandled rejection.
-				})
+				timerFired = true
+				this.trackExpiry(pending)
 			}, this.timeoutMs)
 		} catch {
+			// HB-1028 addendum 3: no pending state is
+			// born — the gate's charge refunds.
+			this.hostOnCodeIssuanceRefused()
 			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('pairing-timer-failed', 'the injected pairing timer threw before the pending pairing could be armed', { operation: 'setTimer' })
 		}
+
+		// HB-677 addendum 3: setTimer is host code — a
+		// cancel or dispose reentering from inside it
+		// found no pending state to cancel (the arm had
+		// not landed yet) and reported success, after
+		// which this frame installed the pending state
+		// anyway: a pairing the host believed cancelled
+		// lived past dispose(), and its expiry rollback
+		// saved after dispose() resolved. Re-judge
+		// cancellation after the arm, before the pending
+		// state is born; the rollback below still lands
+		// inside dispose()'s in-flight wait.
+		if (this.closed || this.requestCancelled) {
+			pending.cancelled = true
+			try {
+				this.clearTimer(pending.timer)
+			} catch {
+				// The refusal below stands; a timer that
+				// could not be cleared fires into
+				// expirePending, which no-ops for a
+				// pending state that was never installed.
+			}
+
+			pending.timer = undefined
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw this.closed
+				? new SessionError('client-closed', 'the pairing-code manager has been disposed', { reason: 'disposed' })
+				: new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight')
+		}
+
 		this.pending = pending
+		if (timerFired) {
+			// A timer that fired synchronously inside
+			// setTimer ran expirePending before the
+			// pending state existed, so it no-opped —
+			// run the expiry now that the state stands.
+			this.trackExpiry(pending)
+		}
+
 		return code
 	}
 
@@ -1862,6 +1958,18 @@ export class PairingCodeManager {
 				// rejection) belongs to its caller; dispose waits only
 				// for the rollback to land.
 			})
+		}
+
+		// HB-948 addendum 10: join a running expiry pass
+		// before the save drain below — the pass's
+		// post-rollback repair save is issued only after
+		// its rollback settles, so a drain that scanned
+		// first resolved dispose() ahead of that save,
+		// which then landed over a successor's creds.
+		// The pass's own saves are timeout-bounded, so
+		// this join is bounded with them.
+		if (this.expiryInFlight !== undefined) {
+			await this.expiryInFlight
 		}
 
 		// HB-948 (+ add. 1): the waits above only join the RACE
@@ -2092,6 +2200,24 @@ export class PairingCodeManager {
 			})
 		pending.finishInFlight = flight
 		return true
+	}
+
+	/**
+	 * HB-948 addendum 10: run one expiry pass under
+	 * tracking — expirePending guards each of its own
+	 * steps (HB-841), and the catch is the final
+	 * guarantee that nothing escapes the timer callback
+	 * as an unhandled rejection; the tracked promise is
+	 * what dispose() joins.
+	 */
+	private trackExpiry(pending: PendingPairing): void {
+		const expiry = this.expirePending(pending).catch(() => {})
+		this.expiryInFlight = expiry
+		void expiry.then(() => {
+			if (this.expiryInFlight === expiry) {
+				this.expiryInFlight = undefined
+			}
+		})
 	}
 
 	private async expirePending(pending: PendingPairing): Promise<void> {

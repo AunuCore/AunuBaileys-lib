@@ -7,9 +7,9 @@
 // app-state patcher and are therefore keys-gated.
 import { randomBytes } from 'node:crypto';
 import { parseJid } from '../kernel/codec/jid.js';
-import { classifyAddress } from '../identity/identity.js';
+import { classifyAddress, foldedUserServer } from '../identity/identity.js';
 import { KernelError } from '../kernel/errors.js';
-import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js';
+import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { ProtoWriter } from '../kernel/session/proto.js';
 import { TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js';
@@ -80,6 +80,13 @@ const isNonBlankId = isCleanIdentifier;
  * phone-number address, a device suffix drops, leading zeros
  * drop. A value naming no user domain keeps its spelling, so the
  * binding still refuses it against any real answer.
+ * HB-1007 addendum 12: the canonical spelling also folds
+ * the hosted class — a USync answer naming the requested
+ * peer in its hosted spelling compared unequal to the
+ * plain request and was refused as a stranger, and the
+ * blocklist dedupe split one blocked peer across its two
+ * spellings (HB-795 addendum 79). Class+userpart is the
+ * identity both sides compare in.
  */
 const canonicalUserJid = (value) => {
     const parsed = parseJid(value);
@@ -91,7 +98,7 @@ const canonicalUserJid = (value) => {
         return value;
     }
     const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
-    return `${user}@${parsed.server}`;
+    return `${user}@${foldedUserServer(parsed.server)}`;
 };
 /**
  * HB-849 addendum 21: the single-user USync paths took the
@@ -1230,7 +1237,7 @@ export class ContactsService {
             }
             for (const key of contactKeys) {
                 if (key !== 'fullName' && key !== 'firstName') {
-                    throw new KernelError('service/invalid-request', `addOrEditContact contact received an unrecognised key: ${key}`, { key });
+                    throw new KernelError('service/invalid-request', `addOrEditContact contact received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) });
                 }
             }
         }

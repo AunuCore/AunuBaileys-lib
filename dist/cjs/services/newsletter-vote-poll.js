@@ -21,6 +21,7 @@ exports.NewsletterVotePoll = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
@@ -98,7 +99,9 @@ const rejectUnknownVoteKeys = (record, known, what, code) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail(code, `${what} received an unrecognised key: ${key.slice(0, 512)}`);
+            // HB-1018 addendum 124: cap through the kernel renderer so a
+            // slice between surrogate halves drops whole, never U+FFFD.
+            fail(code, `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`);
         }
     }
 };

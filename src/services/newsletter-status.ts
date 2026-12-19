@@ -710,6 +710,24 @@ export const buildChannelStatusAckNode = (node: unknown): BinaryNode | undefined
 const MAX_CHANNEL_STATUS_DEDUPE = 1024
 
 /**
+ * HB-1051 addendum 4 (fix1484): distinct statuses with
+ * an emit in flight, and deliveries parked waiting on
+ * one key's emit. The marker map and the waiter loop
+ * carried no cap — while a host emit hung, every
+ * distinct status added a marker and every redelivery
+ * parked another waiter promise, both growing with
+ * wire traffic and no timeout to free them (invariant
+ * A: every collection carries a bound and a written
+ * eviction policy). Past either cap the excess
+ * delivery returns unacked and unemitted: the server
+ * redelivers it once a slot frees, so at-least-once
+ * delivery survives the bound instead of the excess
+ * being acked into oblivion.
+ */
+const MAX_CHANNEL_STATUS_EMITS_IN_FLIGHT = 256
+const MAX_CHANNEL_STATUS_WAITERS_PER_KEY = 32
+
+/**
  * Receive-side wiring for channel statuses (D-1704-C): subscribes to
  * top-level <status> stanzas on the session port, decodes channel
  * statuses through parseChannelStatusNode and emits them as
@@ -739,6 +757,8 @@ export class ChannelStatusReceiver implements DomainService {
 	 * over the emit itself.
 	 */
 	private readonly statusEmitsInFlight = new Map<string, Promise<void>>()
+	/** HB-1051 addendum 4 (fix1484): deliveries parked on each key's in-flight emit, capped per key. */
+	private readonly statusEmitWaiters = new Map<string, number>()
 	// HB-899 addendum 7: registration is its own flag — the
 	// port's return value used to double as the idempotence
 	// guard, so a port answering undefined (or a truthy
@@ -913,6 +933,7 @@ export class ChannelStatusReceiver implements DomainService {
 		// emitting, so the restarted receiver never
 		// emitted the status dispose was meant to free.
 		this.statusEmitsInFlight.clear()
+		this.statusEmitWaiters.clear()
 		if (unsubscribe !== undefined) {
 			try {
 				// HB-676 addendum 110: the unsubscribe result
@@ -967,8 +988,39 @@ export class ChannelStatusReceiver implements DomainService {
 
 				const inFlight = this.statusEmitsInFlight.get(dedupeKey)
 				if (inFlight !== undefined) {
-					await inFlight
+					// HB-1051 addendum 4 (fix1484): the
+					// waiter park is capped per key — past
+					// the cap this delivery returns unacked
+					// (the redelivery retries once the emit
+					// settles) instead of retaining another
+					// promise behind a hanging emit.
+					const waiters = this.statusEmitWaiters.get(dedupeKey) ?? 0
+					if (waiters >= MAX_CHANNEL_STATUS_WAITERS_PER_KEY) {
+						return
+					}
+
+					this.statusEmitWaiters.set(dedupeKey, waiters + 1)
+					try {
+						await inFlight
+					} finally {
+						const remaining = (this.statusEmitWaiters.get(dedupeKey) ?? 1) - 1
+						if (remaining <= 0) {
+							this.statusEmitWaiters.delete(dedupeKey)
+						} else {
+							this.statusEmitWaiters.set(dedupeKey, remaining)
+						}
+					}
+
 					continue
+				}
+
+				// HB-1051 addendum 4 (fix1484): the marker
+				// map is capped — a new distinct status past
+				// the cap returns unacked for redelivery
+				// instead of growing the in-flight set with
+				// wire traffic.
+				if (this.statusEmitsInFlight.size >= MAX_CHANNEL_STATUS_EMITS_IN_FLIGHT) {
+					return
 				}
 
 				let release: () => void = () => undefined

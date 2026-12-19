@@ -14,7 +14,7 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
-import { classifyAddress, userIdentityKeyOf } from '../identity/identity.js'
+import { classifyAddress, foldedUserServer, userIdentityKeyOf } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { TC_TOKEN_PRIVACY_XMLNS, TC_TOKEN_TYPE_TRUSTED_CONTACT, TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js'
@@ -154,8 +154,18 @@ const canonicalChatId = (value: string): string => {
 		case 'user-pn':
 		case 'user-lid':
 		case 'newsletter': {
+			// HB-795 addendum 102 (fix1479): the hosted
+			// spellings are one class with their plain
+			// twins, but keeping the server verbatim
+			// indexed one chat twice in app-state (a
+			// hosted mute survived a plain unmute), split
+			// the star index, and named favorites members
+			// a plain REMOVE could not delete. The
+			// canonical chat id folds hosted into its
+			// plain class before any index, emit, purge
+			// or member bytes are built from it.
 			const user = segments.length === 1 ? canonicalChatSegment(segments[0] as string) : undefined
-			return user === undefined ? refuse() : `${user}@${parsed.server}`
+			return user === undefined ? refuse() : `${user}@${foldedUserServer(parsed.server)}`
 		}
 		case 'group': {
 			if (segments.length > 2) {
@@ -213,7 +223,11 @@ const canonicalStarParticipant = (value: string): string => {
 		throw new KernelError('service/invalid-request', 'chatModify star.participant must be a user jid', {})
 	}
 
-	return `${user}@${parsed.server}`
+	// HB-795 addendum 102 (fix1479): the star index's
+	// participant slot folds hosted like the chat id —
+	// a hosted and a plain spelling of one sender built
+	// two star indexes for one message.
+	return `${user}@${foldedUserServer(parsed.server)}`
 }
 
 /**
@@ -244,6 +258,9 @@ const requireBoolean = (value: unknown, field: string): boolean => {
 
 	return value
 }
+
+/** HB-795 addendum 114 (fix1557): bound for one purge-hook await (ms) — the attach paths' bound, so a hanging host hook refuses structured instead of wedging clearChat. */
+export const CHAT_PURGE_HOOK_TIMEOUT_MS = 5_000
 
 /** One favorites patch carries at most this many chat entries. */
 const MAX_FAVORITES_PER_PATCH = 256
@@ -544,18 +561,38 @@ export class ChatsService implements DomainService {
 	// own structured error — the caller can retry the purge
 	// (it is idempotent) instead of believing the secrets
 	// are gone.
+	// HB-795 addendum 114 (fix1557): the hook await carried
+	// no bound — a host hook that never settles hung
+	// clearChat forever after its patch had landed, and
+	// the caller never learned the clear finished. The
+	// await races the same bound the attach paths take;
+	// expiry takes the purge-failure verdict below, so
+	// the caller can retry the idempotent purge.
 	private async purgeChatSecrets(chatId: string): Promise<void> {
 		if (this.purgeChatSecretsHook === undefined) {
 			return
 		}
+		const hook = this.purgeChatSecretsHook
+		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
-			await this.purgeChatSecretsHook(chatId)
+			await Promise.race([
+				adoptThenable(hook(chatId)),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(new KernelError('service/store-failed', 'the chat secrets purge did not settle within its bound', { chatId }))
+					}, CHAT_PURGE_HOOK_TIMEOUT_MS)
+				})
+			])
 		} catch (err) {
 			throw new KernelError(
 				'service/store-failed',
 				`chatModify: purging the retained message secrets of the cleared chat failed: ${safeErrorMessage(err)}`,
 				{ chatId }
 			)
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
 		}
 	}
 
@@ -1363,6 +1400,8 @@ export interface TcTokenManagerDeps {
 	issueToLid?: boolean
 	/** Bound for one store call (ms); a store that never settles refuses structured instead of wedging the lock chains (fix1309). */
 	storeTimeoutMs?: number
+	/** Bound for one resolver call (ms); a resolver that never settles falls back to the JID itself instead of hanging the read/issuance path (HB-1069 addendum 17, fix1548). */
+	resolverTimeoutMs?: number
 }
 
 const TC_TOKEN_BOT_PHONE = /^1313555\d{4}$|^131655500\d{2}$/
@@ -1568,6 +1607,7 @@ export class TcTokenManager {
 	private readonly resolveIssuanceJid: TcTokenManagerDeps['resolveIssuanceJid']
 	private readonly issueToLid: boolean
 	private readonly storeTimeoutMs: number
+	private readonly resolverTimeoutMs: number
 	private readonly inFlight = new Map<string, Promise<boolean>>()
 	// HB-1069 addendum 2: the read-modify-write cycles
 	// (entry store, expiry clear, index update) serialize
@@ -1584,22 +1624,32 @@ export class TcTokenManager {
 	private readonly peerLockDepths = new Map<string, number>()
 	private indexLock: Promise<void> = Promise.resolve()
 
-	private async withPeerLock<T>(storageJid: string, run: () => Promise<T>): Promise<T> {
-		if (!this.peerLocks.has(storageJid) && this.peerLocks.size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
+	// HB-1069 addendum 14 (fix1481): the peer lock keys on
+	// the peer's whole linked form set, not one resolver
+	// answer. A link learned mid-concurrency flipped the
+	// storage JID PN->LID, so a second call for the same
+	// peer missed the first call's lock (and its in-flight
+	// issuance) and ran beside it. The chain registers
+	// under every form, so a later call naming any one
+	// form serialises behind it; the depth counter rides
+	// the chain's first form.
+	private async withPeerLock<T>(forms: readonly string[], run: () => Promise<T>): Promise<T> {
+		const lockKey = forms.find((form) => this.peerLocks.has(form)) ?? (forms[0] as string)
+		if (!this.peerLocks.has(lockKey) && new Set(this.peerLocks.values()).size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
 			throw new KernelError('service/send-failed', 'too many tc-token peers already have work in flight', {
 				limit: MAX_TC_TOKEN_IN_FLIGHT_PEERS
 			})
 		}
 
-		const depth = this.peerLockDepths.get(storageJid) ?? 0
+		const depth = this.peerLockDepths.get(lockKey) ?? 0
 		if (depth >= MAX_TC_TOKEN_PEER_QUEUE_DEPTH) {
 			throw new KernelError('service/send-failed', 'too many tc-token operations already queued for this peer', {
 				limit: MAX_TC_TOKEN_PEER_QUEUE_DEPTH
 			})
 		}
 
-		this.peerLockDepths.set(storageJid, depth + 1)
-		const previous = this.peerLocks.get(storageJid) ?? Promise.resolve()
+		this.peerLockDepths.set(lockKey, depth + 1)
+		const previous = this.peerLocks.get(lockKey) ?? Promise.resolve()
 		const settled = previous.then(
 			() => run(),
 			() => run()
@@ -1608,19 +1658,24 @@ export class TcTokenManager {
 			() => undefined,
 			() => undefined
 		)
-		this.peerLocks.set(storageJid, tracked)
+		for (const form of forms) {
+			this.peerLocks.set(form, tracked)
+		}
+
 		try {
 			return await settled
 		} finally {
-			const remaining = (this.peerLockDepths.get(storageJid) ?? 1) - 1
+			const remaining = (this.peerLockDepths.get(lockKey) ?? 1) - 1
 			if (remaining <= 0) {
-				this.peerLockDepths.delete(storageJid)
+				this.peerLockDepths.delete(lockKey)
 			} else {
-				this.peerLockDepths.set(storageJid, remaining)
+				this.peerLockDepths.set(lockKey, remaining)
 			}
 
-			if (this.peerLocks.get(storageJid) === tracked) {
-				this.peerLocks.delete(storageJid)
+			for (const form of forms) {
+				if (this.peerLocks.get(form) === tracked) {
+					this.peerLocks.delete(form)
+				}
 			}
 		}
 	}
@@ -1657,6 +1712,7 @@ export class TcTokenManager {
 		let resolveIssuanceJid: unknown
 		let issueToLid: unknown
 		let storeTimeoutMs: unknown
+		let resolverTimeoutMs: unknown
 		try {
 			depKeys = Object.keys(deps)
 			const record = deps as Record<string, unknown>
@@ -1667,6 +1723,7 @@ export class TcTokenManager {
 			resolveIssuanceJid = record['resolveIssuanceJid']
 			issueToLid = record['issueToLid']
 			storeTimeoutMs = record['storeTimeoutMs']
+			resolverTimeoutMs = record['resolverTimeoutMs']
 		} catch {
 			throw new KernelError('service/invalid-request', 'TcTokenManager deps could not be read', {})
 		}
@@ -1679,7 +1736,8 @@ export class TcTokenManager {
 				key !== 'resolveStorageJid' &&
 				key !== 'resolveIssuanceJid' &&
 				key !== 'issueToLid' &&
-				key !== 'storeTimeoutMs'
+				key !== 'storeTimeoutMs' &&
+				key !== 'resolverTimeoutMs'
 			) {
 				throw new KernelError('service/invalid-request', `TcTokenManager received an unrecognised deps key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 			}
@@ -1746,8 +1804,16 @@ export class TcTokenManager {
 			throw new KernelError('service/invalid-request', 'TcTokenManager dep slots could not be bound', {})
 		}
 
+		if (
+			resolverTimeoutMs !== undefined &&
+			(typeof resolverTimeoutMs !== 'number' || !Number.isFinite(resolverTimeoutMs) || resolverTimeoutMs <= 0)
+		) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager resolverTimeoutMs must be a positive finite number when supplied', {})
+		}
+
 		this.issueToLid = (issueToLid as boolean | undefined) ?? false
 		this.storeTimeoutMs = Math.min(Math.trunc((storeTimeoutMs as number | undefined) ?? 30_000), 2_147_483_647)
+		this.resolverTimeoutMs = Math.min(Math.trunc((resolverTimeoutMs as number | undefined) ?? 5_000), 2_147_483_647)
 	}
 
 	// fix1309: every store call races a bound — one store
@@ -1818,10 +1884,34 @@ export class TcTokenManager {
 		return `${TC_TOKEN_NAMESPACE}:${storageJid}`
 	}
 
+	// HB-1069 addendum 17 (fix1548): a resolver await
+	// carried no bound — a host resolver that never
+	// settles hung readTcToken, the send-path attach
+	// behind it, and issuance forever. The await races
+	// resolverTimeoutMs; expiry is a resolver failure,
+	// so every caller takes its existing JID fallback.
+	private async boundedResolver<T>(call: () => Promise<T> | T): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			return await Promise.race([
+				adoptThenable(call()),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(new KernelError('service/send-failed', 'the tc-token resolver did not settle within its bound', {}))
+					}, this.resolverTimeoutMs)
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
+	}
+
 	private async storageJidOf(jid: string): Promise<string> {
 		if (this.resolveStorageJid !== undefined) {
 			try {
-				const resolved = canonicalTcUserAddressOf(await adoptThenable(this.resolveStorageJid(jid)))
+				const resolved = canonicalTcUserAddressOf(await this.boundedResolver(() => this.resolveStorageJid?.(jid)))
 				if (resolved !== undefined) {
 					return resolved
 				}
@@ -1831,6 +1921,123 @@ export class TcTokenManager {
 		}
 
 		return jid
+	}
+
+	private async issuanceFormOf(jid: string, issueToLid: boolean): Promise<string | undefined> {
+		if (this.resolveIssuanceJid === undefined) {
+			return undefined
+		}
+
+		try {
+			return canonicalTcUserAddressOf(await this.boundedResolver(() => this.resolveIssuanceJid?.(jid, issueToLid)))
+		} catch {
+			return undefined
+		}
+	}
+
+	/**
+	 * HB-1069 addendum 13 (fix1475): every storage form
+	 * one peer can sit under — the resolver's current
+	 * answer first (the canonical write target), the
+	 * canonical JID itself, and the linked alternates
+	 * both resolvers name. A token stored before the
+	 * PN<->LID link was learned sits under the PN form;
+	 * the single resolver answer flipped to the LID
+	 * form afterwards, so reads missed the live token,
+	 * the due check re-issued inside the same bucket
+	 * (the addendum 11/12 markers sat unread in the old
+	 * entry), and the orphaned entry kept a second
+	 * store/index slot for one peer. Reads merge every
+	 * form (the youngest token wins, timestamps take
+	 * their maxima); writes land on the primary form
+	 * and blank the migrated ones.
+	 */
+	private async storageFormsOf(canonical: string): Promise<string[]> {
+		const forms: string[] = []
+		const addForm = (form: string | undefined): void => {
+			if (form !== undefined && !forms.includes(form) && forms.length < 4) {
+				forms.push(form)
+			}
+		}
+
+		addForm(await this.storageJidOf(canonical))
+		addForm(canonical)
+		for (const seed of [...forms]) {
+			addForm(await this.issuanceFormOf(seed, true))
+			addForm(await this.issuanceFormOf(seed, false))
+			addForm(await this.storageJidOf(seed))
+		}
+
+		return forms
+	}
+
+	/** The merged view of one peer's per-form entries: the youngest token wins; sender/attempt stamps take their maxima. */
+	private mergeTcEntries(entries: readonly (StoredTcTokenEntry | undefined)[]): StoredTcTokenEntry | undefined {
+		let merged: StoredTcTokenEntry | undefined
+		for (const entry of entries) {
+			if (entry === undefined) {
+				continue
+			}
+
+			if (merged === undefined) {
+				merged = {}
+			}
+
+			if (
+				entry.token !== undefined &&
+				(merged.token === undefined || (entry.timestamp ?? -1) > (merged.timestamp ?? -1))
+			) {
+				merged.token = entry.token
+				if (entry.timestamp !== undefined) {
+					merged.timestamp = entry.timestamp
+				} else {
+					delete merged.timestamp
+				}
+			}
+
+			if (entry.senderTimestamp !== undefined) {
+				merged.senderTimestamp =
+					merged.senderTimestamp !== undefined ? Math.max(merged.senderTimestamp, entry.senderTimestamp) : entry.senderTimestamp
+			}
+
+			if (entry.issuanceAttemptTimestamp !== undefined) {
+				merged.issuanceAttemptTimestamp =
+					merged.issuanceAttemptTimestamp !== undefined
+						? Math.max(merged.issuanceAttemptTimestamp, entry.issuanceAttemptTimestamp)
+						: entry.issuanceAttemptTimestamp
+			}
+		}
+
+		return merged
+	}
+
+	private async readMergedEntry(forms: readonly string[], forWrite: boolean): Promise<{ merged: StoredTcTokenEntry | undefined; storedForms: string[] }> {
+		const entries: (StoredTcTokenEntry | undefined)[] = []
+		const storedForms: string[] = []
+		for (const form of forms) {
+			const entry = forWrite ? await this.readStoredEntryForWrite(form) : await this.readStoredEntry(form)
+			entries.push(entry)
+			if (entry !== undefined && (entry.token !== undefined || entry.senderTimestamp !== undefined || entry.issuanceAttemptTimestamp !== undefined)) {
+				storedForms.push(form)
+			}
+		}
+
+		return { merged: this.mergeTcEntries(entries), storedForms }
+	}
+
+	/** Write the merged entry on the primary form, blank the migrated forms (the store port has no delete; an empty entry states nothing), and move the index to the primary. */
+	private async writeMergedEntry(forms: readonly string[], entry: StoredTcTokenEntry, storedForms: readonly string[]): Promise<void> {
+		const primary = forms[0] as string
+		await this.writeStoredEntry(primary, entry)
+		const blanked: string[] = []
+		for (const form of storedForms) {
+			if (form !== primary) {
+				await this.writeStoredEntry(form, {})
+				blanked.push(form)
+			}
+		}
+
+		await this.updateIndex(primary, blanked)
 	}
 
 	private async readStoredEntry(storageJid: string): Promise<StoredTcTokenEntry | undefined> {
@@ -1884,15 +2091,15 @@ export class TcTokenManager {
 		}
 	}
 
-	private async updateIndex(storageJid: string): Promise<void> {
+	private async updateIndex(storageJid: string, removeForms: readonly string[] = []): Promise<void> {
 		// HB-1069 addendum 2: the index read-modify-write
 		// runs on the index chain, so two peers storing at
 		// once cannot each write back an index missing the
 		// other.
-		return this.withIndexLock(() => this.updateIndexLocked(storageJid))
+		return this.withIndexLock(() => this.updateIndexLocked(storageJid, removeForms))
 	}
 
-	private async updateIndexLocked(storageJid: string): Promise<void> {
+	private async updateIndexLocked(storageJid: string, removeForms: readonly string[] = []): Promise<void> {
 		let index: string[] = []
 		// HB-1069 addendum 4: a failed index read refuses
 		// the index write — flattening it into an empty
@@ -1914,7 +2121,29 @@ export class TcTokenManager {
 			if (typeof raw === 'string' && raw.length > 0 && raw.length <= 1_048_576) {
 				const parsed: unknown = JSON.parse(raw)
 				if (isArrayValue(parsed)) {
-					for (const entry of parsed as unknown[]) {
+					// HB-1069 addendum 18 (fix1549): the
+					// parse examined every stored entry
+					// with an includes() probe per entry
+					// and a shift() per excess entry —
+					// quadratic work under the index lock
+					// for a 12,000-entry index that writes
+					// 4,096, the cap applied only after
+					// the loop. The newest entries are
+					// the ones the cap keeps, so the scan
+					// walks from the tail with a bounded
+					// examined count and a Set dedupe,
+					// then reverses once.
+					const removed = new Set(removeForms)
+					const seen = new Set<string>()
+					const collected: string[] = []
+					let examined = 0
+					const list = parsed as unknown[]
+					for (let cursor = list.length - 1; cursor >= 0 && collected.length < MAX_TC_TOKEN_INDEX_ENTRIES; cursor -= 1) {
+						examined += 1
+						if (examined > MAX_TC_TOKEN_INDEX_ENTRIES * 4) {
+							break
+						}
+
 						// HB-1069 addendum 7 (fix1240): the
 						// index stores the canonical form —
 						// pushing the raw entry kept a
@@ -1922,23 +2151,31 @@ export class TcTokenManager {
 						// canonical twin, two slots for one
 						// peer, and canonical-matching sweeps
 						// skipped the raw entry.
+						const entry: unknown = list[cursor]
 						const canonical = typeof entry === 'string' ? canonicalTcUserAddressOf(entry) : undefined
-						if (canonical !== undefined && !index.includes(canonical)) {
-							index.push(canonical)
+						if (canonical !== undefined && canonical !== storageJid && !removed.has(canonical) && !seen.has(canonical)) {
+							seen.add(canonical)
+							collected.push(canonical)
 						}
 					}
+
+					index = collected.reverse()
 				}
 			}
 		} catch {
 			index = []
 		}
 
-		if (!index.includes(storageJid)) {
-			index.push(storageJid)
-		}
-
-		while (index.length > MAX_TC_TOKEN_INDEX_ENTRIES) {
-			index.shift()
+		// HB-1069 addendum 15 (fix1507): an index hit
+		// refreshes recency — the peer being written
+		// moves to the tail. The FIFO kept an active
+		// peer at its first-stored slot, so 4,096 later
+		// peers evicted it from the index while its
+		// token kept refreshing; the sentinel sweep
+		// then never saw the orphaned entry.
+		index.push(storageJid)
+		if (index.length > MAX_TC_TOKEN_INDEX_ENTRIES) {
+			index = index.slice(-MAX_TC_TOKEN_INDEX_ENTRIES)
 		}
 
 		try {
@@ -1965,8 +2202,13 @@ export class TcTokenManager {
 			}
 
 			const canonical = canonicalTcUserAddressOf(jid) as string
-			const storageJid = await this.storageJidOf(canonical)
-			const stored = await this.readStoredEntry(storageJid)
+			// HB-1069 addendum 13 (fix1475): the read
+			// merges every storage form of the peer — a
+			// token stored under the pre-link PN form
+			// stays readable after the resolver flips to
+			// the LID form.
+			const forms = await this.storageFormsOf(canonical)
+			const { merged: stored } = await this.readMergedEntry(forms, false)
 			if (stored === undefined || stored.token === undefined) {
 				return undefined
 			}
@@ -1982,14 +2224,14 @@ export class TcTokenManager {
 				// concurrently is neither clobbered by the
 				// clear nor hidden behind it.
 				try {
-					return await this.withPeerLock(storageJid, async () => {
+					return await this.withPeerLock(forms, async () => {
 						// HB-1069 addendum 4: the clear's re-read is a
 						// write-path read — a failed read flattened
 						// into absent wrote {} and erased the sender
 						// timestamp this clear preserves. The throw
 						// lands in the read contract's catch below:
 						// no write, answer undefined.
-						const reread = await this.readStoredEntryForWrite(storageJid)
+						const { merged: reread, storedForms } = await this.readMergedEntry(forms, true)
 						if (reread !== undefined && reread.token !== undefined) {
 							const rereadToken = base64ToBytes(reread.token)
 							const rereadTimestamp = reread.timestamp
@@ -2009,13 +2251,19 @@ export class TcTokenManager {
 						// and the issuance attempt marker (HB-1069
 						// addendum 12): dropping the marker here would
 						// revive the tokenless re-query loop the
-						// marker exists to bound.
-						await this.writeStoredEntry(storageJid, {
-							...(reread?.senderTimestamp !== undefined ? { senderTimestamp: reread.senderTimestamp } : {}),
-							...(reread?.issuanceAttemptTimestamp !== undefined
-								? { issuanceAttemptTimestamp: reread.issuanceAttemptTimestamp }
-								: {})
-						})
+						// marker exists to bound. The cleared entry
+						// lands on the primary form and the migrated
+						// forms blank (addendum 13).
+						await this.writeMergedEntry(
+							forms,
+							{
+								...(reread?.senderTimestamp !== undefined ? { senderTimestamp: reread.senderTimestamp } : {}),
+								...(reread?.issuanceAttemptTimestamp !== undefined
+									? { issuanceAttemptTimestamp: reread.issuanceAttemptTimestamp }
+									: {})
+							},
+							storedForms
+						)
 						return undefined
 					})
 				} catch {
@@ -2064,7 +2312,11 @@ export class TcTokenManager {
 			return false
 		}
 
-		const storageJid = await this.storageJidOf(canonicalTcUserAddressOf(fallbackJid) as string)
+		const canonical = canonicalTcUserAddressOf(fallbackJid) as string
+		return this.storeFromResultForms(result, await this.storageFormsOf(canonical))
+	}
+
+	private async storeFromResultForms(result: BinaryNode, forms: readonly string[]): Promise<boolean> {
 		const tokensNode = childOf(result, 'tokens')
 		if (tokensNode === undefined) {
 			return false
@@ -2108,7 +2360,15 @@ export class TcTokenManager {
 			const nodeJid = attrOf(tokenNode, 'jid')
 			if (nodeJid !== undefined) {
 				const canonicalNodeJid = canonicalTcUserAddressOf(nodeJid)
-				if (canonicalNodeJid === undefined || (await this.storageJidOf(canonicalNodeJid)) !== storageJid) {
+				// HB-1069 addendum 13 (fix1475): the
+				// binding compares form sets — a node
+				// naming the peer in either linked form
+				// binds, not only the form the resolver
+				// answers today.
+				if (
+					canonicalNodeJid === undefined ||
+					!(await this.storageFormsOf(canonicalNodeJid)).some((form) => forms.includes(form))
+				) {
 					continue
 				}
 			}
@@ -2134,12 +2394,16 @@ export class TcTokenManager {
 			// a concurrent older store used to pass the
 			// check against the same stale read and land
 			// last.
-			const landed = await this.withPeerLock(storageJid, async () => {
+			const landed = await this.withPeerLock(forms, async () => {
 				// HB-1069 addendum 4: the newer-wins re-read is a
 				// write-path read — a failed read flattened into
 				// absent let an older token overwrite a newer
 				// one with no concurrency at all.
-				const existing = await this.readStoredEntryForWrite(storageJid)
+				// HB-1069 addendum 13 (fix1475): the re-read
+				// merges every form, so a newer token under
+				// the pre-link form still wins over an older
+				// incoming one.
+				const { merged: existing, storedForms } = await this.readMergedEntry(forms, true)
 				if (existing?.timestamp !== undefined && existing.timestamp > timestamp) {
 					return false
 				}
@@ -2153,16 +2417,19 @@ export class TcTokenManager {
 				// token write senderTimestamp backwards —
 				// and a regressed senderTimestamp makes
 				// issuance fall due again at once.
-				await this.writeStoredEntry(storageJid, {
-					token: bytesToBase64(bytes),
-					timestamp,
-					senderTimestamp:
-						existing?.senderTimestamp !== undefined ? Math.max(existing.senderTimestamp, timestamp) : timestamp,
-					...(existing?.issuanceAttemptTimestamp !== undefined
-						? { issuanceAttemptTimestamp: existing.issuanceAttemptTimestamp }
-						: {})
-				})
-				await this.updateIndex(storageJid)
+				await this.writeMergedEntry(
+					forms,
+					{
+						token: bytesToBase64(bytes),
+						timestamp,
+						senderTimestamp:
+							existing?.senderTimestamp !== undefined ? Math.max(existing.senderTimestamp, timestamp) : timestamp,
+						...(existing?.issuanceAttemptTimestamp !== undefined
+							? { issuanceAttemptTimestamp: existing.issuanceAttemptTimestamp }
+							: {})
+					},
+					storedForms
+				)
 				return true
 			})
 			if (landed) {
@@ -2186,26 +2453,41 @@ export class TcTokenManager {
 		}
 
 		const canonical = canonicalTcUserAddressOf(jid) as string
-		const storageJid = await this.storageJidOf(canonical)
-		const existing = this.inFlight.get(storageJid)
-		if (existing !== undefined) {
-			return existing
+		// HB-1069 addendum 14 (fix1481): the single-flight
+		// keys on the peer's linked form set — a link
+		// learned while the first issuance query hangs
+		// flipped the storage JID, and the second call
+		// missed the in-flight entry and issued a second
+		// concurrent query for the same peer.
+		const forms = await this.storageFormsOf(canonical)
+		for (const form of forms) {
+			const existing = this.inFlight.get(form)
+			if (existing !== undefined) {
+				return existing
+			}
 		}
 
 		// HB-1069 addendum 2: distinct peers with an
 		// issuance in flight are bounded like the locks.
-		if (this.inFlight.size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
+		if (new Set(this.inFlight.values()).size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
 			throw new KernelError('service/send-failed', 'too many tc-token issuances are already in flight', {
 				limit: MAX_TC_TOKEN_IN_FLIGHT_PEERS
 			})
 		}
 
-		const run = this.issueTcToken(canonical, storageJid)
-		this.inFlight.set(storageJid, run)
+		const run = this.issueTcToken(canonical, forms)
+		for (const form of forms) {
+			this.inFlight.set(form, run)
+		}
+
 		try {
 			return await run
 		} finally {
-			this.inFlight.delete(storageJid)
+			for (const form of forms) {
+				if (this.inFlight.get(form) === run) {
+					this.inFlight.delete(form)
+				}
+			}
 		}
 	}
 
@@ -2218,24 +2500,33 @@ export class TcTokenManager {
 	// write preserves whatever token state is stored;
 	// a failed write-path read refuses the write like
 	// every other write here (addendum 4).
-	private async recordIssuanceAttempt(storageJid: string, nowSeconds: number): Promise<void> {
-		await this.withPeerLock(storageJid, async () => {
-			const existing = await this.readStoredEntryForWrite(storageJid)
-			await this.writeStoredEntry(storageJid, {
-				...(existing?.token !== undefined ? { token: existing.token } : {}),
-				...(existing?.timestamp !== undefined ? { timestamp: existing.timestamp } : {}),
-				...(existing?.senderTimestamp !== undefined ? { senderTimestamp: existing.senderTimestamp } : {}),
-				issuanceAttemptTimestamp:
-					existing?.issuanceAttemptTimestamp !== undefined
-						? Math.max(existing.issuanceAttemptTimestamp, nowSeconds)
-						: nowSeconds
-			})
-			await this.updateIndex(storageJid)
+	private async recordIssuanceAttempt(forms: readonly string[], nowSeconds: number): Promise<void> {
+		await this.withPeerLock(forms, async () => {
+			const { merged: existing, storedForms } = await this.readMergedEntry(forms, true)
+			await this.writeMergedEntry(
+				forms,
+				{
+					...(existing?.token !== undefined ? { token: existing.token } : {}),
+					...(existing?.timestamp !== undefined ? { timestamp: existing.timestamp } : {}),
+					...(existing?.senderTimestamp !== undefined ? { senderTimestamp: existing.senderTimestamp } : {}),
+					issuanceAttemptTimestamp:
+						existing?.issuanceAttemptTimestamp !== undefined
+							? Math.max(existing.issuanceAttemptTimestamp, nowSeconds)
+							: nowSeconds
+				},
+				storedForms
+			)
 		})
 	}
 
-	private async issueTcToken(canonical: string, storageJid: string): Promise<boolean> {
-		const stored = await this.readStoredEntry(storageJid)
+	private async issueTcToken(canonical: string, forms: readonly string[]): Promise<boolean> {
+		// HB-1069 addendum 13 (fix1475): the due check and
+		// the attempt marker read the merged form set —
+		// a marker recorded under the pre-link form
+		// suppresses re-issuance after the flip, instead
+		// of the empty post-link entry re-querying inside
+		// the same bucket.
+		const { merged: stored } = await this.readMergedEntry(forms, false)
 		const nowSeconds = this.nowSeconds()
 		const senderTimestamp = stored?.senderTimestamp
 		const senderDue = senderTimestamp === undefined || tcTokenBucketOf(nowSeconds) > tcTokenBucketOf(senderTimestamp)
@@ -2258,15 +2549,13 @@ export class TcTokenManager {
 		}
 
 		let issuanceJid = canonical
-		if (this.resolveIssuanceJid !== undefined) {
-			try {
-				const resolved = canonicalTcUserAddressOf(await adoptThenable(this.resolveIssuanceJid(canonical, this.issueToLid)))
-				if (resolved !== undefined) {
-					issuanceJid = resolved
-				}
-			} catch {
-				// A resolver failure falls back to the JID itself.
-			}
+		// HB-1069 addendum 17 (fix1548): the issuance
+		// resolver await takes the same bound as the
+		// storage resolver — a hanging issuance resolver
+		// wedged issuance before the query ever departed.
+		const resolvedIssuance = await this.issuanceFormOf(canonical, this.issueToLid)
+		if (resolvedIssuance !== undefined) {
+			issuanceJid = resolvedIssuance
 		}
 
 		const node: BinaryNode = {
@@ -2291,7 +2580,20 @@ export class TcTokenManager {
 			throw new KernelError('service/send-failed', 'the tc-token issuance query failed', {})
 		}
 
-		if (!result || typeof result !== 'object' || result.tag !== 'iq') {
+		// HB-1069 addendum 16 (fix1547): the result tag
+		// was read raw — a host answer whose tag getter
+		// throws escaped as a raw Error instead of this
+		// verdict (requireIqResult guards the same read
+		// on the iq path). The guarded read keeps the
+		// existing verdict and its code.
+		let resultTag: unknown
+		try {
+			resultTag = result && typeof result === 'object' ? result.tag : undefined
+		} catch {
+			resultTag = undefined
+		}
+
+		if (resultTag !== 'iq') {
 			throw new KernelError('service/invalid-response', 'the tc-token issuance received no usable iq response', {})
 		}
 
@@ -2305,8 +2607,8 @@ export class TcTokenManager {
 		// the marker each would re-query on the next
 		// call. A query that failed above throws before
 		// this point and is never memoised.
-		const storedToken = await this.storeTcTokenFromResult(result, storageJid)
-		await this.recordIssuanceAttempt(storageJid, nowSeconds)
+		const storedToken = await this.storeFromResultForms(result, forms)
+		await this.recordIssuanceAttempt(forms, nowSeconds)
 		return storedToken
 	}
 }

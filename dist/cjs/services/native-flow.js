@@ -42,10 +42,17 @@ const fail = (code, message, context) => {
  * here, and a 40-digit ghost user part used to pass.
  */
 const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+/**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the send path's binding took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * a ghost target passed this gate.
+ */
+const isNonZeroDigitSegment = (segment) => isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0';
 const isDigitChatTarget = (value) => {
     const interop = (0, interop_js_1.parseInteropJid)(value);
     if (interop !== undefined) {
-        return isCappedDigitSegment(interop.user);
+        return isNonZeroDigitSegment(interop.user);
     }
     const kind = (0, identity_js_1.classifyAddress)(value);
     const parsed = (0, jid_js_1.parseJid)(value);
@@ -55,11 +62,17 @@ const isDigitChatTarget = (value) => {
     switch (kind) {
         case 'user-pn':
         case 'user-lid':
+            // fix1292: the device arms join the segment
+            // verdict (the send path's addendum 19/22
+            // verdicts) — an unkeyable suffix, or any
+            // suffix on a channel or group address,
+            // names no target a frame may address.
+            return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255);
         case 'newsletter':
-            return isCappedDigitSegment(parsed.user);
+            return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device === 0);
         case 'group': {
             const segments = parsed.user.split('-');
-            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && (parsed.device === undefined || parsed.device === 0);
         }
         default:
             return false;

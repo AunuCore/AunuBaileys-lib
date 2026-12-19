@@ -143,6 +143,19 @@ exports.DEFAULT_PAIRING_CODE_TIMEOUT_MS = 120_000;
  * default the client uses for store reads.
  */
 exports.DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS = 10_000;
+/**
+ * fix1342/fix1343 reconciliation: the monotonic deadline
+ * governs the cooldown and the ref age, but a wall
+ * reading landing just past a deadline is observed
+ * passage (a host clock advanced by its owner, a check
+ * running late), while a wall reading landing far past
+ * it with monotonic time still inside the span is a
+ * clock correction. The wall reading expires the span
+ * only inside this overshoot; beyond it monotonic time
+ * decides, so a correction neither kills a cooldown
+ * into hammering nor refuses a live ref.
+ */
+const CLOCK_CORRECTION_OVERSHOOT_MS = 30_000;
 /** HB-974 addendum 21: epoch-millisecond ceiling (year 2100) for ref timestamps. */
 const MAX_EPOCH_MS = 4_102_444_800_000;
 const MAX_PAIRING_REF_BYTES = 4096;
@@ -820,9 +833,11 @@ class PairingCodeManager {
     resetRollback;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     inFlightRequest;
-    /** HB-721 addendum 6: epoch ms until which a classified 429 cooldown refuses new requests locally, before any query leaves. */
-    rateLimitCooldownUntil = 0;
-    /** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm rateLimitCooldownUntil. While set, the gate refuses locally (fail closed). */
+    /** HB-721 addendum 6: monotonic ms until which a classified 429 cooldown refuses new requests locally, before any query leaves (fix1342: the deadline is performance.now()-based — a wall-clock jump must neither kill the cooldown into hammering nor stretch it past the server's retryAfter). */
+    rateLimitCooldownMonoUntil = 0;
+    /** Wall-clock companion of the monotonic cooldown deadline: a wall reading landing just past it is observed passage and expires the cooldown; landing far past it is a clock correction the monotonic deadline overrules (CLOCK_CORRECTION_OVERSHOOT_MS). */
+    rateLimitCooldownWallUntil = 0;
+    /** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm the cooldown deadline. While set, the gate refuses locally (fail closed). */
     rateLimitCooldownPendingMs;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     closed = false;
@@ -880,7 +895,7 @@ class PairingCodeManager {
             }
             for (const key of keys) {
                 if (!known.has(key)) {
-                    throw new errors_js_1.SessionError('bad-pairing-code-options', `PairingCodeManager options received an unrecognised key: ${key}`, { key });
+                    throw new errors_js_1.SessionError('bad-pairing-code-options', `PairingCodeManager options received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
                 }
             }
         }
@@ -918,6 +933,18 @@ class PairingCodeManager {
         const hostSaveCreds = hostRead(() => (host && typeof host === 'object' ? host.saveCreds : undefined), 'bad-pairing-code-options', optFail);
         const hostIsRegistered = hostRead(() => (host && typeof host === 'object' ? host.isRegistered : undefined), 'bad-pairing-code-options', optFail);
         const hostOnCredsRestored = hostRead(() => (host && typeof host === 'object' ? host.onCredsRestored : undefined), 'bad-pairing-code-options', optFail);
+        const hostOnCodeIssuing = hostRead(() => (host && typeof host === 'object' ? host.onCodeIssuing : undefined), 'bad-pairing-code-options', optFail);
+        const hostOnCodeIssuanceRefused = hostRead(() => (host && typeof host === 'object' ? host.onCodeIssuanceRefused : undefined), 'bad-pairing-code-options', optFail);
+        // HB-1028 addendum 2: a present-but-non-function
+        // issuance gate would silently disable the host's
+        // reissue budget — the same silent-drop addendum
+        // 327 refuses for onCredsRestored. Only an absent
+        // hook defaults to none.
+        if (hostOnCodeIssuing !== undefined && !isLiveFunction(hostOnCodeIssuing)) {
+            throw new errors_js_1.SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuing must be a function when supplied', {
+                received: hostOnCodeIssuing === null ? 'null' : typeof hostOnCodeIssuing
+            });
+        }
         // HB-1004 addendum 327: a present-but-non-function
         // onCredsRestored used to be silently dropped by the
         // isLiveFunction snapshot below while every sibling
@@ -951,7 +978,9 @@ class PairingCodeManager {
             setCreds: (creds) => hostSetCreds.call(host, creds),
             saveCreds: (creds) => hostSaveCreds.call(host, creds),
             isRegistered: () => hostIsRegistered.call(host),
-            ...(isLiveFunction(hostOnCredsRestored) ? { onCredsRestored: (creds) => hostOnCredsRestored.call(host, creds) } : {})
+            ...(isLiveFunction(hostOnCredsRestored) ? { onCredsRestored: (creds) => hostOnCredsRestored.call(host, creds) } : {}),
+            ...(isLiveFunction(hostOnCodeIssuing) ? { onCodeIssuing: () => hostOnCodeIssuing.call(host) } : {}),
+            ...(isLiveFunction(hostOnCodeIssuanceRefused) ? { onCodeIssuanceRefused: () => hostOnCodeIssuanceRefused.call(host) } : {})
         };
         this.timeoutMs = (0, exports.sanitizePairingCodeTimeoutMs)(timeoutMsOption);
         this.saveTimeoutMs =
@@ -1011,6 +1040,23 @@ class PairingCodeManager {
     hostSetCreds(creds) {
         this.callHostSync(() => this.host.setCreds(creds), 'setCreds');
     }
+    /** HB-1028 addendum 2: run the host's issuance gate — a structured refusal (the reissue budget spent) passes through with its identity; any other host throw takes the boundary verdict. */
+    hostOnCodeIssuing() {
+        if (this.host.onCodeIssuing !== undefined) {
+            this.callHostSync(() => this.host.onCodeIssuing?.(), 'onCodeIssuing');
+        }
+    }
+    /** Refund the gate's budget charge after a definitive server refusal. A host throw here must not replace the refusal being surfaced, so it is contained. */
+    hostOnCodeIssuanceRefused() {
+        if (this.host.onCodeIssuanceRefused !== undefined) {
+            try {
+                this.callHostSync(() => this.host.onCodeIssuanceRefused?.(), 'onCodeIssuanceRefused');
+            }
+            catch {
+                // The refusal error is already on its way to the caller.
+            }
+        }
+    }
     /**
      * HB-676 addendum 103: the registration probe at a
      * post-staging gate — a host read failing there must
@@ -1049,23 +1095,11 @@ class PairingCodeManager {
         // pairingCodeGeneratedAt the creds boundary refuses.
         return Number.isSafeInteger(value) && value >= 0 && value <= MAX_EPOCH_MS ? value : Date.now();
     }
-    /**
-     * The clock for the notification path (HB-676 addendum 13):
-     * unlike the request path, a throwing clock must never fail
-     * validation here — the throw escaped the handler, was
-     * swallowed by the stanza router, and a perfectly valid
-     * primary_hello notification vanished with no finish ever
-     * sent. Degrade to the wall clock, the same degradation
-     * nowOrThrow already applies to a non-finite reading.
-     */
-    nowForNotification() {
-        try {
-            return this.nowOrThrow();
-        }
-        catch {
-            return Date.now();
-        }
-    }
+    // fix1343: the notification path no longer reads the
+    // injected clock at all — the ref age is monotonic
+    // (performance.now() cannot throw), which keeps the
+    // HB-676 addendum 13 guarantee (a throwing clock must
+    // never kill a valid primary_hello) by construction.
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
     get pendingCode() {
         return this.pending?.code;
@@ -1138,8 +1172,13 @@ class PairingCodeManager {
         if (this.rateLimitCooldownPendingMs !== undefined) {
             const pendingMs = this.rateLimitCooldownPendingMs;
             try {
-                const nowMs = this.nowOrThrow();
-                this.rateLimitCooldownUntil = nowMs + pendingMs;
+                const wallNow = this.nowOrThrow();
+                // fix1342: the deferred arm lands on the
+                // monotonic deadline; the answering clock
+                // read is still what releases the pending
+                // hold (addendum 8).
+                this.rateLimitCooldownMonoUntil = performance.now() + pendingMs;
+                this.rateLimitCooldownWallUntil = wallNow + pendingMs;
                 this.rateLimitCooldownPendingMs = undefined;
             }
             catch {
@@ -1148,18 +1187,35 @@ class PairingCodeManager {
             }
             throw new PairingRateLimitError(pendingMs);
         }
-        if (this.rateLimitCooldownUntil > 0) {
-            let nowMs;
-            try {
-                nowMs = this.nowOrThrow();
+        if (this.rateLimitCooldownMonoUntil > 0) {
+            // fix1342 (HB-721 addendum 9): the gate reads
+            // the monotonic deadline — a forward wall jump
+            // used to kill the cooldown instantly (the
+            // hammering addendum 6 exists to prevent) and
+            // a backward jump stretched it past the
+            // server's retryAfter. The reported
+            // retryAfterMs is the monotonic remainder. A
+            // wall reading landing just past the wall
+            // deadline is observed passage and expires
+            // the cooldown; landing far past it is a
+            // correction the monotonic deadline overrules.
+            const remainingMs = this.rateLimitCooldownMonoUntil - performance.now();
+            if (remainingMs > 0) {
+                let wallExpired = false;
+                try {
+                    const wallRemainingMs = this.rateLimitCooldownWallUntil - this.nowOrThrow();
+                    wallExpired = this.rateLimitCooldownWallUntil > 0 && wallRemainingMs <= 0 && -wallRemainingMs <= CLOCK_CORRECTION_OVERSHOOT_MS;
+                }
+                catch {
+                    // A clock that cannot answer expires
+                    // nothing; the monotonic refusal stands.
+                }
+                if (!wallExpired) {
+                    throw new PairingRateLimitError(Math.ceil(remainingMs));
+                }
             }
-            catch {
-                throw new PairingRateLimitError(undefined);
-            }
-            if (nowMs < this.rateLimitCooldownUntil) {
-                throw new PairingRateLimitError(this.rateLimitCooldownUntil - nowMs);
-            }
-            this.rateLimitCooldownUntil = 0;
+            this.rateLimitCooldownMonoUntil = 0;
+            this.rateLimitCooldownWallUntil = 0;
         }
         const request = this.performRequestPairingCode(phoneInput, customCode);
         this.inFlightRequest = request;
@@ -1184,7 +1240,9 @@ class PairingCodeManager {
             return;
         }
         try {
-            this.rateLimitCooldownUntil = this.nowOrThrow() + classified.retryAfterMs;
+            const wallNow = this.nowOrThrow();
+            this.rateLimitCooldownMonoUntil = performance.now() + classified.retryAfterMs;
+            this.rateLimitCooldownWallUntil = wallNow + classified.retryAfterMs;
             this.rateLimitCooldownPendingMs = undefined;
         }
         catch {
@@ -1289,6 +1347,19 @@ class PairingCodeManager {
             await this.rollbackUnlessRegistered(snapshot, code);
             throw error;
         }
+        // HB-1028 addendum 2: the issuance gate runs after
+        // staging and before the query — a spent reissue
+        // budget refuses here, the provisional set rolls
+        // back like every other pre-pending failure, and
+        // no companion-hello leaves for a code the attempt
+        // may not issue.
+        try {
+            this.hostOnCodeIssuing();
+        }
+        catch (error) {
+            await this.rollbackUnlessRegistered(snapshot, code);
+            throw error;
+        }
         let response;
         try {
             // HB-676 addendum 61: adopt the port result so a
@@ -1302,6 +1373,7 @@ class PairingCodeManager {
             const classified = (0, exports.classifyNodeError)(err);
             if (classified) {
                 this.noteRateLimit(classified);
+                this.hostOnCodeIssuanceRefused();
                 throw classified;
             }
             // HB-676 addendum 109: the port query was the one
@@ -1337,13 +1409,16 @@ class PairingCodeManager {
         if (classified) {
             // Rate-limited or otherwise refused: provisional credentials
             // are rolled back and the error surfaces as-is — this layer
-            // never auto-retries a pairing-code request.
+            // never auto-retries a pairing-code request. The refusal
+            // emitted nothing, so the gate's budget charge refunds.
             this.noteRateLimit(classified);
+            this.hostOnCodeIssuanceRefused();
             await this.rollbackUnlessRegistered(snapshot, code);
             throw classified;
         }
         const ref = (0, exports.extractPairingReference)(response);
         if (!ref) {
+            this.hostOnCodeIssuanceRefused();
             await this.rollbackUnlessRegistered(snapshot, code);
             throw new errors_js_1.SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference');
         }
@@ -1425,6 +1500,7 @@ class PairingCodeManager {
             code,
             ref: Buffer.from(ref),
             generatedAt,
+            generatedMonoAt: performance.now(),
             snapshot,
             timer: undefined,
             finishAttempts: 0,
@@ -1568,8 +1644,15 @@ class PairingCodeManager {
         // is awaited with its own budget in turn (saves
         // issued while the loop runs join the queue), so a
         // store that never answers is still bounded per link.
+        // The budget windows chain on a monotonic timeline:
+        // a save's window opens when its predecessor's wait
+        // ended (settled, or its window expired), and the
+        // next window is anchored to the scheduled expiry,
+        // so timer latency inside one window is absorbed by
+        // the next instead of multiplying across the drain.
         if (this.savesInFlight.size > 0) {
             const waited = new Set();
+            let windowStartMonoAt = performance.now();
             for (;;) {
                 const pending = [...this.savesInFlight.keys()].filter((save) => !waited.has(save));
                 if (pending.length === 0) {
@@ -1577,23 +1660,28 @@ class PairingCodeManager {
                 }
                 for (const save of pending) {
                     waited.add(save);
+                    const deadlineMonoAt = windowStartMonoAt + this.saveTimeoutMs;
+                    const remainingMs = deadlineMonoAt - performance.now();
                     let boundTimer;
-                    const bound = new Promise((resolve) => {
-                        // HB-496 addendum 2: ref'd, like the
-                        // setTimer default above — dispose()
-                        // awaiting this bound is pending work
-                        // the process must not exit ahead of.
-                        // The finally below clears it.
-                        boundTimer = setTimeout(resolve, this.saveTimeoutMs);
-                    });
+                    const bound = remainingMs <= 0
+                        ? Promise.resolve()
+                        : new Promise((resolve) => {
+                            // HB-496 addendum 2: ref'd, like the
+                            // setTimer default above — dispose()
+                            // awaiting this bound is pending work
+                            // the process must not exit ahead of.
+                            // The finally below clears it.
+                            boundTimer = setTimeout(resolve, remainingMs);
+                        });
                     try {
                         // The save keeps the race's handlers, so a
                         // settlement after its bound can never
                         // surface as an orphan rejection.
-                        await Promise.race([
-                            save.then(() => undefined, () => undefined),
-                            bound
+                        const outcome = await Promise.race([
+                            save.then(() => 'settled', () => 'settled'),
+                            bound.then(() => 'bound')
                         ]);
+                        windowStartMonoAt = outcome === 'settled' ? performance.now() : deadlineMonoAt;
                     }
                     finally {
                         if (boundTimer !== undefined) {
@@ -1693,7 +1781,30 @@ class PairingCodeManager {
             // budget is spent only on a notification echoing a ref.
             return false;
         }
-        if (!(0, exports.isValidPairingRef)(echoedRef, pending.ref, pending.generatedAt, this.nowForNotification())) {
+        // fix1343 (HB-721 addendum 10): the ref's age is
+        // measured on the monotonic companion stamp — the
+        // pending expiry timer already measures the same
+        // age monotonically, and the wall-clock arithmetic
+        // rejected a genuine primary_hello in both jump
+        // directions while the pending pairing was still
+        // alive (forward past TTL+grace, backward into a
+        // negative age). The byte comparison is unchanged.
+        // A wall reading landing just past TTL+grace is
+        // observed passage and expires the ref; landing
+        // far past it is a correction the monotonic age
+        // overrules. A clock that cannot answer expires
+        // nothing (HB-676 addendum 13).
+        const refAgeMs = performance.now() - pending.generatedMonoAt;
+        let wallExpired = false;
+        try {
+            const wallAgeMs = this.nowOrThrow() - pending.generatedAt;
+            const wallOvershootMs = wallAgeMs - (exports.PAIRING_REF_TTL_MS + exports.PAIRING_REF_GRACE_MS);
+            wallExpired = wallOvershootMs > 0 && wallOvershootMs <= CLOCK_CORRECTION_OVERSHOOT_MS;
+        }
+        catch {
+            // The monotonic age below decides alone.
+        }
+        if (!(0, exports.pairingRefsEqual)(echoedRef, pending.ref) || wallExpired || !(refAgeMs >= 0 && refAgeMs <= exports.PAIRING_REF_TTL_MS + exports.PAIRING_REF_GRACE_MS)) {
             return false;
         }
         pending.finishAttempts += 1;

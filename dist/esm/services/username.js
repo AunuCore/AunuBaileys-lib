@@ -11,14 +11,23 @@
 // <usync><list> of <user> entries; one query holds at most 256
 // users.
 //
-// PARTIAL honesty: the protocol element for this surface follows
-// the recorded naming pattern (<status/>, <contact/> -> <username/>);
-// it is a pattern derivation, not a verified wire capture, and the
-// fragment says so. NOT recorded at all: the stanza that SETS or
-// claims a username, and the server's exact username format rules.
-// setUsername therefore throws a structured
-// 'username/deferred-wire-shape', and validateUsernameFormat is a
-// LOCAL structural guard that claims no server rule.
+// HB-795 addendum 94 (recorded donor facts): the username
+// lookup rides the CONTACT protocol — the query element is
+// <contact type="lid"/> and each <user> entry carries a
+// <contact username=… pin=…> whose attrs state the name
+// and its optional 4-digit pin. The Mex username operations
+// have recorded query ids (USERNAME_MEX_QUERY_IDS below;
+// ids rotate between captures, so the current set is the
+// latest recorded one) under the xwa2_username_* data-path
+// family. NOT recorded: the per-operation Mex variable and
+// response field shapes, so typed Mex semantics stay
+// deferred — queryUsernameMex is the recorded-id transport
+// with a fail-closed family scan, and setUsername still
+// throws 'username/deferred-wire-shape' rather than
+// fabricating variables. The format guard applies the
+// recorded donor rules (4–30 chars, leading letter,
+// letters/digits/'.'/'_', 4-digit pin) as a LOCAL guard:
+// the server's availability/case verdicts stay its own.
 //
 // All state lives in class instances (no module singleton). Every
 // malformed input is rejected at the boundary with a structured
@@ -30,20 +39,24 @@ import { adoptThenable } from '../kernel/thenable.js';
 import { SERVER_JID, attrOf, childOf, childrenNamed, requireIqResult, textOf } from './iq.js';
 /** Recorded per-query user cap of the tree USync pattern. */
 export const MAX_USERNAME_QUERY_USERS = 256;
-/** Local structural length cap for a username (not a recorded server rule). */
-export const USERNAME_MAX_LENGTH = 64;
-const USERNAME_LOCAL_CHARS = /^[A-Za-z0-9._-]+$/;
+/** Recorded username length bounds (HB-795 addendum 94). */
+export const USERNAME_MIN_LENGTH = 4;
+export const USERNAME_MAX_LENGTH = 30;
+/** Recorded username alphabet: a leading letter, then letters, digits, '.' and '_' (HB-795 addendum 94). */
+const USERNAME_LOCAL_CHARS = /^[A-Za-z][A-Za-z0-9._]*$/;
+/** Recorded pin shape: exactly 4 digits (HB-795 addendum 94). */
+const USERNAME_PIN_SHAPE = /^[0-9]{4}$/;
 const fail = (code, message, context) => {
     throw new KernelError(`username/${code}`, message, context);
 };
 /**
- * Validate a username against the LOCAL structural guard: a string
- * that, once trimmed, is non-empty, at most USERNAME_MAX_LENGTH
- * characters, and made only of letters, digits, '.', '_' and '-'
- * (which excludes whitespace, '@' and control characters). This is
- * a caller-side sanity guard — the server's exact rules (minimum
- * length, case handling, availability) are not recorded in this
- * tree and stay DEFERRED.
+ * Validate a username against the recorded donor rules
+ * (HB-795 addendum 94), applied as a LOCAL guard: once
+ * trimmed, 4–30 characters, a leading letter, then only
+ * letters, digits, '.' and '_' (no hyphen — the earlier
+ * local alphabet admitted one the recorded rules do not).
+ * Availability and case handling remain the server's
+ * verdict, fetched over the recorded Mex operations.
  */
 export const validateUsernameFormat = (username) => {
     if (typeof username !== 'string') {
@@ -53,14 +66,20 @@ export const validateUsernameFormat = (username) => {
     if (trimmed.length === 0) {
         fail('invalid-format', 'a username must not be empty', { reason: 'empty' });
     }
+    if (trimmed.length < USERNAME_MIN_LENGTH) {
+        fail('invalid-format', `a username is at least ${USERNAME_MIN_LENGTH} characters under the recorded rules`, {
+            reason: 'too-short',
+            length: trimmed.length
+        });
+    }
     if (trimmed.length > USERNAME_MAX_LENGTH) {
-        fail('invalid-format', `a username is at most ${USERNAME_MAX_LENGTH} characters under the local guard`, {
+        fail('invalid-format', `a username is at most ${USERNAME_MAX_LENGTH} characters under the recorded rules`, {
             reason: 'too-long',
             length: trimmed.length
         });
     }
     if (!USERNAME_LOCAL_CHARS.test(trimmed)) {
-        fail('invalid-format', 'a username may only contain letters, digits, ".", "_" and "-" under the local guard', {
+        fail('invalid-format', 'a username starts with a letter and then carries only letters, digits, "." and "_" under the recorded rules', {
             reason: 'bad-characters'
         });
     }
@@ -75,6 +94,19 @@ export const isUsernameFormatValid = (username) => {
     catch {
         return false;
     }
+};
+/**
+ * Validate a username pin against the recorded shape
+ * (HB-795 addendum 94): exactly 4 digits. The pin guards
+ * username lookups for accounts that set one; an absent
+ * pin is the caller's choice, a malformed one is refused
+ * before it can ride a query.
+ */
+export const validateUsernamePin = (pin) => {
+    if (typeof pin !== 'string' || !USERNAME_PIN_SHAPE.test(pin)) {
+        fail('invalid-format', 'a username pin is exactly 4 digits', { reason: 'bad-pin' });
+    }
+    return pin;
 };
 const reqJid = (value, what) => {
     if (typeof value !== 'string' || value.length === 0) {
@@ -118,7 +150,11 @@ export const buildUsernameQueryNode = (jids, options = {}) => {
                 tag: 'usync',
                 attrs: { context: 'interactive', mode: 'query', sid, last: 'true', index: '0' },
                 content: [
-                    { tag: 'query', attrs: {}, content: [{ tag: 'username', attrs: {} }] },
+                    // HB-795 addendum 94: the recorded protocol element
+                    // is the contact element typed 'lid' — the
+                    // pattern-derived <username/> this replaced
+                    // named a protocol the server does not run.
+                    { tag: 'query', attrs: {}, content: [{ tag: 'contact', attrs: { type: 'lid' } }] },
                     { tag: 'list', attrs: {}, content: users.map((jid) => ({ tag: 'user', attrs: { jid } })) }
                 ]
             }
@@ -126,12 +162,15 @@ export const buildUsernameQueryNode = (jids, options = {}) => {
     };
 };
 /**
- * Parse the <list> of a USync username reply into per-user results,
- * following the recorded reply pattern: each <user> names its jid
- * and carries the protocol element as a child whose text is the
- * value. A user entry without a jid names nobody and is skipped; a
- * user without a <username> child yields username: null — nothing
- * is fabricated for it.
+ * Parse the <list> of a USync username reply into per-user
+ * results (HB-795 addendum 94): each <user> names its jid
+ * and carries a <contact> child whose `username`/`pin`
+ * attrs state the name and its optional pin. The
+ * pattern-derived <username> text form stays as a fallback
+ * for replies in the older shape. A user entry without a
+ * jid names nobody and is skipped; a user stating no name
+ * yields username: null — nothing is fabricated for it,
+ * and a malformed pin is dropped, never echoed.
  */
 export const parseUsernameList = (listNode) => {
     if (!listNode || typeof listNode !== 'object' || listNode.tag !== 'list') {
@@ -149,11 +188,62 @@ export const parseUsernameList = (listNode) => {
             continue;
         }
         seen.add(jid);
-        const usernameNode = childOf(user, 'username');
+        const contactNode = childOf(user, 'contact');
+        const contactName = contactNode ? attrOf(contactNode, 'username') : undefined;
+        const contactPin = contactNode ? attrOf(contactNode, 'pin') : undefined;
+        const usernameNode = contactName === undefined ? childOf(user, 'username') : undefined;
         const text = usernameNode ? textOf(usernameNode) : undefined;
-        results.push({ jid, username: text !== undefined && text.length > 0 ? text : null });
+        const username = contactName !== undefined && contactName.length > 0
+            ? contactName
+            : text !== undefined && text.length > 0
+                ? text
+                : null;
+        results.push({
+            jid,
+            username,
+            ...(contactPin !== undefined && USERNAME_PIN_SHAPE.test(contactPin) ? { pin: contactPin } : {})
+        });
     }
     return results;
+};
+// ---- Mex username operations (recorded ids, HB-795 addendum 94) --------------------------------
+/**
+ * Recorded Mex query ids for the username operations
+ * (HB-795 addendum 94, latest recorded capture). The ids
+ * rotate between captures — an earlier recorded set
+ * (check 26124072630599520, set 27108705368767936, get
+ * 32618050064506056, pinSet 25529696019976770; checkMulti
+ * and getRecommendations unchanged) is kept in the spec —
+ * so this table is versioned data, not a constant of the
+ * protocol.
+ */
+export const USERNAME_MEX_QUERY_IDS = {
+    check: '26122779627399568',
+    set: '25757341163897635',
+    get: '25347099718279209',
+    pinSet: '9749436995157074',
+    checkMulti: '27134626522840290',
+    getRecommendations: '26077456248616956'
+};
+/** Recorded Mex data-path family for the username operations. */
+export const USERNAME_MEX_DATA_PATH_PREFIX = 'xwa2_username_';
+/**
+ * Locate one username payload inside a Mex response body:
+ * the per-operation data path is recorded only as the
+ * xwa2_username_* family, so the payload is the single
+ * data value under that prefix. Zero or several family
+ * values is a malformed answer — fail closed rather than
+ * guess which operation answered.
+ */
+export const usernameMexPayloadOf = (data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        fail('invalid-response', 'a username mex response must carry a data object');
+    }
+    const matches = Object.entries(data).filter(([key]) => key.startsWith(USERNAME_MEX_DATA_PATH_PREFIX));
+    if (matches.length !== 1) {
+        fail('invalid-response', 'a username mex response must carry exactly one xwa2_username_* payload', { count: matches.length });
+    }
+    return matches[0]?.[1];
 };
 export class UsernameService {
     port;
@@ -261,15 +351,74 @@ export class UsernameService {
         return results.find((entry) => entry.jid === target);
     }
     /**
-     * DEFERRED: the stanza that sets or claims a username is not
-     * recorded in this tree, so nothing is fabricated here. The
-     * candidate value is still run through the local format guard
-     * first, so callers get format feedback today.
+     * Run one recorded username Mex operation (HB-795
+     * addendum 94) with caller-supplied variables and
+     * return its payload. The query ids and the data-path
+     * family are recorded; the per-operation variable and
+     * response field shapes are not, so this transport
+     * moves bytes faithfully and interprets nothing — a
+     * caller that knows an operation's shape reads the
+     * payload itself. GraphQL errors and a response
+     * without exactly one family payload refuse
+     * structurally.
      */
-    async setUsername(username) {
+    async queryUsernameMex(operation, variables) {
+        this.assertLive();
+        const queryId = USERNAME_MEX_QUERY_IDS[operation];
+        if (queryId === undefined) {
+            fail('invalid-input', 'an unknown username mex operation was requested', { operation: String(operation) });
+        }
+        if (!variables || typeof variables !== 'object' || Array.isArray(variables)) {
+            fail('invalid-input', 'username mex variables must be an object');
+        }
+        let body = '';
+        try {
+            body = JSON.stringify({ variables });
+        }
+        catch {
+            fail('invalid-input', 'username mex variables are not JSON-serialisable');
+        }
+        const result = await adoptThenable(this.port.query({
+            tag: 'iq',
+            attrs: { type: 'get', to: SERVER_JID, xmlns: 'w:mex' },
+            content: [{ tag: 'query', attrs: { query_id: queryId }, content: new TextEncoder().encode(body) }]
+        }));
+        requireIqResult(result, 'w:mex:username');
+        const raw = textOf(childOf(result, 'result'));
+        if (raw === undefined || raw.length === 0) {
+            fail('invalid-response', 'a username mex response carried no result body');
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            fail('invalid-response', 'a username mex response body was not valid JSON');
+        }
+        const envelope = parsed;
+        if (Array.isArray(envelope.errors) && envelope.errors.length > 0) {
+            fail('mex-error', 'the username mex query was refused by the server', { operation: String(operation) });
+        }
+        return usernameMexPayloadOf(envelope.data);
+    }
+    /**
+     * DEFERRED (narrowed by HB-795 addendum 94): the Mex
+     * SET query id is recorded, but its variable and
+     * response shapes are not — sending invented variables
+     * could claim a name under terms the caller never
+     * stated, so nothing is fabricated here. The candidate
+     * value (and pin, when given) still runs through the
+     * recorded format rules first, so callers get format
+     * feedback today; queryUsernameMex carries the
+     * recorded transport for a caller holding the shape.
+     */
+    async setUsername(username, pin) {
         this.assertLive();
         validateUsernameFormat(username);
-        throw new KernelError('username/deferred-wire-shape', 'the wire shape for setting a username is not recorded in this tree, so no stanza is fabricated for it', { surface: 'username-set' });
+        if (pin !== undefined) {
+            validateUsernamePin(pin);
+        }
+        throw new KernelError('username/deferred-wire-shape', 'the username set query id is recorded but its variable shape is not, so no claim is fabricated for it', { surface: 'username-set', queryId: USERNAME_MEX_QUERY_IDS.set });
     }
 }
 //# sourceMappingURL=username.js.map

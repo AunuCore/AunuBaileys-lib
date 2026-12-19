@@ -3988,3 +3988,38 @@ validasi WebP, upload lewat port media host).
 
 Status vektor: terverifikasi round-trip encode↔parse di
 `test/fix328-feat-modern-kinds.test.mjs`.
+
+### HB-795 addendum 100 — Reporting token: DEFERRED (batch 3.0.31, fix1470 PARKIR)
+
+- Fakta pengerasan ekstraksi tercatat dari donor farmed
+  (run-3048): rekursi wrapper dengan cap kedalaman 100,
+  guard tag uint32 (`tag.value > 0xffffffff` ditolak,
+  `fieldNum = tag.value >>> 3`, `fieldNum < 1` ditolak),
+  guard overflow panjang (`len.value > data.length -
+  valStart`), varint unsigned ≤10 byte.
+- Yang BELUM tercatat: tabel field ekstraksi konten,
+  derivasi token (input HKDF/HMAC + info string), dan
+  bentuk node reporting pada relay. Tanpa ketiganya,
+  derivasi token tidak dapat dialokasikan tanpa
+  mengarang perilaku wire (invarian D; sejalan catatan
+  DEFERRED HB-795 addendum 90 di atas).
+- Status: permukaan reporting-token **tidak dialokasikan**
+  di 3.0.31; relay berjalan tanpa reporting token
+  (diterima server). Alokasi menunggu fakta wire
+  tercatat dari bundle/live.
+
+### HB-795 addendum 106 — `upiQrImageMessage`: DEFERRED (batch 3.0.31, fix1485 PARKIR)
+
+- Bentuk record tercatat dari donor farmed (run-3053):
+  `UpiQrImageMessage { optional ImageMessage
+  imageMessage = 1; optional bool isPaymentRequest = 2; }`
+  pada field Message 143 menurut donor tersebut.
+- Nomor field 143 single-source (lineage donor itu);
+  proto upstream tercatat baru sampai 142. Nomor byte
+  wajib diverifikasi terhadap bundle WA Web sebelum
+  dialokasikan (preseden D-1506-A: tidak ada nomor
+  dikarang).
+- Status: permukaan upiQr **tidak dialokasikan** di
+  3.0.31; pesan masuk bentuk ini jatuh ke jalur tak
+  dikenal yang sudah ada. Alokasi menunggu verifikasi
+  nomor field dari bundle/live.

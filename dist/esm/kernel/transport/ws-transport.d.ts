@@ -63,6 +63,8 @@ export declare class WsTransport implements Transport {
     private frameBodyRemaining;
     private frameTrackerBroken;
     private readonly reconnectTimer;
+    /** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
+    private reconnectStableTimer;
     private readonly dataHandlers;
     private readonly closeHandlers;
     private readonly errorHandlers;
@@ -71,6 +73,19 @@ export declare class WsTransport implements Transport {
     private lastAttemptFailed;
     /** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
     private closeNotified;
+    /**
+     * fix1321 (HB-813 addendum 6): the in-flight close of
+     * the socket it names. Concurrent close() calls used
+     * to each register a 'close' listener and a force
+     * timer on the same socket — twenty concurrent calls
+     * tripped MaxListenersExceededWarning and multiplied
+     * the timers, against the transport contract's
+     * idempotent close. Concurrent calls for one socket
+     * now share this promise; a close for a newer socket
+     * starts its own.
+     */
+    private closeInFlight;
+    private closeInFlightSocket;
     /**
      * HB-994 addendum 1: every socket whose close has been
      * notified, by identity. A failed attempt whose error
@@ -117,10 +132,13 @@ export declare class WsTransport implements Transport {
     send(data: Uint8Array): void;
     sendTracked(data: Uint8Array): Promise<void>;
     close(): Promise<void>;
+    private performClose;
     dispose(): void;
     onData(handler: Handler<Uint8Array>): () => void;
     onClose(handler: Handler<TransportCloseInfo>): () => void;
     onError(handler: Handler<Error>): () => void;
+    /** HB-795 addendum 81: a registry at its cap refuses a new handler structured; a repeat registration of a handler already present is not new and stays legal. */
+    private requireHandlerCapacity;
     /** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
     private requireHandler;
     /** Number of currently registered external handlers (lifecycle assertions in tests). */
@@ -184,6 +202,9 @@ export declare class WsTransport implements Transport {
     private stopKeepAlive;
     private clearPartialFrameTimer;
     private clearConnectTimer;
+    /** HB-930 addendum 2: arm the stability verdict for the socket that just opened — only a session still open when the window lapses earns the attempt reset. */
+    private armReconnectStableTimer;
+    private clearReconnectStableTimer;
     private emitError;
     /** Notify close subscribers, then engage the reconnect policy for an unexpected close (unless a replacement attempt already owns the connection — HB-994 addendum 1). */
     private emitClose;

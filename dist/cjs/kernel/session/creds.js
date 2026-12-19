@@ -8,8 +8,7 @@
 // class where a base64 string flowed into a key schedule as UTF-8 bytes
 // is designed out by this boundary.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MemoryCredsStore = exports.isFarFuturePairingWindowStart = exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = exports.sameCredentialsSnapshot = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = exports.MAX_PAIRING_ATTEMPTS = exports.MAX_EPOCH_SECONDS = exports.MAX_APP_STATE_COLLECTIONS = exports.MAX_APP_STATE_SYNC_KEYS = void 0;
-const node_crypto_1 = require("node:crypto");
+exports.MemoryCredsStore = exports.isFarFuturePairingWindowStart = exports.PAIRING_WINDOW_MAX_FUTURE_SKEW_MS = exports.sameCredentialsSnapshot = exports.snapshotCredentials = exports.normalizeCredentials = exports.normalizeKeyMaterial = exports.MAX_PAIRING_ATTEMPTS = exports.MAX_EPOCH_SECONDS = exports.MAX_APP_STATE_INDEX_ENTRIES = exports.MAX_APP_STATE_COLLECTIONS = exports.MAX_APP_STATE_SYNC_KEYS = void 0;
 const jid_js_1 = require("../codec/jid.js");
 const errors_js_1 = require("../errors.js");
 const safe_render_js_1 = require("../safe-render.js");
@@ -56,6 +55,13 @@ const isRegisteredIdentityId = (value) => {
     // users keep their own domain (the payload boundary
     // refuses to compose a username from them).
     if ((parsed.server === 's.whatsapp.net' || parsed.server === 'hosted') && !/^[1-9]\d{5,14}$/.test(parsed.user)) {
+        return false;
+    }
+    // fix1302: the zero sentinel is not an account in the LID
+    // domain either — `0@lid` normalized as a registered
+    // identity while `0@s.whatsapp.net` was refused above, so
+    // a ghost LID rode into the identity map as this account.
+    if ((parsed.server === 'lid' || parsed.server === 'hosted.lid') && !/^[1-9]\d*$/.test(parsed.user)) {
         return false;
     }
     return parsed.server === 's.whatsapp.net' || parsed.server === 'hosted' || parsed.server === 'lid' || parsed.server === 'hosted.lid';
@@ -158,7 +164,7 @@ const MAX_APP_STATE_KEY_ID_BYTES = 1024;
 const APP_STATE_KEY_DATA_BYTES = 32;
 const MAX_APP_STATE_FINGERPRINT_BYTES = 1024;
 exports.MAX_APP_STATE_COLLECTIONS = 16;
-const MAX_APP_STATE_INDEX_ENTRIES = 16_384;
+exports.MAX_APP_STATE_INDEX_ENTRIES = 16_384;
 // HB-1035 addendum 31: the per-collection caps carry no
 // aggregate budget — 16 collections at the 16.384-entry
 // cap encode to roughly 9.3 MB of JSON per six full
@@ -337,18 +343,19 @@ const normalizeAppStateSyncKeys = (raw) => {
  * HMAC key is the value MAC itself), so hash↔map coherence
  * is decidable at this boundary without key material.
  */
+const LT_EXPAND_INFO = new TextEncoder().encode('WhatsApp Patch Integrity');
 const foldAppStateIndexValueMap = (mapEntries) => {
+    // HB-1035 addendum 49: the wire LT fold — HKDF-SHA256
+    // expansion under the recorded info string, summed
+    // limb-wise little-endian (mirrors expandMac/mixHash in
+    // the app-state patcher).
     const hash = new Uint8Array(APP_STATE_HASH_BYTES);
     const hashView = new DataView(hash.buffer);
     for (const [, valueMac] of mapEntries) {
-        const mac = Buffer.from(valueMac, 'base64');
-        for (let block = 0; block < APP_STATE_HASH_BYTES / 32; block += 1) {
-            const expanded = (0, node_crypto_1.createHmac)('sha256', mac).update(new Uint8Array([block])).digest();
-            const expandedView = new DataView(expanded.buffer, expanded.byteOffset, expanded.byteLength);
-            for (let limb = 0; limb < 16; limb += 1) {
-                const at = block * 32 + limb * 2;
-                hashView.setUint16(at, (hashView.getUint16(at, false) + expandedView.getUint16(limb * 2, false)) & 0xffff, false);
-            }
+        const expanded = (0, crypto_js_1.hkdfSha256)(Buffer.from(valueMac, 'base64'), new Uint8Array(0), LT_EXPAND_INFO, APP_STATE_HASH_BYTES);
+        const expandedView = new DataView(expanded.buffer, expanded.byteOffset, expanded.byteLength);
+        for (let limb = 0; limb < APP_STATE_HASH_BYTES / 2; limb += 1) {
+            hashView.setUint16(limb * 2, (hashView.getUint16(limb * 2, true) + expandedView.getUint16(limb * 2, true)) & 0xffff, true);
         }
     }
     return Buffer.from(hash);
@@ -402,7 +409,7 @@ const normalizeAppStateCollections = (raw) => {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateCollections.${name}.indexValueMap must be a record`);
         }
         const mapKeys = hostRead(() => Object.keys(mapRaw));
-        if (mapKeys.length > MAX_APP_STATE_INDEX_ENTRIES) {
+        if (mapKeys.length > exports.MAX_APP_STATE_INDEX_ENTRIES) {
             throw new errors_js_1.SessionError('bad-credentials', `credentials.appStateCollections.${name}.indexValueMap exceeds the entry cap`);
         }
         // HB-1035 addendum 31: the aggregate budget binds

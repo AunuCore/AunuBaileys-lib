@@ -90,13 +90,15 @@ interface Contextual {
      */
     pairedMediaType?: number;
     /**
-     * Group status mark (D-2387-A, recorded fact): on the wire this
-     * travels as the context flag `isGroupStatus` on the inner
-     * message of a group send — a status/story posted directly
-     * inside a group. The context field number for that flag is
-     * recorded nowhere, so the byte encoder refuses the facet by
-     * name instead of inventing a number (see buildContextInfo);
-     * the object-level surface lives in content.ts.
+     * Group status mark (D-2387-A, HB-795 addenda 87/89): a
+     * status/story posted directly inside a group. On the wire
+     * a post content travels inside the group-status wrapper
+     * (Message field 103) with this flag stamped on the inner
+     * message's context (ContextInfo field 66) and an
+     * `is_group_status` stanza meta; add-on/protocol shapes
+     * travel unwrapped under the meta alone (see
+     * GROUP_STATUS_ADDON_KINDS). The object-level surface
+     * lives in content.ts.
      */
     groupStatus?: boolean;
 }
@@ -216,6 +218,8 @@ export interface PollVoteInput {
     encPayload: Uint8Array;
     encIv: Uint8Array;
     senderTimestampMs?: number;
+    /** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 /**
  * Secret-encrypted add-on (schema-recorded): Message field 82
@@ -235,6 +239,8 @@ export interface SecretEncryptedMessageInput {
     encIv?: Uint8Array;
     secretEncType?: number;
     remoteKeyId?: string;
+    /** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 export interface PollResultInput extends Contextual {
     name: string;
@@ -254,6 +260,8 @@ export interface ScheduledCallCreationInput {
     scheduledTimestampMs: number;
     callType?: 'voice' | 'video';
     title?: string;
+    /** Group status mark (HB-795 addendum 87): this shape names no context field, so the wrapper and the stanza meta carry the mark. */
+    groupStatus?: boolean;
 }
 /**
  * Scheduled call edit (schema-recorded): Message field 65, carrying
@@ -263,6 +271,8 @@ export interface ScheduledCallCreationInput {
 export interface ScheduledCallEditInput {
     key: MessageKeyInput;
     editType?: 'cancel';
+    /** Group status mark (HB-795 addendum 87): this shape names no context field, so the wrapper and the stanza meta carry the mark. */
+    groupStatus?: boolean;
 }
 export interface AlbumInput extends Contextual {
     expectedImageCount?: number;
@@ -290,6 +300,8 @@ export interface ReactionInput {
     key: MessageKeyInput;
     text: string;
     senderTimestampMs?: number;
+    /** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 export interface ButtonReplyInput extends Contextual {
     selectedButtonId: string;
@@ -311,6 +323,8 @@ export interface PinInput {
     key: MessageKeyInput;
     type: 'pin' | 'unpin';
     senderTimestampMs?: number;
+    /** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 export interface ProductInput extends Contextual {
     productId: string;
@@ -416,9 +430,13 @@ export interface RichTagCardInput {
 export interface ForwardInput {
     content: ContentInput;
     score?: number;
+    /** Group status mark (HB-795 addendum 89): judged on the forwarded shape — an add-on inside stays unwrapped. */
+    groupStatus?: boolean;
 }
 export interface DeleteInput {
     key: MessageKeyInput;
+    /** Group status mark (HB-795 addendum 89): a protocol shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 /**
  * A history-sync notification carried by a protocol message of type 5
@@ -486,11 +504,15 @@ export interface AppStateSyncKeyRequestInput {
 export interface DisappearingSettingInput {
     expirationSeconds: number;
     settingTimestamp?: number;
+    /** Group status mark (HB-795 addendum 89): a protocol shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 export interface LimitSharingInput {
     sharingLimited: boolean;
     trigger?: number;
     initiatedByMe?: boolean;
+    /** Group status mark (HB-795 addendum 89): a protocol shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 /**
  * Group member label (HB-1052): a protocol message of type
@@ -844,9 +866,36 @@ export type ContentInput = {
 export interface SenderKeyDistributionInput {
     groupId: string;
     distribution: Uint8Array;
+    /** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+    groupStatus?: boolean;
 }
 /** The single shape key of a content value; malformed unions are rejected structurally. */
 export declare const contentKindOf: (content: ContentInput) => string;
+/**
+ * Group status wire facts (HB-795 addenda 87/89, spec
+ * content-catalog.md D-2387-A): ContextInfo field 66 carries
+ * the `isGroupStatus` flag on the inner message, Message
+ * field 103 carries the group-status wrapper (the
+ * future-proof shape: field 1 holds the wrapped message),
+ * and the stanza carries an `is_group_status` meta. The
+ * message context info (Message field 35) stays OUTSIDE the
+ * wrapper. Add-on/protocol shapes are never wrapped — the
+ * recorded unwrapped set below travels plain under the
+ * meta alone, judged on the effective shape through any
+ * forward layers. The recorded set names wire shapes this
+ * layer carries as: reaction, pollVote (poll update),
+ * secretEncryptedMessage (the encrypted add-on carrier),
+ * pin, senderKeyDistribution, and every protocol-message
+ * shape (delete, disappearingSetting, limitSharing,
+ * memberLabel, statusMention, chatTheme,
+ * appStateSyncKeyRequest, sharePhoneNumber). Recorded
+ * add-on names with no content kind in this layer
+ * (comment/keep-in-chat shapes) have nothing to wrap here.
+ */
+export declare const GROUP_STATUS_WRAPPER_FIELD = 103;
+export declare const GROUP_STATUS_CONTEXT_FIELD = 66;
+/** True when the effective shape is a group-status add-on shape that travels unwrapped (HB-795 addendum 89). */
+export declare const isGroupStatusAddonKind: (kind: string) => boolean;
 /**
  * Recorded rich sub-message type values (HB-1075): the
  * catalog records TEXT 2 and CODE 5 (its golden vector);
@@ -1006,6 +1055,15 @@ export interface MessageBuildOptions {
      * numbers recorded in spec/content-catalog.md.
      */
     association?: MessageAssociationInput;
+    /**
+     * Group status mark (HB-795 addenda 87/89): the message
+     * is a status post inside a group — post shapes travel
+     * in the field-103 wrapper with ContextInfo field 66 on
+     * the inner message, add-on shapes travel unwrapped.
+     * Equivalent to the content-level `groupStatus` mark;
+     * the relay path threads the parsed mark through here.
+     */
+    groupStatus?: boolean;
 }
 /**
  * Envelope keys of a decoded message RECORD (the object shape a
@@ -1070,6 +1128,8 @@ export interface ParsedMessage {
     forwardingScore?: number;
     /** The message arrived inside the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
     ephemeral?: boolean;
+    /** The message is a group status post (HB-795 addenda 87/89): recovered from the field-103 wrapper or the ContextInfo field-66 flag; the stanza-meta-only add-on form is the receive layer's verdict. */
+    groupStatus?: boolean;
     /** The message association the messageContextInfo carried (field 10, HB-1049 addendum 3), when well-formed. */
     association?: MessageAssociationRecord;
 }

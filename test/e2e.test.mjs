@@ -67,12 +67,33 @@ const bundleFor = async (provider, preKeyStart = 1) => {
 }
 
 /**
- * A client connected to a silent rig (no echo — the test drives every
- * reply) but not yet paired: no `me`, so the handshake lands in
- * awaiting-scan. Reconnect is off so end() is provably terminal.
+ * A client connected to a rig that answers iq queries generically
+ * but drives no other replies — not yet paired: no `me`, so the
+ * handshake lands in awaiting-scan. Reconnect is off so end() is
+ * provably terminal.
  */
 const connectUnregistered = async () => {
-	const rig = await startFakeServer({ script: () => undefined })
+	// HB-1035 addendum 57: post-login housekeeping runs its
+	// establishment legs sequentially (count → upload → passive
+	// → digest), so the rig answers iq queries generically —
+	// a fully silent rig would park the digest leg behind the
+	// count query timeout, which is rig behaviour, not the
+	// end() behaviour under test.
+	const rig = await startFakeServer({
+		script: (node) => {
+			if (node.tag === 'iq' && node.attrs?.id) {
+				const child = Array.isArray(node.content) ? node.content[0] : undefined
+				if (node.attrs.xmlns === 'encrypt' && child?.tag === 'count') {
+					return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [{ tag: 'count', attrs: { value: '30' } }] }
+				}
+				if (node.attrs.xmlns === 'encrypt' && child?.tag === 'digest') {
+					return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [{ tag: 'digest', attrs: {}, content: new Uint8Array(32) }] }
+				}
+				return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [] }
+			}
+			return undefined
+		}
+	})
 	const client = createClient({
 		url: rig.url,
 		certRootPublicKey: rig.rootPublicKey,

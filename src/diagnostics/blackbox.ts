@@ -176,17 +176,44 @@ const isContentField = (field: string): boolean => {
 	return CONTENT_FRAGMENTS.some((fragment) => normalized.includes(fragment))
 }
 
+// HB-1004 addendum 355: every host read on the shape
+// path is guarded — Array.isArray and getPrototypeOf
+// run a revoked proxy's traps, Object.entries runs
+// payload getters, and each used to escape record()
+// as a raw TypeError/Error instead of a recorded
+// shape. A value that cannot answer its own shape is
+// described 'unreadable', never thrown raw.
+const safeIsArray = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+const safeEntries = (value: Record<string, unknown>): [string, unknown][] | undefined => {
+	try {
+		return Object.entries(value)
+	} catch {
+		return undefined
+	}
+}
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> => {
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+	if (typeof value !== 'object' || value === null || safeIsArray(value)) {
 		return false
 	}
 
-	if (value instanceof Uint8Array || value instanceof Date) {
+	try {
+		if (value instanceof Uint8Array || value instanceof Date) {
+			return false
+		}
+
+		const proto: unknown = Object.getPrototypeOf(value)
+		return proto === Object.prototype || proto === null
+	} catch {
 		return false
 	}
-
-	const proto: unknown = Object.getPrototypeOf(value)
-	return proto === Object.prototype || proto === null
 }
 
 const describeType = (value: unknown): string => {
@@ -194,20 +221,25 @@ const describeType = (value: unknown): string => {
 		return 'null'
 	}
 
-	if (Array.isArray(value)) {
+	if (safeIsArray(value)) {
 		return `array(len=${value.length})`
 	}
 
-	if (value instanceof Uint8Array) {
-		return `bytes(len=${value.length})`
-	}
+	try {
+		if (value instanceof Uint8Array) {
+			return `bytes(len=${value.length})`
+		}
 
-	if (value instanceof Date) {
-		return 'date'
+		if (value instanceof Date) {
+			return 'date'
+		}
+	} catch {
+		return 'unreadable'
 	}
 
 	if (typeof value === 'object') {
-		return `object(keys=${Object.keys(value).length})`
+		const entries = safeEntries(value as Record<string, unknown>)
+		return entries === undefined ? 'unreadable' : `object(keys=${entries.length})`
 	}
 
 	return typeof value
@@ -238,27 +270,53 @@ const buildShape = (payload: unknown, event: string): ShapeResult => {
 	const shape: Record<string, string> = {}
 	const redactedFields: string[] = []
 
+	// HB-1004 addendum 356: sensitivity and content
+	// judgements run on the field's ORIGINAL name — the
+	// path segment substitutes '$entry' for names past
+	// the field-name gate, and judging the segment let
+	// a long secret/message field name walk its inner
+	// fields unredacted. The segment shapes the path
+	// only; the name decides the redaction.
+	// Coordinator refinement (batch 3.0.31 integration):
+	// a DATA key (segment '$entry' because the key fails
+	// the identifier pattern — a map key that is itself
+	// data, e.g. a session token used as a key) is
+	// already hidden by the segment, and the shape
+	// records types only, never values — so the entry
+	// still descends keylessly and its inner schema
+	// fields are judged by their own names (HB-597).
+	// An identifier-shaped name past the length cap is
+	// a schema field (fix1516): the original-name
+	// judgement applies.
 	const visit = (path: string, field: string, value: unknown, depth: number): void => {
 		if (Object.keys(shape).length >= MAX_SHAPE_FIELDS) {
 			return
 		}
 
-		if (isSensitiveField(field, event)) {
+		const isDataKey =
+			(path === MAP_ENTRY_SEGMENT || path.endsWith(`.${MAP_ENTRY_SEGMENT}`)) && !SCHEMA_FIELD_PATTERN.test(field)
+		if (!isDataKey && isSensitiveField(field, event)) {
 			shape[path] = BLACKBOX_REDACTED
 			redactedFields.push(path)
 			return
 		}
 
-		if (isContentField(field)) {
+		if (!isDataKey && isContentField(field)) {
 			shape[path] = describeType(value)
 			return
 		}
 
 		if (isPlainObject(value) && depth < MAX_SHAPE_DEPTH) {
 			shape[path] = describeType(value)
-			for (const [childField, childValue] of Object.entries(value)) {
+			const childEntries = safeEntries(value)
+			if (childEntries === undefined) {
+				shape[path] = 'unreadable'
+				return
+			}
+
+			for (const [childField, childValue] of childEntries) {
 				const segment = shapeSegment(childField)
-				visit(`${path}.${segment}`, segment, childValue, depth + 1)
+				visit(`${path}.${segment}`, childField, childValue, depth + 1)
 			}
 
 			return
@@ -268,9 +326,14 @@ const buildShape = (payload: unknown, event: string): ShapeResult => {
 	}
 
 	if (isPlainObject(payload)) {
-		for (const [field, value] of Object.entries(payload)) {
-			const segment = shapeSegment(field)
-			visit(segment, segment, value, 1)
+		const payloadEntries = safeEntries(payload)
+		if (payloadEntries === undefined) {
+			shape['$payload'] = 'unreadable'
+		} else {
+			for (const [field, value] of payloadEntries) {
+				const segment = shapeSegment(field)
+				visit(segment, field, value, 1)
+			}
 		}
 	} else if (payload !== undefined) {
 		// A scalar or array payload has no fields to name; if the event
@@ -300,11 +363,15 @@ const estimateStanzaBytes = (node: unknown, depth: number): number => {
 		return node.length * 2 + 16
 	}
 
-	if (node instanceof Uint8Array) {
-		return node.length + 16
+	try {
+		if (node instanceof Uint8Array) {
+			return node.length + 16
+		}
+	} catch {
+		return 16
 	}
 
-	if (Array.isArray(node)) {
+	if (safeIsArray(node)) {
 		let total = 16
 		for (const child of node) {
 			total += estimateStanzaBytes(child, depth + 1)
@@ -314,8 +381,15 @@ const estimateStanzaBytes = (node: unknown, depth: number): number => {
 	}
 
 	if (typeof node === 'object') {
+		// HB-1004 addendum 355: a stanza whose fields
+		// cannot be read estimates coarse, never raw.
+		const entries = safeEntries(node as Record<string, unknown>)
+		if (entries === undefined) {
+			return 16
+		}
+
 		let total = 16
-		for (const [field, value] of Object.entries(node)) {
+		for (const [field, value] of entries) {
 			total += field.length * 2 + estimateStanzaBytes(value, depth + 1)
 		}
 
@@ -331,7 +405,10 @@ const sanitizeLimit = (value: number | undefined, fallback: number, cap: number,
 	}
 
 	if (typeof value !== 'number' || !Number.isFinite(value)) {
-		throw new ConfigError(code, `BlackBoxRecorder ${label} must be a finite number, got ${String(value)}`)
+		// HB-1004 addendum 355: the refusal names the
+		// type, never String(value) — a hostile value's
+		// toString must not replace the verdict.
+		throw new ConfigError(code, `BlackBoxRecorder ${label} must be a finite number, got ${value === null ? 'null' : typeof value}`)
 	}
 
 	const truncated = Math.trunc(value)
@@ -375,13 +452,30 @@ export class BlackBoxRecorder {
 			throw new ConfigError('invalid-options', 'BlackBoxRecorder options must be an object')
 		}
 
-		this.maxEntries = sanitizeLimit(options.maxEntries, BLACKBOX_MAX_ENTRIES, BLACKBOX_MAX_ENTRIES, 'invalid-max-entries', 'maxEntries')
-		this.maxBytes = sanitizeLimit(options.maxBytes, BLACKBOX_MAX_BYTES, BLACKBOX_MAX_BYTES, 'invalid-max-bytes', 'maxBytes')
-		if (options.now !== undefined && typeof options.now !== 'function') {
+		// HB-1004 addendum 355: read each option once,
+		// guarded — a throwing limit getter escaped raw,
+		// and the clock was read twice (validate, then
+		// store), so a flipping getter stored a
+		// non-function the first record() then called
+		// raw. The validated local is what is stored.
+		let maxEntriesOption: number | undefined
+		let maxBytesOption: number | undefined
+		let nowOption: (() => number) | undefined
+		try {
+			maxEntriesOption = options.maxEntries
+			maxBytesOption = options.maxBytes
+			nowOption = options.now
+		} catch {
+			throw new ConfigError('invalid-options', 'BlackBoxRecorder options could not be read')
+		}
+
+		this.maxEntries = sanitizeLimit(maxEntriesOption, BLACKBOX_MAX_ENTRIES, BLACKBOX_MAX_ENTRIES, 'invalid-max-entries', 'maxEntries')
+		this.maxBytes = sanitizeLimit(maxBytesOption, BLACKBOX_MAX_BYTES, BLACKBOX_MAX_BYTES, 'invalid-max-bytes', 'maxBytes')
+		if (nowOption !== undefined && typeof nowOption !== 'function') {
 			throw new ConfigError('invalid-clock', 'BlackBoxRecorder now must be a function returning milliseconds')
 		}
 
-		this.now = options.now ?? Date.now
+		this.now = nowOption ?? Date.now
 	}
 
 	get isDisposed(): boolean {
@@ -505,15 +599,26 @@ export class BlackBoxRecorder {
 	 * for shape and never stored.
 	 */
 	recordStanza(node: unknown): BlackBoxEntry | undefined {
-		if (!isPlainObject(node) || typeof node.tag !== 'string' || node.tag.length === 0) {
+		// HB-1004 addendum 355: the tag/content reads
+		// are guarded — a throwing stanza getter takes
+		// the bad-stanza verdict, never a raw escape.
+		let tag: unknown
+		let content: unknown
+		try {
+			tag = isPlainObject(node) ? node.tag : undefined
+			content = isPlainObject(node) ? node.content : undefined
+		} catch {
 			throw new KernelError('diagnostics/bad-stanza', 'recordStanza requires a stanza object with a non-empty tag')
 		}
 
-		const content: unknown = node.content
-		const childCount = Array.isArray(content) ? content.length : content === undefined ? 0 : 1
-		const stanza = { tag: node.tag, childCount, byteLength: estimateStanzaBytes(node, 0) }
+		if (typeof tag !== 'string' || tag.length === 0) {
+			throw new KernelError('diagnostics/bad-stanza', 'recordStanza requires a stanza object with a non-empty tag')
+		}
+
+		const childCount = safeIsArray(content) ? content.length : content === undefined ? 0 : 1
+		const stanza = { tag, childCount, byteLength: estimateStanzaBytes(node, 0) }
 		const shape: Record<string, string> = { tag: 'string', childCount: 'number', byteLength: 'number' }
-		return this.store('stanza', node.tag, shape, [], stanza)
+		return this.store('stanza', tag, shape, [], stanza)
 	}
 
 	/** Bounded copy of the current ring, oldest first. Safe to share: it holds metadata only. */
@@ -582,6 +687,29 @@ export class BlackBoxRecorder {
 			return undefined
 		}
 
+		// HB-676 addendum 158: the clock is read before
+		// any ring mutation and the latch re-judged
+		// after it — the read used to sit after the
+		// eviction loop, so a clock disposing the
+		// recorder still saw its entry recorded, a
+		// clock recording reentrantly pushed the ring
+		// past its cap, and a throwing clock escaped
+		// raw with the eviction already counted. A
+		// clock failure is this boundary's structured
+		// verdict, and nothing has mutated yet when it
+		// lands.
+		let rawNow: number
+		try {
+			rawNow = this.now()
+		} catch {
+			throw new KernelError('diagnostics/clock-failed', 'the BlackBoxRecorder clock threw when called')
+		}
+
+		if (this.disposed) {
+			this.droppedCount += 1
+			return undefined
+		}
+
 		let byteEstimate = ENTRY_OVERHEAD_BYTES + 2 * (category.length + event.length)
 		for (const [field, descriptor] of Object.entries(shape)) {
 			byteEstimate += SHAPE_FIELD_OVERHEAD_BYTES + 2 * (field.length + descriptor.length)
@@ -612,7 +740,6 @@ export class BlackBoxRecorder {
 			this.evictedCount += 1
 		}
 
-		const rawNow = this.now()
 		const entry: BlackBoxEntry = {
 			seq: ++this.seq,
 			timestamp: Number.isFinite(rawNow) ? Math.trunc(rawNow) : 0,

@@ -6,6 +6,7 @@
 // Noise) belongs to the session layer. Implementations must be replaceable
 // without touching the layers above.
 import { TransportError } from '../errors.js';
+import { sliceWellFormed } from '../safe-render.js';
 import { settleThenable } from '../thenable.js';
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -75,7 +76,10 @@ const requireBackoffOptions = (options) => {
     }
     for (const key of keys) {
         if (!BACKOFF_OPTION_KEYS.has(key)) {
-            throw new TransportError('bad-options', `backoff options received an unrecognised key: ${key}`, { key });
+            // HB-982 addendum 176: cap the refused echo at 512 well-formed
+            // units — a 100.000-char host value must not ride whole into
+            // the message, the context, and the log.
+            throw new TransportError('bad-options', `backoff options received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) });
         }
     }
     return options;

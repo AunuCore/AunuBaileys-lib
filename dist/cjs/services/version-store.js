@@ -28,6 +28,7 @@ const node_fs_2 = require("node:fs");
 const promises_1 = require("node:fs/promises");
 const node_path_1 = require("node:path");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const stored_json_js_1 = require("../kernel/stored-json.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const fail = (code, message, context) => {
@@ -502,7 +503,9 @@ class VersionStoreImpl {
         const optionKeys = hostRead(() => Object.keys(options));
         for (const optionKey of optionKeys) {
             if (optionKey !== 'file' && optionKey !== 'fetchLatest' && optionKey !== 'storage' && optionKey !== 'portTimeoutMs') {
-                fail('version-invalid-options', `createVersionStore options carry an unknown key "${optionKey}"`, { key: optionKey });
+                // HB-982 addendum 174: cap the refused
+                // key's echo in message and context alike.
+                fail('version-invalid-options', `createVersionStore options carry an unknown key "${(0, safe_render_js_1.sliceWellFormed)(optionKey, 512)}"`, { key: (0, safe_render_js_1.sliceWellFormed)(optionKey, 512) });
             }
         }
         const resolved = resolveStorage(options);

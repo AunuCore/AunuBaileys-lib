@@ -5,7 +5,7 @@
 // <biz> requirement and the messageSecret stamp can never diverge between
 // a freshly built message and a relayed one (the HB-502 class).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MentionReconciler = exports.reconcileMentions = exports.assertAddressable = exports.groupStatusOf = exports.withGroupStatus = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.buildStatusMentionedUsersNode = exports.buildStatusMentionMetaNode = exports.buildMemberLabelMetaNode = exports.contentStampsMessageSecret = exports.effectiveContentKindOf = exports.kindStampsMessageSecret = exports.snapshotPlainValue = exports.BIZ_REQUIRED_KINDS = void 0;
+exports.MentionReconciler = exports.reconcileMentions = exports.assertAddressable = exports.groupStatusOf = exports.withGroupStatus = exports.mediaSpoilerOf = exports.withMediaSpoiler = exports.relayOutgoing = exports.buildOutgoing = exports.buildStatusMentionedUsersNode = exports.buildGroupStatusMetaNode = exports.buildStatusMentionMetaNode = exports.buildMemberLabelMetaNode = exports.contentStampsMessageSecret = exports.effectiveContentKindOf = exports.kindStampsMessageSecret = exports.snapshotPlainValue = exports.BIZ_REQUIRED_KINDS = void 0;
 const node_crypto_1 = require("node:crypto");
 const identity_js_1 = require("../identity/identity.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -361,6 +361,23 @@ const buildStatusMentionMetaNode = (group) => ({
     content: []
 });
 exports.buildStatusMentionMetaNode = buildStatusMentionMetaNode;
+/** The group-status stanza meta (HB-795 addendum 87): <meta is_group_status="true"/>, carried by wrapped posts and unwrapped add-ons alike. */
+const buildGroupStatusMetaNode = () => ({
+    tag: 'meta',
+    attrs: { is_group_status: 'true' },
+    content: []
+});
+exports.buildGroupStatusMetaNode = buildGroupStatusMetaNode;
+/**
+ * Merge the group-status mark into a build's meta companion
+ * (HB-795 addendum 89): one stanza carries one meta node in
+ * this layer, so a member-tag or status-mention meta gains
+ * the `is_group_status` attribute instead of a second node
+ * shadowing it.
+ */
+const withGroupStatusMeta = (metaNode) => metaNode === undefined
+    ? (0, exports.buildGroupStatusMetaNode)()
+    : { ...metaNode, attrs: { ...metaNode.attrs, is_group_status: 'true' } };
 /**
  * The mentioned-users meta the status relay carries
  * (HB-1082): <meta><mentioned_users><to jid/>…</…></meta>
@@ -437,6 +454,7 @@ const buildOutgoing = (content, options = {}) => {
     let ephemeral;
     let allowedMediaHosts;
     let association;
+    let groupStatusOpt;
     try {
         legacyInteractive = options.legacyInteractive;
         mentionReconciler = options.mentionReconciler;
@@ -449,6 +467,7 @@ const buildOutgoing = (content, options = {}) => {
         ephemeral = options.ephemeral;
         allowedMediaHosts = options.allowedMediaHosts;
         association = options.association;
+        groupStatusOpt = options.groupStatus;
     }
     catch {
         throw new errors_js_1.KernelError('content/invalid-options', 'buildOutgoing options could not be read (an accessor threw)', {});
@@ -457,7 +476,8 @@ const buildOutgoing = (content, options = {}) => {
         ['legacyInteractive', legacyInteractive],
         ['secureMetaServiceLabel', secureMetaServiceLabel],
         ['aiLabel', aiLabel],
-        ['ephemeral', ephemeral]
+        ['ephemeral', ephemeral],
+        ['groupStatus', groupStatusOpt]
     ]) {
         if (value !== undefined && typeof value !== 'boolean') {
             throw new errors_js_1.KernelError('content/invalid-options', `buildOutgoing option ${name} must be a boolean when supplied`, {
@@ -551,7 +571,8 @@ const buildOutgoing = (content, options = {}) => {
         ...(secret !== undefined ? { messageSecret: secret } : {}),
         ...(viewOnce !== undefined ? { viewOnce } : {}),
         ...(aiLabel !== undefined ? { aiLabel: aiLabel } : {}),
-        ...(ephemeral !== undefined ? { ephemeral: ephemeral } : {})
+        ...(ephemeral !== undefined ? { ephemeral: ephemeral } : {}),
+        ...(groupStatusOpt !== undefined ? { groupStatus: groupStatusOpt } : {})
     });
     const result = { protoBytes, requiresBiz, effectiveContent: effective };
     if (kind === 'memberLabel') {
@@ -572,6 +593,14 @@ const buildOutgoing = (content, options = {}) => {
             group = false;
         }
         result.metaNode = (0, exports.buildStatusMentionMetaNode)(group);
+    }
+    // HB-795 addenda 87/89: a group-status build carries the
+    // is_group_status stanza meta — merged into the kind's
+    // own meta companion when one exists, standalone
+    // otherwise. The mark is the option's or the content's,
+    // judged through forward layers like the encoder's.
+    if (groupStatusOpt === true || (0, exports.groupStatusOf)(effective)) {
+        result.metaNode = withGroupStatusMeta(result.metaNode);
     }
     if (secret !== undefined) {
         // HB-1004 add. 55: a copy, not the caller's live array —
@@ -608,6 +637,7 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
     let mentionFormatOpt;
     let allowedMediaHostsOpt;
     let associationOpt;
+    let groupStatusRelayOpt;
     try {
         secret = options.messageSecret ?? parsed.messageSecret;
         viewOnceOpt = options.viewOnce ?? parsed.viewOnce;
@@ -625,6 +655,7 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
         mentionFormatOpt = options.mentionFormat;
         allowedMediaHostsOpt = options.allowedMediaHosts;
         associationOpt = options.association;
+        groupStatusRelayOpt = options.groupStatus;
     }
     catch {
         throw new errors_js_1.KernelError('content/invalid-options', 'relayOutgoing options could not be read (an accessor threw)', {});
@@ -645,6 +676,16 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
     // like the secret stamp — a caller-supplied one wins,
     // else the parsed message's own association rebuilds,
     // so a relayed motion-photo child keeps its parent.
+    // HB-795 addenda 87/89: the group status mark rides the
+    // relay like the ephemeral wrapper — a caller-supplied
+    // verdict wins, else the parsed mark rebuilds the
+    // wrapper and the stanza meta.
+    if (groupStatusRelayOpt !== undefined) {
+        merged.groupStatus = groupStatusRelayOpt;
+    }
+    else if (parsed.groupStatus === true) {
+        merged.groupStatus = true;
+    }
     if (associationOpt !== undefined) {
         merged.association = associationOpt;
     }
@@ -783,17 +824,31 @@ const mediaSpoilerOf = (content) => {
 };
 exports.mediaSpoilerOf = mediaSpoilerOf;
 /**
- * Mark a content value as a group status (D-2387-A): returns a NEW
- * content object whose input carries `groupStatus: true` — the
- * object-level form of the recorded `contextInfo.isGroupStatus`
- * flag stamped on the inner message of a group send. The flag's
- * byte encoding is PARTIAL (its context field number is recorded
- * nowhere), so a marked value that reaches the byte builder is
- * refused there by name rather than silently unmarked (see
- * spec/content-catalog.md D-2387-A).
+ * Mark a content value as a group status (D-2387-A, HB-795
+ * addenda 87/89): returns a NEW content object carrying
+ * `groupStatus: true` — inside the shape input, or at the
+ * content root beside the string (text) slot, whose root
+ * facets are the shape's contextual fields. The byte
+ * builder wraps post shapes in Message field 103 with
+ * ContextInfo field 66 on the inner message and leaves
+ * add-on shapes unwrapped; the stanza meta rides
+ * buildOutgoing (see spec/content-catalog.md D-2387-A).
  */
 const withGroupStatus = (content) => {
     const kind = (0, message_proto_js_1.contentKindOf)(content);
+    if (kind === 'text') {
+        let text;
+        try {
+            text = content['text'];
+        }
+        catch {
+            throw new errors_js_1.KernelError('content/invalid-group-status', 'the group status flag needs a readable "text" content value', { kind });
+        }
+        if (typeof text !== 'string') {
+            throw new errors_js_1.KernelError('content/invalid-group-status', 'the group status flag needs a text string value', { kind });
+        }
+        return { text, groupStatus: true };
+    }
     // HB-1004 addendum 152: the inner read is guarded, as on
     // the spoiler surface above — a throwing slot getter is
     // this structured verdict, never a raw escape.
@@ -818,27 +873,51 @@ const withGroupStatus = (content) => {
     }
 };
 exports.withGroupStatus = withGroupStatus;
-/** True when a content value carries the group status mark (D-2387-A). */
+/** True when a content value carries the group status mark (D-2387-A), at any forward layer (HB-795 addendum 89). */
 const groupStatusOf = (content) => {
-    const kind = (0, message_proto_js_1.contentKindOf)(content);
-    // HB-1004 addendum 152: guarded reads, as on the spoiler
-    // predicate — an unreadable mark is no mark.
-    let inner;
-    try {
-        inner = content[kind];
+    let current = content;
+    for (let depth = 0; depth <= 32; depth += 1) {
+        if (current === null || typeof current !== 'object' || isArrayValue(current)) {
+            return false;
+        }
+        let kind;
+        try {
+            kind = (0, message_proto_js_1.contentKindOf)(current);
+        }
+        catch {
+            return false;
+        }
+        // HB-1004 addendum 152: guarded reads, as on the spoiler
+        // predicate — an unreadable mark is no mark.
+        let inner;
+        try {
+            inner = current[kind];
+        }
+        catch {
+            return false;
+        }
+        try {
+            const marked = typeof inner === 'string'
+                ? current['groupStatus'] === true
+                : isRecord(inner) && inner['groupStatus'] === true;
+            if (marked) {
+                return true;
+            }
+        }
+        catch {
+            return false;
+        }
+        if (kind !== 'forward' || !isRecord(inner)) {
+            return false;
+        }
+        try {
+            current = inner['content'];
+        }
+        catch {
+            return false;
+        }
     }
-    catch {
-        return false;
-    }
-    if (!isRecord(inner)) {
-        return false;
-    }
-    try {
-        return inner['groupStatus'] === true;
-    }
-    catch {
-        return false;
-    }
+    return false;
 };
 exports.groupStatusOf = groupStatusOf;
 /**
@@ -863,7 +942,18 @@ const assertAddressable = (contentKind, address, options = {}) => {
             reqIdentity(identity);
         }
         if (alternate === undefined && identity !== undefined && typeof address === 'string') {
-            alternate = identity.pnFor(address);
+            // HB-1027 addendum 11: the map call is isolated — a
+            // throwing pnFor used to take this catch and surface
+            // as a misleading invalid-options refusal. A failing
+            // map reads as "no known alternate form" (the
+            // identityForm discipline below); the address
+            // decision then judges on what is known.
+            try {
+                alternate = identity.pnFor(address);
+            }
+            catch {
+                alternate = undefined;
+            }
         }
         allowLidWhenPnUnknown = options.allowLidWhenPnUnknown;
     }

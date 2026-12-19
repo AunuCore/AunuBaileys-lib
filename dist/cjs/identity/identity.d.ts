@@ -2,6 +2,31 @@ export type AddressKind = 'user-pn' | 'user-lid' | 'group' | 'broadcast' | 'news
 /** Classify an address by its server part. */
 export declare const classifyAddress: (jid: string) => AddressKind;
 /**
+ * HB-795 addendum 77: the hosted spellings are one class with
+ * their plain twins — 'hosted' is the phone-number class and
+ * 'hosted.lid' the LID class (see classifyAddress) — but the
+ * verbatim server split every dedupe, binding and emit key
+ * built from the stated spelling, so one peer rostered,
+ * emitted or departed twice under its two spellings. The
+ * folded server is the class's plain spelling; identity
+ * keys and canonical emit spellings ride it, while a stated
+ * form that a surface publishes verbatim (a roster id, a
+ * device form) keeps its spelling and only its key folds.
+ */
+export declare const foldedUserServer: (server: string) => string;
+/**
+ * HB-795 addendum 77: the class+userpart identity key of a
+ * user address — device-stripped, leading zeros dropped,
+ * server folded to its class's plain spelling. Two
+ * spellings of one peer share this key; a non-user address
+ * keeps its spelling, so it never collides with a user key
+ * by accident. Surfaces that publish the first stated form
+ * key their dedupe on this and emit the stated form;
+ * surfaces that publish a canonical spelling emit this key
+ * itself, so the same peer keys one slot across stanzas.
+ */
+export declare const userIdentityKeyOf: (jid: string) => string;
+/**
  * Defensive copy of the PN-only kinds (HB-988 add. 1): a Set cannot
  * be frozen, so the export is a copy and `resolveOutboundAddress`
  * reads the private set — deleting from the export cannot switch

@@ -92,6 +92,7 @@ export interface Credentials {
 }
 export declare const MAX_APP_STATE_SYNC_KEYS = 16;
 export declare const MAX_APP_STATE_COLLECTIONS = 16;
+export declare const MAX_APP_STATE_INDEX_ENTRIES = 16384;
 export declare const MAX_EPOCH_SECONDS = 4102444800;
 /**
  * HB-974 addenda 7 + 21 + 23: written ceiling on a pairing

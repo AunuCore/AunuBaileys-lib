@@ -146,6 +146,19 @@ export declare const NEWSLETTER_POST_REVOKE_ATTR = "8";
 export declare const buildNewsletterPostEditNode: (jid: string, id: string, content: ContentInput, type?: string) => BinaryNode;
 /** Build the recorded channel post revoke stanza (HB-1083): edit="8", addressed under the original post id, plaintext emptied. */
 export declare const buildNewsletterPostRevokeNode: (jid: string, id: string) => BinaryNode;
+/**
+ * Parse one reaction-senders Mex payload (HB-795 addendum
+ * 88). The recorded facts end at the query id, the data
+ * path, and the input shape — the response entry naming is
+ * not recorded, so this parse accepts only the shapes a
+ * sender list can honestly take and fails closed on
+ * anything else: a bare array of sender JIDs, or an object
+ * carrying the list under a sender-named key, whose entries
+ * are JID strings or records stating a string `jid`/`id`.
+ * An entry that states neither is a malformed payload, not
+ * a sender to guess at; duplicates keep first occurrence.
+ */
+export declare const parseNewsletterReactionSenders: (payload: unknown) => string[];
 export declare class NewsletterService implements DomainService {
     private readonly port;
     private readonly bus?;
@@ -228,6 +241,15 @@ export declare class NewsletterService implements DomainService {
     muteNewsletter(jid: string): Promise<void>;
     unmuteNewsletter(jid: string): Promise<void>;
     reactToMessage(jid: string, messageId: string, reaction?: string): Promise<void>;
+    /**
+     * HB-795 addendum 88: list the senders who reacted to
+     * one channel post — the recorded Mex query (id
+     * 29575462448733991, path
+     * xwa2_newsletters_reaction_sender_list) keyed by the
+     * channel JID and the post's server id, the reaction
+     * counterpart of the poll-voters listing.
+     */
+    newsletterReactionSenders(jid: string, serverId: string): Promise<string[]>;
     /**
      * HB-1083: edit one channel post — the edit="3"
      * stanza under the original post id, ack-tracked

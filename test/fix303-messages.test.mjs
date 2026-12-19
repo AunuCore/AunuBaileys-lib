@@ -753,19 +753,30 @@ test('HB-703: a throwing store.get on the retry path is reported and never burns
 	class GetThrowStore {
 		constructor() {
 			this.inner = new MemoryMessageStore()
+			this.throwOnGet = false
 		}
 
 		upsert(chatId, message) {
 			this.inner.upsert(chatId, message)
 		}
 
-		get() {
-			throw new Error('db locked (scripted)')
+		get(chatId, id) {
+			// HB-737 addendum 12: the duplicate-id guard now
+			// fails closed on a lookup failure, so the store
+			// outage starts after the send commits — the
+			// retry path is what this test exercises.
+			if (this.throwOnGet) {
+				throw new Error('db locked (scripted)')
+			}
+
+			return this.inner.get(chatId, id)
 		}
 	}
 
-	const { port, events, service } = makeStubService({ store: new GetThrowStore() })
+	const store = new GetThrowStore()
+	const { port, events, service } = makeStubService({ store })
 	await service.send(B_JID, { text: 'tersimpan' }, { messageId: 'M-703' })
+	store.throwOnGet = true
 	for (let i = 0; i < 6; i++) {
 		port.inject(retryReceiptNode({ from: B_JID, id: 'M-703' }))
 	}

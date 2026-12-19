@@ -25,6 +25,7 @@ exports.buildMessageSticker = exports.buildLocationSticker = exports.buildLinkSt
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const interop_js_1 = require("./interop.js");
 const message_proto_js_1 = require("./message-proto.js");
 // ---- errors and bounds -------------------------------------------------------
@@ -224,7 +225,12 @@ const parseAllowlistHost = (raw) => {
     // — the media layer's parseMediaHost already refuses past
     // it, but this allowlist parse accepted a 313-char entry.
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > 253) {
-        fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', { host: (0, errors_js_1.safeStringify)(raw) });
+        // HB-982 addendum 180: the rejected host echoes
+        // capped — a 100k-char entry rode whole into
+        // the context.
+        fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', {
+            host: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(raw), 512)
+        });
     }
     let parsed;
     try {
@@ -342,7 +348,9 @@ const parseMusicUrlHost = (rawUrl) => {
         parsed = new URL(rawUrl);
     }
     catch {
-        return fail('music-invalid-url', 'a music url must be a valid URL', { url: rawUrl });
+        // HB-982 addendum 180: the rejected url echoes
+        // capped, as the allowlist host above.
+        return fail('music-invalid-url', 'a music url must be a valid URL', { url: (0, safe_render_js_1.sliceWellFormed)(rawUrl, 512) });
     }
     if (parsed.protocol !== 'https:') {
         fail('music-invalid-url', 'a music url must use https', { scheme: parsed.protocol });
@@ -415,7 +423,13 @@ exports.isMusicHostAllowed = isMusicHostAllowed;
 const requireMusicHostAllowed = (rawUrl, kind, allowedHosts) => {
     const hostname = (0, exports.parseMusicUrlHost)(rawUrl);
     if (allowedHosts !== undefined && !(0, exports.isMusicHostAllowed)(rawUrl, allowedHosts)) {
-        fail('music-host-not-allowed', `music host "${hostname}" is outside the caller-supplied allowlist`, { constructor: kind, host: hostname });
+        // HB-982 addendum 180: the refused host echoes
+        // capped in the message and the context.
+        const echoedHost = (0, safe_render_js_1.sliceWellFormed)(hostname, 512);
+        fail('music-host-not-allowed', `music host "${echoedHost}" is outside the caller-supplied allowlist`, {
+            constructor: kind,
+            host: echoedHost
+        });
     }
 };
 const validateMusicTrack = (value, kind, what, allowedHosts) => {
@@ -448,7 +462,15 @@ const rejectUnknownMusicOptionKeys = (options, kind) => {
     }
     for (const key of keys) {
         if (key !== 'allowedHosts') {
-            fail('sticker-invalid-input', `music options received an unrecognised key: ${key.slice(0, 512)}`, { constructor: kind, what: 'options' });
+            // HB-1018 addendum 118: the capped echo
+            // truncates well-formed — a raw slice
+            // landing between a surrogate pair's halves
+            // manufactured a lone surrogate the error
+            // boundary rendered as U+FFFD.
+            fail('sticker-invalid-input', `music options received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, {
+                constructor: kind,
+                what: 'options'
+            });
         }
     }
 };

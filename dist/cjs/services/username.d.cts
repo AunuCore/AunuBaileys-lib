@@ -3,25 +3,34 @@ import type { BinaryNode } from '../kernel/codec/index.js';
 import type { DomainService } from './host.js';
 /** Recorded per-query user cap of the tree USync pattern. */
 export declare const MAX_USERNAME_QUERY_USERS = 256;
-/** Local structural length cap for a username (not a recorded server rule). */
-export declare const USERNAME_MAX_LENGTH = 64;
+/** Recorded username length bounds (HB-795 addendum 94). */
+export declare const USERNAME_MIN_LENGTH = 4;
+export declare const USERNAME_MAX_LENGTH = 30;
 export interface UsernameFormatResult {
     username: string;
     /** Always 'local': the exact server format rules are not recorded (deferred). */
     ruleset: 'local';
 }
 /**
- * Validate a username against the LOCAL structural guard: a string
- * that, once trimmed, is non-empty, at most USERNAME_MAX_LENGTH
- * characters, and made only of letters, digits, '.', '_' and '-'
- * (which excludes whitespace, '@' and control characters). This is
- * a caller-side sanity guard — the server's exact rules (minimum
- * length, case handling, availability) are not recorded in this
- * tree and stay DEFERRED.
+ * Validate a username against the recorded donor rules
+ * (HB-795 addendum 94), applied as a LOCAL guard: once
+ * trimmed, 4–30 characters, a leading letter, then only
+ * letters, digits, '.' and '_' (no hyphen — the earlier
+ * local alphabet admitted one the recorded rules do not).
+ * Availability and case handling remain the server's
+ * verdict, fetched over the recorded Mex operations.
  */
 export declare const validateUsernameFormat: (username: unknown) => UsernameFormatResult;
 /** True when a value passes the local structural guard; never throws. */
 export declare const isUsernameFormatValid: (username: unknown) => boolean;
+/**
+ * Validate a username pin against the recorded shape
+ * (HB-795 addendum 94): exactly 4 digits. The pin guards
+ * username lookups for accounts that set one; an absent
+ * pin is the caller's choice, a malformed one is refused
+ * before it can ride a query.
+ */
+export declare const validateUsernamePin: (pin: unknown) => string;
 export interface UsernameQueryOptions {
     /** Fixed sid for golden vectors and tests; a random one is generated when absent (the recorded contacts pattern). */
     sid?: string;
@@ -37,16 +46,51 @@ export interface UsernameLookupResult {
     jid: string;
     /** The username the reply carried for this user, or null when its <user> entry carried none. */
     username: string | null;
+    /** The 4-digit pin the contact entry stated (HB-795 addendum 94), when it stated a well-formed one. */
+    pin?: string;
 }
 /**
- * Parse the <list> of a USync username reply into per-user results,
- * following the recorded reply pattern: each <user> names its jid
- * and carries the protocol element as a child whose text is the
- * value. A user entry without a jid names nobody and is skipped; a
- * user without a <username> child yields username: null — nothing
- * is fabricated for it.
+ * Parse the <list> of a USync username reply into per-user
+ * results (HB-795 addendum 94): each <user> names its jid
+ * and carries a <contact> child whose `username`/`pin`
+ * attrs state the name and its optional pin. The
+ * pattern-derived <username> text form stays as a fallback
+ * for replies in the older shape. A user entry without a
+ * jid names nobody and is skipped; a user stating no name
+ * yields username: null — nothing is fabricated for it,
+ * and a malformed pin is dropped, never echoed.
  */
 export declare const parseUsernameList: (listNode: unknown) => UsernameLookupResult[];
+/**
+ * Recorded Mex query ids for the username operations
+ * (HB-795 addendum 94, latest recorded capture). The ids
+ * rotate between captures — an earlier recorded set
+ * (check 26124072630599520, set 27108705368767936, get
+ * 32618050064506056, pinSet 25529696019976770; checkMulti
+ * and getRecommendations unchanged) is kept in the spec —
+ * so this table is versioned data, not a constant of the
+ * protocol.
+ */
+export declare const USERNAME_MEX_QUERY_IDS: {
+    readonly check: "26122779627399568";
+    readonly set: "25757341163897635";
+    readonly get: "25347099718279209";
+    readonly pinSet: "9749436995157074";
+    readonly checkMulti: "27134626522840290";
+    readonly getRecommendations: "26077456248616956";
+};
+export type UsernameMexOperation = keyof typeof USERNAME_MEX_QUERY_IDS;
+/** Recorded Mex data-path family for the username operations. */
+export declare const USERNAME_MEX_DATA_PATH_PREFIX = "xwa2_username_";
+/**
+ * Locate one username payload inside a Mex response body:
+ * the per-operation data path is recorded only as the
+ * xwa2_username_* family, so the payload is the single
+ * data value under that prefix. Zero or several family
+ * values is a malformed answer — fail closed rather than
+ * guess which operation answered.
+ */
+export declare const usernameMexPayloadOf: (data: unknown) => unknown;
 export interface UsernameServiceOptions {
     /** Sid generator override, for tests; defaults to random 8-byte hex, as in the recorded pattern. */
     sidGenerator?: () => string;
@@ -72,11 +116,29 @@ export declare class UsernameService implements DomainService {
     /** Look up one user's username; undefined when the reply carried no entry for it. */
     queryUsername(jid: string): Promise<UsernameLookupResult | undefined>;
     /**
-     * DEFERRED: the stanza that sets or claims a username is not
-     * recorded in this tree, so nothing is fabricated here. The
-     * candidate value is still run through the local format guard
-     * first, so callers get format feedback today.
+     * Run one recorded username Mex operation (HB-795
+     * addendum 94) with caller-supplied variables and
+     * return its payload. The query ids and the data-path
+     * family are recorded; the per-operation variable and
+     * response field shapes are not, so this transport
+     * moves bytes faithfully and interprets nothing — a
+     * caller that knows an operation's shape reads the
+     * payload itself. GraphQL errors and a response
+     * without exactly one family payload refuse
+     * structurally.
      */
-    setUsername(username: string): Promise<never>;
+    queryUsernameMex(operation: UsernameMexOperation, variables: Record<string, unknown>): Promise<unknown>;
+    /**
+     * DEFERRED (narrowed by HB-795 addendum 94): the Mex
+     * SET query id is recorded, but its variable and
+     * response shapes are not — sending invented variables
+     * could claim a name under terms the caller never
+     * stated, so nothing is fabricated here. The candidate
+     * value (and pin, when given) still runs through the
+     * recorded format rules first, so callers get format
+     * feedback today; queryUsernameMex carries the
+     * recorded transport for a caller holding the shape.
+     */
+    setUsername(username: string, pin?: string): Promise<never>;
 }
 //# sourceMappingURL=username.d.ts.map

@@ -348,7 +348,10 @@ test('HB-974 add. 7: store numeric domains refuse immortal TTLs, astronomical ti
 	assert.equal(ordinary.has('k'), false)
 
 	assert.equal(codeOf(() => normalizeCredentials(rawCreds({ pairingCodeGeneratedAt: 1e308 }))), 'session/bad-credentials')
-	assert.equal(normalizeCredentials(rawCreds({ pairingCodeGeneratedAt: 1700000000000 })).pairingCodeGeneratedAt, 1700000000000)
+	// fix1533 (batch 3.0.31): a lone generatedAt is a partial
+	// provisional subset — the accepted shape carries the full
+	// coherent marker set.
+	assert.equal(normalizeCredentials(rawCreds({ pairingCode: 'ABCD1234', pairingEphemeralKeyPair: fixturePair(), pairingCodeRef: Buffer.from('ref-test-01', 'utf8'), pairingCodeGeneratedAt: 1700000000000 })).pairingCodeGeneratedAt, 1700000000000)
 
 	const store = makeStatusStore()
 	const saved = store.saveStatus({ id: 'S1', author: PEER, timestamp: 1e308, content: { text: 'x' } })

@@ -40,7 +40,9 @@ const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
+const crypto_js_1 = require("../kernel/session/crypto.js");
 const proto_js_1 = require("../kernel/session/proto.js");
+const media_js_1 = require("./media.js");
 const iq_js_1 = require("./iq.js");
 // HB-1004 addenda 219/231/233: shape probes and catch-block
 // classifications must survive a revoked Proxy —
@@ -295,7 +297,46 @@ const versionOfMessage = (bytes, collection, what) => {
     }
     return version;
 };
-const isValidSnapshotDirectPath = (value) => value.length > 0 && value.length <= 8192 && value.startsWith('/') && !/[\s\u0000-\u001f\u007f]/.test(value);
+// fix1311: the snapshot locator judges by the downloader's
+// own predicate — the looser local copy admitted paths
+// ('/v/../secret', '/v/%2e%2e/x', queries, C1 controls)
+// the media boundary then refused, and the refusal landed
+// as a snapshot failure with no retry instead of the
+// reference being judged unusable here.
+// HB-1035 addendum 50: server-issued snapshot directPaths carry
+// their auth query; the plain media predicate refused every
+// genuine external reference before any download (diag.15b).
+// HB-1035 addendum 52: the addendum-50 predicate still refused
+// the genuine server shape on the live server (diag.16). The
+// snapshot validator now uses the server-issued variant
+// (base64 query values, full-URL form normalized) and a
+// rejection names the locator's shape — lengths, segment and
+// charset flags, query key names only, never values — so the
+// next field capture identifies the exact clause instead of
+// repeating the same opaque refusal.
+const snapshotDirectPathShape = (value) => {
+    const queryStart = value.indexOf('?');
+    const pathname = queryStart === -1 ? value : value.slice(0, queryStart);
+    const query = queryStart === -1 ? '' : value.slice(queryStart + 1);
+    const segments = pathname.split('/').slice(1);
+    const pairs = query.length === 0 ? [] : query.split('&');
+    const keys = pairs.map((pair) => pair.slice(0, Math.max(pair.indexOf('='), 0))).filter((key) => /^[A-Za-z0-9_-]+$/.test(key)).slice(0, 8);
+    return [
+        `len=${value.length}`,
+        `http=${/^https?:\/\//.test(value) ? 1 : 0}`,
+        `segs=${segments.length}`,
+        `emptySeg=${segments.some((segment) => segment.length === 0) ? 1 : 0}`,
+        `dotSeg=${segments.some((segment) => segment === '.' || segment === '..') ? 1 : 0}`,
+        `encSep=${/%(?:2e|2f|5c)/i.test(pathname) ? 1 : 0}`,
+        `qkeys=${keys.join(',')}`,
+        `vEq=${pairs.some((pair) => pair.slice(pair.indexOf('=') + 1).includes('=')) ? 1 : 0}`,
+        `vSlash=${pairs.some((pair) => pair.slice(pair.indexOf('=') + 1).includes('/')) ? 1 : 0}`,
+        `secondQ=${query.includes('?') ? 1 : 0}`,
+        `frag=${value.includes('#') ? 1 : 0}`,
+        `bslash=${value.includes('\\') ? 1 : 0}`
+    ].join(' ');
+};
+const normalizeSnapshotDirectPath = (value) => (0, media_js_1.normalizeServerIssuedDirectPath)(value);
 /**
  * HB-1035 addendum 45: classify a snapshot node's bytes.
  * An inline SyncdSnapshot carries version(1) + records(2)
@@ -332,12 +373,13 @@ const parseExternalSnapshotRef = (fields, collection) => {
     catch {
         throw syncFailed(collection, 'the external snapshot reference directPath is not UTF-8');
     }
-    if (!isValidSnapshotDirectPath(directPath)) {
-        throw syncFailed(collection, 'the external snapshot reference carries an unusable directPath');
+    const normalizedDirectPath = normalizeSnapshotDirectPath(directPath);
+    if (normalizedDirectPath === undefined) {
+        throw syncFailed(collection, `the external snapshot reference carries an unusable directPath (${snapshotDirectPathShape(directPath)})`);
     }
     return {
         mediaKey: new Uint8Array(mediaKey),
-        directPath,
+        directPath: normalizedDirectPath,
         ...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
         fileSha256: new Uint8Array(fileSha256),
         ...(fileEncSha256 !== undefined ? { fileEncSha256: new Uint8Array(fileEncSha256) } : {})
@@ -416,14 +458,17 @@ const parseSyncActionData = (plaintext, collection, operation) => {
     }
     return { collection, index: index, operation, actionField, timestampMs, actionInner };
 };
-/** Expand a 32-byte value MAC to the hash width with HMAC-SHA256 blocks. */
-const expandMac = (valueMac) => {
-    const out = new Uint8Array(HASH_WIDTH);
-    for (let block = 0; block < HASH_WIDTH / 32; block++) {
-        out.set(hmacSha256(valueMac, new Uint8Array([block])), block * 32);
-    }
-    return out;
-};
+/**
+ * HB-1035 addendum 49: expand a 32-byte value MAC to the
+ * hash width the way the wire LT hash does — HKDF-SHA256
+ * over the value MAC with the recorded info string. The
+ * previous HMAC-block expansion matched only this
+ * library's own test oracle, never the server fold: every
+ * real snapshot/patch MAC verification failed and seeded
+ * legacy state read as incoherent.
+ */
+const LT_EXPAND_INFO = new TextEncoder().encode('WhatsApp Patch Integrity');
+const expandMac = (valueMac) => (0, crypto_js_1.hkdfSha256)(valueMac, new Uint8Array(0), LT_EXPAND_INFO, HASH_WIDTH);
 /** Add (sign=+1) or subtract (sign=-1) an expanded MAC from the hash, limb-wise. */
 const mixHash = (hash, expanded, sign) => {
     const out = new Uint8Array(HASH_WIDTH);
@@ -432,8 +477,8 @@ const mixHash = (hash, expanded, sign) => {
     const expView = view(expanded);
     const outView = view(out);
     for (let limb = 0; limb < HASH_WIDTH / 2; limb++) {
-        const value = (hashView.getUint16(limb * 2, false) + sign * expView.getUint16(limb * 2, false)) & 0xffff;
-        outView.setUint16(limb * 2, value, false);
+        const value = (hashView.getUint16(limb * 2, true) + sign * expView.getUint16(limb * 2, true)) & 0xffff;
+        outView.setUint16(limb * 2, value, true);
     }
     return out;
 };
@@ -575,8 +620,24 @@ class AppStatePatcher {
     applyQueueDepth = new Map();
     /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
     generation = 0;
-    constructor(port, keysProvider, snapshotDownloader) {
+    /** fix1310: resolvers of downloads waiting on dispose; dispose() settles every one. */
+    disposeWaiters = new Set();
+    snapshotDownloadTimeoutMs;
+    constructor(port, keysProvider, snapshotDownloader, options) {
         this.keysProvider = keysProvider;
+        // fix1310: the external-download bound, sanitised at
+        // the boundary like every other numeric option.
+        let timeoutOption;
+        try {
+            timeoutOption = options?.snapshotDownloadTimeoutMs;
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'AppStatePatcher options could not be read', {});
+        }
+        if (timeoutOption !== undefined && (typeof timeoutOption !== 'number' || !Number.isFinite(timeoutOption) || timeoutOption <= 0)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'AppStatePatcher snapshotDownloadTimeoutMs must be a positive finite number when supplied', {});
+        }
+        this.snapshotDownloadTimeoutMs = Math.min(Math.trunc(timeoutOption ?? 60_000), 2_147_483_647);
         // HB-785: a null port used to be stored verbatim and surface
         // as a raw TypeError on the first applyPatch (port.query), so
         // refuse it at construction with a structured error instead
@@ -659,6 +720,16 @@ class AppStatePatcher {
         // computes; a call made after dispose captures the new
         // generation and works as before.
         this.generation += 1;
+        // fix1310: an external snapshot download in flight
+        // settles now instead of whenever the port answers —
+        // the generation check alone only spoke after the
+        // download settled, so a download that never settles
+        // wedged the resync (and every coalesced caller)
+        // past dispose.
+        for (const settle of this.disposeWaiters) {
+            settle();
+        }
+        this.disposeWaiters.clear();
     }
     /** True when key material is available and patches can be sent. */
     get hasKeys() {
@@ -1161,9 +1232,19 @@ class AppStatePatcher {
             const snapshotNode = (0, iq_js_1.childOf)(entry, 'snapshot');
             if (snapshotNode !== undefined && isByteArray(snapshotNode.content)) {
                 const fields = readSyncFields(snapshotNode.content, 'regular_low', 'sync snapshot');
-                note(keyIdOfMessage(fieldBytesOne(fields, 4), 'regular_low', 'sync snapshot'));
-                for (const recordBytes of fieldsBytes(fields, 2)) {
-                    note(parseSyncdRecord(recordBytes, 'regular_low').keyId);
+                // HB-1035 addendum 49 (secondary): an external
+                // blob reference is not an inline snapshot —
+                // its field 4 is fileSizeBytes, not a keyId
+                // message. Scanning it as one reported garbage
+                // missing keys and failed the collection on a
+                // phantom key request. The downloaded
+                // snapshot's keys surface through the fold
+                // error path instead.
+                if (parseExternalSnapshotRef(fields, 'regular_low') === undefined) {
+                    note(keyIdOfMessage(fieldBytesOne(fields, 4), 'regular_low', 'sync snapshot'));
+                    for (const recordBytes of fieldsBytes(fields, 2)) {
+                        note(parseSyncdRecord(recordBytes, 'regular_low').keyId);
+                    }
                 }
             }
             const patchesNode = (0, iq_js_1.childOf)(entry, 'patches');
@@ -1210,20 +1291,46 @@ class AppStatePatcher {
             throw syncFailed(collection, 'the snapshot is an external blob reference but no media downloader is wired');
         }
         let downloaded;
+        // fix1310: the download races its bound and dispose —
+        // a port that never settles used to hold this await
+        // (and the coalesced resync behind it) forever.
+        let timer;
+        let onDispose;
         try {
-            downloaded = await (0, thenable_js_1.adoptThenable)(this.downloadSnapshotMedia({
-                directPath: ref.directPath,
-                mediaKey: ref.mediaKey,
-                mediaType: 'md-app-state',
-                fileSha256: ref.fileSha256,
-                ...(ref.fileEncSha256 !== undefined ? { fileEncSha256: ref.fileEncSha256 } : {})
-            }));
+            downloaded = await Promise.race([
+                (0, thenable_js_1.adoptThenable)(this.downloadSnapshotMedia({
+                    directPath: ref.directPath,
+                    mediaKey: ref.mediaKey,
+                    mediaType: 'md-app-state',
+                    fileSha256: ref.fileSha256,
+                    ...(ref.fileEncSha256 !== undefined ? { fileEncSha256: ref.fileEncSha256 } : {})
+                })),
+                new Promise((_resolve, reject) => {
+                    timer = setTimeout(() => {
+                        reject(syncFailed(collection, 'the external snapshot download did not settle within its bound'));
+                    }, this.snapshotDownloadTimeoutMs);
+                }),
+                new Promise((_resolve, reject) => {
+                    onDispose = () => {
+                        reject(syncFailed(collection, 'the external snapshot download settled after dispose'));
+                    };
+                    this.disposeWaiters.add(onDispose);
+                })
+            ]);
         }
         catch (error) {
             if (isKernelError(error)) {
                 throw error;
             }
             throw syncFailed(collection, 'the external snapshot blob download failed');
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+            if (onDispose !== undefined) {
+                this.disposeWaiters.delete(onDispose);
+            }
         }
         if (generation !== this.generation) {
             throw syncFailed(collection, 'the external snapshot download settled after dispose');
@@ -1884,9 +1991,17 @@ class AppStatePatcher {
         // itself carries this patch's exact value MAC. The
         // SET-only, MAC-exact check used to report a false
         // divergence for both reflected shapes.
+        // HB-631 addendum 26: the REMOVE arm takes the same
+        // superseded judgement as SET — a live version past
+        // the accepted one already folds this REMOVE and
+        // whatever re-SET the index after it, so the index
+        // standing there is the later write, not a fork.
+        // Only the accepted version itself must show the
+        // index absent; a fork at that version (index
+        // present) still diverges.
         const landedValueMac = live?.indexValueMap.get(fold.indexKey);
         if (live !== undefined && live.version >= nextState.version) {
-            if (fold.operation === 'REMOVE' && landedValueMac === undefined) {
+            if (fold.operation === 'REMOVE' && (live.version > nextState.version || landedValueMac === undefined)) {
                 return;
             }
             if (fold.operation === 'SET' &&
@@ -1985,7 +2100,7 @@ const validateBroadcastListRecord = (input) => {
     }
     for (const recordKey of recordKeys) {
         if (recordKey !== 'id' && recordKey !== 'name' && recordKey !== 'participants') {
-            return broadcastListFail(`a broadcast-list record carries an unknown key "${recordKey.slice(0, 512)}"`);
+            return broadcastListFail(`a broadcast-list record carries an unknown key "${(0, safe_render_js_1.sliceWellFormed)(recordKey, 512)}"`);
         }
     }
     let id;
@@ -2208,7 +2323,7 @@ const encodeLabelScheduleWindow = (value, index) => {
     }
     for (const key of keys) {
         if (key !== 'days' && key !== 'startMinutes' && key !== 'endMinutes') {
-            return labelScheduleFail(`label schedule windows[${index}] carries an unknown key "${key.slice(0, 512)}"`);
+            return labelScheduleFail(`label schedule windows[${index}] carries an unknown key "${(0, safe_render_js_1.sliceWellFormed)(key, 512)}"`);
         }
     }
     if (!isArrayValue(days) || days.length === 0 || days.length > 7) {
@@ -2252,7 +2367,7 @@ const encodeLabelScheduleAction = (input) => {
     }
     for (const key of keys) {
         if (!LABEL_SCHEDULE_ACTION_KEYS.has(key)) {
-            return labelScheduleFail(`a label schedule action carries an unknown key "${key.slice(0, 512)}"`);
+            return labelScheduleFail(`a label schedule action carries an unknown key "${(0, safe_render_js_1.sliceWellFormed)(key, 512)}"`);
         }
     }
     const writer = new proto_js_1.ProtoWriter();

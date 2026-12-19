@@ -17,6 +17,7 @@ exports.iterateChildren = iterateChildren;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 // HB-1004 addendum 231: `Array.isArray` runs a revoked
 // proxy's getPrototypeOf trap and throws a raw TypeError;
@@ -430,7 +431,9 @@ const sanitizeErrorText = (value) => {
     if (value === undefined) {
         return undefined;
     }
-    const cleaned = value.replace(ERROR_TEXT_FORBIDDEN, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_LENGTH).trim();
+    // HB-1018 addendum 119: cap through the kernel renderer so a
+    // slice between surrogate halves drops whole, never U+FFFD.
+    const cleaned = (0, safe_render_js_1.sliceWellFormed)(value.replace(ERROR_TEXT_FORBIDDEN, ' ').replace(/\s+/g, ' ').trim(), MAX_ERROR_TEXT_LENGTH).trim();
     return cleaned.length > 0 ? cleaned : undefined;
 };
 /** Extract the <error> child of a stanza, if it carries one. */

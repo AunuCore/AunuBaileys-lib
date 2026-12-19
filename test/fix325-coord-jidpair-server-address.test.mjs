@@ -1,9 +1,8 @@
-// HB-1035 addendum 32 (batch 3.0.25, item 259): a bare
-// server address encodes as the donor JID pair with an
-// empty user. Diag. 11 proved the server accepts the form
-// without regression (syncd resolved 4x, offline_batch
-// delivered); addendum 38 refuted it as the ping
-// discriminator, so it lands as donor alignment.
+// HB-1035 addendum 54 (superseding addendum 32): a bare
+// server address encodes as its dictionary token — the
+// donor encoder checks tokens before the JID path. The
+// addendum-32 JID-pair form is what the server ping
+// handler drops (diag.17/18 field captures).
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -15,24 +14,24 @@ const pingNode = (to) => ({
 	content: [{ tag: 'ping', attrs: {}, content: [] }]
 })
 
-test('HB-1035 add. 32: the ping frame carries fa 00 03 for the server address', () => {
+test('HB-1035 add. 54: the ping frame carries the server token 03 for the bare address', () => {
 	const frame = Buffer.from(encodeNode(pingNode('s.whatsapp.net')))
-	const at = frame.indexOf(Buffer.from([0xfa, 0x00, 0x03]))
-	assert.ok(at >= 0, `ping bytes must contain fa 00 03, got ${frame.toString('hex')}`)
-	assert.equal(frame[at - 1], 0x11, 'the JID pair follows the `to` key token')
+	const at = frame.indexOf(Buffer.from([0x11, 0x03]))
+	assert.ok(at >= 0, `ping bytes must contain 11 03, got ${frame.toString('hex')}`)
+	assert.ok(frame.indexOf(Buffer.from([0xfa, 0x00, 0x03])) < 0, 'no empty-user JID pair for the bare spelling')
 })
 
-test('HB-1035 add. 32: bare and @-prefixed server spellings encode identically and roundtrip', () => {
+test('HB-1035 add. 54: bare and @-prefixed server spellings keep their donor forms', () => {
 	const bare = encodeNode(pingNode('s.whatsapp.net'))
 	const prefixed = encodeNode(pingNode('@s.whatsapp.net'))
-	assert.deepEqual(Buffer.from(prefixed), Buffer.from(bare))
-	const decoded = decodeNode(bare)
-	assert.equal(decoded.attrs.to, '@s.whatsapp.net')
+	assert.notDeepEqual(Buffer.from(prefixed), Buffer.from(bare))
+	assert.equal(decodeNode(bare).attrs.to, 's.whatsapp.net')
+	assert.equal(decodeNode(prefixed).attrs.to, '@s.whatsapp.net')
 })
 
-test('HB-1035 add. 32: a group-server address pairs with its own token; user JIDs are unchanged', () => {
+test('HB-1035 add. 54: a bare group-server address takes its token; user JIDs are unchanged', () => {
 	const group = decodeNode(encodeNode(pingNode('g.us')))
-	assert.equal(group.attrs.to, '@g.us')
+	assert.equal(group.attrs.to, 'g.us')
 	const user = decodeNode(encodeNode(pingNode('628222@s.whatsapp.net')))
 	assert.equal(user.attrs.to, '628222@s.whatsapp.net', 'a user JID still roundtrips as itself')
 	const groupJid = decodeNode(encodeNode(pingNode('120363001@g.us')))

@@ -43,7 +43,7 @@
 import { createHash } from 'node:crypto';
 import { parseJid } from '../kernel/codec/jid.js';
 import { safeStringify, SessionError } from '../kernel/errors.js';
-import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js';
 import { hasProvisionalPairingMarkers } from '../kernel/session/pairing-code.js';
 import { isLowOrderCurvePoint } from '../signal/signal-store.js';
 import { BUNDLED_WA_VERSION } from './wa-version.js';
@@ -148,7 +148,7 @@ const rejectUnknownPayloadKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            throw new SessionError('bad-client-payload-options', `${what} received an unrecognised key: ${key}`, { key });
+            throw new SessionError('bad-client-payload-options', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) });
         }
     }
 };
@@ -322,7 +322,7 @@ export const snapshotClientPayloadOptions = (options) => {
 };
 const requireVersionPart = (value, label) => {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-        throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${safeStringify(value)}`);
+        throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${sliceWellFormed(safeStringify(value), 512)}`);
     }
     return value;
 };
@@ -351,7 +351,7 @@ const CONNECT_REASON_CODES = codeRange(3);
 const DEVICE_PROPS_PLATFORM_TYPE_CODES = codeRange(21);
 const requireEnumCode = (value, label, domain) => {
     if (!Number.isInteger(value) || !domain.has(value)) {
-        throw new SessionError('bad-client-payload-options', `${label} must be one of the recorded wire codes [${[...domain].join(', ')}], got ${safeStringify(value)}`);
+        throw new SessionError('bad-client-payload-options', `${label} must be one of the recorded wire codes [${[...domain].join(', ')}], got ${sliceWellFormed(safeStringify(value), 512)}`);
     }
     return value;
 };
@@ -546,7 +546,7 @@ const numericDevice = (id) => {
 /** Big-endian fixed-width encoding of a non-negative id, as carried in the registration fields. */
 const encodeBigEndian = (value, width, label) => {
     if (!Number.isInteger(value) || value < 0 || value >= 2 ** (8 * width)) {
-        throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${safeStringify(value)}`);
+        throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${sliceWellFormed(safeStringify(value), 512)}`);
     }
     const out = new Uint8Array(width);
     let remaining = value;
@@ -750,9 +750,15 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // HB-1035 addendum 14: the locale country rides only when
     // the caller states it — the recorded healthy flow carries
     // the configured country alone, never an invented default.
-    if (opts.countryCode !== undefined) {
-        userAgent.localeCountryIso31661Alpha2 = requireStringField(opts.countryCode, 'countryCode');
-    }
+    // HB-1035 addendum 53: the recorded healthy flow's
+    // configuration default IS a country ('US' in the donor
+    // socket defaults the flight runs on), so the flight
+    // always carries localeCountryIso31661Alpha2 while an
+    // unstated v3 country composed none — the only structural
+    // login-payload difference from the flight (byte-compare,
+    // 19 Dec 2026). The default now matches the flight;
+    // a stated country still wins.
+    userAgent.localeCountryIso31661Alpha2 = opts.countryCode !== undefined ? requireStringField(opts.countryCode, 'countryCode') : 'US';
     if (opts.manufacturer !== undefined) {
         userAgent.manufacturer = requireStringField(opts.manufacturer, 'manufacturer');
     }
@@ -819,7 +825,7 @@ export const composeClientPayload = (creds, options = {}, registration) => {
     // 2^32-1) that normalizeCredentials refuses, so hand-built
     // creds paired against an id no re-normalisation accepts.
     if (!Number.isSafeInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-        throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`);
+        throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${sliceWellFormed(safeStringify(registrationId), 512)}`);
     }
     const identityKeyRaw = hostRead(() => creds.identityKey);
     const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !isArrayValue(identityKeyRaw) ? identityKeyRaw.publicKey : undefined));

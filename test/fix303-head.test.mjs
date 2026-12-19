@@ -126,11 +126,13 @@ const registrationMaterial = () => ({
 // Golden bytes: the reference-semantics login payload (registered
 // identity 6281234567890 device 19, default wire options, bundled
 // version) encoded with the pinned wire schema. HB-1035 addendum 14:
-// the aligned defaults carry webSubPlatform WIN_HYBRID (3), no
-// locale country (unstated), and no pushName (the stored name
-// 'Tester' is not a payload source).
+// the aligned defaults carry webSubPlatform WIN_HYBRID (3) and no
+// pushName (the stored name 'Tester' is not a payload source).
+// HB-1035 addendum 53 (batch 3.0.31): the locale country defaults
+// to 'US' (donor configuration default), so userAgent field 12
+// rides 'US' and the userAgent block grows by 4 bytes.
 const GOLDEN_LOGIN_HEX =
-	'08d2a585b6e7b60118012a32080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e3202200060016801900113880201c80200'
+	'08d2a585b6e7b60118012a36080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e620255533202200060016801900113880201c80200'
 // Golden bytes: the reference-semantics registration payload
 // (registrationId 4242, identity key derived from the 0x11*32
 // private seed — HB-795 add. 43 genuine pair, eIdent
@@ -139,7 +141,7 @@ const GOLDEN_LOGIN_HEX =
 // with the pinned wire schema. HB-1035 addendum 14: deviceProps
 // requireFullSync is true under the full-sync default.
 const GOLDEN_REGISTRATION_HEX =
-	'18002a32080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e32022000600168019a01d7010a04000010921201051a21057b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1322030f12062a210522222222222222222222222222222222222222222222222222222222222222223240333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333a10ddce00a3d808c624249c27e7c16dc1dc422d0a064368726f6d651206080a100f1807180120012a171880502001300038014001480150015801600170017800880200'
+	'18002a36080e120b080210b81718d5e1edf7031a0330303022033030302a03302e313a074465736b746f704203302e3150005a02656e6202555332022000600168019a01d7010a04000010921201051a21057b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1322030f12062a210522222222222222222222222222222222222222222222222222222222222222223240333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333a10ddce00a3d808c624249c27e7c16dc1dc422d0a064368726f6d651206080a100f1807180120012a171880502001300038014001480150015801600170017800880200'
 
 // ---- HB-715 ----------------------------------------------------------------
 
@@ -166,8 +168,8 @@ test('HB-715: the login payload carries the full field map under the real layout
 	assert.deepEqual([firstVarint(av, 1), firstVarint(av, 2), firstVarint(av, 3)], [...BUNDLED_WA_VERSION])
 	assert.equal(Buffer.from(firstBytes(ua, 3)).toString(), '000')
 	assert.equal(Buffer.from(firstBytes(ua, 11)).toString(), 'en')
-	// HB-1035 addendum 14: the locale country rides only when stated.
-	assert.equal(ua.has(12), false, 'no locale country by default')
+	// HB-1035 addendum 53: the locale country defaults to 'US'.
+	assert.equal(Buffer.from(firstBytes(ua, 12)).toString(), 'US', 'locale country defaults to US')
 	assert.equal(firstVarint(ua, 10), 0, 'releaseChannel present')
 	const web = walkFields(firstBytes(fields, 6))
 	assert.equal(firstVarint(web, 4), 0, 'webInfo.webSubPlatform = WEB_BROWSER by default (HB-1035 addendum 21)')

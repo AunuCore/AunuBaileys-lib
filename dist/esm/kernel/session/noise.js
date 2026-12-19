@@ -7,6 +7,7 @@
 // the shared handshake cipher key, and one handshake counter — exactly
 // the moving parts the XX pattern defines, nothing more.
 import { safeStringify, SessionError } from '../errors.js';
+import { sliceWellFormed } from '../safe-render.js';
 import { settleThenable } from '../thenable.js';
 import { aesGcmDecrypt, aesGcmEncrypt, counterIv, xeddsaVerify, generateX25519KeyPair, hkdfSha256, sha256, x25519SharedSecret } from './crypto.js';
 import { decodeCertChain, decodeCertificateDetails, decodeHandshakeMessage, encodeCertChain, encodeClientFinish, encodeClientHello, encodeClientPayload, encodeServerHello } from './proto.js';
@@ -140,7 +141,11 @@ const rejectUnknownNoiseKeys = (record, known, code, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            throw new SessionError(code, `${what} received an unrecognised key: ${safeStringify(key)}`, { key: key.slice(0, 64) });
+            // HB-982 addendum 176: the message echo is capped at 512
+            // well-formed units like every sibling refusal; HB-1018
+            // addendum 122: the 64-unit context cap drops a dangling
+            // surrogate half instead of manufacturing U+FFFD.
+            throw new SessionError(code, `${what} received an unrecognised key: ${sliceWellFormed(safeStringify(key), 512)}`, { key: sliceWellFormed(key, 64) });
         }
     }
 };
@@ -309,6 +314,8 @@ export class FrameReassembler {
     onPartialFrameTimeout;
     partialTimer;
     expiredError;
+    /** HB-527 addendum 6: frames completed by the push that surfaced a parked expiry — that push throws, so its frames wait here for the next push instead of vanishing with the throw. Bounded by MAX_FRAMES_PER_PUSH like one push's output. */
+    parkedFrames = [];
     disposed = false;
     /** HB-1023 addendum 1: consecutive zero-length headers dropped since the last complete frame. */
     zeroHeaders = 0;
@@ -341,11 +348,36 @@ export class FrameReassembler {
         // here, once, as the same structured error the callback would
         // have received; the buffer was already dropped at expiry, so
         // the pushes after this one start from a clean stream.
+        // HB-527 addendum 6: this push's chunk is absorbed and
+        // processed BEFORE the parked error surfaces — throwing
+        // first discarded the very bytes that arrived on the
+        // clean stream, desyncing every later frame. Frames
+        // this chunk completes wait in parkedFrames for the
+        // next push, which returns them ahead of its own.
         if (this.expiredError) {
             const error = this.expiredError;
             this.expiredError = undefined;
+            const frames = this.pushChunk(chunk);
+            if (this.parkedFrames.length + frames.length > MAX_FRAMES_PER_PUSH) {
+                const awaiting = this.parkedFrames.length + frames.length;
+                this.clearBuffer();
+                throw new SessionError('bad-frame', `incoming stream completed more than ${MAX_FRAMES_PER_PUSH} frames awaiting delivery`, {
+                    fatal: true,
+                    frames: awaiting
+                });
+            }
+            this.parkedFrames.push(...frames);
             throw error;
         }
+        const frames = this.pushChunk(chunk);
+        if (this.parkedFrames.length === 0) {
+            return frames;
+        }
+        const parked = this.parkedFrames;
+        this.parkedFrames = [];
+        return [...parked, ...frames];
+    }
+    pushChunk(chunk) {
         // A non-byte chunk from a JS host must fail structured: reading
         // `.length` off null throws a raw TypeError, and a string would be
         // silently treated as zero bytes and drop wire data.
@@ -457,6 +489,7 @@ export class FrameReassembler {
         this.scratchLength = 0;
         this.buffered = 0;
         this.zeroHeaders = 0;
+        this.parkedFrames = [];
     }
     /**
      * Release the deadline timer this instance owns and drop any
@@ -503,7 +536,12 @@ export class FrameReassembler {
         if (this.buffered === 0 || this.disposed) {
             return;
         }
+        // HB-527 addendum 6: frames parked by an earlier
+        // expiry push completed before this partial frame
+        // began — dropping the partial must not drop them.
+        const parked = this.parkedFrames;
         this.clearBuffer();
+        this.parkedFrames = parked;
         const error = new SessionError('frame-reassembly-timeout', `incoming frame was still incomplete after ${this.partialTimeoutMs}ms; the partial frame was dropped`, { fatal: true });
         if (this.onPartialFrameTimeout) {
             try {
@@ -718,6 +756,63 @@ export class TransportCipher {
         const plaintext = aesGcmDecrypt(this.recvKey, counterIv(this.recvCounter), ciphertext);
         this.recvCounter += 1;
         return plaintext;
+    }
+    /** The receive counter the next in-order frame must carry. */
+    recvCounterValue() {
+        return this.recvCounter;
+    }
+    /**
+     * Probe whether a frame that failed the in-order decrypt is
+     * authenticated at a counter AHEAD of the receive counter
+     * (HB-899 add. 2, 3.0.29 regression): a frame the client
+     * dropped locally — ghost data refused by the detached-
+     * transport guard — leaves the receive counter one step
+     * behind the peer's send counter, so the next genuine frame
+     * fails authentication although the session itself is
+     * healthy. A frame that authenticates at counter+gap is
+     * proven peer output at that counter; the caller buffers it
+     * until the missing counters arrive instead of failure-
+     * closing a live session over a local drop. A frame that
+     * authenticates nowhere in the window is garbage and the
+     * caller keeps the HB-813 failure close. The probe never
+     * advances the counter and answers undefined for input the
+     * in-order decrypt would refuse outright.
+     */
+    decryptAhead(ciphertext, maxGap) {
+        if (!isByteArray(ciphertext) || intrinsicByteLength(ciphertext) < 0) {
+            return undefined;
+        }
+        if (!Number.isSafeInteger(maxGap) || maxGap < 1) {
+            return undefined;
+        }
+        if (this.recvCounter > MAX_FRAME_COUNTER) {
+            return undefined;
+        }
+        for (let gap = 1; gap <= maxGap; gap += 1) {
+            const counter = this.recvCounter + gap;
+            if (counter > MAX_FRAME_COUNTER) {
+                return undefined;
+            }
+            try {
+                return { counter, plaintext: aesGcmDecrypt(this.recvKey, counterIv(counter), ciphertext) };
+            }
+            catch {
+                // Not authenticated at this counter; try the next.
+            }
+        }
+        return undefined;
+    }
+    /**
+     * Consume the current receive counter without decrypting:
+     * the caller already holds plaintext authenticated at this
+     * counter by decryptAhead and routes it now that every
+     * earlier counter has been consumed in order.
+     */
+    advanceRecvCounter() {
+        if (this.recvCounter > MAX_FRAME_COUNTER) {
+            throw new SessionError('counter-exhausted', 'transport receive counter is exhausted — negotiate a new session instead of reusing a nonce');
+        }
+        this.recvCounter += 1;
     }
 }
 class NoiseCore {

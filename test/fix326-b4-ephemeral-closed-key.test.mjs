@@ -18,6 +18,9 @@ test('item 63: an ephemeral pair with an unknown key refuses at memory save like
 		identityKey: { publicKey: identity.publicKey.slice(1), privateKey: identity.privateKey },
 		noiseKey: { publicKey: noise.publicKey.slice(1), privateKey: noise.privateKey },
 		registrationId: 1234,
+		// fix1533: the ephemeral rides with its code so the
+		// closed-key refusal is the one that decides.
+		pairingCode: 'ABCD1234',
 		pairingEphemeralKeyPair: {
 			publicKey: ephemeral.publicKey.slice(1),
 			privateKey: ephemeral.privateKey,

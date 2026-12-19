@@ -27,7 +27,7 @@ import { createHash } from 'node:crypto';
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { BoundedMap } from '../store/bounded-map.js';
 import { parseInteropJid } from './interop.js';
@@ -53,7 +53,11 @@ const rejectUnknownPhotoKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail('photo-reaction-invalid-options', `${what} received an unrecognised key: ${key}`, { key });
+            // HB-982 addendum 180: the unrecognised key
+            // echoes capped at 512 well-formed code
+            // units, in the message and the context.
+            const echoedKey = sliceWellFormed(key, 512);
+            fail('photo-reaction-invalid-options', `${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey });
         }
     }
 };
@@ -104,6 +108,14 @@ const REACTION_TAP_MAX_FUTURE_SKEW_MS = 60_000;
 // verbatim through the narrower local set.
 const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+// HB-858 addendum 27: the tap-emoji domain is not the
+// identifier domain — ZWNJ (U+200C) and ZWJ (U+200D) are
+// legitimate emoji joiners (family, rainbow-flag and
+// technologist sequences), the class HB-1018 addendum 74
+// already admits on the reaction surfaces. The identifier
+// set above refused them, so a ZWJ tap never fired. The
+// emoji set keeps every other control refusal.
+const EMOJI_CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b\u200e-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 // HB-676 addendum 45: an unsubscribe typed () => void may still be
 // async — discarding its promise orphaned the rejection, and a
 // foreign then() may itself return a rejected promise. Settle the
@@ -250,7 +262,12 @@ const sanitizeCount = (value, fallback) => {
         return fallback;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
-        fail('photo-reaction-invalid-options', 'count must be a finite number of at least 1', { count: safeStringify(value) });
+        // HB-982 addendum 180: the rejected value echoes
+        // capped — a 100k-char count rode whole into
+        // the context.
+        fail('photo-reaction-invalid-options', 'count must be a finite number of at least 1', {
+            count: sliceWellFormed(safeStringify(value), 512)
+        });
     }
     return Math.min(MAX_PHOTO_REACTIONS, Math.floor(value));
 };
@@ -259,7 +276,11 @@ const sanitizeDelay = (value) => {
         return 0;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        fail('photo-reaction-invalid-options', 'delayMs must be a finite non-negative number', { delayMs: safeStringify(value) });
+        // HB-982 addendum 180: the rejected cooldown
+        // value echoes capped, as the count above.
+        fail('photo-reaction-invalid-options', 'delayMs must be a finite non-negative number', {
+            delayMs: sliceWellFormed(safeStringify(value), 512)
+        });
     }
     return Math.min(MAX_DELAY_MS, Math.floor(value));
 };
@@ -1553,7 +1574,7 @@ export class ReactionTapWatcher {
             typeof emoji !== 'string' ||
             emoji.length === 0 ||
             emoji.length > 256 ||
-            CONTROL.test(emoji) ||
+            EMOJI_CONTROL.test(emoji) ||
             typeof keyChat !== 'string' ||
             keyChat.length === 0 ||
             keyChat.length > 256 ||

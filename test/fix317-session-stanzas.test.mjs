@@ -106,7 +106,7 @@ test('HB-1026: pair-device is answered with iq result and its refs cycle as QR c
 		const result = rig.receivedNodes.find((node) => node.attrs?.id === '1352636243')
 		// HB-1035 addendum 32: the pair-device result is addressed
 		// to the server JID-pair form, like every other server iq.
-		assert.equal(result.attrs.to, '@s.whatsapp.net')
+		assert.equal(result.attrs.to, 's.whatsapp.net')
 		await waitFor(() => qrs.length >= 2, 'two QR rotations')
 		assert.ok(qrs[0].value.startsWith('https://wa.me/settings/linked_devices#ref-one,'))
 		assert.ok(qrs[1].value.startsWith('https://wa.me/settings/linked_devices#ref-two,'))

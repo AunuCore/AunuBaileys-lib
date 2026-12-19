@@ -18,6 +18,7 @@
 import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
+import { sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
@@ -95,7 +96,9 @@ const rejectUnknownVoteKeys = (record, known, what, code) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail(code, `${what} received an unrecognised key: ${key.slice(0, 512)}`);
+            // HB-1018 addendum 124: cap through the kernel renderer so a
+            // slice between surrogate halves drops whole, never U+FFFD.
+            fail(code, `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`);
         }
     }
 };

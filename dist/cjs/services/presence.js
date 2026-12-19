@@ -81,6 +81,12 @@ const validatePresenceTcTokenNode = (node) => {
  * suffix, leading zeros) — the verbatim id was emitted as a
  * ghost presence identity no canonical lookup could match. The
  * canonical spelling drops the device and the leading zeros.
+ * HB-752 addendum 6: it also folds the hosted class — the
+ * verbatim server emitted one peer announced hosted and
+ * then plain under two ids and two presences keys, so a
+ * host store held two slots for one peer. The emit key is
+ * the folded class spelling; outbound targets keep their
+ * stated form through canonicalPresenceTarget.
  */
 const canonicalSpelling = (value) => {
     const parsed = (0, jid_js_1.parseJid)(value);
@@ -88,7 +94,7 @@ const canonicalSpelling = (value) => {
         return value;
     }
     const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
-    return `${user}@${parsed.server}`;
+    return `${user}@${(0, identity_js_1.foldedUserServer)(parsed.server)}`;
 };
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerIdOf = (from) => (isNonBlankId(from) ? canonicalSpelling(from) : undefined);
@@ -1088,7 +1094,7 @@ class PresenceService {
         // wire; any other value (a JS caller's 'typing', 'online' or
         // a number) used to be forwarded verbatim as the child tag.
         if (type !== 'composing' && type !== 'recording' && type !== 'paused') {
-            throw new errors_js_1.KernelError('service/invalid-request', `presence type "${(0, errors_js_1.safeStringify)(type)}" is not a recorded presence or chatstate type`, {});
+            throw new errors_js_1.KernelError('service/invalid-request', `presence type "${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(type), 512)}" is not a recorded presence or chatstate type`, {});
         }
         // HB-867: the guard must refuse every jid that is not a
         // non-empty string, not just the falsy ones — a truthy

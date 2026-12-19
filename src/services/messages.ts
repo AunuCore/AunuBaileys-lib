@@ -824,6 +824,26 @@ export interface DeadLetterEntry {
 	errorCode: string
 	attempts: number
 	at: number
+	/**
+	 * HB-609 addendum 142 (fix1471): the message id this
+	 * entry records, when the recording site knows it —
+	 * an inbound entry without it could not be
+	 * correlated with the message that later healed, so
+	 * the entry stood forever beside the committed
+	 * message. Outbound entries carry the send's id
+	 * when the caller supplied one.
+	 */
+	id?: string
+	/**
+	 * HB-609 addendum 142 (fix1471): the inbound sender
+	 * (the group participant, or the 1:1 peer) whose
+	 * message this entry records. Present exactly on
+	 * inbound entries: it is what a healing commit
+	 * matches before retracting the entry, so an
+	 * outbound entry under a colliding id is never
+	 * retracted by an inbound commit.
+	 */
+	participant?: string
 	/** HB-676 addendum 149: the failure verdict warned the frame may still have been delivered (a handoff bound expiry) — a host resending from this entry must expect a possible duplicate at the peer. */
 	mayStillDeliver?: true
 }
@@ -1192,7 +1212,7 @@ const DEAD_LETTER_MAX_BYTES = 16 * 1024 * 1024
  * references charge once.
  */
 const deadLetterBytesOf = (entry: DeadLetterEntry): number => {
-	let total = entry.chatId.length + entry.errorCode.length + 64
+	let total = entry.chatId.length + entry.errorCode.length + (entry.id?.length ?? 0) + (entry.participant?.length ?? 0) + 64
 	const seen = new Set<object>()
 	const walk = (value: unknown): void => {
 		if (typeof value === 'string') {
@@ -1467,6 +1487,21 @@ const MAX_ENC_CANDIDATE_BOUNDED_WAITS = 1 + MAX_ENC_FALLBACK_SLOTS * 2
 const ENC_WALK_BOUND_MULTIPLE = MAX_ENC_CANDIDATES * MAX_ENC_CANDIDATE_BOUNDED_WAITS
 /** HB-1035 addendum 51 (fix1473): the receive settle bound declared to the core — the walk budget plus the stage allowance for the bounded stages outside the walk, so the ack bound never sits below a walk still inside its attempt budget. */
 const RECEIVE_PIPELINE_BOUND_MULTIPLE = RECEIVE_STAGE_BOUND_MULTIPLE + ENC_WALK_BOUND_MULTIPLE
+/**
+ * HB-1035 addendum 56: the settle bound declared to the
+ * core counts the requeue pass — a stanza detached by
+ * a dispose+restart mid-queue is queued again and runs
+ * a second full pipeline pass (its first wait bounded
+ * by the predecessor's pass, its second by the queue
+ * watchdog), so the declared bound is two pipeline
+ * passes plus one watchdog wait. The per-pass bound
+ * alone let the requeue pass's ACK_DECLINED land after
+ * the core ack had already retired the stanza: no
+ * redelivery ever retried the payload. A second
+ * detachment declines at once (see enqueueReceive),
+ * so two passes is the whole worst case.
+ */
+const RECEIVE_SETTLE_BOUND_MULTIPLE = RECEIVE_PIPELINE_BOUND_MULTIPLE * 2 + 1
 /**
  * Decrypt LIVENESS failures (HB-609 addendum 5): the operation did
  * not settle within its bound. A timeout is NOT a pre-decrypt
@@ -4672,10 +4707,13 @@ export class MessagesService implements DomainService {
 	 * swallowed by the dedup early-return. Same bound as the dedup map.
 	 */
 	private readonly receipted = new BoundedMap<string, true>({ maxEntries: DEDUP_LIMIT })
-	/** Receipt handoffs in flight (HB-609 addendum 108): keys reserved by a sendReceipt whose handoff has not settled — a concurrent redelivery must not send a second receipt while the first is still unconfirmed. */
-	private readonly receiptedInFlight = new Set<string>()
-	/** Hist-sync receipt handoffs in flight (HB-609 addendum 108), the histSyncReceipted twin of receiptedInFlight. */
-	private readonly histSyncReceiptedInFlight = new Set<string>()
+	/**
+	 * Receipt handoffs in flight (HB-609 addendum 108): keys reserved by a sendReceipt whose handoff has not settled — a concurrent redelivery must not send a second receipt while the first is still unconfirmed.
+	 * HB-609 addendum 143 (fix1525): each reservation carries its own token — dispose clears the map, the restarted generation reserves the same keys again, and the dead generation's late settle used to delete the live reservation by key alone, framing a duplicate receipt while the live handoff was still unconfirmed. A settle now releases only the reservation its token still owns.
+	 */
+	private readonly receiptedInFlight = new Map<string, object>()
+	/** Hist-sync receipt handoffs in flight (HB-609 addendum 108), the histSyncReceipted twin of receiptedInFlight, token-scoped like it (fix1525). */
+	private readonly histSyncReceiptedInFlight = new Map<string, object>()
 	/** Retry stamps reserved by recovery receipts whose handoff has not settled (HB-609 addendum 108), counted beside the committed stamp so concurrent builds stamp distinct counts. */
 	private readonly retryStampsInFlight = new Map<string, number>()
 	/** Load-phase recovery series that already dead-lettered at the re-send cap (HB-1038 addendum 10), so the cap verdict records once per message. */
@@ -4962,6 +5000,19 @@ export class MessagesService implements DomainService {
 	 * are removed when the wait settles either way.
 	 */
 	private readonly lockWaitRejects = new Set<(err: unknown) => void>()
+	/**
+	 * Resolvers of receive-queue waits currently parked
+	 * behind a predecessor (HB-1035 addendum 56):
+	 * dispose() clears the watchdog timers, so without
+	 * this a queued stanza waited out its predecessor's
+	 * whole pipeline pass — unbounded by the watchdog —
+	 * before its requeue pass even started. Settling
+	 * the wait at dispose wakes the stanza into its
+	 * generation judgement (requeue, or decline when
+	 * disposed) at once. Entries are removed when the
+	 * wait settles either way.
+	 */
+	private readonly receiveWaitSettlers = new Set<() => void>()
 	/** Settlers for in-flight bounded races (HB-1043 addenda 8/14): dispose() clears their timers, so each race registers a settler that answers its own timeout verdict instead of hanging past disposal. */
 	private readonly timeoutWaitSettlers = new Set<() => void>()
 	/**
@@ -5824,7 +5875,7 @@ export class MessagesService implements DomainService {
 				// multiple sat below a full 16-candidate walk, so
 				// a slow walk settled past the ack bound.
 				this.portOnNode('message', (node) => this.enqueueReceive(node), {
-					settleBoundMs: Math.min(this.lockTimeoutMs * RECEIVE_PIPELINE_BOUND_MULTIPLE, MAX_TIMER_MS)
+					settleBoundMs: Math.min(this.lockTimeoutMs * RECEIVE_SETTLE_BOUND_MULTIPLE, MAX_TIMER_MS)
 				})
 			)
 			install(
@@ -5951,6 +6002,15 @@ export class MessagesService implements DomainService {
 		this.lockWaitRejects.clear()
 		for (const rejectWait of waiting) {
 			rejectWait(new KernelError('messages/disposed', 'the messages service was disposed while waiting for a chat lock'))
+		}
+
+		// HB-1035 addendum 56: wake parked receive-queue
+		// waits into their generation judgement (see
+		// receiveWaitSettlers).
+		const receiveWaiting = [...this.receiveWaitSettlers]
+		this.receiveWaitSettlers.clear()
+		for (const settleWait of receiveWaiting) {
+			settleWait()
 		}
 
 		// HB-1043 addenda 8/14: bounded races settle with
@@ -6276,11 +6336,20 @@ export class MessagesService implements DomainService {
 							// of one device/account are one entry,
 							// so the cap counts accounts/devices,
 							// not spellings.
+							// HB-1082 addendum 4 (fix1496): a
+							// non-user entry keys on its canonical
+							// send form too — two spellings of one
+							// group (leading zeros in either
+							// segment) keyed verbatim, survived
+							// the snapshot dedupe, and the notice
+							// loop sent the group two
+							// status-mention frames for one
+							// mention.
 							const dedupKey = isDigitUserAddress(entry)
 								? field === 'statusAudience' || field === 'statusMentions'
 									? this.canonicalPeerId(entry)
 									: this.canonicalSessionPeerId(entry)
-								: entry
+								: canonicalSendChatId(entry)
 							if (seenEntries.has(dedupKey)) {
 								continue
 							}
@@ -7542,6 +7611,14 @@ export class MessagesService implements DomainService {
 	 * claims a receipt the port failed to take.
 	 */
 	private sendReceiptNode(node: BinaryNode, chatId: string, id: string, onConfirmed?: () => void, onFailed?: () => void): void {
+		// HB-609 addendum 143 (fix1525): the handoff's
+		// generation scopes its failure announce — a
+		// dead generation's late rejection announced
+		// 'messages.receipt-failed' into the restarted
+		// lifecycle for a receipt that lifecycle may
+		// already have sent. The settle callbacks still
+		// run; their reservations are token-scoped.
+		const handoffGeneration = this.generation
 		let result: unknown
 		try {
 			result = this.portSendNode(node) as unknown
@@ -7576,7 +7653,7 @@ export class MessagesService implements DomainService {
 					}
 
 					settled = true
-					if (!this.disposed) {
+					if (!this.disposed && this.generation === handoffGeneration) {
 						this.busEmit('messages.receipt-failed', {
 							chatId,
 							id,
@@ -7607,7 +7684,7 @@ export class MessagesService implements DomainService {
 						// HB-698 addendum 19: the port promise can
 						// reject after dispose() — a dead service
 						// announces nothing on the shared bus.
-						if (!this.disposed) {
+						if (!this.disposed && this.generation === handoffGeneration) {
 							this.busEmit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) })
 						}
 
@@ -7795,6 +7872,20 @@ export class MessagesService implements DomainService {
 		for (const candidate of candidates) {
 			let existing: StoredMessage | undefined
 			let inbound: StoredMessage | undefined
+			// HB-737 addendum 12 (fix1528): a failed lookup
+			// is not an absence. The catch used to clear
+			// both records for every store failure, and
+			// the path below then refused only on a found
+			// record or a planted fallback — a healthy
+			// committed record plants no fallback, so a
+			// momentary store failure opened the guard
+			// whole: the same-id different-content send
+			// framed a second message the peer's dedup
+			// hid, overwrote the record, and resolved as
+			// success. The failure is remembered and
+			// judged fail-closed below.
+			let lookupFailed = false
+			let lookupFailureCode = 'messages/store-lookup-failed'
 			try {
 				// HB-1043 addendum 8: the guard's lookups are
 				// bounded — a store get that never settles
@@ -7807,9 +7898,11 @@ export class MessagesService implements DomainService {
 				// colliding ids only; the inbound-only case still
 				// refuses through the !fromMe check below.
 				inbound = this.storeGetInboundFn !== undefined ? await this.storeGetInboundBounded(candidate, messageId) : existing
-			} catch {
+			} catch (err) {
 				existing = undefined
 				inbound = undefined
+				lookupFailed = true
+				lookupFailureCode = errorCodeOf(err)
 			}
 
 			if (inbound !== undefined && !inbound.fromMe && !isRetryResend) {
@@ -7889,6 +7982,22 @@ export class MessagesService implements DomainService {
 							})
 						}
 					}
+				} else if (lookupFailed) {
+					// HB-737 addendum 12 (fix1528): no
+					// record could be read and no planted
+					// fallback judges this candidate — the
+					// guard cannot prove the id free, so
+					// it refuses before any frame, with
+					// the lookup's own code where it
+					// carried one. The host retries once
+					// the store answers again; nothing
+					// was framed, so no dead letter is
+					// owed (the sendWithRetry exclusion
+					// below keeps it that way).
+					throw new KernelError(lookupFailureCode === 'messages/unknown-error' ? 'messages/store-lookup-failed' : lookupFailureCode, `the duplicate-id guard could not read the store for ${candidate}`, {
+						chatId: candidate,
+						messageId
+					})
 				}
 			}
 		}
@@ -7968,7 +8077,7 @@ export class MessagesService implements DomainService {
 						// send records no dead letter in the new
 						// generation either.
 						if (!this.disposed && this.generation === sendGeneration) {
-							this.recordDeadLetter(chatJid, content, backoffErr, attempts)
+							this.recordDeadLetter(chatJid, content, backoffErr, attempts, opts.messageId !== undefined ? { id: opts.messageId } : undefined)
 						}
 
 						throw backoffErr
@@ -8005,6 +8114,13 @@ export class MessagesService implements DomainService {
 					errorCodeOf(err) !== 'messages/disposed' &&
 					errorCodeOf(err) !== 'messages/duplicate-message-id' &&
 					errorCodeOf(err) !== 'messages/inbound-id-collision' &&
+					// HB-737 addendum 12 (fix1528): the
+					// guard's fail-closed store refusal
+					// also leaves before any frame — the
+					// caller holds the structured error
+					// and retries once the store answers.
+					errorCodeOf(err) !== 'messages/store-lookup-failed' &&
+					errorCodeOf(err) !== 'messages/store-lookup-timeout' &&
 					errorCodeOf(err) !== 'messages/address-changed' &&
 					errorCodeOf(err) !== 'messages/no-credentials' &&
 					// Caller-input errors raised before any frame
@@ -8015,7 +8131,7 @@ export class MessagesService implements DomainService {
 					// never reached the wire.
 					!isCallerInputPreFrameError(err)
 				) {
-					this.recordDeadLetter(chatJid, content, err, attempts)
+					this.recordDeadLetter(chatJid, content, err, attempts, opts.messageId !== undefined ? { id: opts.messageId } : undefined)
 				}
 
 				throw err
@@ -8804,6 +8920,25 @@ export class MessagesService implements DomainService {
 			// wrapper and meta from the record alone.
 			...(groupStatusOf(content) ? { groupStatus: true } : {})
 		}
+		// HB-698 addendum 53: the record construction
+		// above reads the host clock (safeNow) and
+		// caller-shaped fields after the post-flush
+		// generation check — a clock that reentrantly
+		// disposes and restarts the service left the
+		// primary upsert running in the new generation
+		// and the send resolving as its own success.
+		// The generation is re-checked immediately
+		// before the upsert, with the same flushed
+		// refusal the post-flush check raises.
+		if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
+			this.unmarkAckCommitInFlight(commitToken)
+			throw new KernelError('messages/disposed', 'the messages service was disposed during send', {
+				chatId: chatJid,
+				flushed: true
+			})
+		}
+
+		let primaryCommitted = false
 		try {
 			// HB-1043 addendum 8: the commit is bounded — a
 			// store upsert that never settles used to hold
@@ -8819,6 +8954,7 @@ export class MessagesService implements DomainService {
 						timeoutMs: this.lockTimeoutMs
 					})
 			)
+			primaryCommitted = true
 		} catch (err) {
 			// HB-1043 addendum 8: the frame left but the record
 			// may never land, so the duplicate-id guard gets
@@ -8968,6 +9104,27 @@ export class MessagesService implements DomainService {
 					})
 				}
 			}
+		} else if (bareTarget !== undefined && primaryCommitted) {
+			// HB-737 addendum 11 (fix1495): the primary
+			// commit landed but the mirror was skipped
+			// because the generation moved during its
+			// await (HB-698 addendum 20) — the skip is
+			// right for the write, but the success path
+			// planted no fallback, so the record lived
+			// only under the device form and a bare-form
+			// re-send under the same id with different
+			// content framed a second message. Plant
+			// the same cross-form fallback the
+			// commit-failure path plants, so the guard
+			// judges the bare form until a mirror lands.
+			const skipContentKey = canonicalContentKey(stored.content)
+			for (const form of this.duplicateGuardCandidates([target, chatJid])) {
+				this.mirrorFallbacks.set(this.ackRejectionKey(form, id), {
+					...(skipContentKey !== undefined ? { contentKey: skipContentKey } : {}),
+					envelopeKey: envelopeKeyOf(stored),
+					...(stored.messageSecret !== undefined ? { messageSecret: new Uint8Array(stored.messageSecret) } : {})
+				})
+			}
 		}
 
 		// HB-1082: a status post's mentions are notified
@@ -9093,7 +9250,59 @@ export class MessagesService implements DomainService {
 			return
 		}
 
-		this.deviceRosters.set(this.canonicalPeerId(userJid), roster)
+		// HB-1057 addendum 9 (fix1474): the roster writes
+		// under the canonical name and retires every
+		// other linked form's slot — a roster noted under
+		// the pre-link LID name stayed behind under that
+		// name once the link was learned, and the
+		// canonical PN lookup missed it, silently
+		// shrinking the fan-out to the addressed device.
+		const canonicalName = this.canonicalPeerId(userJid)
+		for (const name of this.linkedPeerNamesOf(userJid)) {
+			if (name !== canonicalName) {
+				this.deviceRosters.delete(name)
+			}
+		}
+
+		this.deviceRosters.set(canonicalName, roster)
+	}
+
+	/**
+	 * HB-1057 addendum 9 (fix1474): one account's noted
+	 * roster across its linked names — the canonical
+	 * name first, then every linked form's name. A hit
+	 * under a non-canonical name migrates to the
+	 * canonical slot (and retires the other forms), so
+	 * the roster a pre-link noteDevices recorded stays
+	 * readable after the link is learned, for the peer
+	 * fan-out and the own-device copies alike.
+	 */
+	private deviceRosterOf(jid: string): string[] | undefined {
+		const canonicalName = this.canonicalPeerId(jid)
+		const direct = this.deviceRosters.get(canonicalName)
+		if (direct !== undefined) {
+			return direct
+		}
+
+		for (const name of this.linkedPeerNamesOf(jid)) {
+			if (name === canonicalName) {
+				continue
+			}
+
+			const roster = this.deviceRosters.get(name)
+			if (roster !== undefined) {
+				for (const other of this.linkedPeerNamesOf(jid)) {
+					if (other !== canonicalName) {
+						this.deviceRosters.delete(other)
+					}
+				}
+
+				this.deviceRosters.set(canonicalName, roster)
+				return roster
+			}
+		}
+
+		return undefined
 	}
 
 	/**
@@ -9381,12 +9590,24 @@ export class MessagesService implements DomainService {
 	 */
 	private async sendStatusMentionNotices(statusId: string, mentions: readonly string[], lockGenerations: readonly number[]): Promise<void> {
 		const meJid = this.selfJidOf()
+		// HB-1082 addendum 4 (fix1496): one notice per
+		// canonical target — the snapshot dedupe folds
+		// group spellings now, and this loop folds again
+		// so no caller-supplied list can frame the same
+		// group (or user) twice under two spellings.
+		const noticedTargets = new Set<string>()
 		for (const mention of mentions) {
 			if (this.disposed || lockGenerations.some((generation) => generation !== this.generation)) {
 				return
 			}
 
 			const target = canonicalSendChatId(mention)
+			const noticeKey = isDigitUserAddress(target) ? this.canonicalPeerId(target) : target
+			if (noticedTargets.has(noticeKey)) {
+				continue
+			}
+
+			noticedTargets.add(noticeKey)
 			const group = classifyAddress(target) === 'group'
 			try {
 				const key = {
@@ -9440,7 +9661,7 @@ export class MessagesService implements DomainService {
 				})
 			}
 		} else {
-			devices = this.deviceRosters.get(this.canonicalPeerId(target))
+			devices = this.deviceRosterOf(target)
 			if (devices === undefined && this.deviceRosterFn !== undefined) {
 				// A failing (or hanging, addendum 6) roster
 				// degrades to the single-device send.
@@ -9505,7 +9726,7 @@ export class MessagesService implements DomainService {
 				})
 			}
 		} else {
-			devices = this.deviceRosters.get(this.canonicalPeerId(selfJid))
+			devices = this.deviceRosterOf(selfJid)
 			if (devices === undefined && this.deviceRosterFn !== undefined) {
 				const answered: unknown = await this.rosterAnswer(selfJid)
 				if (isArrayValue(answered)) {
@@ -11511,7 +11732,7 @@ export class MessagesService implements DomainService {
 	// resolves after handleIncoming completes, ACK_DECLINED when the
 	// stanza is dropped uncommitted (overflow, disposed) so the core
 	// ack is declined and the server redelivers.
-	private enqueueReceive(node: BinaryNode): Promise<unknown> {
+	private enqueueReceive(node: BinaryNode, requeuePasses = 0): Promise<unknown> {
 		const key = this.receiveKeyOf(node)
 		let entry = this.receiveQueues.get(key)
 		if (entry === undefined) {
@@ -11561,9 +11782,20 @@ export class MessagesService implements DomainService {
 			// order-dependent failure below then declines the ack
 			// instead of acking the stanza away uncommitted.
 			let watchdogReleased = false
+			// HB-1035 addendum 56: the wait registers a
+			// settler dispose() resolves (see
+			// receiveWaitSettlers) — the watchdog timer
+			// alone left a disposed wait parked until
+			// the predecessor settled.
+			let settleWait: () => void = () => {}
+			const waitSettled = new Promise<void>((resolve) => {
+				settleWait = resolve
+			})
+			this.receiveWaitSettlers.add(settleWait)
 			try {
 				await Promise.race([
 					previous,
+					waitSettled,
 					new Promise<void>((resolve) => {
 						// Service-owned (HB-698): dispose() clears this
 						// timer, so a stanza still queued at disposal
@@ -11581,6 +11813,7 @@ export class MessagesService implements DomainService {
 					})
 				])
 			} finally {
+				this.receiveWaitSettlers.delete(settleWait)
 				if (timer !== undefined) {
 					this.clearServiceTimer(timer)
 				}
@@ -11604,7 +11837,18 @@ export class MessagesService implements DomainService {
 					// entry instead, so it keeps its place behind
 					// whatever arrived since. The ack settlement
 					// chains to the re-queued processing.
-					return await this.enqueueReceive(node)
+					// HB-1035 addendum 56: one requeue pass is
+					// what the declared settle bound counts —
+					// a second detachment declines at once,
+					// inside the bound, so the core withholds
+					// the ack and the redelivery re-enqueues
+					// the stanza fresh instead of a third
+					// pass settling past the ack.
+					if (requeuePasses >= 1) {
+						return ACK_DECLINED
+					}
+
+					return await this.enqueueReceive(node, requeuePasses + 1)
 				} else {
 					const outcome = await this.handleIncoming(node, watchdogReleased)
 					// HB-540 addendum 1 / HB-609 addendum 67 /
@@ -11761,6 +12005,12 @@ export class MessagesService implements DomainService {
 					// disposed still owes its announce — this
 					// redelivery discharges it instead of
 					// swallowing the post a second time.
+					// Addendum 51: an owe evicted from the
+					// single-tier map is synthesized from the
+					// durable marker first, like the signal
+					// branches — this branch discharged an
+					// empty map and swallowed the post.
+					await this.synthesizeAnnounceOwedFromMarker(dedupKeys, chatId, messageId, sender, sender, 'newsletter', true)
 					await this.dischargeAnnounceOwed(dedupKeys, [], chatId)
 					return
 				}
@@ -11956,6 +12206,8 @@ export class MessagesService implements DomainService {
 					return
 				}
 
+				// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+				this.retractDeadLettersForCommit(chatId, messageId, sender)
 				this.markAnnounced(dedupKeys)
 				this.busEmit('messages.upsert', { message: stored })
 				this.announceInteropMessages([stored])
@@ -12358,7 +12610,7 @@ export class MessagesService implements DomainService {
 				// the stanza is acked away; a payload
 				// already at the cap is not attempted (and
 				// not re-announced) again.
-				const botOnlyPendingKey = this.botPendingKeyOf(commitChatId, canonicalSender, id)
+				const botOnlyPendingKeys = this.botPendingKeysFor(commitChatId, sender, canonicalSender, id)
 				// HB-1038 addendum 11: the bot-only cap floors on a
 				// durable attempts record, like the signal+bot
 				// pending twin (addendum 8) — the in-memory count
@@ -12404,14 +12656,14 @@ export class MessagesService implements DomainService {
 					// the durable floor is best-effort like the flag.
 				}
 
-				if (Math.max(this.botMsmsgFailedAttemptsOf(botOnlyPendingKey), durableBotAttempts) >= MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
+				if (Math.max(this.botMsmsgFailedAttemptsAcross(botOnlyPendingKeys), durableBotAttempts) >= MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
 					return
 				}
 
 				const botOutcome = await this.decryptBotMsmsgCandidates(botCandidateNodes, chatId, id, sender, undefined, hiddenDecryptFail)
 				const noteBotOnlyFailure = async (): Promise<boolean> => {
-					const attempts = Math.max(this.botMsmsgFailedAttemptsOf(botOnlyPendingKey), durableBotAttempts) + 1
-					this.setBotMsmsgFailedAttempts(botOnlyPendingKey, attempts)
+					const attempts = Math.max(this.botMsmsgFailedAttemptsAcross(botOnlyPendingKeys), durableBotAttempts) + 1
+					this.setBotMsmsgFailedAttemptsAcross(botOnlyPendingKeys, attempts)
 					try {
 						await this.storeUpsert(commitChatId, {
 							id,
@@ -12438,7 +12690,8 @@ export class MessagesService implements DomainService {
 							id,
 							attempts
 						}),
-						attempts
+						attempts,
+						{ id, participant: sender }
 					)
 					return true
 				}
@@ -12467,7 +12720,7 @@ export class MessagesService implements DomainService {
 				}
 
 				if (botOutcome !== undefined) {
-					this.deleteBotMsmsgFailedAttempts(botOnlyPendingKey)
+					this.deleteBotMsmsgFailedAttemptsAcross(botOnlyPendingKeys)
 				}
 
 				// HB-698 addendum 17: disposal during the secret
@@ -12562,6 +12815,8 @@ export class MessagesService implements DomainService {
 						return
 					}
 
+					// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+					this.retractDeadLettersForCommit(commitChatId, id, sender)
 					this.markAnnounced(dedupKeys)
 
 					// The fromSelf guard applies here exactly as on the
@@ -12640,37 +12895,17 @@ export class MessagesService implements DomainService {
 			// synthesize the owe from the marker so the
 			// discharge below announces instead of this
 			// branch receipting the stanza away.
-			if (
-				!earlyDedupKeys.some((key) => this.announcedKeys.has(key)) &&
-				earlyDedupKeys.every((key) => this.announceOwed.get(key) === undefined)
-			) {
-				try {
-					const durable = await this.storeGetInbound(commitChatId, id)
-					if (
-						durable !== undefined &&
-						durable.announcePending === true &&
-						durable.historyRefusals === undefined &&
-						!durable.fromMe &&
-						this.storedSenderMatches(durable.from, sender, earlyCanonicalSender)
-					) {
-						this.recordAnnounceOwed({
-							kind: 'signal',
-							stage: 'full',
-							keys: earlyDedupKeys,
-							stored: durable,
-							sender: durable.from,
-							canonicalSender: earlyCanonicalSender,
-							groupOrBroadcast: isGroup || isBroadcast,
-							fromSelf: false,
-							botAttempted: false
-						})
-					}
-				} catch {
-					// A store read that throws synthesizes
-					// nothing (the HB-703 precedent); the
-					// discharge below still runs.
-				}
-			}
+			// Addendum 51: the synthesis is the shared
+			// helper every dedup branch calls.
+			await this.synthesizeAnnounceOwedFromMarker(
+				earlyDedupKeys,
+				commitChatId,
+				id,
+				sender,
+				earlyCanonicalSender,
+				'signal',
+				isGroup || isBroadcast
+			)
 
 			// HB-698 addendum 33: a message committed while
 			// disposed still owes its announce — discharge
@@ -13959,6 +14194,23 @@ export class MessagesService implements DomainService {
 		// key would let a cross-form redelivery process twice.
 		const dedupKeys = this.dedupKeysFor(commitChatId, sender, canonicalSender, id)
 		if (dedupKeys.some((key) => this.dedupHas(key))) {
+			// HB-698 addendum 51: the post-decrypt dedup
+			// branch is reached through address forms the
+			// early branch could not name (a link learned
+			// from this stanza) — an owe evicted from the
+			// single-tier map is synthesized from the
+			// durable marker here too, or this branch
+			// receipts a committed message away
+			// unannounced.
+			await this.synthesizeAnnounceOwedFromMarker(
+				dedupKeys,
+				commitChatId,
+				id,
+				sender,
+				canonicalSender,
+				'signal',
+				isGroup || isBroadcast
+			)
 			// HB-698 addendum 33: discharge an owed announce
 			// before the receipt-only swallow.
 			const owedDischarged = await this.dischargeAnnounceOwed(dedupKeys, botCandidateNodes, chatId)
@@ -14060,7 +14312,7 @@ export class MessagesService implements DomainService {
 						this.dedupSet(key)
 					}
 
-					this.recordDeadLetter(commitChatId, parsed.content, err, 1)
+					this.recordDeadLetter(commitChatId, parsed.content, err, 1, { id, participant: sender })
 					if (!this.disposed && handlerGeneration === this.generation && !fromSelf) {
 						this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys, groupStatusStanza)
 					}
@@ -14391,7 +14643,8 @@ export class MessagesService implements DomainService {
 							id,
 							attempts: refusals
 						}),
-						refusals
+						refusals,
+						{ id, participant: sender }
 					)
 					if (!this.disposed && !fromSelf) {
 						this.sendReceipt(commitChatId, id, sender, isGroup || isBroadcast, dedupKeys, groupStatusStanza)
@@ -14457,15 +14710,15 @@ export class MessagesService implements DomainService {
 					replaced.from.length > 0 &&
 					!this.storedSenderMatches(replaced.from, sender, canonicalSender)
 				) {
-					this.botPendingSenders.set(this.botPendingKeyOf(commitChatId, this.canonicalJid(replaced.from), id), true)
+					this.botPendingWitnessSet(this.botPendingKeysFor(commitChatId, replaced.from, this.canonicalJid(replaced.from), id))
 					// HB-1038 addendum 8: the spent attempts
 					// survive the overwrite with the witness —
 					// losing them here would restart the
 					// victim payload's cap.
-					const replacedKey = this.botPendingKeyOf(commitChatId, this.canonicalJid(replaced.from), id)
+					const replacedKeys = this.botPendingKeysFor(commitChatId, replaced.from, this.canonicalJid(replaced.from), id)
 					const carriedAttempts = replaced.botMsmsgPendingAttempts
 					if (typeof carriedAttempts === 'number' && Number.isInteger(carriedAttempts) && carriedAttempts > 0) {
-						this.setBotMsmsgFailedAttempts(replacedKey, Math.max(this.botMsmsgFailedAttemptsOf(replacedKey), carriedAttempts))
+						this.setBotMsmsgFailedAttemptsAcross(replacedKeys, Math.max(this.botMsmsgFailedAttemptsAcross(replacedKeys), carriedAttempts))
 					}
 				}
 			} catch {
@@ -14642,7 +14895,7 @@ export class MessagesService implements DomainService {
 				// the durable flag below rides a chat+id slot
 				// another participant's same-id message can
 				// overwrite.
-				this.botPendingSenders.set(this.botPendingKeyOf(commitChatId, canonicalSender, id), true)
+				this.botPendingWitnessSet(this.botPendingKeysFor(commitChatId, sender, canonicalSender, id))
 				// HB-1038 addendum 8: a failed open is the
 				// first spent attempt against the cap.
 				// Addendum 9: a transiently unavailable
@@ -14651,7 +14904,7 @@ export class MessagesService implements DomainService {
 				// attempt count stays at zero.
 				const botAttempts = botOutcome === 'failed' ? 1 : 0
 				if (botAttempts > 0) {
-					this.setBotMsmsgFailedAttempts(this.botPendingKeyOf(commitChatId, canonicalSender, id), botAttempts)
+					this.setBotMsmsgFailedAttemptsAcross(this.botPendingKeysFor(commitChatId, sender, canonicalSender, id), botAttempts)
 				}
 
 				try {
@@ -14714,6 +14967,8 @@ export class MessagesService implements DomainService {
 			this.noteHistoryCommitted(dedupKeys)
 		}
 
+		// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+		this.retractDeadLettersForCommit(commitChatId, id, sender)
 		this.markAnnounced(dedupKeys)
 		this.busEmit('messages.upsert', { message: stored })
 		this.announceInteropMessages([stored])
@@ -15158,7 +15413,7 @@ export class MessagesService implements DomainService {
 	 * cannot dead-letter the same message twice.
 	 * Returns true when the series is exhausted.
 	 */
-	private recoverySeriesExhausted(keys: string[], canonicalKey: string, chatId: string, id: string): boolean {
+	private recoverySeriesExhausted(keys: string[], canonicalKey: string, chatId: string, id: string, participant: string): boolean {
 		const { committed, inFlight } = this.retryStampAcross(keys)
 		if (committed + inFlight < MAX_MESSAGE_RETRY_RESENDS) {
 			return false
@@ -15174,7 +15429,8 @@ export class MessagesService implements DomainService {
 					id,
 					attempts: MAX_MESSAGE_RETRY_RESENDS
 				}),
-				MAX_MESSAGE_RETRY_RESENDS
+				MAX_MESSAGE_RETRY_RESENDS,
+				{ id, participant }
 			)
 		}
 
@@ -16263,6 +16519,14 @@ export class MessagesService implements DomainService {
 			// redelivery.
 			if (errorCodeOf(err) === 'messages/disposed' && !this.disposed) {
 				await this.withServiceTimeout(work, timeoutVerdict)
+				// HB-795 addendum 111 (fix1526): a commit
+				// that lands through this re-race is a
+				// committed message like any other — the
+				// early return skipped the secret
+				// retention below, so its secret was
+				// never retained for a later edit/revoke
+				// add-on to prove authorship with.
+				this.retainCommittedSecret(chatId, message)
 				return
 			}
 
@@ -16484,8 +16748,13 @@ export class MessagesService implements DomainService {
 			return
 		}
 
+		// HB-609 addendum 143 (fix1525): the reservation
+		// token scopes both settles — a late settle from
+		// a dead generation releases only its own
+		// reservation, never the live generation's.
+		const reservation: object = {}
 		for (const key of dedupKeys) {
-			this.receiptedInFlight.add(key)
+			this.receiptedInFlight.set(key, reservation)
 		}
 
 		this.sendReceiptNode(
@@ -16494,13 +16763,18 @@ export class MessagesService implements DomainService {
 			id,
 			() => {
 				for (const key of dedupKeys) {
-					this.receiptedInFlight.delete(key)
+					if (this.receiptedInFlight.get(key) === reservation) {
+						this.receiptedInFlight.delete(key)
+					}
+
 					this.receipted.set(key, true)
 				}
 			},
 			() => {
 				for (const key of dedupKeys) {
-					this.receiptedInFlight.delete(key)
+					if (this.receiptedInFlight.get(key) === reservation) {
+						this.receiptedInFlight.delete(key)
+					}
 				}
 			}
 		)
@@ -16544,8 +16818,11 @@ export class MessagesService implements DomainService {
 		}
 
 		const reserved = dedupKeys.filter((key) => !this.histSyncReceipted.has(key))
+		// HB-609 addendum 143 (fix1525): token-scoped
+		// reservation, like sendReceipt's.
+		const reservation: object = {}
 		for (const key of reserved) {
-			this.histSyncReceiptedInFlight.add(key)
+			this.histSyncReceiptedInFlight.set(key, reservation)
 		}
 
 		this.sendReceiptNode(
@@ -16554,13 +16831,18 @@ export class MessagesService implements DomainService {
 			id,
 			() => {
 				for (const key of dedupKeys) {
-					this.histSyncReceiptedInFlight.delete(key)
+					if (this.histSyncReceiptedInFlight.get(key) === reservation) {
+						this.histSyncReceiptedInFlight.delete(key)
+					}
+
 					this.histSyncReceipted.set(key, true)
 				}
 			},
 			() => {
 				for (const key of reserved) {
-					this.histSyncReceiptedInFlight.delete(key)
+					if (this.histSyncReceiptedInFlight.get(key) === reservation) {
+						this.histSyncReceiptedInFlight.delete(key)
+					}
 				}
 			}
 		)
@@ -17065,11 +17347,117 @@ export class MessagesService implements DomainService {
 		// split the failed-open count across two keys, so
 		// the cap never landed and the dead letter never
 		// fired.
+		// HB-1038 addendum 17 (fix1491): the sender
+		// component strips its device like the chat
+		// component — an unlinked LID sender's canonical
+		// form keeps its device (`…:5@lid`), so a payload
+		// pended under the device form was invisible to
+		// the bare-form redelivery, and once another
+		// participant overwrote the group slot both
+		// witnesses were gone and the payload receipted
+		// away. (A PN sender never split: pnFor answers
+		// bare forms.)
 		return JSON.stringify([
 			this.foldHostedServerClass(deviceStrippedJid(commitChatId) ?? commitChatId),
-			this.foldHostedServerClass(canonicalSender),
+			this.foldHostedServerClass(deviceStrippedJid(canonicalSender) ?? canonicalSender),
 			id
 		])
+	}
+
+	/**
+	 * HB-1038 addendum 16 (fix1472): every pending-bot key
+	 * one stanza's witnesses may sit under — the canonical
+	 * sender form, the raw form it arrived in, and each
+	 * linked alternate of both (the uncommitted-record
+	 * lookup space). A payload pended before the LID<->PN
+	 * link was learned sits under the pre-link form; the
+	 * redelivery after the link canonicalises to the other
+	 * form, so the witness read must consult all of them
+	 * — the write side alone cannot close this, because
+	 * the linked form did not exist when the witness was
+	 * written. Writes land on the canonical key (first)
+	 * and retire the other forms, like the stamp series.
+	 */
+	private botPendingKeysFor(commitChatId: string, sender: string, canonicalSender: string, id: string): string[] {
+		const forms = new Set<string>([canonicalSender, sender])
+		for (const form of this.alternateFormsOf(canonicalSender)) {
+			forms.add(form)
+		}
+
+		for (const form of this.alternateFormsOf(sender)) {
+			forms.add(form)
+		}
+
+		for (const form of [...forms]) {
+			const bare = deviceStrippedJid(form)
+			if (bare !== undefined) {
+				forms.add(bare)
+			}
+		}
+
+		const keys = new Set<string>([this.botPendingKeyOf(commitChatId, canonicalSender, id)])
+		for (const form of forms) {
+			keys.add(this.botPendingKeyOf(commitChatId, form, id))
+		}
+
+		return [...keys]
+	}
+
+	/** Whether any linked form's pending-bot witness stands (fix1472). */
+	private botPendingWitnessHas(keys: readonly string[]): boolean {
+		return keys.some((key) => this.botPendingSenders.has(key))
+	}
+
+	/** Stand the pending-bot witness on the canonical key, retiring the other linked forms (fix1472). */
+	private botPendingWitnessSet(keys: readonly string[]): void {
+		const [canonicalKey, ...otherKeys] = keys
+		if (canonicalKey === undefined) {
+			return
+		}
+
+		for (const key of otherKeys) {
+			this.botPendingSenders.delete(key)
+		}
+
+		this.botPendingSenders.set(canonicalKey, true)
+	}
+
+	/** Clear the pending-bot witness under every linked form (fix1472). */
+	private botPendingWitnessDelete(keys: readonly string[]): void {
+		for (const key of keys) {
+			this.botPendingSenders.delete(key)
+		}
+	}
+
+	/** Failed bot opens spent across every linked form's key (fix1472). */
+	private botMsmsgFailedAttemptsAcross(keys: readonly string[]): number {
+		let attempts = 0
+		for (const key of keys) {
+			attempts = Math.max(attempts, this.botMsmsgFailedAttemptsOf(key))
+		}
+
+		return attempts
+	}
+
+	/** Record failed bot opens on the canonical key, retiring the other linked forms (fix1472). */
+	private setBotMsmsgFailedAttemptsAcross(keys: readonly string[], attempts: number): void {
+		const [canonicalKey, ...otherKeys] = keys
+		if (canonicalKey === undefined) {
+			return
+		}
+
+		for (const key of otherKeys) {
+			this.deleteBotMsmsgFailedAttempts(key)
+		}
+
+		this.setBotMsmsgFailedAttempts(canonicalKey, attempts)
+	}
+
+	/** Clear failed bot opens under every linked form (fix1472). */
+	private deleteBotMsmsgFailedAttemptsAcross(keys: readonly string[]): void {
+		for (const key of keys) {
+			this.deleteBotMsmsgFailedAttempts(key)
+		}
 	}
 
 	private async retryPendingBotMsmsg(
@@ -17099,7 +17487,7 @@ export class MessagesService implements DomainService {
 		const generation = this.generation
 		const stale = (): boolean => this.disposed || this.generation !== generation
 		const canonicalSender = this.canonicalJid(sender)
-		const pendingKey = this.botPendingKeyOf(commitChatId, canonicalSender, id)
+		const pendingKeys = this.botPendingKeysFor(commitChatId, sender, canonicalSender, id)
 		// HB-1038 addendum 3: the pending witnesses are
 		// consulted in every address form this redelivery can
 		// compute — its own commit form and the bare form the
@@ -17158,7 +17546,7 @@ export class MessagesService implements DomainService {
 		// The sender-namespaced map is the second witness: it
 		// survives the overwrite that replaced the record.
 		const durablePending = flaggedSlots.length > 0
-		if (!durablePending && !this.botPendingSenders.has(pendingKey)) {
+		if (!durablePending && !this.botPendingWitnessHas(pendingKeys)) {
 			return false
 		}
 
@@ -17193,8 +17581,8 @@ export class MessagesService implements DomainService {
 				const value = slot.record.botMsmsgPendingAttempts
 				return typeof value === 'number' && Number.isInteger(value) && value > max ? value : max
 			}, 0)
-			const attempts = Math.max(this.botMsmsgFailedAttemptsOf(pendingKey), durableAttempts) + 1
-			this.setBotMsmsgFailedAttempts(pendingKey, attempts)
+			const attempts = Math.max(this.botMsmsgFailedAttemptsAcross(pendingKeys), durableAttempts) + 1
+			this.setBotMsmsgFailedAttemptsAcross(pendingKeys, attempts)
 			if (attempts < MAX_BOT_MSMSG_FAILED_ATTEMPTS) {
 				for (const slot of flaggedSlots) {
 					if (stale()) {
@@ -17213,7 +17601,7 @@ export class MessagesService implements DomainService {
 				return 'pending'
 			}
 
-			this.botPendingSenders.delete(pendingKey)
+			this.botPendingWitnessDelete(pendingKeys)
 			if (flaggedSlots.length === 0 && storeReadFailed) {
 				await readFlaggedSlots()
 			}
@@ -17237,7 +17625,7 @@ export class MessagesService implements DomainService {
 				// addendum 5 pattern), spent attempts
 				// included, and let the live generation's
 				// redelivery exhaust it.
-				this.botPendingSenders.set(pendingKey, true)
+				this.botPendingWitnessSet(pendingKeys)
 				for (const slot of flaggedSlots) {
 					try {
 						await this.storeUpsert(slot.chat, { ...slot.record, chatId: slot.chat, botMsmsgPending: true, botMsmsgPendingAttempts: attempts })
@@ -17249,7 +17637,7 @@ export class MessagesService implements DomainService {
 				return 'pending'
 			}
 
-			this.deleteBotMsmsgFailedAttempts(pendingKey)
+			this.deleteBotMsmsgFailedAttemptsAcross(pendingKeys)
 			this.recordDeadLetter(
 				commitChatId,
 				flaggedSlots[0]?.record.content ?? { text: '' },
@@ -17258,7 +17646,8 @@ export class MessagesService implements DomainService {
 					id,
 					attempts
 				}),
-				attempts
+				attempts,
+				{ id, participant: sender }
 			)
 			// The withheld delivery receipt leaves here,
 			// exactly as on the landed path, and the
@@ -17297,10 +17686,10 @@ export class MessagesService implements DomainService {
 			return 'pending'
 		}
 
-		this.botPendingSenders.delete(pendingKey)
+		this.botPendingWitnessDelete(pendingKeys)
 		// HB-1038 addendum 8: the payload opened — its spent
 		// attempts are settled with the witnesses.
-		this.deleteBotMsmsgFailedAttempts(pendingKey)
+		this.deleteBotMsmsgFailedAttemptsAcross(pendingKeys)
 		if (durablePending) {
 			// Clear the flag in every slot that carried it, so
 			// no address form of a later redelivery announces
@@ -17345,7 +17734,7 @@ export class MessagesService implements DomainService {
 			// so the redelivery the declined ack provokes
 			// retries the payload instead of receipting it
 			// away as ordinary dedup.
-			this.botPendingSenders.set(pendingKey, true)
+			this.botPendingWitnessSet(pendingKeys)
 			// HB-1038 addendum 5: the map alone does not
 			// survive a process restart — rewrite the
 			// durable flag in every slot that carried it,
@@ -17370,6 +17759,8 @@ export class MessagesService implements DomainService {
 			return 'pending'
 		}
 
+		// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+		this.retractDeadLettersForCommit(commitChatId, id, sender)
 		if (!fromSelf) {
 			this.sendReceipt(commitChatId, id, sender, groupLike, dedupKeys)
 			// HB-684 addendum 4: a pending echo payload retried
@@ -18152,7 +18543,8 @@ export class MessagesService implements DomainService {
 					code,
 					attempts: declines
 				}),
-				declines
+				declines,
+				{ id, participant: canonicalSenderJid }
 			)
 		}
 
@@ -18271,7 +18663,7 @@ export class MessagesService implements DomainService {
 		// check read an empty series, issuing a second
 		// run of receipts and resets past the cap.
 		const stampKeys = this.retryStampKeysLinked(canonicalSenderJid, peerId, id)
-		if (this.recoverySeriesExhausted(stampKeys.keys, stampKeys.canonicalKey, chatId, id)) {
+		if (this.recoverySeriesExhausted(stampKeys.keys, stampKeys.canonicalKey, chatId, id, canonicalSenderJid)) {
 			return
 		}
 
@@ -18371,7 +18763,7 @@ export class MessagesService implements DomainService {
 		// across every linked slot, like the threshold
 		// recovery above.
 		const stampKeys = this.retryStampKeysLinked(canonicalSenderJid, peerId, id)
-		if (this.recoverySeriesExhausted(stampKeys.keys, stampKeys.canonicalKey, chatId, id)) {
+		if (this.recoverySeriesExhausted(stampKeys.keys, stampKeys.canonicalKey, chatId, id, canonicalSenderJid)) {
 			return
 		}
 
@@ -18655,8 +19047,21 @@ export class MessagesService implements DomainService {
 			const stampBase = this.retryStampAcross(stampKeys.keys)
 			const stamp = Math.min(stampBase.committed + stampBase.inFlight + 1, MAX_MESSAGE_RETRY_RESENDS)
 			this.retryStampsInFlight.set(stampKey, (this.retryStampsInFlight.get(stampKey) ?? 0) + 1)
+			// HB-609 addendum 143 (fix1525): the release is
+			// generation-scoped — dispose clears the
+			// in-flight counts and the restarted
+			// generation reserves its own; a dead
+			// generation's rollback/commit decrementing
+			// by key alone stole the live reservation, so
+			// the next build stamped a duplicate count
+			// while the live receipt was still in flight.
+			const stampGeneration = this.generation
 			let stampSettled = false
 			const releaseStampReservation = (): void => {
+				if (this.generation !== stampGeneration) {
+					return
+				}
+
 				const inFlight = (this.retryStampsInFlight.get(stampKey) ?? 0) - 1
 				if (inFlight > 0) {
 					this.retryStampsInFlight.set(stampKey, inFlight)
@@ -19972,6 +20377,88 @@ export class MessagesService implements DomainService {
 	}
 
 	/**
+	 * Synthesize an owed announce from the durable
+	 * announcePending marker when the in-memory owe is
+	 * gone (HB-698 addendum 47, extended by addendum
+	 * 51): the owe is a single-tier bounded map while
+	 * dedup is two-tier, so an evicted owe left every
+	 * dedup branch but the early one receipting a
+	 * committed, marker-carrying record away
+	 * unannounced. Every dedup branch calls this
+	 * before discharging. The durable lookup walks the
+	 * linked spellings of the chat (the post-decrypt
+	 * branch reaches its dedup hit precisely through a
+	 * form the early lookup could not name), and only
+	 * a sender-matched inbound record still carrying
+	 * the marker owes — a normally announced record
+	 * never carries it. A store read that throws
+	 * synthesizes nothing (the HB-703 precedent).
+	 */
+	private async synthesizeAnnounceOwedFromMarker(
+		keys: string[],
+		lookupChatId: string,
+		messageId: string,
+		sender: string,
+		canonicalSender: string,
+		kind: 'signal' | 'newsletter',
+		groupOrBroadcast: boolean
+	): Promise<void> {
+		if (
+			keys.some((key) => this.announcedKeys.has(key)) ||
+			keys.some((key) => this.announceOwed.get(key) !== undefined)
+		) {
+			return
+		}
+
+		try {
+			const chats = new Set<string>([lookupChatId, ...this.alternateFormsOf(lookupChatId)])
+			for (const form of [...chats]) {
+				const bare = deviceStrippedJid(form)
+				if (bare !== undefined) {
+					chats.add(bare)
+				}
+			}
+
+			for (const form of [...chats]) {
+				for (const twin of this.hostedEquivalentForms(form)) {
+					chats.add(twin)
+					const bareTwin = deviceStrippedJid(twin)
+					if (bareTwin !== undefined) {
+						chats.add(bareTwin)
+					}
+				}
+			}
+
+			for (const chat of chats) {
+				const durable = await this.storeGetInbound(chat, messageId)
+				if (
+					durable !== undefined &&
+					durable.announcePending === true &&
+					durable.historyRefusals === undefined &&
+					!durable.fromMe &&
+					this.storedSenderMatches(durable.from, sender, canonicalSender)
+				) {
+					this.recordAnnounceOwed({
+						kind,
+						stage: 'full',
+						keys,
+						stored: durable,
+						sender: durable.from,
+						canonicalSender,
+						groupOrBroadcast,
+						fromSelf: false,
+						botAttempted: false
+					})
+					return
+				}
+			}
+		} catch {
+			// A store read that throws synthesizes
+			// nothing; the discharge still runs.
+		}
+	}
+
+	/**
 	 * Discharge an owed announce on the redelivery dedup
 	 * caught (HB-698 addendum 33): the committed record is
 	 * announced exactly as the original delivery would
@@ -20044,6 +20531,17 @@ export class MessagesService implements DomainService {
 	}
 
 	private async dischargeAnnounceOwed(keys: string[], botCandidates: readonly BinaryNode[], botChatId: string): Promise<boolean> {
+		// HB-698 addendum 52: the discharge binds the
+		// generation it started in — its freshness test
+		// was the bare disposed latch, so a dispose+restart
+		// landing mid-discharge (a bot-secret resolution,
+		// a flag write) left the stale frame announcing
+		// beside the restarted service's own discharge of
+		// the same owe: two upserts, three bot announces,
+		// one receipt. A stale frame stops whole and
+		// re-owes the entry for the live generation.
+		const generation = this.generation
+		const stale = (): boolean => this.disposed || this.generation !== generation
 		let entry: AnnounceOwedEntry | undefined
 		for (const key of keys) {
 			entry = this.announceOwed.get(key)
@@ -20067,7 +20565,7 @@ export class MessagesService implements DomainService {
 
 		const stored = entry.stored
 		const parsed = entry.parsed ?? { content: stored.content }
-		const dischargeStale = (): boolean => this.disposed
+		const dischargeStale = stale
 		if (entry.stage === 'content') {
 			// HB-698 addendum 42: effects owed from a cut
 			// announce replay before the edit and the hook;
@@ -20088,7 +20586,7 @@ export class MessagesService implements DomainService {
 			// again re-owes the entry whole.
 			if (entry.editOwed === true) {
 				const editCut = await this.processEncryptedEdit(parsed, stored, entry.sender)
-				if (this.disposed) {
+				if (stale()) {
 					const reOwed: AnnounceOwedEntry = { ...entry }
 					if (editCut) {
 						reOwed.editOwed = true
@@ -20109,15 +20607,28 @@ export class MessagesService implements DomainService {
 		}
 
 		if (entry.kind === 'newsletter') {
+			// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+			this.retractDeadLettersForCommit(stored.chatId, stored.id, entry.sender)
 			this.markAnnounced(entry.keys)
 			this.busEmit('messages.upsert', { message: stored })
 			this.announceInteropMessages([stored])
+			// HB-698 addendum 52: a generation cycle
+			// reentered from the upsert emit leaves the
+			// content hook owed to the live generation
+			// instead of firing it from the stale frame.
+			if (stale()) {
+				this.recordAnnounceOwed({ ...entry, stage: 'content' })
+				return true
+			}
+
 			this.invokeOnContent({ message: stored, parsed })
 			await this.clearAnnouncePending(stored)
 			return true
 		}
 
 		if (entry.kind === 'bot') {
+			// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+			this.retractDeadLettersForCommit(stored.chatId, stored.id, entry.sender)
 			this.markAnnounced(entry.keys)
 			if (!entry.fromSelf) {
 				if (!entry.keys.some((key) => this.receipted.has(key))) {
@@ -20139,14 +20650,28 @@ export class MessagesService implements DomainService {
 		if (botCandidates.length > 0) {
 			if (!entry.botAttempted) {
 				botOutcome = await this.decryptBotMsmsgCandidates(botCandidates, botChatId, stored.id, entry.sender)
-				if (this.disposed) {
-					this.recordAnnounceOwed({ ...entry, botAttempted: true, botOutcome })
+				if (stale()) {
+					// HB-698 addendum 52: a stale frame
+					// re-owes the entry whole — a failure
+					// outcome the dead generation settled
+					// (its secret race aborted by the
+					// dispose) must not mark the payload
+					// attempted for the live generation,
+					// or the payload is deferred with no
+					// durable flag for the retry to find.
+					// A real outcome the stale frame did
+					// open is preserved, as is the
+					// same-generation disposed shape.
+					const openedOutcome = botOutcome !== undefined && botOutcome !== 'failed' && botOutcome !== 'unavailable'
+					this.recordAnnounceOwed(
+						openedOutcome || this.generation === generation ? { ...entry, botAttempted: true, botOutcome } : { ...entry }
+					)
 					return true
 				}
 
 				botPending = this.botMessageSecret !== undefined && (botOutcome === undefined || botOutcome === 'failed' || botOutcome === 'unavailable')
 				if (botPending) {
-					this.botPendingSenders.set(this.botPendingKeyOf(stored.chatId, entry.canonicalSender, stored.id), true)
+					this.botPendingWitnessSet(this.botPendingKeysFor(stored.chatId, entry.sender, entry.canonicalSender, stored.id))
 					// HB-1038 addendum 8: the discharge's failed
 					// open is the first spent attempt, as on
 					// the original delivery. Addendum 9: a
@@ -20154,7 +20679,7 @@ export class MessagesService implements DomainService {
 					// none.
 					const botAttempts = botOutcome === 'failed' ? 1 : 0
 					if (botAttempts > 0) {
-						this.setBotMsmsgFailedAttempts(this.botPendingKeyOf(stored.chatId, entry.canonicalSender, stored.id), botAttempts)
+						this.setBotMsmsgFailedAttemptsAcross(this.botPendingKeysFor(stored.chatId, entry.sender, entry.canonicalSender, stored.id), botAttempts)
 					}
 
 					try {
@@ -20172,7 +20697,7 @@ export class MessagesService implements DomainService {
 						// on the original delivery.
 					}
 
-					if (this.disposed) {
+					if (stale()) {
 						this.recordAnnounceOwed({ ...entry, botAttempted: true, botOutcome })
 						return true
 					}
@@ -20183,6 +20708,8 @@ export class MessagesService implements DomainService {
 			}
 		}
 
+		// HB-609 addendum 142 (fix1471): this commit heals any dead-letter entry the message's earlier failures recorded.
+		this.retractDeadLettersForCommit(stored.chatId, stored.id, entry.sender)
 		this.markAnnounced(entry.keys)
 		if (!entry.fromSelf && !botPending && !entry.keys.some((key) => this.receipted.has(key))) {
 			this.sendReceipt(stored.chatId, stored.id, entry.sender, entry.groupOrBroadcast, entry.keys, stored.groupStatus === true)
@@ -20236,7 +20763,7 @@ export class MessagesService implements DomainService {
 		}
 
 		const editCut = await this.processEncryptedEdit(parsed, stored, entry.sender)
-		if (this.disposed) {
+		if (stale()) {
 			this.recordAnnounceOwed({ ...entry, stage: 'content', botAttempted: true, botOutcome, ...(editCut ? { editOwed: true } : {}) })
 			return true
 		}
@@ -21568,6 +22095,40 @@ export class MessagesService implements DomainService {
 		return bundle
 	}
 
+	/**
+	 * HB-609 addendum 142 (fix1471): retract every
+	 * inbound dead-letter entry this commit heals — the
+	 * entry names the same message id, a chat form of
+	 * the commit chat, and a participant the commit's
+	 * sender matches across address forms. The entry
+	 * was announced when it landed, so its removal is
+	 * announced the same way (the HB-614 addendum 9
+	 * discipline): a host correlating the list with
+	 * the event stream learns the message arrived
+	 * after all instead of chasing a healed loss.
+	 * Entries without a participant are outbound
+	 * records; an inbound commit never retracts them.
+	 */
+	private retractDeadLettersForCommit(chatId: string, id: string, sender: string): void {
+		const commitForms = this.addressFormsOf(chatId)
+		const canonicalSender = this.canonicalJid(sender)
+		for (let i = this.deadLetterList.length - 1; i >= 0; i--) {
+			const entry = this.deadLetterList[i]
+			if (entry === undefined || entry.id !== id || entry.participant === undefined) {
+				continue
+			}
+
+			const chatMatches = commitForms.has(entry.chatId) || [...this.addressFormsOf(entry.chatId)].some((form) => commitForms.has(form))
+			if (!chatMatches || !this.storedSenderMatches(entry.participant, sender, canonicalSender)) {
+				continue
+			}
+
+			this.deadLetterList.splice(i, 1)
+			this.deadLetterBytesTotal -= this.deadLetterEntryBytes.get(entry) ?? 0
+			this.busEmit('messages.dead-letter-retracted', { entry: this.copyDeadLetterEntry(entry) })
+		}
+	}
+
 	/** Remove the most recent dead-letter record matching a chat, content reference and error code (HB-614 rollback). */
 	private dropDeadLetter(chatId: string, content: ContentInput, errorCode: string): void {
 		// Match by canonical content, not object identity: dead
@@ -22776,7 +23337,7 @@ export class MessagesService implements DomainService {
 			...(rejection.stanzaCode !== undefined ? { stanzaCode: rejection.stanzaCode } : {}),
 			...(rejection.stanzaText !== undefined ? { stanzaText: rejection.stanzaText } : {})
 		})
-		this.recordDeadLetter(chatId, content, err, 1)
+		this.recordDeadLetter(chatId, content, err, 1, { id })
 		this.busEmit('messages.send-rejected', {
 			chatId,
 			id,
@@ -23351,7 +23912,7 @@ export class MessagesService implements DomainService {
 		this.surfaceAckRejection(stored.chatId, id, stored.content, rejection)
 	}
 
-	private recordDeadLetter(chatId: string, content: ContentInput, err: unknown, attempts: number): void {
+	private recordDeadLetter(chatId: string, content: ContentInput, err: unknown, attempts: number, identity?: { id?: string; participant?: string }): void {
 		// HB-1004 addendum 169: recording the failure never
 		// throws over the content it records — a snapshot
 		// refusal here used to escape the send failure path
@@ -23372,6 +23933,12 @@ export class MessagesService implements DomainService {
 			errorCode: errorCodeOf(err),
 			attempts,
 			at: this.safeNow(),
+			// HB-609 addendum 142 (fix1471): the entry
+			// names its message (and, inbound, its
+			// sender) so a healing commit can find and
+			// retract it.
+			...(identity?.id !== undefined ? { id: identity.id } : {}),
+			...(identity?.participant !== undefined ? { participant: identity.participant } : {}),
 			// HB-676 addendum 149: the dead letter inherits
 			// the verdict's may-still-deliver warning.
 			...(safeErrorContext(err)['mayStillDeliver'] === true ? { mayStillDeliver: true as const } : {})

@@ -40,6 +40,24 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// HB-1004 addendum 346: typeof alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — a dead
+// port accepted on typeof reported a misleading port failure
+// where an absent port takes the structured no-port verdict.
+// A function that cannot answer its own prototype is not
+// callable in any usable sense.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const isRecord = (value) => {
     try {
         return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -88,6 +106,15 @@ const hostRead = (read, fail) => {
  */
 const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 /**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the send path's binding took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * the proto-sender relay framed to 0@s.whatsapp.net and
+ * resolved success with no downstream verdict to
+ * correct it.
+ */
+const isNonZeroDigitSegment = (segment) => isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0';
+/**
  * The keyable device index a JID carries, mirroring the
  * send path's deviceIndexOf (HB-858 addendum 20): the bare
  * form is device 0, a decimal suffix names its device
@@ -111,7 +138,7 @@ const deviceIndexOf = (jid) => {
 const isDigitChatAddress = (value) => {
     const interop = (0, interop_js_1.parseInteropJid)(value);
     if (interop !== undefined) {
-        return isCappedDigitSegment(interop.user);
+        return isNonZeroDigitSegment(interop.user);
     }
     const parsed = (0, jid_js_1.parseJid)(value);
     if (parsed === undefined) {
@@ -125,20 +152,20 @@ const isDigitChatAddress = (value) => {
             // suffix is unkeyable names no device the
             // relay may frame to, exactly as the send
             // path judges it.
-            return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
         case 'newsletter':
             // HB-858 addendum 22: a channel address
             // carries no device suffix (the send path's
             // verdict, mirrored).
-            return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) === 0;
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) === 0;
         case 'group': {
             const segments = parsed.user.split('-');
             // HB-858 addendum 20: a group id carries no
             // device suffix (addendum 19's group arm).
-            return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(value) === 0;
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0;
         }
         case 'broadcast':
-            return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
+            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
         default:
             return false;
     }
@@ -268,7 +295,7 @@ const pinSend = (sender) => {
     }
     try {
         const send = sender.send;
-        return typeof send === 'function' ? send : undefined;
+        return isLiveFunction(send) ? send : undefined;
     }
     catch {
         return undefined;
@@ -288,7 +315,10 @@ const actualByteLength = (value) => typedArrayLengthGetter === undefined ? value
 const safeErrorMessage = (error) => {
     try {
         const text = error instanceof Error ? error.message : String(error);
-        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+        // HB-1018 addendum 116: a raw slice landing between surrogate
+        // halves manufactured a U+FFFD artifact in the echoed cause;
+        // the kernel renderer drops the dangling half instead.
+        return typeof text === 'string' ? (0, safe_render_js_1.sliceWellFormed)(text, 512) : 'unknown error';
     }
     catch {
         return 'unknown error';
@@ -310,7 +340,12 @@ const canonicalDeviceJid = (entry) => {
         return entry;
     }
     const user = parsed.user.replace(/^0+(?=\d)/, '');
-    return parsed.device === undefined ? `${user}@${parsed.server}` : `${user}:${parsed.device}@${parsed.server}`;
+    // fix1367 (HB-858 addendum 26): the hosted spellings fold
+    // onto their plain class twins — one device named in its
+    // hosted form and its plain form validated and
+    // distributed twice.
+    const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
+    return parsed.device === undefined ? `${user}@${server}` : `${user}:${parsed.device}@${server}`;
 };
 /**
  * HB-858 addendum 12: the canonical spelling of one broadcast
@@ -399,7 +434,7 @@ const validateBroadcastJidListInner = (input) => {
         // path's 32-digit segment cap — a 40-digit ghost
         // list the service refuses used to relay here.
         const parsed = (0, jid_js_1.parseJid)(entry);
-        if (parsed === undefined || !isCappedDigitSegment(parsed.user)) {
+        if (parsed === undefined || !isNonZeroDigitSegment(parsed.user)) {
             return serviceFail('broadcast-invalid-list', 'every relay target must be a broadcast list address with a digit user part', { jid: entry });
         }
         const canonical = canonicalBroadcastJid(entry);
@@ -604,7 +639,7 @@ const pinPortMethod = (sender, method) => {
     }
     try {
         const fn = sender[method];
-        return typeof fn === 'function' ? fn : undefined;
+        return isLiveFunction(fn) ? fn : undefined;
     }
     catch {
         return undefined;
@@ -618,7 +653,7 @@ const isDigitDeviceAddress = (value) => {
     const parsed = (0, jid_js_1.parseJid)(value);
     // HB-858 addendum 20: a member device past the keyable
     // range names no device the distribution may address.
-    return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
+    return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
 };
 /**
  * Validate the member-device list of one broadcast-list
@@ -773,11 +808,43 @@ class BroadcastListRelay {
                 });
             }
         }
-        await sendViaPort('broadcast-list send', () => sendSenderKey.call(sender, listJid, new Uint8Array(built.protoBytes), {
-            legacyInteractive,
-            mentionFormat: 'keep',
-            ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
-        }), timeoutMs);
+        try {
+            await sendViaPort('broadcast-list send', () => sendSenderKey.call(sender, listJid, new Uint8Array(built.protoBytes), {
+                legacyInteractive,
+                mentionFormat: 'keep',
+                ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
+            }), timeoutMs);
+        }
+        catch (error) {
+            // HB-1062 addendum 2 (fix1296): a send failure
+            // after the distribution phase must not throw
+            // the partial verdict away — the caller could
+            // not tell "distribution failed AND send
+            // failed" (the devices need a re-distribution
+            // before any retry can land) from a clean send
+            // failure. The structured error keeps the
+            // send verdict's own code and message and
+            // carries the distribution outcome beside it.
+            if (failures.length === 0 && distributedTo.length === 0) {
+                throw error;
+            }
+            const code = (0, safe_render_js_1.safeErrorCode)(error) ?? 'service/sender-failed';
+            let originalContext = {};
+            try {
+                if (isKernelErrorValue(error) && error.context !== undefined) {
+                    originalContext = { ...error.context };
+                }
+            }
+            catch {
+                originalContext = {};
+            }
+            throw new errors_js_1.KernelError(code, safeErrorMessage(error), {
+                ...originalContext,
+                listJid,
+                distributedTo: [...distributedTo],
+                failures: failures.map((failure) => ({ ...failure }))
+            });
+        }
         const result = {
             listJid,
             protoBytes: built.protoBytes,
@@ -905,7 +972,12 @@ class AudioNormalizer {
     async normalizeAudio(audioInput, paramsInput) {
         const audio = reqAudioBytes(audioInput);
         const params = (0, exports.validateAudioNormalizeParams)(paramsInput);
-        if (this.processor === undefined) {
+        // HB-1004 addendum 346: a revoked callable processor
+        // is no processor — typeof alone let it through to a
+        // processor-failed verdict where an absent processor
+        // takes no-processor. A present non-function keeps
+        // the guarded-call processor-failed verdict.
+        if (this.processor === undefined || (typeof this.processor === 'function' && !isLiveFunction(this.processor))) {
             return serviceFail('audio-normalize-no-processor', 'no audio normalisation processor is configured: the recorded surface is loudness normalisation, but no processing engine is recorded in this tree, so a processor port must be injected');
         }
         let raw;
@@ -976,7 +1048,7 @@ exports.normalizeAudioWith = normalizeAudioWith;
 const isKeepChatAddress = (jid) => {
     const interop = (0, interop_js_1.parseInteropJid)(jid);
     if (interop !== undefined) {
-        return isCappedDigitSegment(interop.user);
+        return isNonZeroDigitSegment(interop.user);
     }
     const parsed = (0, jid_js_1.parseJid)(jid);
     if (parsed === undefined) {
@@ -985,16 +1057,21 @@ const isKeepChatAddress = (jid) => {
     switch ((0, identity_js_1.classifyAddress)(jid)) {
         case 'user-pn':
         case 'user-lid':
-        case 'newsletter':
             // HB-858 addendum 20: the keep bindings take
             // addendum 19's device arms with the relay
             // gate above — one target, one verdict.
-            return isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
+        case 'newsletter':
+            // fix1292: a channel address carries no
+            // device suffix (addendum 22's verdict) —
+            // the keep arm shared the user arm's
+            // keyable test.
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) === 0;
         case 'broadcast':
-            return isCappedDigitSegment(parsed.user);
+            return isNonZeroDigitSegment(parsed.user);
         case 'group': {
             const segments = parsed.user.split('-');
-            return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(jid) === 0;
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(jid) === 0;
         }
         default:
             return false;
@@ -1006,7 +1083,7 @@ const isKeepParticipantAddress = (jid) => {
         return false;
     }
     const parsed = (0, jid_js_1.parseJid)(jid);
-    return parsed !== undefined && isCappedDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
+    return parsed !== undefined && isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) !== undefined;
 };
 const validateKeepMessageKey = (input) => {
     if (!isRecord(input)) {
@@ -1086,7 +1163,7 @@ class KeepInChat {
         const setKept = port !== undefined && isRecord(port)
             ? hostRead(() => port.setKept, () => serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected'))
             : undefined;
-        if (typeof setKept !== 'function') {
+        if (typeof setKept !== 'function' || !isLiveFunction(setKept)) {
             return serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected');
         }
         let timer;

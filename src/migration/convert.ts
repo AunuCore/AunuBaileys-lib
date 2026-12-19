@@ -2267,7 +2267,73 @@ export const convertLegacyAuthState = async (sourceDir: string): Promise<Migrati
  * target is refused with `migration/bad-targets` before the first
  * write; clear the target store first.
  */
+// HB-975 addendum 90: the in-flight latch lives ON the target
+// store instances (a Symbol.for key, shared across the dual
+// ESM/CJS copies) — module-level state would not serialize
+// applies issued through the other copy.
+const APPLY_IN_FLIGHT = Symbol.for('aunucore.migration.applyInFlight')
+
 export const applyMigration = async (result: MigrationResult, targets: MigrationTargets): Promise<MigrationApplySummary> => {
+	// HB-975 addendum 90: two overlapping applies to the same
+	// targets both passed the emptiness proof and merged two
+	// accounts record by record. Claim both targets for the
+	// whole proof-to-last-save span; a second apply refuses
+	// bad-targets while the first is in flight. Unreadable
+	// targets fall through to the inner snapshot's own
+	// bad-targets verdict.
+	let claimed: object[] = []
+	let preRead: { credsRef: unknown; signalRef: unknown } | undefined
+	try {
+		const credsRef: unknown = targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined
+		const signalRef: unknown = targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined
+		preRead = { credsRef, signalRef }
+		const refs = [credsRef, signalRef].filter((ref): ref is object => ref !== null && typeof ref === 'object')
+		if (refs.length === 2) {
+			for (const ref of refs) {
+				if ((ref as Record<symbol, unknown>)[APPLY_IN_FLIGHT] === true) {
+					throw migrationError('bad-targets', 'applyMigration: another migration is already applying to these targets')
+				}
+			}
+
+			for (const ref of refs) {
+				const latch = ref as unknown as Record<symbol, unknown>
+				latch[APPLY_IN_FLIGHT] = true
+				claimed.push(ref)
+			}
+		}
+	} catch (error) {
+		for (const ref of claimed) {
+			try {
+				delete (ref as Record<symbol, unknown>)[APPLY_IN_FLIGHT]
+			} catch {
+				// Best-effort release; the refusal below stands.
+			}
+		}
+
+		if (isKernelError(error)) {
+			throw error
+		}
+
+		// A target that cannot carry the latch (frozen, a
+		// throwing accessor) cannot be proven exclusive —
+		// refuse rather than apply unserialized.
+		throw migrationError('bad-targets', 'applyMigration: the target stores could not be claimed for an exclusive apply')
+	}
+
+	try {
+		return await applyMigrationInner(result, targets, preRead)
+	} finally {
+		for (const ref of claimed) {
+			try {
+				delete (ref as Record<symbol, unknown>)[APPLY_IN_FLIGHT]
+			} catch {
+				// Best-effort release.
+			}
+		}
+	}
+}
+
+const applyMigrationInner = async (result: MigrationResult, targets: MigrationTargets, preRead?: { credsRef: unknown; signalRef: unknown }): Promise<MigrationApplySummary> => {
 	// HB-975 add. 2 + HB-1004 add. 27: snapshot the targets and
 	// their methods exactly once, validate the locals, and call
 	// only the bound snapshots. Guarding truthiness and re-reading
@@ -2298,8 +2364,12 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		}
 	}
 
-	const credsStoreRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined))
-	const signalStoreRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined))
+	// HB-975 addendum 90: the latch claim above already read
+	// the two store fields once — reuse those reads so the
+	// read-once snapshot contract (HB-1004 add. 27) still
+	// holds across the wrapper.
+	const credsStoreRaw = preRead !== undefined ? preRead.credsRef : readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined))
+	const signalStoreRaw = preRead !== undefined ? preRead.signalRef : readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined))
 	const identityMapRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.identityMap : undefined))
 
 	if (!result || typeof result !== 'object' || probeIsArray(result) !== false || !credsStoreRaw || typeof credsStoreRaw !== 'object' || probeIsArray(credsStoreRaw) !== false || !signalStoreRaw || typeof signalStoreRaw !== 'object' || probeIsArray(signalStoreRaw) !== false) {

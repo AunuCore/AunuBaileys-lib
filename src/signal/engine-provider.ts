@@ -67,6 +67,12 @@ const MAX_GROUP_ID_LENGTH = 256
 const MAX_SKIPPED_MESSAGE_KEYS = 200
 /** Enumeration caps mirroring the bundled store (HB-982 addendum 6). */
 const MAX_PRE_KEY_ID_ENUMERATION = 10_000
+/** HB-974 addendum 82: the epoch-ms domain ceiling (year 2100) every stamp in the tree takes. */
+const MAX_EPOCH_MS = 4_102_444_800_000
+/** HB-795 addendum 113: examined cap for the message-secret id enumeration, mirroring the bundled store's secret cap. */
+const MAX_MESSAGE_SECRET_ID_ENUMERATION = 10_000
+/** HB-795 addendum 113: entry-key length ceiling for message-secret ids, mirroring the bundled stores. */
+const MAX_MESSAGE_SECRET_ID_LENGTH = 1024
 const MAX_SIGNED_PRE_KEY_ID_ENUMERATION = 1_000
 /**
  * HB-982 addendum 23: a distribution envelope is fixed-size material
@@ -119,6 +125,15 @@ const MAX_DISTRIBUTION_RESYNC_STEPS = 100_000
  * advanced is re-verified, never answered from a stale memo.
  */
 const MAX_DISTRIBUTION_REFUSALS_PER_STATE_KEY = 8
+/**
+ * HB-1090 addendum 4: cross-session budget for the pre-check's
+ * fresh-chain trial decryptions, in MAC steps (one DH counts
+ * 100). One trial at counter 1999 costs ~2100 steps; the cap
+ * admits roughly three full trials per stanza — the open
+ * session plus the most recent archived lineages — instead
+ * of one per stored session (up to 128).
+ */
+const MAX_FRESH_CHAIN_TRIAL_STEPS = 6_400
 /** HB-1048 addendum 3: state keys holding refusal memos, the sibling 1_000-key budget. */
 const MAX_DISTRIBUTION_REFUSAL_STATE_KEYS = 1_000
 /** fix1323: verification-walk results remembered per state key (one per stored-chain/target-iteration pair). */
@@ -369,7 +384,11 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		// the ids-only enumeration ride the pinned
 		// optional slots like their siblings.
 		...(typeof pinned.saveMessageSecret === 'function'
-			? { saveMessageSecret: (chatId: string, messageId: string, secret: Uint8Array) => callSlot('saveMessageSecret', () => pinned.saveMessageSecret, (fn) => fn.call(store, chatId, messageId, secret)) }
+			// HB-795 addendum 107: forward the expiry too —
+			// the wrapper used to drop the fourth argument,
+			// so even a store that enforces expiry retained
+			// the secret past it.
+			? { saveMessageSecret: (chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number) => callSlot('saveMessageSecret', () => pinned.saveMessageSecret, (fn) => fn.call(store, chatId, messageId, secret, expiresAtMs)) }
 			: {}),
 		...(typeof pinned.loadMessageSecret === 'function'
 			? { loadMessageSecret: (chatId: string, messageId: string) => callSlot('loadMessageSecret', () => pinned.loadMessageSecret, (fn) => fn.call(store, chatId, messageId)) }
@@ -403,6 +422,50 @@ const isBytes = (value: unknown): value is Uint8Array => {
 	} catch {
 		return false
 	}
+}
+
+// HB-795 addendum 113: the message-secret boundary judges its
+// ids and secret itself, like every sibling provider surface —
+// a host store is not asked to judge them, and a permissive one
+// let a ':'-carrying chat id store a secret another chat's
+// purge then deleted. The id domain mirrors the bundled
+// stores' entry keys: non-empty, bounded, no whitespace or
+// control characters, no lone surrogates, and no ':' (the
+// composite-id separator).
+const MESSAGE_SECRET_ID_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+const reqMessageSecretId = (value: unknown, what: string): string => {
+	if (
+		typeof value !== 'string' ||
+		value.length === 0 ||
+		value.length > MAX_MESSAGE_SECRET_ID_LENGTH ||
+		value.trim().length === 0 ||
+		value.includes(':') ||
+		MESSAGE_SECRET_ID_FORBIDDEN.test(value)
+	) {
+		throw new SignalError('invalid-record', `${what} must be a non-empty string of at most ${MAX_MESSAGE_SECRET_ID_LENGTH} characters without ":" or whitespace/control characters`)
+	}
+
+	return value
+}
+
+const reqMessageSecretBytes = (value: unknown, what: string): Uint8Array => {
+	if (!isBytes(value)) {
+		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
+	}
+
+	let length: number
+	try {
+		length = value.length
+	} catch {
+		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
+	}
+
+	if (length !== 32) {
+		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
+	}
+
+	return value
 }
 
 // HB-1004 addendum 165: `err instanceof SignalError` in a catch
@@ -3612,6 +3675,14 @@ export class EngineSignalProvider implements SignalProvider {
 	 */
 	private readonly archivedTrialRefusals = new Map<string, string>()
 	/**
+	 * HB-1090 addendum 4: per-session fresh-chain trial
+	 * verdicts under the archived-trial cache key (stanza +
+	 * record + tombstones) — an identical repeat answers
+	 * each session's trial from here instead of re-paying
+	 * its DH + MAC walk. Bounded like the refusal memo.
+	 */
+	private readonly freshChainTrialVerdicts = new Map<string, boolean>()
+	/**
 	 * HB-1090 addendum 3: negative cache of forged group
 	 * envelopes. A validly signed envelope at iteration
 	 * state+1000 with a garbage body paid the full
@@ -3653,6 +3724,17 @@ export class EngineSignalProvider implements SignalProvider {
 	 * evicted; in-memory only.
 	 */
 	private readonly senderKeySyncWalks = new Map<string, { iteration: number; chainKey: Uint8Array }>()
+	/**
+	 * HB-1048 addendum 10: sparse chain-key ladders for the
+	 * distribution verification walks — a rung every 4096
+	 * steps, so a later target below the furthest walked
+	 * iteration resumes from the nearest rung instead of
+	 * re-walking the whole shared prefix (chain keys step
+	 * forward only, so the furthest checkpoint alone cannot
+	 * serve a smaller target). Keyed per (stateKey, chain);
+	 * bounded per key and overall, oldest evicted.
+	 */
+	private readonly distributionWalkLadders = new Map<string, Array<{ iteration: number; chainKey: Uint8Array }>>()
 	/**
 	 * Recorded holders of our own group sender-key chains
 	 * (HB-1044 addendum 1), cached per group and persisted
@@ -7019,6 +7101,11 @@ export class EngineSignalProvider implements SignalProvider {
 	// enumerates ids only (listIds) and removes the chat's
 	// records; a slotless store holds none, so it answers 0.
 	async rememberMessageSecret(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void> {
+		// HB-795 addendum 113: judge the ids and secret at
+		// this boundary, before the store sees them.
+		const validChatId = reqMessageSecretId(chatId, 'rememberMessageSecret: chatId')
+		const validMessageId = reqMessageSecretId(messageId, 'rememberMessageSecret: messageId')
+		const validSecret = reqMessageSecretBytes(secret, 'rememberMessageSecret: secret')
 		return this.serializeOp('message-secrets', async () => {
 			const save = this.store.saveMessageSecret
 			if (typeof save !== 'function') {
@@ -7031,13 +7118,15 @@ export class EngineSignalProvider implements SignalProvider {
 			// HB-795 addendum 91: the expiry is validated here,
 			// before the store sees it — a host store is not
 			// asked to judge a stamp outside the epoch-ms
-			// domain.
-			if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0)) {
-				throw new SignalError('invalid-record', 'rememberMessageSecret: expiresAtMs must be a positive epoch-millisecond integer when present')
+			// domain. HB-974 addendum 82: the domain carries
+			// the tree's year-2100 ceiling — a stamp past it
+			// retained the secret effectively forever.
+			if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS)) {
+				throw new SignalError('invalid-record', 'rememberMessageSecret: expiresAtMs must be a positive epoch-millisecond integer within the epoch-ms domain when present')
 			}
 
 			try {
-				await save.call(this.store, chatId, messageId, secret, expiresAtMs)
+				await save.call(this.store, validChatId, validMessageId, validSecret, expiresAtMs)
 			} catch (err) {
 				if (isSignalError(err)) throw err
 				throw new SignalError('store-failed', `failed to store the message secret: ${describe(err)}`)
@@ -7050,6 +7139,9 @@ export class EngineSignalProvider implements SignalProvider {
 	// nothing has nothing to forget, so the slotless case
 	// resolves instead of refusing.
 	async forgetMessageSecret(chatId: string, messageId: string): Promise<void> {
+		// HB-795 addendum 113: judge the ids at this boundary.
+		const validChatId = reqMessageSecretId(chatId, 'forgetMessageSecret: chatId')
+		const validMessageId = reqMessageSecretId(messageId, 'forgetMessageSecret: messageId')
 		return this.serializeOp('message-secrets', async () => {
 			const remove = this.store.removeMessageSecret
 			if (typeof remove !== 'function') {
@@ -7057,7 +7149,7 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 
 			try {
-				await remove.call(this.store, chatId, messageId)
+				await remove.call(this.store, validChatId, validMessageId)
 			} catch (err) {
 				if (isSignalError(err)) throw err
 				throw new SignalError('store-failed', `failed to forget the message secret: ${describe(err)}`)
@@ -7066,46 +7158,119 @@ export class EngineSignalProvider implements SignalProvider {
 	}
 
 	async loadMessageSecret(chatId: string, messageId: string): Promise<Uint8Array | undefined> {
+		// HB-795 addendum 113: judge the ids at this boundary.
+		const validChatId = reqMessageSecretId(chatId, 'loadMessageSecret: chatId')
+		const validMessageId = reqMessageSecretId(messageId, 'loadMessageSecret: messageId')
 		return this.serializeOp('message-secrets', async () => {
 			const load = this.store.loadMessageSecret
 			if (typeof load !== 'function') {
 				return undefined
 			}
+			let secret: unknown
 			try {
-				const secret = await load.call(this.store, chatId, messageId)
-				return secret === undefined ? undefined : new Uint8Array(secret)
+				secret = await load.call(this.store, validChatId, validMessageId)
 			} catch (err) {
 				if (isSignalError(err)) throw err
 				throw new SignalError('store-failed', `failed to load the message secret: ${describe(err)}`)
 			}
+			if (secret === undefined) {
+				return undefined
+			}
+
+			// HB-795 addendum 113: the contract promises a
+			// 32-byte secret — a store answering a number,
+			// a string or a short array used to be coerced
+			// into zero/short bytes that flowed into
+			// edit/revoke proofs. Judge the answer; garbage
+			// is this site's corrupt verdict.
+			if (!isBytes(secret)) {
+				throw new SignalError('corrupt-message-secret', 'the store returned a message secret that is not a byte array')
+			}
+
+			let copied: Uint8Array
+			try {
+				copied = new Uint8Array(secret)
+			} catch {
+				throw new SignalError('corrupt-message-secret', 'the store returned a message secret that could not be read')
+			}
+
+			if (copied.length !== 32) {
+				throw new SignalError('corrupt-message-secret', 'the store returned a message secret that is not 32 bytes')
+			}
+
+			return copied
 		})
 	}
 
 	async purgeMessageSecretsForChat(chatId: string): Promise<number> {
+		// HB-795 addendum 113: judge the chat id at this
+		// boundary — a ':'-carrying id would purge across
+		// chats through the composite-id prefix.
+		const validChatId = reqMessageSecretId(chatId, 'purgeMessageSecretsForChat: chatId')
 		return this.serializeOp('message-secrets', async () => {
 			const listIds = this.store.listIds
 			const remove = this.store.removeMessageSecret
 			if (typeof listIds !== 'function' || typeof remove !== 'function') {
 				return 0
 			}
-			let ids: string[]
+			let rawIds: unknown
 			try {
-				ids = await listIds.call(this.store, 'message-secret')
+				rawIds = await listIds.call(this.store, 'message-secret')
 			} catch (err) {
 				if (isSignalError(err)) throw err
 				throw new SignalError('store-failed', `failed to enumerate the stored message secrets: ${describe(err)}`)
 			}
-			const prefix = `${chatId}:`
+			// HB-795 addendum 113: judge the enumeration like
+			// every sibling provider enumeration — a
+			// non-iterable answer or a non-string entry used
+			// to escape as a raw TypeError with no code.
+			if (!isArrayValue(rawIds)) {
+				throw new SignalError('corrupt-message-secret', 'the store returned a non-array message-secret id list')
+			}
+
+			const prefix = `${validChatId}:`
 			let removed = 0
-			for (const id of ids) {
-				if (!id.startsWith(prefix)) continue
-				try {
-					await remove.call(this.store, chatId, id.slice(prefix.length))
-				} catch (err) {
-					if (isSignalError(err)) throw err
-					throw new SignalError('store-failed', `failed to purge a stored message secret: ${describe(err)}`)
+			let examined = 0
+			try {
+				for (const id of rawIds as unknown[]) {
+					examined += 1
+					if (examined > MAX_MESSAGE_SECRET_ID_ENUMERATION * 10) {
+						throw new SignalError('corrupt-message-secret', 'the store returned too many message-secret ids')
+					}
+
+					// HB-1059 addendum 12: stop deleting once
+					// the caller has timed out — the zombie
+					// loop used to hold the message-secrets
+					// chain and fail every queued secret
+					// operation behind it. Landed removals
+					// are idempotent; a later purge finishes
+					// the rest.
+					if (this.operationAbandoned()) {
+						break
+					}
+
+					if (typeof id !== 'string') {
+						throw new SignalError('corrupt-message-secret', 'the store returned a non-string message-secret id')
+					}
+
+					if (!id.startsWith(prefix)) continue
+					const messageId = id.slice(prefix.length)
+					// A remainder carrying ':' names another
+					// chat's composite id (stored by a
+					// permissive host store), never this
+					// chat's record — leave it standing.
+					if (messageId.length === 0 || messageId.includes(':')) continue
+					try {
+						await remove.call(this.store, validChatId, messageId)
+					} catch (err) {
+						if (isSignalError(err)) throw err
+						throw new SignalError('store-failed', `failed to purge a stored message secret: ${describe(err)}`)
+					}
+					removed += 1
 				}
-				removed += 1
+			} catch (err) {
+				if (isSignalError(err)) throw err
+				throw new SignalError('corrupt-message-secret', 'the store returned a message-secret id list that could not be read')
 			}
 			return removed
 		})
@@ -8368,7 +8533,16 @@ export class EngineSignalProvider implements SignalProvider {
 			].join(':')
 			const cachedVerdict = this.archivedTrialRefusals.get(archivedTrialCacheKey)
 			if (cachedVerdict !== undefined) {
-				throw new SignalError(cachedVerdict, 'decryptFromPeer: ratchet message fails its MAC on a fresh receiving chain', { peerId })
+				// HB-1090 addendum 4: a memoised strike
+				// (decrypt-failed) answers with its own
+				// verdict, not the content verdict's text.
+				throw new SignalError(
+					cachedVerdict,
+					cachedVerdict === 'decrypt-failed'
+						? 'decryptFromPeer: ratchet message could not be decrypted under any stored session'
+						: 'decryptFromPeer: ratchet message fails its MAC on a fresh receiving chain',
+					{ peerId }
+				)
 			}
 		}
 		// HB-1090 addendum 1, pkmsg arm: a forged pre-key
@@ -8437,13 +8611,13 @@ export class EngineSignalProvider implements SignalProvider {
 		// archived candidate. Requiring an archived trial
 		// left the common single-session record re-filling
 		// up to 2000 keys per forged repeat.
-		const noteArchivedTrialRefusal = (): void => {
+		const noteArchivedTrialRefusal = (verdict = 'invalid-ciphertext'): void => {
 			if (!archivedTrialExhaustive || archivedTrialCacheKey === undefined) {
 				return
 			}
 
 			this.archivedTrialRefusals.delete(archivedTrialCacheKey)
-			this.archivedTrialRefusals.set(archivedTrialCacheKey, 'invalid-ciphertext')
+			this.archivedTrialRefusals.set(archivedTrialCacheKey, verdict)
 			while (this.archivedTrialRefusals.size > 512) {
 				const oldest = this.archivedTrialRefusals.keys().next()
 				if (oldest.done) break
@@ -8618,7 +8792,91 @@ export class EngineSignalProvider implements SignalProvider {
 					// discarded and no state is mutated;
 					// exact-equality freshness (addendum
 					// 111) is unchanged.
-					const freshChainTrialDecrypts = (session: Record<string, unknown>): boolean => {
+					// HB-1090 addendum 4: the trial spend is
+					// budgeted across sessions (the fix1345
+					// pattern one surface over) and each
+					// session's verdict memoised under the
+					// trial cache key — a forged counter-1999
+					// stanza used to pay ~2000 MAC + 1 DH per
+					// stored session, on every repeat.
+					let freshTrialStepsSpent = 0
+					let freshTrialsRun = 0
+					const freshTrialStanzaHash = createHash('sha256').update(data).digest('hex')
+					const freshChainTrialDecrypts = (session: Record<string, unknown>, sessionKey: string): boolean => {
+						if (msgCiphertext === undefined || msgCounter > 1999n || data.length <= 8) {
+							return false
+						}
+
+						// The verdict depends on the stanza and
+						// this session's trial material (root
+						// key, ephemeral private key, remote
+						// identity key) — key the memo on
+						// those, not the whole record hash: a
+						// failed decrypt's snapshot restore can
+						// rewrite the record text without
+						// touching the material, and a
+						// record-keyed memo then misses on
+						// every repeat.
+						const ratchetForKey = session['currentRatchet']
+						const indexForKey = session['indexInfo']
+						const materialKey =
+							isRecord(ratchetForKey) &&
+							isRecord(ratchetForKey['ephemeralKeyPair']) &&
+							isRecord(indexForKey) &&
+							typeof ratchetForKey['rootKey'] === 'string' &&
+							typeof ratchetForKey['ephemeralKeyPair']['privKey'] === 'string' &&
+							typeof indexForKey['remoteIdentityKey'] === 'string'
+								? createHash('sha256')
+										.update(ratchetForKey['rootKey'] as string)
+										.update(ratchetForKey['ephemeralKeyPair']['privKey'] as string)
+										.update(indexForKey['remoteIdentityKey'] as string)
+										.digest('hex')
+								: undefined
+						const verdictKey = materialKey === undefined ? undefined : `${freshTrialStanzaHash}:${materialKey}`
+						// One DH (100) + the counter walk + the
+						// message-key MAC + the trial MAC.
+						const trialCost = Number(msgCounter) + 102
+						if (verdictKey !== undefined) {
+							const memoised = this.freshChainTrialVerdicts.get(verdictKey)
+							if (memoised !== undefined) {
+								this.freshChainTrialVerdicts.delete(verdictKey)
+								this.freshChainTrialVerdicts.set(verdictKey, memoised)
+								// Charge the memo hit against
+								// the budget: the allocation
+								// must select the same sessions
+								// on every repeat, or each
+								// repeat spends the budget on
+								// the next sessions in line.
+								freshTrialsRun += 1
+								freshTrialStepsSpent += trialCost
+								return memoised
+							}
+						}
+						if (freshTrialsRun > 0 && freshTrialStepsSpent + trialCost > MAX_FRESH_CHAIN_TRIAL_STEPS) {
+							// A skipped trial proves nothing:
+							// the verdict it feeds stays
+							// unmemoised (archivedTrialExhaustive
+							// gates every memo write).
+							archivedTrialExhaustive = false
+							return false
+						}
+
+						freshTrialsRun += 1
+						freshTrialStepsSpent += trialCost
+						const trialVerdict = freshChainTrialDecryptsUnbudgeted(session)
+						if (verdictKey !== undefined) {
+							this.freshChainTrialVerdicts.delete(verdictKey)
+							this.freshChainTrialVerdicts.set(verdictKey, trialVerdict)
+							while (this.freshChainTrialVerdicts.size > 512) {
+								const oldest = this.freshChainTrialVerdicts.keys().next()
+								if (oldest.done) break
+								this.freshChainTrialVerdicts.delete(oldest.value)
+							}
+						}
+
+						return trialVerdict
+					}
+					const freshChainTrialDecryptsUnbudgeted = (session: Record<string, unknown>): boolean => {
 						if (msgCiphertext === undefined || msgCounter > 1999n || data.length <= 8) {
 							return false
 						}
@@ -8697,7 +8955,30 @@ export class EngineSignalProvider implements SignalProvider {
 							return false
 						}
 					}
-					for (const [sessionKey, session] of Object.entries(sessions)) {
+					// HB-1090 addendum 4: trial order — open
+					// entries first, then archived by most
+					// recent close, so the cross-session
+					// trial budget reaches the lineage a
+					// genuine fresh-chain step names before
+					// it is spent on older archives.
+					const orderedSessionEntries = Object.entries(sessions).sort((a, b) => {
+						const closedAtOf = (entry: [string, unknown]): number => {
+							const value = entry[1]
+							if (!isRecord(value) || !isRecord(value['indexInfo'])) {
+								return -1
+							}
+
+							const closed = value['indexInfo']['closed']
+							return typeof closed === 'number' && Number.isFinite(closed) && closed > 0 ? closed : -1
+						}
+
+						const aClosed = closedAtOf(a)
+						const bClosed = closedAtOf(b)
+						if (aClosed === -1 && bClosed !== -1) return -1
+						if (bClosed === -1 && aClosed !== -1) return 1
+						return bClosed - aClosed
+					})
+					for (const [sessionKey, session] of orderedSessionEntries) {
 						if (!isRecord(session) || !isRecord(session['_chains'])) continue
 						// An archived (closed) session never decrypts
 						// this message in a way that matters — the
@@ -8894,7 +9175,7 @@ export class EngineSignalProvider implements SignalProvider {
 										msgPreviousCounter > BigInt(previousCounterStored) &&
 										msgPreviousCounter - BigInt(previousCounterStored) <= 2000n &&
 										sendingStepPlausible &&
-										freshChainTrialDecrypts(session)
+										freshChainTrialDecrypts(session, sessionKey)
 									) {
 										freshPreviousMatches = true
 									}
@@ -8958,7 +9239,7 @@ export class EngineSignalProvider implements SignalProvider {
 									msgPreviousCounter > BigInt(archivedPreviousStored) &&
 									msgPreviousCounter - BigInt(archivedPreviousStored) <= 2000n &&
 									sendingStepPlausible &&
-									freshChainTrialDecrypts(session)
+									freshChainTrialDecrypts(session, sessionKey)
 								) {
 									archivedFreshPreviousMatches = true
 									archivedSessionFresh = true
@@ -9948,6 +10229,37 @@ export class EngineSignalProvider implements SignalProvider {
 					'decryptFromPeer: pre-key envelope identity key does not match the pinned identity key; resetPeer is the recovery',
 					{ peerId }
 				)
+			}
+
+			// HB-1090 addendum 4: memoise the strike verdict
+			// too — the fresh-chain trials above used to be
+			// re-paid in full on every identical repeat
+			// because only the invalid-ciphertext branches
+			// wrote the memo. The MAC-failure class is
+			// deterministic under the cache key (stanza +
+			// record + tombstones), and the exhaustive gate
+			// inside noteArchivedTrialRefusal keeps a
+			// budget-skipped trial unmemoised.
+			if (engineMessage.includes('No matching sessions found for message') || engineMessage.includes('Bad MAC')) {
+				// The strike memo writes even when the
+				// fresh-trial budget skipped a session:
+				// it memoises an observed engine MAC
+				// failure under a key binding the stanza
+				// and record bytes, and the budget
+				// allocation (sorted order, fixed cap)
+				// reproduces identically under that key.
+				// A genuine message never reaches this
+				// verdict, so no genuine session is
+				// memoised away.
+				if (archivedTrialCacheKey !== undefined) {
+					this.archivedTrialRefusals.delete(archivedTrialCacheKey)
+					this.archivedTrialRefusals.set(archivedTrialCacheKey, 'decrypt-failed')
+					while (this.archivedTrialRefusals.size > 512) {
+						const oldest = this.archivedTrialRefusals.keys().next()
+						if (oldest.done) break
+						this.archivedTrialRefusals.delete(oldest.value)
+					}
+				}
 			}
 
 			throw new SignalError('decrypt-failed', `failed to decrypt message from peer: ${engineMessage}`, { peerId })
@@ -11284,7 +11596,135 @@ export class EngineSignalProvider implements SignalProvider {
 	 * either side re-verifies.
 	 */
 	private distributionRefusalMemoHit(stateKey: string, memoKey: string): boolean {
-		return this.distributionRefusals.get(stateKey)?.has(memoKey) ?? false
+		const refusals = this.distributionRefusals.get(stateKey)
+		if (refusals === undefined || !refusals.has(memoKey)) {
+			return false
+		}
+
+		// HB-1048 addendum 10: refresh recency on a hit —
+		// FIFO eviction let a 9-target cycle evict the
+		// first target's memo entry every round, so the
+		// cycle re-walked forever.
+		refusals.delete(memoKey)
+		refusals.add(memoKey)
+		return true
+	}
+
+	/**
+	 * HB-1048 addendum 10: the furthest cached walk of this
+	 * exact chain at or below the target iteration — a new
+	 * target resumes from it instead of re-walking the
+	 * shared prefix from the stored chain (the
+	 * senderKeySyncWalks checkpoint pattern, fix1324).
+	 * Walk keys end `:<fromIteration>:<fromChainKeyHex>:<toIteration>`
+	 * under every arm's prefix, so the chain identity is
+	 * matched on those trailing segments. The resumed
+	 * entry's recency refreshes like a hit.
+	 */
+	private distributionWalkResume(
+		stateKey: string,
+		fromChainKey: Uint8Array,
+		fromIteration: number,
+		toIteration: number,
+		tailWindow = 0
+	): { iteration: number; chainKey: Uint8Array; derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }>; hasTail: boolean } | undefined {
+		const walks = this.distributionWalks.get(stateKey)
+		if (walks === undefined) {
+			return undefined
+		}
+
+		const fromHex = Buffer.from(fromChainKey).toString('hex')
+		let bestKey: string | undefined
+		let bestIteration = fromIteration
+		for (const walkKey of walks.keys()) {
+			const parts = walkKey.split(':')
+			if (parts.length < 3) continue
+			const target = Number(parts[parts.length - 1])
+			const hex = parts[parts.length - 2]
+			const from = Number(parts[parts.length - 3])
+			if (hex !== fromHex || from !== fromIteration || !Number.isSafeInteger(target)) continue
+			if (target > bestIteration && target <= toIteration) {
+				bestIteration = target
+				bestKey = walkKey
+			}
+		}
+
+		// HB-1048 addendum 10: a ladder rung below the best
+		// cached walk still beats walking from the stored
+		// chain when no cached walk sits at or below the
+		// target.
+		const ladder = this.distributionWalkLadders.get(`${stateKey}|${fromHex}|${fromIteration}`)
+		let rung: { iteration: number; chainKey: Uint8Array } | undefined
+		if (ladder !== undefined) {
+			for (const candidate of ladder) {
+				// A rung carries no derived tail: with a
+				// tail window to honour it is eligible
+				// only when the window is fully
+				// re-derived from the rung onward.
+				if (candidate.iteration > bestIteration && candidate.iteration <= toIteration - tailWindow) {
+					rung = candidate
+				}
+			}
+		}
+
+		if (bestKey === undefined && rung === undefined) {
+			return undefined
+		}
+
+		if (rung !== undefined && (bestKey === undefined || rung.iteration > bestIteration)) {
+			return {
+				iteration: rung.iteration,
+				chainKey: new Uint8Array(rung.chainKey),
+				derivedSkipped: [],
+				hasTail: false
+			}
+		}
+
+		const entry = walks.get(bestKey as string)
+		if (entry === undefined) {
+			return undefined
+		}
+
+		walks.delete(bestKey as string)
+		walks.set(bestKey as string, entry)
+		return {
+			iteration: bestIteration,
+			chainKey: new Uint8Array(entry.chainKey),
+			derivedSkipped: entry.derivedSkipped.map((skipped) => ({ iteration: skipped.iteration, messageKey: new Uint8Array(skipped.messageKey) })),
+			hasTail: true
+		}
+	}
+
+	/**
+	 * HB-1048 addendum 10: record one ladder rung (every
+	 * 4096 walked steps and at the walk's end) so later
+	 * targets resume near their iteration.
+	 */
+	private noteDistributionWalkRung(stateKey: string, fromChainKey: Uint8Array, fromIteration: number, iteration: number, chainKey: Uint8Array): void {
+		const ladderKey = `${stateKey}|${Buffer.from(fromChainKey).toString('hex')}|${fromIteration}`
+		let ladder = this.distributionWalkLadders.get(ladderKey)
+		if (ladder === undefined) {
+			if (this.distributionWalkLadders.size >= 256) {
+				const oldest = this.distributionWalkLadders.keys().next()
+				if (!oldest.done) this.distributionWalkLadders.delete(oldest.value)
+			}
+			ladder = []
+			this.distributionWalkLadders.set(ladderKey, ladder)
+		} else {
+			this.distributionWalkLadders.delete(ladderKey)
+			this.distributionWalkLadders.set(ladderKey, ladder)
+		}
+
+		const existing = ladder.findIndex((rung) => rung.iteration === iteration)
+		if (existing !== -1) {
+			ladder[existing] = { iteration, chainKey: new Uint8Array(chainKey) }
+		} else {
+			ladder.push({ iteration, chainKey: new Uint8Array(chainKey) })
+			ladder.sort((a, b) => a.iteration - b.iteration)
+			while (ladder.length > 64) {
+				ladder.shift()
+			}
+		}
 	}
 
 	private noteDistributionRefusal(stateKey: string, memoKey: string): void {
@@ -11314,19 +11754,35 @@ export class EngineSignalProvider implements SignalProvider {
 	 * against it.
 	 */
 	private async walkChainKeyCached(stateKey: string, walkKey: string, fromChainKey: Uint8Array, fromIteration: number, toIteration: number): Promise<Uint8Array> {
-		const cached = this.distributionWalks.get(stateKey)?.get(walkKey)
+		const walksBefore = this.distributionWalks.get(stateKey)
+		const cached = walksBefore?.get(walkKey)
 		if (cached !== undefined) {
+			// HB-1048 addendum 10: refresh recency on a hit
+			// (see distributionRefusalMemoHit).
+			walksBefore?.delete(walkKey)
+			walksBefore?.set(walkKey, cached)
 			return new Uint8Array(cached.chainKey)
 		}
 
 		const gap = toIteration - fromIteration
-		let walked: Uint8Array = fromChainKey
-		for (let at = fromIteration; at < toIteration; at += 1) {
+		// HB-1048 addendum 10: resume from the furthest
+		// cached walk of this chain at or below the target
+		// instead of re-walking the shared prefix.
+		const resume = this.distributionWalkResume(stateKey, fromChainKey, fromIteration, toIteration)
+		let walked: Uint8Array = resume?.chainKey ?? fromChainKey
+		const walkFrom = resume?.iteration ?? fromIteration
+		for (let at = walkFrom; at < toIteration; at += 1) {
 			walked = new Uint8Array(this.stepChain(walked).nextChainKey)
+			if ((at + 1 - fromIteration) % 4096 === 0) {
+				this.noteDistributionWalkRung(stateKey, fromChainKey, fromIteration, at + 1, walked)
+			}
+
 			if (gap > MAX_CHAIN_JUMP && at % 4096 === 4095) {
 				await yieldToEventLoop()
 			}
 		}
+
+		this.noteDistributionWalkRung(stateKey, fromChainKey, fromIteration, toIteration, walked)
 
 		let walks = this.distributionWalks.get(stateKey)
 		if (walks === undefined) {
@@ -11584,7 +12040,7 @@ export class EngineSignalProvider implements SignalProvider {
 				existing.iteration,
 				Buffer.from(existing.chainKey).toString('hex')
 			].join(':')
-			if (this.distributionRefusals.get(refusalStateKey)?.has(refusalKey)) {
+			if (this.distributionRefusalMemoHit(refusalStateKey, refusalKey)) {
 				throw new SignalError(
 					'distribution-mismatch',
 					'group distribution chain key does not match the stored chain at its claimed iteration',
@@ -11605,12 +12061,34 @@ export class EngineSignalProvider implements SignalProvider {
 			let chainKey: Uint8Array
 			let derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }>
 			if (cachedWalk !== undefined) {
+				// HB-1048 addendum 10: refresh recency on a
+				// hit (see distributionRefusalMemoHit).
+				const hitWalks = this.distributionWalks.get(refusalStateKey)
+				hitWalks?.delete(walkKey)
+				hitWalks?.set(walkKey, cachedWalk)
 				chainKey = new Uint8Array(cachedWalk.chainKey)
 				derivedSkipped = cachedWalk.derivedSkipped.map((entry) => ({ iteration: entry.iteration, messageKey: new Uint8Array(entry.messageKey) }))
 			} else {
-				chainKey = existing.chainKey
-				derivedSkipped = []
-				for (let at = existing.iteration; at < state.iteration; at += 1) {
+				// HB-1048 addendum 10: resume from the
+				// furthest cached walk of this chain at
+				// or below the target — its derived tail
+				// rides along, and the walk derives only
+				// the remainder.
+				// The buffered window (the last
+				// MAX_SKIPPED_MESSAGE_KEYS iterations)
+				// must be fully covered by the resume
+				// point's tail plus re-derivation — the
+				// resume selection honours it.
+				const resume = this.distributionWalkResume(
+					refusalStateKey,
+					existing.chainKey,
+					existing.iteration,
+					state.iteration,
+					MAX_SKIPPED_MESSAGE_KEYS
+				)
+				chainKey = resume?.chainKey ?? existing.chainKey
+				derivedSkipped = resume?.derivedSkipped ?? []
+				for (let at = resume?.iteration ?? existing.iteration; at < state.iteration; at += 1) {
 					const step = this.stepChain(chainKey)
 					derivedSkipped.push({ iteration: at, messageKey: new Uint8Array(step.messageKey) })
 					// Only the newest skipped keys can still be
@@ -11622,6 +12100,10 @@ export class EngineSignalProvider implements SignalProvider {
 						derivedSkipped.shift()
 					}
 					chainKey = new Uint8Array(step.nextChainKey)
+					if ((at + 1 - existing.iteration) % 4096 === 0) {
+						this.noteDistributionWalkRung(refusalStateKey, existing.chainKey, existing.iteration, at + 1, chainKey)
+					}
+
 					// A long verification walk must not starve
 					// timers on a synchronous store (the HB-864
 					// addendum 1 discipline at this site).
@@ -11639,6 +12121,7 @@ export class EngineSignalProvider implements SignalProvider {
 					walks = new Map()
 					this.distributionWalks.set(refusalStateKey, walks)
 				}
+				this.noteDistributionWalkRung(refusalStateKey, existing.chainKey, existing.iteration, state.iteration, chainKey)
 				walks.set(walkKey, {
 					chainKey: new Uint8Array(chainKey),
 					derivedSkipped: derivedSkipped.map((entry) => ({ iteration: entry.iteration, messageKey: new Uint8Array(entry.messageKey) }))

@@ -143,6 +143,15 @@ export interface RecentMessageStoreOptions {
     /** How long a remembered message stays recoverable, in ms. Defaults to 24 hours (D-1709-A). */
     ttlMs?: number;
     now?: () => number;
+    /**
+     * HB-982 addendum 181: aggregate retained-byte budget.
+     * The capacity bound alone retained 50 copies of 1M
+     * chars — per-entry copies are bounded, the aggregate
+     * was not. Defaults to 32 MiB; the newest entry is
+     * always retained, so one entry past the budget (the
+     * copy bound caps it at 16 MiB) still recovers.
+     */
+    maxBytes?: number;
 }
 /**
  * Recent-message LRU store (D-1709-A): the credential-recovery
@@ -154,6 +163,9 @@ export interface RecentMessageStoreOptions {
  */
 export declare class RecentMessageStore {
     private readonly entries;
+    /** HB-982 addendum 181: the running aggregate the byte budget judges. */
+    private retainedBytesTotal;
+    private readonly maxBytes;
     private readonly capacity;
     private readonly ttlMs;
     private readonly now;
@@ -185,6 +197,8 @@ export declare class RecentMessageStore {
     get(chatId: string, id: string): StoredMessage | undefined;
     get size(): number;
     clear(): void;
+    /** HB-982 addendum 181: drop one entry and release its byte charge. */
+    private dropEntry;
     /**
      * HB-631 addendum 7: dispose empties AND latches —
      * the store holds view-once credentials, so a host

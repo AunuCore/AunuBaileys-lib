@@ -525,7 +525,9 @@ test('fix: after registering with an empty server pre-key pool, the client uploa
 		assert.equal(stanza.tag, 'iq')
 		assert.equal(stanza.attrs.type, 'set')
 		assert.equal(stanza.attrs.xmlns, 'encrypt')
-		assert.equal(stanza.attrs.to, '@s.whatsapp.net')
+		// HB-1035 addendum 54: the bare server address rides the
+		// dictionary token form.
+		assert.equal(stanza.attrs.to, 's.whatsapp.net')
 		// HB-1026: the recorded upload wire shape — siblings under
 		// the iq, raw 32-byte key values.
 		assert.deepEqual(childTags(stanza), ['registration', 'type', 'identity', 'list', 'skey'])

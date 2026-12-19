@@ -133,6 +133,61 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private readonly distributionRefusals;
     /**
+     * fix1345 (HB-1090): negative cache of forged-msg
+     * archived-trial verdicts. A forged ratchet message
+     * with a fresh ephemeral and a high counter made the
+     * engine fill up to 2000 message keys per stored
+     * session before the MAC failed — closed sessions
+     * included — and the failed record was never stored,
+     * so the identical stanza repeated at the same cost.
+     * The key names the stanza (ephemeral, counters,
+     * body hash) and the archived set's fingerprint, so
+     * a state change re-trials; bounded, oldest evicted.
+     */
+    private readonly archivedTrialRefusals;
+    /**
+     * HB-1090 addendum 3: negative cache of forged group
+     * envelopes. A validly signed envelope at iteration
+     * state+1000 with a garbage body paid the full
+     * 1001-step chain fill (2002 MACs) on every identical
+     * repeat — the failed state is never saved, so the
+     * fill re-ran without bound and the non-strike
+     * verdict never escalated. The key binds the envelope
+     * bytes and the stored chain state (keyId, iteration,
+     * chain key, signing key, eviction watermark/ranges),
+     * so a state change re-trials; bounded, oldest
+     * evicted; in-memory only.
+     */
+    private readonly groupRefillRefusals;
+    /**
+     * fix1323 (HB-1048 addendum 7): verification-walk
+     * results per state key. The walk's outcome — the
+     * chain key at the claimed iteration and the derived
+     * skipped tail — depends only on the stored chain
+     * and the target iteration, never on the
+     * distribution's claimed chain key, yet the refusal
+     * memo keyed on that claimed key: a one-byte variant
+     * of a refused fork re-ran the full 100_000-step
+     * walk. The walk result is cached per (stored chain,
+     * target iteration) so variants compare against the
+     * cached walk. Bounded per state key and overall,
+     * oldest evicted; in-memory only.
+     */
+    private readonly distributionWalks;
+    /**
+     * fix1324 (HB-1048 addendum 8): incremental
+     * duplicate-slot sync walks. A demoted genuine copy
+     * whose chain cannot prove itself against the live
+     * chain re-walked the whole gap on every decrypt —
+     * the 'left' verdict was never cached, and the gap
+     * only grows. The furthest walked chain key per
+     * copy chain is remembered, so the next sync resumes
+     * where the last walk stopped instead of re-proving
+     * from the frozen copy position. Bounded, oldest
+     * evicted; in-memory only.
+     */
+    private readonly senderKeySyncWalks;
+    /**
      * Recorded holders of our own group sender-key chains
      * (HB-1044 addendum 1), cached per group and persisted
      * through the store's optional holders slot whenever the
@@ -565,6 +620,10 @@ export declare class EngineSignalProvider implements SignalProvider {
      * answers undefined — the callers treat "unknown" as "no
      * evidence", never as a mismatch.
      */
+    rememberMessageSecret(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void>;
+    forgetMessageSecret(chatId: string, messageId: string): Promise<void>;
+    loadMessageSecret(chatId: string, messageId: string): Promise<Uint8Array | undefined>;
+    purgeMessageSecretsForChat(chatId: string): Promise<number>;
     peerSessionInfo(peerId: string): Promise<{
         registrationId: number;
         baseKey: string;
@@ -830,6 +889,30 @@ export declare class EngineSignalProvider implements SignalProvider {
     private retireReplacedSenderKeyId;
     processGroupDistribution(groupId: string, senderId: string, distributionMessage: Uint8Array): Promise<void>;
     /**
+     * fix1344 (HB-1048 addendum 9): the heal-arm and
+     * ancestor-promotion verification walks take the same
+     * bounded refusal memo and walk cache the
+     * same-signing-key arm already had (addenda 3/7) — an
+     * identical distribution re-ran up to
+     * MAX_DISTRIBUTION_RESYNC_STEPS of HMAC steps per
+     * redelivery at those two sites. The memo key names
+     * both sides' iteration, chain key and signing key,
+     * so only the identical (distribution, stored chain)
+     * pair is answered from the memo; any advance of
+     * either side re-verifies.
+     */
+    private distributionRefusalMemoHit;
+    private noteDistributionRefusal;
+    /**
+     * fix1344: one chain-key verification walk, served
+     * from the bounded walk cache when this (earlier
+     * chain, target iteration) pair was already walked.
+     * The cache stores only the walked chain key; the
+     * caller still judges its own later chain key
+     * against it.
+     */
+    private walkChainKeyCached;
+    /**
      * Merge a re-delivered distribution into the stored chain it
      * names (same key id): the signing identity must match, the
      * iteration must not roll back, and the (iteration, chainKey)
@@ -876,6 +959,15 @@ export declare class EngineSignalProvider implements SignalProvider {
     private mergePruneTombstone;
     /** The tombstone map for an address, creating it inside the overall address budget. */
     private tombstoneMapFor;
+    /**
+     * fix1346: the tombstone map for an address WITHOUT
+     * creating one — a read for an address with no
+     * tombstones must not spend an address-budget slot
+     * (an empty map created by a single decrypt pushed a
+     * hot address's real tombstones out of the budget).
+     * A hit still refreshes recency: the read is a use.
+     */
+    private tombstoneMapPeek;
     /**
      * HB-627 addendum 9: record what a record prune evicted. The
      * in-memory merge is synchronous (the next decrypt's

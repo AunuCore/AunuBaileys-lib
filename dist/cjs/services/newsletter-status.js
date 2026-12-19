@@ -108,7 +108,9 @@ const MAX_STATUS_TIMESTAMP_SECONDS = 4_102_444_800;
 const safeErrorMessage = (error) => {
     try {
         const text = error instanceof Error ? error.message : String(error);
-        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+        // HB-1018 addendum 117: cap through the kernel renderer so a
+        // slice between surrogate halves drops whole, never U+FFFD.
+        return typeof text === 'string' ? (0, safe_render_js_1.sliceWellFormed)(text, 512) : 'unknown error';
     }
     catch {
         return 'unknown error';
@@ -288,7 +290,7 @@ const rejectUnknownChannelStatusKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail('invalid-input', `${what} received an unrecognised key: ${key.slice(0, 512)}`);
+            fail('invalid-input', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`);
         }
     }
 };
@@ -574,6 +576,19 @@ class ChannelStatusReceiver {
     name = 'newsletter-status';
     unsubscribe;
     seenStatuses = new Map();
+    /**
+     * fix1327 (HB-1051 addendum 3): emits in flight per
+     * dedupe key. The handler runs concurrently per node,
+     * and the dedupe mark lands only after a successful
+     * emit (addendum 2) — two concurrent deliveries of
+     * one status both passed the seen check before
+     * either marked it and emitted twice. A concurrent
+     * delivery now waits for the in-flight emit, then
+     * re-reads the mark: marked, it acks without
+     * emitting; unmarked (the emit failed), it takes
+     * over the emit itself.
+     */
+    statusEmitsInFlight = new Map();
     // HB-899 addendum 7: registration is its own flag — the
     // port's return value used to double as the idempotence
     // guard, so a port answering undefined (or a truthy
@@ -729,6 +744,13 @@ class ChannelStatusReceiver {
         this.unsubscribe = undefined;
         this.subscribed = false;
         this.seenStatuses.clear();
+        // fix1327: the in-flight markers clear with the
+        // dedupe window — a marker left standing made a
+        // restarted receiver's first delivery wait on the
+        // dead generation's emit and then ack without
+        // emitting, so the restarted receiver never
+        // emitted the status dispose was meant to free.
+        this.statusEmitsInFlight.clear();
         if (unsubscribe !== undefined) {
             try {
                 // HB-676 addendum 110: the unsubscribe result
@@ -769,11 +791,46 @@ class ChannelStatusReceiver {
             // (sync or async) withholds both mark and ack,
             // so the redelivery retries the emit.
             dedupeKey = JSON.stringify([received.channelJid, received.id]);
-            if (!this.seenStatuses.has(dedupeKey)) {
+            // fix1327: one emit per dedupe key at a time —
+            // the in-flight marker is installed
+            // synchronously before the emit await, so a
+            // concurrent delivery waits on it instead of
+            // passing the seen check beside the first.
+            while (!this.seenStatuses.has(dedupeKey)) {
+                // A waiter whose subscription died while it
+                // waited must not take over the emit.
+                if (!this.subscribed || generation !== this.subscriptionGeneration) {
+                    return;
+                }
+                const inFlight = this.statusEmitsInFlight.get(dedupeKey);
+                if (inFlight !== undefined) {
+                    await inFlight;
+                    continue;
+                }
+                let release = () => undefined;
+                const marker = new Promise((resolve) => {
+                    release = resolve;
+                });
+                this.statusEmitsInFlight.set(dedupeKey, marker);
                 try {
                     await (0, thenable_js_1.adoptThenable)(this.busEmit?.('newsletter.channel-status', { status: received }));
                 }
                 catch {
+                    return;
+                }
+                finally {
+                    if (this.statusEmitsInFlight.get(dedupeKey) === marker) {
+                        this.statusEmitsInFlight.delete(dedupeKey);
+                    }
+                    release();
+                }
+                // fix1327: the mark lands only for the
+                // generation that emitted — an emit settling
+                // across a dispose must not resurrect the
+                // dedupe mark dispose cleared, or the
+                // restarted receiver acks the redelivery
+                // without emitting it.
+                if (!this.subscribed || generation !== this.subscriptionGeneration) {
                     return;
                 }
                 this.seenStatuses.set(dedupeKey, true);
@@ -1095,7 +1152,7 @@ const parseNewsletterStatusAck = (node) => {
     const applicationErrorNode = (0, iq_js_1.childOf)(ackNode, 'application_error');
     const applicationCode = applicationErrorNode !== undefined ? nonBlankAttr((0, iq_js_1.attrOf)(applicationErrorNode, 'code')) : undefined;
     const applicationTextRaw = applicationErrorNode !== undefined ? ((0, iq_js_1.attrOf)(applicationErrorNode, 'text') ?? (0, iq_js_1.textOf)(applicationErrorNode)) : undefined;
-    const applicationText = typeof applicationTextRaw === 'string' && applicationTextRaw.length > 0 ? applicationTextRaw.slice(0, 256) : undefined;
+    const applicationText = typeof applicationTextRaw === 'string' && applicationTextRaw.length > 0 ? (0, safe_render_js_1.sliceWellFormed)(applicationTextRaw, 256) : undefined;
     const info = (0, iq_js_1.stanzaErrorOf)(ackNode);
     if (info !== undefined || applicationErrorNode !== undefined) {
         const text = info?.text ?? applicationText;

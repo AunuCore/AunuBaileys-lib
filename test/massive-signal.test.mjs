@@ -206,7 +206,11 @@ test('in-memory session map honours the 2.000-entry budget before evicting', asy
 		'the oldest session must survive until the 2.000-entry budget is exceeded'
 	)
 	await store.saveSession('102000.1', SESSION_TEXT)
-	assert.equal(await store.loadSession('100000.1'), undefined, 'entry 2.001 evicts the oldest session')
+	// HB-1046 addendum 8: the load above refreshed
+	// '100000.1' to most-recent, so entry 2.001 evicts the
+	// next-oldest ('100001.1'), not the refreshed entry.
+	assert.equal(await store.loadSession('100001.1'), undefined, 'entry 2.001 evicts the oldest unrefreshed session')
+	assert.equal(await store.loadSession('100000.1'), SESSION_TEXT, 'the load-refreshed session survives')
 	assert.equal(await store.loadSession('102000.1'), SESSION_TEXT)
 })
 

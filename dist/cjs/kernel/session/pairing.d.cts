@@ -104,6 +104,30 @@ export declare class PairingMachine {
     }[];
     can(event: PairingEvent): boolean;
     /**
+     * Charge one challenge emission against the named channel's
+     * per-attempt reissue budget (spec Bagian 10: initial + 6 QR /
+     * initial + 3 code). The first emission of an attempt arms the
+     * channel without spending budget (HB-1028 addendum 1); a spent
+     * budget throws `challenge-reissue-exhausted` and charges
+     * nothing. Charging is kind-explicit so the pairing-code
+     * issuance gate can charge the code budget even when a
+     * pairingState listener has already switched the machine back
+     * to the scan channel (HB-609 addendum 120).
+     */
+    chargeChallengeReissue(kind: 'qr' | 'code'): void;
+    /**
+     * Refund the most recent charge on the named channel: the
+     * budget counts emissions, so an issuance the server
+     * definitively refused (rate-limited, malformed answer)
+     * emitted nothing and must not spend it — otherwise repeated
+     * refusals wedge the attempt in its awaiting state with the
+     * budget spent and no attempt charge ever landing
+     * (HB-609 addendum 120 vs HB-1028 addendum 2). Refunding an
+     * arming emission un-arms the channel; refunding with nothing
+     * charged is a no-op.
+     */
+    refundChallengeReissue(kind: 'qr' | 'code'): void;
+    /**
      * Apply an event. Illegal transitions throw a descriptive SessionError.
      * 'attempt-failed' increments the counter; once the budget is spent the
      * machine reports `attemptsExhausted` so the caller dispatches the

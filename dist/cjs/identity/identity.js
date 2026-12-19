@@ -7,9 +7,10 @@
 // rendered when addressed to a LID — those kinds must be sent to the
 // phone-number form. The rule is data in this module, not folklore.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.IdentityMap = exports.resolveOutboundAddress = exports.PN_ONLY_CONTENT_KINDS = exports.classifyAddress = void 0;
+exports.IdentityMap = exports.resolveOutboundAddress = exports.PN_ONLY_CONTENT_KINDS = exports.userIdentityKeyOf = exports.foldedUserServer = exports.classifyAddress = void 0;
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const bounded_map_js_1 = require("../store/bounded-map.js");
 /** Classify an address by its server part. */
 const classifyAddress = (jid) => {
@@ -35,6 +36,44 @@ const classifyAddress = (jid) => {
     }
 };
 exports.classifyAddress = classifyAddress;
+/**
+ * HB-795 addendum 77: the hosted spellings are one class with
+ * their plain twins — 'hosted' is the phone-number class and
+ * 'hosted.lid' the LID class (see classifyAddress) — but the
+ * verbatim server split every dedupe, binding and emit key
+ * built from the stated spelling, so one peer rostered,
+ * emitted or departed twice under its two spellings. The
+ * folded server is the class's plain spelling; identity
+ * keys and canonical emit spellings ride it, while a stated
+ * form that a surface publishes verbatim (a roster id, a
+ * device form) keeps its spelling and only its key folds.
+ */
+const foldedUserServer = (server) => server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server;
+exports.foldedUserServer = foldedUserServer;
+/**
+ * HB-795 addendum 77: the class+userpart identity key of a
+ * user address — device-stripped, leading zeros dropped,
+ * server folded to its class's plain spelling. Two
+ * spellings of one peer share this key; a non-user address
+ * keeps its spelling, so it never collides with a user key
+ * by accident. Surfaces that publish the first stated form
+ * key their dedupe on this and emit the stated form;
+ * surfaces that publish a canonical spelling emit this key
+ * itself, so the same peer keys one slot across stanzas.
+ */
+const userIdentityKeyOf = (jid) => {
+    const parsed = (0, jid_js_1.parseJid)(jid);
+    if (parsed === undefined) {
+        return jid;
+    }
+    const kind = (0, exports.classifyAddress)(jid);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return jid;
+    }
+    const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
+    return `${user}@${(0, exports.foldedUserServer)(parsed.server)}`;
+};
+exports.userIdentityKeyOf = userIdentityKeyOf;
 /**
  * Content kinds that must be addressed to the phone-number form because
  * they do not render when addressed to a LID. Extend only with a spec
@@ -167,7 +206,10 @@ class IdentityMap {
         // toString/Symbol.toPrimitive escape raw instead of the
         // structured config verdict.
         if (!Number.isInteger(maxEntries) || maxEntries < 1) {
-            throw new errors_js_1.ConfigError('invalid-max-entries', `IdentityMap maxEntries must be a positive integer, got ${(0, errors_js_1.safeStringify)(maxEntries)}`);
+            throw new errors_js_1.ConfigError('invalid-max-entries', 
+            // HB-982 addendum 177: cap the refused
+            // bound's echo at 512 well-formed units.
+            `IdentityMap maxEntries must be a positive integer, got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(maxEntries), 512)}`);
         }
         this.maxEntries = maxEntries;
         this.pairs = new bounded_map_js_1.BoundedMap({
@@ -204,8 +246,7 @@ class IdentityMap {
         if (!parsed) {
             return jid;
         }
-        const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
-        return `${parsed.user}@${server}`;
+        return `${parsed.user}@${(0, exports.foldedUserServer)(parsed.server)}`;
     }
     /**
      * The PN currently mapped to `lid`, or undefined. The index entry

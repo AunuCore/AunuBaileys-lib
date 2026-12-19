@@ -18,7 +18,7 @@
 // Every malformed input is a structured KernelError with a stable
 // 'meta-ai/...' code — never a raw throw.
 import { KernelError } from '../kernel/errors.js';
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
 import { aesGcmDecrypt, aesGcmEncrypt, hkdfSha256 } from '../kernel/session/crypto.js';
 import { parseMessageProto } from './message-proto.js';
 /** HKDF info string for the bot message key schedule (wire fact; byte-identical). */
@@ -260,7 +260,9 @@ export const parseUnifiedResponseData = (data) => {
             // HB-982 addendum 35: cap the part itself — the
             // joined-text slice at the end left a 5,000,000-
             // character part riding in the result whole.
-            parts.push({ type: 'text', text: text.slice(0, MAX_RESPONSE_PART_TEXT) });
+            // HB-1018 addendum 120: cap through the kernel renderer so a
+            // slice between surrogate halves drops whole, never U+FFFD.
+            parts.push({ type: 'text', text: sliceWellFormed(text, MAX_RESPONSE_PART_TEXT) });
         }
     };
     const pushUrl = (url) => {
@@ -358,12 +360,13 @@ export const parseUnifiedResponseData = (data) => {
         }
     };
     walk(data, 0);
-    const text = parts
+    // HB-1018 addendum 120: the joined cap uses the kernel renderer
+    // too — a raw slice here manufactured the same U+FFFD artifact.
+    const text = sliceWellFormed(parts
         .filter((part) => part.type === 'text' && part.text !== undefined)
         .map((part) => part.text.trim())
         .filter((segment) => segment.length > 0)
-        .join(' ')
-        .slice(0, MAX_RESPONSE_TEXT);
+        .join(' '), MAX_RESPONSE_TEXT);
     return { text, parts, urls };
 };
 /** The plain text of a unified response (its text parts, in order). */

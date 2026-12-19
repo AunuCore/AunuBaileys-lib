@@ -6,6 +6,8 @@
 // runtime on/off controller. The wrapped error is ALWAYS rethrown
 // unchanged — the wrapper observes, it never alters behaviour.
 
+import { ConfigError } from '../kernel/errors.js'
+
 export interface BugLogEntry {
 	method: string
 	/** Argument summary, truncated to the recorded 60 characters. */
@@ -74,23 +76,48 @@ const summarizeArgs = (args: unknown[]): string => {
 }
 
 const statusCodeOf = (error: unknown): string | number | undefined => {
-	if (error !== null && typeof error === 'object') {
-		const record = error as Record<string, unknown>
-		if (typeof record['code'] === 'string' || typeof record['code'] === 'number') {
-			return record['code']
-		}
+	// HB-1004 addendum 357: each field is read once
+	// into a local and judged from it — the code was
+	// read for the typeof check and again for the
+	// return, so a flipping getter passed a string
+	// check and stored an object as the statusCode.
+	// A throwing getter yields no status code, never
+	// a raw escape out of the observer.
+	try {
+		if (error !== null && typeof error === 'object') {
+			const record = error as Record<string, unknown>
+			const code: unknown = record['code']
+			if (typeof code === 'string' || (typeof code === 'number' && Number.isFinite(code))) {
+				return code
+			}
 
-		if (typeof record['status'] === 'number') {
-			return record['status']
-		}
+			const status: unknown = record['status']
+			if (typeof status === 'number' && Number.isFinite(status)) {
+				return status
+			}
 
-		const data = record['data']
-		if (data !== null && typeof data === 'object' && typeof (data as Record<string, unknown>)['status'] === 'number') {
-			return (data as Record<string, unknown>)['status'] as number
+			const data: unknown = record['data']
+			if (data !== null && typeof data === 'object') {
+				const dataStatus: unknown = (data as Record<string, unknown>)['status']
+				if (typeof dataStatus === 'number' && Number.isFinite(dataStatus)) {
+					return dataStatus
+				}
+			}
 		}
+	} catch {
+		return undefined
 	}
 
 	return undefined
+}
+
+/** HB-1004 addendum 357: an error's message, read once and guarded — a throwing message getter or toString must not replace the error being observed. */
+const messageOf = (error: unknown): string => {
+	try {
+		return error instanceof Error ? error.message : String(error)
+	} catch {
+		return '<unprintable error>'
+	}
 }
 
 /**
@@ -101,30 +128,81 @@ const statusCodeOf = (error: unknown): string | number | undefined => {
  * being recorded.
  */
 export const createBugLogs = <T extends Record<string, unknown>>(target: T, options?: BugLogsOptions): BugLogsController => {
-	const sink = options?.sink ?? ((line: string): void => console.error(line))
-	const includeStack = options?.includeStack === true
-	const now = options?.now ?? Date.now
+	// HB-1004 addendum 357: a null (or non-record)
+	// target dereferenced raw in Object.entries below
+	// — the wrap boundary refuses it structured.
+	if (!target || typeof target !== 'object' || Array.isArray(target)) {
+		throw new ConfigError('invalid-target', 'createBugLogs requires a target object whose methods can be wrapped')
+	}
+
+	let sinkOption: BugLogsOptions['sink']
+	let includeStackOption: boolean | undefined
+	let nowOption: BugLogsOptions['now']
+	let decryptFailuresOption: boolean | undefined
+	let connectionErrorsOption: boolean | undefined
+	try {
+		sinkOption = options?.sink
+		includeStackOption = options?.includeStack
+		nowOption = options?.now
+		decryptFailuresOption = options?.decryptFailures
+		connectionErrorsOption = options?.connectionErrors
+	} catch {
+		throw new ConfigError('invalid-options', 'createBugLogs options could not be read')
+	}
+
+	if (sinkOption !== undefined && typeof sinkOption !== 'function') {
+		throw new ConfigError('invalid-options', 'createBugLogs sink must be a function when supplied')
+	}
+
+	if (nowOption !== undefined && typeof nowOption !== 'function') {
+		throw new ConfigError('invalid-options', 'createBugLogs now must be a function when supplied')
+	}
+
+	const sink = sinkOption ?? ((line: string): void => console.error(line))
+	const includeStack = includeStackOption === true
+	const now = nowOption ?? Date.now
 	const entries: BugLogEntry[] = []
 	let enabled = true
 
+	// HB-1004 addendum 357: recording never throws —
+	// the wrapper's contract is that the ORIGINAL
+	// error is rethrown unchanged, and a throwing
+	// sink or clock used to replace it (sync throw
+	// out of the catch, async rejection out of the
+	// .catch handler). The entry is kept first; the
+	// sink's failure is contained after it.
 	const record = (method: string, args: unknown[], error: unknown): void => {
 		if (!enabled) {
 			return
 		}
 
+		let at = 0
+		try {
+			const rawNow = now()
+			at = typeof rawNow === 'number' && Number.isFinite(rawNow) ? Math.trunc(rawNow) : 0
+		} catch {
+			at = 0
+		}
+
 		const entry: BugLogEntry = {
 			method,
 			argsSummary: summarizeArgs(args),
-			message: error instanceof Error ? error.message : String(error),
-			at: now()
+			message: messageOf(error),
+			at
 		}
 		const statusCode = statusCodeOf(error)
 		if (statusCode !== undefined) {
 			entry.statusCode = statusCode
 		}
 
-		if (includeStack && error instanceof Error && typeof error.stack === 'string') {
-			entry.stack = error.stack
+		if (includeStack && error instanceof Error) {
+			try {
+				if (typeof error.stack === 'string') {
+					entry.stack = error.stack
+				}
+			} catch {
+				// A stack that cannot be read is omitted.
+			}
 		}
 
 		entries.push(entry)
@@ -132,14 +210,33 @@ export const createBugLogs = <T extends Record<string, unknown>>(target: T, opti
 			entries.splice(0, entries.length - MAX_BUG_LOG_ENTRIES)
 		}
 
-		sink(
-			`[BugLogs] ${method}(${entry.argsSummary}) failed${statusCode !== undefined ? ` [${String(statusCode)}]` : ''}: ${entry.message}`,
-			entry
-		)
+		try {
+			const returned: unknown = sink(
+				`[BugLogs] ${method}(${entry.argsSummary}) failed${statusCode !== undefined ? ` [${String(statusCode)}]` : ''}: ${entry.message}`,
+				entry
+			)
+			// An async sink's rejection is contained
+			// like its sync throw.
+			if (returned !== null && (typeof returned === 'object' || typeof returned === 'function')) {
+				const then: unknown = (returned as { then?: unknown }).then
+				if (typeof then === 'function') {
+					void Promise.resolve(returned as PromiseLike<unknown>).catch(() => undefined)
+				}
+			}
+		} catch {
+			// The entry above already recorded the failure.
+		}
 	}
 
 	const wrapped: Record<string, unknown> = {}
-	for (const [key, value] of Object.entries(target)) {
+	let targetEntries: [string, unknown][]
+	try {
+		targetEntries = Object.entries(target)
+	} catch {
+		throw new ConfigError('invalid-target', 'createBugLogs target could not be read')
+	}
+
+	for (const [key, value] of targetEntries) {
 		if (typeof value !== 'function') {
 			wrapped[key] = value
 			continue
@@ -173,7 +270,7 @@ export const createBugLogs = <T extends Record<string, unknown>>(target: T, opti
 			enabled = value === true
 		},
 		isEnabled: () => enabled,
-		decryptFailures: options?.decryptFailures !== false,
-		connectionErrors: options?.connectionErrors !== false
+		decryptFailures: decryptFailuresOption !== false,
+		connectionErrors: connectionErrorsOption !== false
 	}
 }

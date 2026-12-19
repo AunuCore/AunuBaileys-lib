@@ -240,10 +240,11 @@ test('HB-1035 add. 14: ib stanzas arriving before open are queued and replayed a
 		assert.equal(clean.content[0].attrs.timestamp, '111', 'the clean carries the previous persisted mark')
 		await waitFor(() => client.creds().lastAccountSyncTimestamp === 222, 'new sync mark persisted')
 		// Replay happens after housekeeping launches: the clean
-		// lands after the props iq, like the flight's order.
-		const propsIndex = rig.receivedPlain.findIndex((node) => node.tag === 'iq' && node.attrs?.xmlns === 'abt')
+		// lands after the establishment sequence starts (the
+		// count iq), per HB-1035 addendum 57.
+		const countIndex = rig.receivedPlain.findIndex((node) => node.tag === 'iq' && node.attrs?.xmlns === 'encrypt')
 		const cleanIndex = rig.receivedPlain.findIndex((node) => node.tag === 'iq' && node.attrs?.xmlns === 'urn:xmpp:whatsapp:dirty')
-		assert.ok(propsIndex >= 0 && cleanIndex > propsIndex, 'replayed dirty answers after the init queries launch')
+		assert.ok(countIndex >= 0 && cleanIndex > countIndex, 'replayed dirty answers after housekeeping launches')
 	} finally {
 		await client.end().catch(() => {})
 	}

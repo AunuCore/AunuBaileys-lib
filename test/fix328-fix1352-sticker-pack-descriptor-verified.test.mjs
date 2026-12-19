@@ -40,6 +40,10 @@ const webp = () => {
 }
 
 const sha256 = (bytes) => new Uint8Array(createHash('sha256').update(bytes).digest())
+// fix1562 (HB-974 addendum 80): thumbnail bytes with a
+// readable JPEG SOF header proving 252x252.
+const jpeg252 = () =>
+	new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0xfc, 0x00, 0xfc, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9])
 const request = () => ({ name: 'P', publisher: 'Q', stickers: [{ bytes: webp() }], cover: webp() })
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
 
@@ -99,7 +103,7 @@ test('fix1352: a mismatched thumbnail hash surfaces with the pack attached', asy
 			upload: uploadWith((d, options) =>
 				options.mediaType === 'thumbnail-sticker-pack' ? { ...d, fileSha256: new Uint8Array(32).fill(3) } : d
 			),
-			thumbnail: async () => ({ bytes: new Uint8Array([0xff, 0xd8]), height: 252, width: 252 })
+			thumbnail: async () => ({ bytes: jpeg252(), height: 252, width: 252 })
 		}),
 		(err) => hasCode('sticker-pack/invalid-upload')(err) && err.context?.packDirectPath === '/v/sticker-pack'
 	)
@@ -121,7 +125,7 @@ test('fix1352: an over-cap thumbnail is refused before its upload', async () => 
 test('fix1352 control: verified descriptors build', async () => {
 	const input = await buildStickerPack(request(), {
 		upload: uploadWith((d) => d),
-		thumbnail: async () => ({ bytes: new Uint8Array([0xff, 0xd8]), height: 252, width: 252 })
+		thumbnail: async () => ({ bytes: jpeg252(), height: 252, width: 252 })
 	})
 	assert.equal(input.thumbnailDirectPath, '/v/thumbnail-sticker-pack')
 })

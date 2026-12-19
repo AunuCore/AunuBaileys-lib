@@ -10,6 +10,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.PairingMachine = exports.MAX_CODE_CHALLENGE_REISSUES = exports.MAX_QR_CHALLENGE_REISSUES = exports.PAIRING_ATTEMPT_WINDOW_MS = exports.PAIRING_TRANSITIONS = exports.PAIRING_EVENTS = exports.PAIRING_STATES = void 0;
 const errors_js_1 = require("../errors.js");
+const safe_render_js_1 = require("../safe-render.js");
 const creds_js_1 = require("./creds.js");
 // HB-1004 addendum 219: `Array.isArray` runs a revoked
 // proxy's getPrototypeOf trap and throws a raw TypeError;
@@ -181,7 +182,7 @@ class PairingMachine {
             }
             for (const key of keys) {
                 if (key !== 'maxAttempts' && key !== 'attemptWindowMs' && key !== 'now') {
-                    throw new errors_js_1.SessionError('bad-pairing-config', `PairingMachine options received an unrecognised key: ${key}`, { key });
+                    throw new errors_js_1.SessionError('bad-pairing-config', `PairingMachine options received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
                 }
             }
         }
@@ -208,7 +209,7 @@ class PairingMachine {
         // 1e15 is a budget that never exhausts, the permanent
         // retry the cooldown exists to prevent.
         if (!Number.isSafeInteger(this.maxAttempts) || this.maxAttempts < 1 || this.maxAttempts > creds_js_1.MAX_PAIRING_ATTEMPTS) {
-            throw new errors_js_1.SessionError('bad-pairing-config', `maxAttempts must be an integer in 1..${creds_js_1.MAX_PAIRING_ATTEMPTS}, got ${(0, errors_js_1.safeStringify)(maxAttempts)}`);
+            throw new errors_js_1.SessionError('bad-pairing-config', `maxAttempts must be an integer in 1..${creds_js_1.MAX_PAIRING_ATTEMPTS}, got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(maxAttempts), 512)}`);
         }
         this.attemptWindowMs = attemptWindowMs === undefined ? exports.PAIRING_ATTEMPT_WINDOW_MS : attemptWindowMs;
         // HB-974 addendum 21: the window is a written range —
@@ -218,7 +219,7 @@ class PairingMachine {
         if (!Number.isSafeInteger(this.attemptWindowMs) ||
             this.attemptWindowMs < MIN_ATTEMPT_WINDOW_MS ||
             this.attemptWindowMs > MAX_ATTEMPT_WINDOW_MS) {
-            throw new errors_js_1.SessionError('bad-pairing-config', `attemptWindowMs must be an integer in ${MIN_ATTEMPT_WINDOW_MS}..${MAX_ATTEMPT_WINDOW_MS}, got ${(0, errors_js_1.safeStringify)(attemptWindowMs)}`);
+            throw new errors_js_1.SessionError('bad-pairing-config', `attemptWindowMs must be an integer in ${MIN_ATTEMPT_WINDOW_MS}..${MAX_ATTEMPT_WINDOW_MS}, got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(attemptWindowMs), 512)}`);
         }
         if (nowOption !== undefined && typeof nowOption !== 'function') {
             throw new errors_js_1.SessionError('bad-pairing-config', 'the pairing clock override must be a function');
@@ -415,6 +416,67 @@ class PairingMachine {
         return exports.PAIRING_TRANSITIONS.some((t) => t.from === this._state && t.event === event);
     }
     /**
+     * Charge one challenge emission against the named channel's
+     * per-attempt reissue budget (spec Bagian 10: initial + 6 QR /
+     * initial + 3 code). The first emission of an attempt arms the
+     * channel without spending budget (HB-1028 addendum 1); a spent
+     * budget throws `challenge-reissue-exhausted` and charges
+     * nothing. Charging is kind-explicit so the pairing-code
+     * issuance gate can charge the code budget even when a
+     * pairingState listener has already switched the machine back
+     * to the scan channel (HB-609 addendum 120).
+     */
+    chargeChallengeReissue(kind) {
+        const isQr = kind === 'qr';
+        if (isQr ? !this._qrIssued : !this._codeIssued) {
+            if (isQr) {
+                this._qrIssued = true;
+            }
+            else {
+                this._codeIssued = true;
+            }
+            return;
+        }
+        const reissues = isQr ? this._qrReissues : this._codeReissues;
+        const limit = isQr ? exports.MAX_QR_CHALLENGE_REISSUES : exports.MAX_CODE_CHALLENGE_REISSUES;
+        if (reissues >= limit) {
+            throw new errors_js_1.SessionError('challenge-reissue-exhausted', `${isQr ? 'QR challenge' : 'pairing code'} reissue budget (${limit} per attempt) is spent for this pairing attempt`, { kind, limit, reissues, state: this._state });
+        }
+        if (isQr) {
+            this._qrReissues += 1;
+        }
+        else {
+            this._codeReissues += 1;
+        }
+    }
+    /**
+     * Refund the most recent charge on the named channel: the
+     * budget counts emissions, so an issuance the server
+     * definitively refused (rate-limited, malformed answer)
+     * emitted nothing and must not spend it — otherwise repeated
+     * refusals wedge the attempt in its awaiting state with the
+     * budget spent and no attempt charge ever landing
+     * (HB-609 addendum 120 vs HB-1028 addendum 2). Refunding an
+     * arming emission un-arms the channel; refunding with nothing
+     * charged is a no-op.
+     */
+    refundChallengeReissue(kind) {
+        if (kind === 'qr') {
+            if (this._qrReissues > 0) {
+                this._qrReissues -= 1;
+            }
+            else {
+                this._qrIssued = false;
+            }
+        }
+        else if (this._codeReissues > 0) {
+            this._codeReissues -= 1;
+        }
+        else {
+            this._codeIssued = false;
+        }
+    }
+    /**
      * Apply an event. Illegal transitions throw a descriptive SessionError.
      * 'attempt-failed' increments the counter; once the budget is spent the
      * machine reports `attemptsExhausted` so the caller dispatches the
@@ -438,9 +500,9 @@ class PairingMachine {
         this.pruneWindow();
         const transition = exports.PAIRING_TRANSITIONS.find((t) => t.from === this._state && t.event === event);
         if (!transition) {
-            throw new errors_js_1.SessionError('illegal-transition', `pairing event "${(0, errors_js_1.safeStringify)(event)}" is not valid in state "${this._state}"`, {
+            throw new errors_js_1.SessionError('illegal-transition', `pairing event "${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(event), 512)}" is not valid in state "${this._state}"`, {
                 state: this._state,
-                event
+                event: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(event), 512)
             });
         }
         // Spec Bagian 10: challenge re-issues are capped per attempt —
@@ -455,33 +517,7 @@ class PairingMachine {
         // attempt issues its first challenge (the handshake-done edges
         // below) and clear with the attempt window on reset/validation.
         if (event === 'challenge-reissued') {
-            const isQr = transition.from === 'awaiting-scan';
-            // HB-1028 addendum 1: the first challenge of an attempt
-            // is an issuance, not a reissue — it arms the channel
-            // without spending the reissue budget, so the attempt
-            // emits the initial challenge plus the full cap of
-            // reissues (7 QR / 4 code emissions) the spec allows.
-            if (isQr ? !this._qrIssued : !this._codeIssued) {
-                if (isQr) {
-                    this._qrIssued = true;
-                }
-                else {
-                    this._codeIssued = true;
-                }
-            }
-            else {
-                const reissues = isQr ? this._qrReissues : this._codeReissues;
-                const limit = isQr ? exports.MAX_QR_CHALLENGE_REISSUES : exports.MAX_CODE_CHALLENGE_REISSUES;
-                if (reissues >= limit) {
-                    throw new errors_js_1.SessionError('challenge-reissue-exhausted', `${isQr ? 'QR challenge' : 'pairing code'} reissue budget (${limit} per attempt) is spent for this pairing attempt`, { kind: isQr ? 'qr' : 'code', limit, reissues, state: this._state });
-                }
-                if (isQr) {
-                    this._qrReissues += 1;
-                }
-                else {
-                    this._codeReissues += 1;
-                }
-            }
+            this.chargeChallengeReissue(transition.from === 'awaiting-scan' ? 'qr' : 'code');
         }
         // HB-942: a fresh attempt re-arms BOTH reissue counters on
         // EITHER handshake-done edge. Resetting only the entered

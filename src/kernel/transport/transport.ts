@@ -315,6 +315,15 @@ export class ReconnectTimer {
 			clearTimeout(this.timer)
 			this.timer = undefined
 			this.pendingDelay = 0
+			// HB-930 addendum 3: cancelling a pending arm
+			// refunds its attempt — the count was spent
+			// at arm time for a reconnect that now never
+			// fires, so stop() + rearm() + schedule()
+			// used to price the replacement attempt at
+			// the cancelled one's backoff step. An arm
+			// that already fired keeps its count: that
+			// attempt really happened.
+			this.attempt = Math.max(0, this.attempt - 1)
 		}
 	}
 }

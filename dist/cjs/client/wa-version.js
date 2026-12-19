@@ -42,6 +42,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createConnectVersionResolver = exports.fetchLatestWaVersion = exports.fetchLatestBaileysVersion = exports.fetchLatestWaWebVersion = exports.WA_VERSION_SOURCE_URL = exports.WA_WEB_SW_URL = exports.BUNDLED_WA_VERSION = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const version_store_js_1 = require("../services/version-store.js");
 /**
@@ -527,7 +528,7 @@ const rejectUnknownVersionKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            throw new errors_js_1.SessionError('bad-version-options', `${what} received an unrecognised key: ${key}`, { key });
+            throw new errors_js_1.SessionError('bad-version-options', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
         }
     }
 };
@@ -561,7 +562,7 @@ const resolveFetchOptions = (options) => {
         throw new errors_js_1.SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`);
     }
     if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {
-        throw new errors_js_1.SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${(0, errors_js_1.safeStringify)(timeoutMsOption)}`);
+        throw new errors_js_1.SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(timeoutMsOption), 512)}`);
     }
     return {
         fetchImpl: fetchImplOption ?? ((url, init) => fetch(url, init)),
@@ -581,8 +582,13 @@ const fetchLatestWaWebVersion = async (options = {}) => {
     // the body phase — each phase used to race its own full
     // timeoutMs, so a slow-headers-then-stalled-body fetch
     // took ~2x the per-fetch budget.
-    const deadline = Date.now() + timeoutMs;
-    const remainingMs = () => Math.max(0, deadline - Date.now());
+    // fix1320 (HB-1012 addendum 9): the deadline is a
+    // duration, so it runs on the monotonic clock — a
+    // wall-clock jump forward used to zero the remaining
+    // bound and kill a healthy body, and a jump backward
+    // stretched the anti-parking bound by the jump.
+    const deadline = performance.now() + timeoutMs;
+    const remainingMs = () => Math.max(0, deadline - performance.now());
     try {
         // HB-1004 add. 53: a fresh headers object per fetch — the
         // module-level record handed live to fetchImpl let one
@@ -657,9 +663,9 @@ exports.fetchLatestWaWebVersion = fetchLatestWaWebVersion;
 const fetchLatestBaileysVersion = async (options = {}) => {
     const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
     // HB-1012 addendum 4: one shared fetch+body deadline (see
-    // fetchLatestWaWebVersion).
-    const deadline = Date.now() + timeoutMs;
-    const remainingMs = () => Math.max(0, deadline - Date.now());
+    // fetchLatestWaWebVersion). fix1320: monotonic, as there.
+    const deadline = performance.now() + timeoutMs;
+    const remainingMs = () => Math.max(0, deadline - performance.now());
     try {
         const response = await raceBodyBound(fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), remainingMs());
         // HB-729 addendum 9: literal true only, as on the

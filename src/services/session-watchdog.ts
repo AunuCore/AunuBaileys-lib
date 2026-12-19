@@ -129,18 +129,34 @@ const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown 
 	}
 }
 
-const probeOrFalse = (probe: () => boolean): boolean => {
+// HB-795 addendum 101 (fix1477): the probe verdict is
+// three-valued. Only the boolean false is evidence of a
+// disconnect; a throw (or a non-boolean answer) proves
+// nothing either way, per the module header. The old
+// two-valued fold recorded a throw exactly like a real
+// disconnect, so the next healthy check read it as a
+// reconnect — closing a fired deaf episode with a false
+// 'recovered' report and re-anchoring the quiet clock
+// over a session that had never disconnected.
+type ProbeVerdict = 'usable' | 'disconnected' | 'unknown'
+
+const probeVerdictOf = (probe: () => boolean): ProbeVerdict => {
 	try {
 		// HB-729 addendum 7: only the boolean true proves the
 		// session usable — a truthy non-boolean probe result
 		// ('false' from an untyped host) read as "connected"
 		// and fired the deaf-session report on no evidence.
-		return probe() === true
+		// A non-boolean answer is not the boolean false
+		// either: it is no evidence, so it takes the
+		// unknown verdict beside a throw.
+		const answer: unknown = probe()
+		return answer === true ? 'usable' : answer === false ? 'disconnected' : 'unknown'
 	} catch {
-		// A throwing probe proves nothing about the session; treating
-		// it as "not usable" suppresses the report instead of firing
-		// one on no evidence.
-		return false
+		// A throwing probe proves nothing about the session;
+		// treating it as "not usable" suppresses the report
+		// instead of firing one on no evidence — and it must
+		// not be recorded as a disconnect observation.
+		return 'unknown'
 	}
 }
 
@@ -603,7 +619,9 @@ export class SessionWatchdogService implements DomainService {
 			return false
 		}
 
-		if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
+		const connectedVerdict = probeVerdictOf(this.isConnected)
+		const healthyVerdict = probeVerdictOf(this.isHealthy)
+		if (connectedVerdict === 'disconnected' || healthyVerdict === 'disconnected') {
 			// HB-795 addendum 61: record the outage instead
 			// of merely returning — the stamp keeps ageing
 			// while offline, and without this observation
@@ -611,6 +629,17 @@ export class SessionWatchdogService implements DomainService {
 			// whole outage as quiet time and reported a
 			// just-reconnected healthy session deaf.
 			this.shared.disconnectedObserved = true
+			return false
+		}
+
+		if (connectedVerdict === 'unknown' || healthyVerdict === 'unknown') {
+			// HB-795 addendum 101 (fix1477): an unusable
+			// probe suppresses this check without recording
+			// a disconnect — the episode state (the quiet
+			// stamp, the fired flag, any standing disconnect
+			// observation) is left exactly as it was, so
+			// the next usable check judges the session on
+			// evidence, not on a manufactured reconnect.
 			return false
 		}
 

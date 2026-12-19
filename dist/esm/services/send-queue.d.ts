@@ -18,6 +18,19 @@ export interface SendQueueOptions {
      */
     maxQueueSize?: number;
     /**
+     * Ceiling on the aggregate snapshot bytes the queue
+     * retains across waiting and in-flight entries
+     * (HB-615 addendum 1). Sanitised to an integer in
+     * 1..268435456. Default 33554432 (32 MiB). The entry
+     * count alone bounded nothing meaningful: 500 entries
+     * at the 16 MiB per-entry snapshot cap retained
+     * gigabytes while pacing drained. A send whose
+     * snapshot would pass the budget rejects with
+     * 'runtime/send-queue-full', exactly like the count
+     * ceiling.
+     */
+    maxQueueBytes?: number;
+    /**
      * Map a chat id to the canonical identity its per-chat gap
      * keys on (HB-858 addendum 11): the host binds its identity
      * map here (for example LID form to phone-number form), so
@@ -66,6 +79,9 @@ export declare class SendQueue {
     private readonly perChatDelayMs;
     private readonly maxPerMinute;
     private readonly maxQueueSize;
+    private readonly maxQueueBytes;
+    /** Snapshot bytes retained by waiting and in-flight entries (HB-615 addendum 1); charged at enqueue, released exactly once per entry as it settles. */
+    private retainedBytes;
     private readonly canonicalizeChatId;
     private readonly portTimeoutMs;
     private readonly now;
@@ -117,6 +133,10 @@ export declare class SendQueue {
     get isDisposed(): boolean;
     /** Timed-out port calls still in flight (HB-676 addendum 123): observability for the zombie cap. */
     get zombieCount(): number;
+    /** Snapshot bytes retained by waiting and in-flight entries (HB-615 addendum 1): observability for the aggregate byte budget. */
+    get pendingBytes(): number;
+    /** Release one entry's retained bytes exactly once (fix1298): the settle paths overlap (a timed-out entry's verdict settles while its port call still holds the snapshot), so the release rides the port call's own settle where one ran, and the reject paths where none did. */
+    private releaseEntryBytes;
     /**
      * Enqueue one message. The returned promise settles with the send
      * port's own result or failure for this entry.
@@ -188,8 +208,8 @@ export declare class SendQueue {
      * passes the constructor's typeof check, and the raw value used
      * to spin waitForSlot forever (waitMs NaN is never <= 0, and
      * sleep(NaN) resolves in ~1 ms) with the caller's promise never
-     * settling. A non-finite reading falls back to the wall clock,
-     * the pattern content.ts already uses for its injected clock.
+     * settling. A non-finite reading falls back to the monotonic
+     * clock (fix1338), the domain the pacing stamps live in.
      */
     private safeNow;
     /**

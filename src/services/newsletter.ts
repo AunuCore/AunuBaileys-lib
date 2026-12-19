@@ -9,7 +9,7 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
-import { classifyAddress, userIdentityKeyOf } from '../identity/identity.js'
+import { classifyAddress, foldedUserServer, userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
@@ -453,6 +453,9 @@ const isByteArray = (value: unknown): value is Uint8Array => {
 /** HB-982 addendum 114: longest channel display text (name/description) surfaced — the group display cap (4096) the metadata text never took. */
 const MAX_NEWSLETTER_TEXT_LENGTH = 4096
 
+/** HB-1004 addendum 362 (fix1555): total fragment text one binary metadata walk accumulates. */
+const MAX_BINARY_METADATA_FRAGMENT_CHARS = 262_144
+
 /** HB-1018 addendum 96 display alphabet (see groups): C0/DEL/C1 controls and bidi embedding/override/isolate controls state no display text; tab/newline description formatting stays legal. */
 const DISPLAY_TEXT_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
 
@@ -651,6 +654,26 @@ export const decodeBinaryNewsletterMetadata = (raw: unknown): NewsletterMetadata
 	const fragments: string[] = []
 	const names: string[] = []
 	let examined = 0
+	// HB-1004 addendum 362 (fix1555): the walk's own
+	// probes ran raw — `instanceof` and `Array.isArray`
+	// on a revoked child, and `value.slice` on a
+	// hostile array, escaped as raw TypeErrors, and
+	// the fragments could accumulate ~4096 x 8192
+	// chars with no total cap. Every probe takes the
+	// guarded shape this file already uses, array
+	// children read by bounded index, and the
+	// accumulated fragment text caps in total.
+	let fragmentChars = 0
+	const pushFragment = (fragment: string): void => {
+		if (fragmentChars >= MAX_BINARY_METADATA_FRAGMENT_CHARS) {
+			return
+		}
+
+		const kept = fragment.slice(0, MAX_BINARY_METADATA_FRAGMENT_CHARS - fragmentChars)
+		fragmentChars += kept.length
+		fragments.push(kept)
+	}
+
 	const walk = (value: unknown, depth: number): void => {
 		examined += 1
 		if (examined > 4096 || depth > 16) {
@@ -658,13 +681,13 @@ export const decodeBinaryNewsletterMetadata = (raw: unknown): NewsletterMetadata
 		}
 
 		if (typeof value === 'string') {
-			fragments.push(value.slice(0, 8192))
+			pushFragment(value.slice(0, 8192))
 			return
 		}
 
-		if (value instanceof Uint8Array) {
+		if (isByteArray(value)) {
 			try {
-				fragments.push(new TextDecoder('utf-8', { fatal: false }).decode(value.subarray(0, 65536)))
+				pushFragment(new TextDecoder('utf-8', { fatal: false }).decode(value.subarray(0, 65536)))
 			} catch {
 				// An undecodable byte run states no identity.
 			}
@@ -672,8 +695,23 @@ export const decodeBinaryNewsletterMetadata = (raw: unknown): NewsletterMetadata
 			return
 		}
 
-		if (Array.isArray(value)) {
-			for (const entry of value.slice(0, 256)) {
+		if (isArrayValue(value)) {
+			let length: number
+			try {
+				length = value.length
+			} catch {
+				return
+			}
+
+			const bounded = Number.isSafeInteger(length) && length > 0 ? Math.min(length, 256) : 0
+			for (let index = 0; index < bounded; index += 1) {
+				let entry: unknown
+				try {
+					entry = value[index]
+				} catch {
+					return
+				}
+
 				walk(entry, depth + 1)
 			}
 
@@ -689,8 +727,8 @@ export const decodeBinaryNewsletterMetadata = (raw: unknown): NewsletterMetadata
 			}
 
 			for (const [key, entry] of entries) {
-				if (key === 'name' && typeof entry === 'string') {
-					names.push(entry)
+				if (key === 'name' && typeof entry === 'string' && names.length < 64) {
+					names.push(entry.slice(0, MAX_NEWSLETTER_TEXT_LENGTH + 1))
 				}
 
 				walk(entry, depth + 1)
@@ -743,7 +781,21 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	// HB-1084: a binary payload (bytes, or a binary node)
 	// takes the binary decoder instead of the JSON
 	// record path.
-	if (raw instanceof Uint8Array || (isRecord(raw) && typeof (raw as { tag?: unknown }).tag === 'string')) {
+	// HB-1004 addendum 361 (fix1554): the gate itself
+	// read raw — `instanceof` on a revoked proxy and a
+	// throwing tag getter escaped as raw TypeError/
+	// Error before the guarded snapshot below ever
+	// ran. The byte probe and the tag read take the
+	// same guards as the snapshot, so an unreadable
+	// payload takes the structured verdict.
+	let rawTag: unknown
+	try {
+		rawTag = isRecord(raw) ? (raw as { tag?: unknown }).tag : undefined
+	} catch {
+		rawTag = undefined
+	}
+
+	if (isByteArray(raw) || typeof rawTag === 'string') {
 		return decodeBinaryNewsletterMetadata(raw)
 	}
 
@@ -1433,8 +1485,13 @@ export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
 	const invalid = (): KernelError =>
 		new KernelError('service/invalid-response', 'the reaction-senders payload carried no readable sender list', {})
 
+	// HB-849 addendum 37 (fix1556): the shape probes
+	// ran raw Array.isArray — a revoked payload or
+	// entry escaped as a raw TypeError instead of the
+	// structured verdict. The guarded probe answers
+	// false and the verdict below speaks.
 	let list: unknown = payload
-	if (list !== null && typeof list === 'object' && !Array.isArray(list)) {
+	if (list !== null && typeof list === 'object' && !isArrayValue(list)) {
 		const record = list as Record<string, unknown>
 		list = undefined
 		for (const key of ['senders', 'sender_list', 'reaction_senders', 'users', 'list']) {
@@ -1445,24 +1502,53 @@ export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
 				throw invalid()
 			}
 
-			if (Array.isArray(value)) {
+			if (isArrayValue(value)) {
 				list = value
 				break
 			}
 		}
 	}
 
-	if (!Array.isArray(list)) {
+	if (!isArrayValue(list)) {
 		throw invalid()
+	}
+
+	// HB-849 addendum 37 (fix1556): the sender binding
+	// was length-and-surrogate only — 'not-a-jid' and
+	// '123@newsletter' surfaced as reaction senders, a
+	// ghost identity no canonical lookup can match,
+	// and the examined loop ran unbounded behind the
+	// unique-push cap (100,000 duplicates read whole
+	// for one sender). A sender binds to a canonical
+	// user address (the userJidField judgement, hosted
+	// folded); the examined count caps like the
+	// sibling lists, and entries read by guarded index.
+	const entries = list as unknown[]
+	let entriesLength: number
+	try {
+		entriesLength = entries.length
+	} catch {
+		throw invalid()
+	}
+
+	if (!Number.isSafeInteger(entriesLength) || entriesLength < 0 || entriesLength > MAX_REACTION_SENDERS * 16) {
+		throw new KernelError('service/invalid-response', 'the reaction-senders payload exceeded the examined bound', {})
 	}
 
 	const senders: string[] = []
 	const seen = new Set<string>()
-	for (const entry of list) {
+	for (let index = 0; index < entriesLength; index += 1) {
+		let entry: unknown
+		try {
+			entry = entries[index]
+		} catch {
+			throw invalid()
+		}
+
 		let sender: unknown
 		if (typeof entry === 'string') {
 			sender = entry
-		} else if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+		} else if (entry !== null && typeof entry === 'object' && !isArrayValue(entry)) {
 			const record = entry as Record<string, unknown>
 			try {
 				sender = typeof record['jid'] === 'string' ? record['jid'] : record['id']
@@ -1475,9 +1561,16 @@ export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
 			throw invalid()
 		}
 
-		if (!seen.has(sender)) {
-			seen.add(sender)
-			senders.push(sender)
+		const bound = userJidField(sender)
+		if (bound === undefined) {
+			throw invalid()
+		}
+
+		const boundParsed = parseJid(bound)
+		const canonicalSender = boundParsed === undefined ? bound : `${boundParsed.user}@${foldedUserServer(boundParsed.server)}`
+		if (!seen.has(canonicalSender)) {
+			seen.add(canonicalSender)
+			senders.push(canonicalSender)
 			if (senders.length > MAX_REACTION_SENDERS) {
 				throw new KernelError('service/invalid-response', 'the reaction-senders payload exceeded the sender cap', {})
 			}

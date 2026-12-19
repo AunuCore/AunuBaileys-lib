@@ -7,6 +7,7 @@
 // phone-number form. The rule is data in this module, not folklore.
 import { parseJid } from '../kernel/codec/jid.js';
 import { ConfigError, KernelError, safeStringify } from '../kernel/errors.js';
+import { sliceWellFormed } from '../kernel/safe-render.js';
 import { BoundedMap } from '../store/bounded-map.js';
 /** Classify an address by its server part. */
 export const classifyAddress = (jid) => {
@@ -30,6 +31,42 @@ export const classifyAddress = (jid) => {
         default:
             return 'other';
     }
+};
+/**
+ * HB-795 addendum 77: the hosted spellings are one class with
+ * their plain twins — 'hosted' is the phone-number class and
+ * 'hosted.lid' the LID class (see classifyAddress) — but the
+ * verbatim server split every dedupe, binding and emit key
+ * built from the stated spelling, so one peer rostered,
+ * emitted or departed twice under its two spellings. The
+ * folded server is the class's plain spelling; identity
+ * keys and canonical emit spellings ride it, while a stated
+ * form that a surface publishes verbatim (a roster id, a
+ * device form) keeps its spelling and only its key folds.
+ */
+export const foldedUserServer = (server) => server === 'hosted' ? 's.whatsapp.net' : server === 'hosted.lid' ? 'lid' : server;
+/**
+ * HB-795 addendum 77: the class+userpart identity key of a
+ * user address — device-stripped, leading zeros dropped,
+ * server folded to its class's plain spelling. Two
+ * spellings of one peer share this key; a non-user address
+ * keeps its spelling, so it never collides with a user key
+ * by accident. Surfaces that publish the first stated form
+ * key their dedupe on this and emit the stated form;
+ * surfaces that publish a canonical spelling emit this key
+ * itself, so the same peer keys one slot across stanzas.
+ */
+export const userIdentityKeyOf = (jid) => {
+    const parsed = parseJid(jid);
+    if (parsed === undefined) {
+        return jid;
+    }
+    const kind = classifyAddress(jid);
+    if (kind !== 'user-pn' && kind !== 'user-lid') {
+        return jid;
+    }
+    const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
+    return `${user}@${foldedUserServer(parsed.server)}`;
 };
 /**
  * Content kinds that must be addressed to the phone-number form because
@@ -162,7 +199,10 @@ export class IdentityMap {
         // toString/Symbol.toPrimitive escape raw instead of the
         // structured config verdict.
         if (!Number.isInteger(maxEntries) || maxEntries < 1) {
-            throw new ConfigError('invalid-max-entries', `IdentityMap maxEntries must be a positive integer, got ${safeStringify(maxEntries)}`);
+            throw new ConfigError('invalid-max-entries', 
+            // HB-982 addendum 177: cap the refused
+            // bound's echo at 512 well-formed units.
+            `IdentityMap maxEntries must be a positive integer, got ${sliceWellFormed(safeStringify(maxEntries), 512)}`);
         }
         this.maxEntries = maxEntries;
         this.pairs = new BoundedMap({
@@ -199,8 +239,7 @@ export class IdentityMap {
         if (!parsed) {
             return jid;
         }
-        const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
-        return `${parsed.user}@${server}`;
+        return `${parsed.user}@${foldedUserServer(parsed.server)}`;
     }
     /**
      * The PN currently mapped to `lid`, or undefined. The index entry

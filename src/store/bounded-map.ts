@@ -271,8 +271,42 @@ export class BoundedMap<K, V> {
 		}
 
 		if (this.isExpired(entry)) {
-			this.entries.delete(key)
+			// HB-974 addendum 78: the expiry judgement reads
+			// the injected clock, which may reentrantly
+			// replace or remove this key — only drop the
+			// entry that was actually judged.
+			if (this.entries.get(key) === entry) {
+				this.entries.delete(key)
+			}
+
 			return undefined
+		}
+
+		// HB-974 addendum 78: the clock read above may have
+		// reentrantly deleted or replaced this key. Refresh
+		// only the entry still installed; a replacement is
+		// answered from its own state, never overwritten by
+		// the stale snapshot, and a deletion stays deleted.
+		const current = this.entries.get(key)
+		if (current === undefined) {
+			return undefined
+		}
+
+		if (current !== entry) {
+			if (this.isExpired(current)) {
+				if (this.entries.get(key) === current) {
+					this.entries.delete(key)
+				}
+
+				return undefined
+			}
+
+			if (this.entries.get(key) === current) {
+				this.entries.delete(key)
+				this.entries.set(key, current)
+			}
+
+			return current.value
 		}
 
 		// refresh recency
@@ -510,8 +544,38 @@ export class BoundedMap<K, V> {
 		}
 
 		if (this.isExpired(entry)) {
-			this.entries.delete(key)
+			// HB-974 addendum 78: see get() — drop only the
+			// entry that was judged, never a replacement the
+			// clock installed during the judgement.
+			if (this.entries.get(key) === entry) {
+				this.entries.delete(key)
+			}
+
 			return false
+		}
+
+		// HB-974 addendum 78: answer from the entry still
+		// installed after the clock read (see get()).
+		const current = this.entries.get(key)
+		if (current === undefined) {
+			return false
+		}
+
+		if (current !== entry) {
+			if (this.isExpired(current)) {
+				if (this.entries.get(key) === current) {
+					this.entries.delete(key)
+				}
+
+				return false
+			}
+
+			if (this.entries.get(key) === current) {
+				this.entries.delete(key)
+				this.entries.set(key, current)
+			}
+
+			return true
 		}
 
 		// refresh recency, matching get()
@@ -532,7 +596,17 @@ export class BoundedMap<K, V> {
 		// entry was already gone, so a failed delete still
 		// destroyed the value while get()/has() left it intact.
 		const expired = this.isExpired(entry)
-		this.entries.delete(key)
+		// HB-974 addendum 81: the expiry judgement reads the
+		// injected clock, which may reentrantly replace this
+		// key — deleting unconditionally destroyed the fresh
+		// replacement while answering for the stale entry.
+		// Remove only the entry that was judged; a
+		// replacement installed during the judgement is a
+		// later write and survives.
+		if (this.entries.get(key) === entry) {
+			this.entries.delete(key)
+		}
+
 		// An expired entry was already logically absent.
 		return !expired
 	}

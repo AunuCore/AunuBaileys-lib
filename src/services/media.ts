@@ -290,6 +290,64 @@ export const isValidMediaDirectPathWithQuery = (value: unknown): value is string
 }
 
 /**
+ * HB-1035 addendum 52: the addendum-50 predicate still refused
+ * the genuine server-issued snapshot directPath on the live
+ * server (diag.16: same rejection, downloader never called).
+ * Its query-value alphabet excluded the base64 alphabet's '='
+ * padding and '/', and it had no full-URL form. The donor
+ * accepts any locator starting with '/' and concatenates it
+ * verbatim onto the allowlisted host; the fetch cannot leave
+ * that host. This server-issued variant keeps every
+ * anti-smuggling rejection that protects the fetch (control,
+ * space, backslash, fragment, empty/dot segments, encoded
+ * separator/dot in the pathname, malformed escapes, second
+ * '?') and widens only the query-value alphabet to base64,
+ * plus a full-URL form judged on the media-host allowlist and
+ * normalized to pathname+search. Host-supplied locators keep
+ * the plain HB-1021 predicate; this variant is for locators
+ * the server issued.
+ */
+export const normalizeServerIssuedDirectPath = (value: unknown): string | undefined => {
+	if (typeof value !== 'string' || value.length < 2 || value.length > MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(value) || value.includes('#') || value.includes('\\')) {
+		return undefined
+	}
+
+	let locator = value
+	if (!locator.startsWith('/')) {
+		if (!isValidMediaDownloadUrl(locator)) {
+			return undefined
+		}
+		const parsed = new URL(locator)
+		locator = `${parsed.pathname}${parsed.search}`
+	}
+
+	const queryStart = locator.indexOf('?')
+	const pathname = queryStart === -1 ? locator : locator.slice(0, queryStart)
+	const query = queryStart === -1 ? '' : locator.slice(queryStart + 1)
+	if (!isValidMediaDirectPath(pathname)) {
+		return undefined
+	}
+	if (queryStart === -1) {
+		return pathname
+	}
+	if (query.length === 0 || query.includes('?') || /%(?:2e|5c)/i.test(query) || /%(?![0-9a-fA-F]{2})/.test(query)) {
+		return undefined
+	}
+	const pairsOk = query.split('&').every((pair) => {
+		const eq = pair.indexOf('=')
+		if (eq <= 0) {
+			return false
+		}
+		const key = pair.slice(0, eq)
+		const paramValue = pair.slice(eq + 1)
+		return /^[A-Za-z0-9_-]+$/.test(key) && /^[A-Za-z0-9._~%+\/=-]*$/.test(paramValue)
+	})
+	return pairsOk ? locator : undefined
+}
+
+export const isValidServerIssuedDirectPath = (value: unknown): value is string => normalizeServerIssuedDirectPath(value) !== undefined
+
+/**
  * Whether a download url is shaped the way the downloader accepts
  * (HB-633 addendum 5 / HB-853 addendum 4): parseable, https, and on
  * an allowlisted media host — the resolveDownloadUrl url branch,
@@ -2026,9 +2084,18 @@ export class MediaService implements DomainService {
 		// its domain) is stale, not fresh — a negative age
 		// satisfied the freshness test for as long as the
 		// step lasted.
-		const cacheAgeMs = this.cachedConn ? this.clockNow() - this.cachedConn.fetchedAt : -1
-		if (!force && this.cachedConn && cacheAgeMs >= 0 && cacheAgeMs < this.cachedConn.ttlSeconds * 1000) {
-			return snapshotMediaConn(this.cachedConn)
+		// HB-698 addendum 50: the cache is snapshotted
+		// before the clock read and the generation
+		// re-checked after it — the clock is host code,
+		// and a dispose (or dispose+start cycle)
+		// reentered from it cleared cachedConn mid-
+		// expression, so the fetchedAt read escaped as a
+		// raw TypeError instead of the disposed verdict.
+		const cached = this.cachedConn
+		const cacheAgeMs = cached ? this.clockNow() - cached.fetchedAt : -1
+		this.assertNotDisposed(generation)
+		if (!force && cached && cacheAgeMs >= 0 && cacheAgeMs < cached.ttlSeconds * 1000) {
+			return snapshotMediaConn(cached)
 		}
 
 		// HB-1080: concurrent refreshes coalesce onto one
@@ -2076,6 +2143,14 @@ export class MediaService implements DomainService {
 			const refreshSignal = this.transferAbort.signal
 			result = (await new Promise<{ value: BinaryNode }>((resolve, reject) => {
 				const timer = setTimeout(() => {
+					// HB-698 addendum 54: the timeout settle
+					// releases the abort listener itself —
+					// deferring cleanup to the losing query's
+					// settlement left one listener on the
+					// generation signal per stalled refresh,
+					// without bound (the fetchWithTimeout
+					// finish() discipline).
+					refreshSignal.removeEventListener('abort', onAbort)
 					reject(mediaTimeoutError(this.timeoutMs))
 				}, this.timeoutMs)
 				const onAbort = (): void => {
@@ -2431,6 +2506,11 @@ export class MediaService implements DomainService {
 						skippedForLimit = false
 						continue
 					} catch {
+						// HB-698 addendum 55: a dispose
+						// landing during the all-skipped
+						// refresh outranks the post-loop
+						// media-too-large verdict.
+						this.assertNotDisposed(generation)
 						break
 					}
 				}
@@ -2915,10 +2995,12 @@ export class MediaService implements DomainService {
 		// (resolveDownloadUrl drops the broken locator),
 		// instead of refusing a download whose second
 		// locator is sound.
-		const directPathUsable = request.directPath !== undefined && isValidMediaDirectPathWithQuery(request.directPath)
+		const directPathUsable = request.directPath !== undefined && isValidServerIssuedDirectPath(request.directPath)
 		// fix1416 (HB-878 addendum 31): download-side mirrors judge
 		// server-issued directPaths with the query-aware predicate
 		// (HB-1035 addendum 50), not the host-locator one.
+		// fix1508 (HB-1035 addendum 52): the server-issued variant
+		// also admits base64 query values and the full-URL form.
 		if (!directPathUsable) {
 			// A caller-supplied url names one exact location: it stays a
 			// single attempt (documented boundary, run-1461 O1).
@@ -2970,6 +3052,13 @@ export class MediaService implements DomainService {
 			try {
 				await this.refreshMediaConn(true)
 			} catch {
+				// HB-698 addendum 55: a dispose landing
+				// during the rescue refresh outranks the
+				// pre-refresh verdict — the disposed
+				// verdict surfaces instead of the stale
+				// media-too-large; an ordinary refresh
+				// failure keeps the original verdict.
+				this.assertNotDisposed(generation)
 				throw error
 			}
 
@@ -3149,6 +3238,8 @@ export class MediaService implements DomainService {
 		// untrusted flag to fetchDownload and fails over
 		// to a whole download from the next host; a
 		// single-segment body keeps the terminal verdict.
+		// Addendum 22 extends the flag to a restart body
+		// replacing held bytes (see the restart sites).
 		let resumedAssembly = false
 		// HB-877 addendum 21: a redirect that lands on a
 		// different pathname than the one requested serves
@@ -3552,6 +3643,20 @@ export class MediaService implements DomainService {
 						resumedAssembly = true
 					}
 
+					// HB-877 addendum 22: a restart body that
+					// replaces held bytes is a second serving
+					// by the same host — its prefix agreeing
+					// with the held bytes does not prove it
+					// is the same blob (shared CBC prefixes
+					// agree across blobs), so the assembly
+					// rides the untrusted flag like a ranged
+					// resume: an integrity failure after a
+					// restart is the host's inconsistency and
+					// fails over, never the terminal verdict.
+					if (!ranged && offset > 0 && segment.length > 0) {
+						resumedAssembly = true
+					}
+
 					accumulated = ranged || offset === 0 ? concatBytes(accumulated, segment) : segment
 					// HB-877 addendum 9: a stream that fails AFTER
 					// delivering the final byte (a reset right at
@@ -3605,6 +3710,17 @@ export class MediaService implements DomainService {
 				}
 
 				if (ranged && offset > 0 && segment.length > 0) {
+					resumedAssembly = true
+				}
+
+				// HB-877 addendum 22: the clean-read restart
+				// takes the same untrusted flag as the
+				// stream-error restart above — a whole-body
+				// replacement of held bytes whose prefix
+				// agrees may still be another blob, so its
+				// integrity failure fails over instead of
+				// condemning the blob.
+				if (!ranged && offset > 0 && segment.length > 0) {
 					resumedAssembly = true
 				}
 
@@ -3732,7 +3848,10 @@ export class MediaService implements DomainService {
 	 * errors propagate immediately.
 	 */
 	private async downloadWithFailover(request: DownloadRequest, generation: number, allowedHosts: ReadonlySet<string>): Promise<Uint8Array> {
-		const directPath = request.directPath
+		// fix1508 (HB-1035 addendum 52): rebuild per host from the
+		// normalized server-issued form, so a full-URL locator
+		// fails over as pathname+search like a path locator.
+		const directPath = normalizeServerIssuedDirectPath(request.directPath) ?? request.directPath
 		if (!directPath) {
 			throw new KernelError('service/invalid-request', 'downloadMedia requires a url or a directPath', {})
 		}
@@ -3907,7 +4026,7 @@ export class MediaService implements DomainService {
 				})
 			}
 
-			if (!isValidMediaDirectPathWithQuery(request.directPath)) {
+			if (!isValidServerIssuedDirectPath(request.directPath)) {
 				// HB-609 addendum 86: a broken directPath is
 				// dropped when a url rides beside it — the
 				// url branch below judges (and may still
@@ -3921,6 +4040,11 @@ export class MediaService implements DomainService {
 					)
 				}
 			} else {
+				// fix1508 (HB-1035 addendum 52): a full-URL
+				// server-issued locator fetches as its
+				// normalized pathname+search on the chosen
+				// host, never concatenated verbatim.
+				const normalizedDirectPath = normalizeServerIssuedDirectPath(request.directPath) ?? request.directPath
 				// fix1274 (HB-878 addendum 30): a valid url
 				// naming a different blob than the
 				// directPath is a contradictory pair —
@@ -3940,7 +4064,7 @@ export class MediaService implements DomainService {
 				// inspector's verdict — dropped, the
 				// directPath fetched — instead of refusing
 				// a download whose locator stands.
-				const directPathPathname = request.directPath.slice(0, request.directPath.indexOf('?') === -1 ? undefined : request.directPath.indexOf('?'))
+				const directPathPathname = normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?') === -1 ? undefined : normalizedDirectPath.indexOf('?'))
 				const directPathAuthoritative = directPathPathname.split('/').some((segment) => /[0-9]/.test(segment))
 				if (!directPathAuthoritative && typeof request.url === 'string' && request.url.length <= MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(request.url)) {
 					let parsedUrl: URL | undefined
@@ -3983,7 +4107,7 @@ export class MediaService implements DomainService {
 					host = DEFAULT_MEDIA_HOST
 				}
 
-				return `https://${host}${request.directPath}`
+				return `https://${host}${normalizedDirectPath}`
 			}
 		}
 

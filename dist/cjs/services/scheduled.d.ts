@@ -94,6 +94,87 @@ export interface ConditionalRevealMessage {
  * supplies no key, a fresh random one is minted and returned.
  */
 export declare const buildConditionalRevealMessage: (input: ScheduleMessageInput, revealKey?: Uint8Array) => ConditionalRevealMessage;
+/** secretEncType of the scheduled-message conditional reveal (recorded, D-1475-A). */
+export declare const SCHEDULED_SECRET_ENC_TYPE = 3;
+/** Content kinds the recorded server-scheduled form accepts. */
+export declare const SERVER_SCHEDULED_CONTENT_KINDS: readonly string[];
+export interface SealedScheduledMessage {
+    /** The 12-byte GCM IV, carried separately from the payload (recorded layout). */
+    encIv: Uint8Array;
+    /** Ciphertext || GCM tag over the message proto bytes. */
+    encPayload: Uint8Array;
+}
+export interface ServerScheduledInput {
+    chatId: string;
+    /** The id the scheduled message will carry; named in the reveal's target key. */
+    messageId: string;
+    content: ContentInput;
+    /** Absolute dispatch time, unix seconds (the recorded scheduleAt option). */
+    scheduleAtSeconds: number;
+    /** The caller's current time, unix seconds — the window is validated against it. */
+    nowSeconds: number;
+    /** The one-time reveal key the server will hold; minted fresh when absent. */
+    revealKey?: Uint8Array;
+    /** The reveal key's id (the recorded revealKeyId option), carried as remoteKeyId. */
+    revealKeyId: string;
+    /** Fixed IV for the seal, for golden vectors and tests. */
+    iv?: Uint8Array;
+}
+export interface ServerScheduledMessage {
+    /** The secretEncryptedMessage content to send (secretEncType 3). */
+    content: ContentInput;
+    scheduleAtSeconds: number;
+    revealKeyId: string;
+    /** The reveal key: hand it to the server side, never embed it in the message. */
+    revealKey: Uint8Array;
+}
+export interface OpenedServerScheduledMessage {
+    content: ContentInput;
+    revealKeyId?: string;
+    targetMessageKey: {
+        chat: string;
+        id: string;
+        fromMe: boolean;
+        participant?: string;
+    };
+}
+/**
+ * Seal one schedulable content value under a reveal key
+ * (HB-795 addendum 97): AES-256-GCM over the tree message
+ * proto bytes, with the IV and the ciphertext||tag as
+ * separate fields — the recorded secretEncryptedMessage
+ * layout, unlike the local envelope's IV-prepended form.
+ */
+export declare const sealScheduledMessage: (content: ContentInput, revealKey: unknown, options?: EncryptWithRevealKeyOptions) => SealedScheduledMessage;
+/**
+ * Open one sealed scheduled payload with its reveal key
+ * (HB-795 addendum 97). A wrong key or tampered bytes
+ * fail the GCM authentication as one structured error;
+ * the opened proto decodes through the tree parser.
+ */
+export declare const openScheduledMessage: (sealed: unknown, revealKey: unknown) => ContentInput;
+/**
+ * Build one server-scheduled conditional-reveal message
+ * (HB-795 addendum 97): the content seals under the
+ * one-time reveal key and leaves as a
+ * secretEncryptedMessage of type SCHEDULED_MESSAGE
+ * naming the scheduled message's own key and the reveal
+ * key id. Window, target and content gates run before
+ * any sealing. The dispatch stanza slot for scheduleAt
+ * is unrecorded — the caller carries scheduleAtSeconds /
+ * revealKeyId to the server side it owns.
+ */
+export declare const buildServerScheduledMessage: (input: ServerScheduledInput) => ServerScheduledMessage;
+/**
+ * Parse one received server-scheduled conditional reveal
+ * (HB-795 addendum 97): the content must be a
+ * secretEncryptedMessage of type SCHEDULED_MESSAGE
+ * carrying its encIv/encPayload; the reveal key opens it
+ * to the scheduled content. Any other shape refuses
+ * structurally — a type-2 edit add-on is not a scheduled
+ * reveal and must not open through this surface.
+ */
+export declare const parseServerScheduledMessage: (content: unknown, revealKey: unknown) => OpenedServerScheduledMessage;
 export interface ScheduledMeta {
     id: string;
     chatId: string;

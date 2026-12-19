@@ -368,6 +368,21 @@ const callBackend = async <T>(
 	}
 }
 
+// HB-1043 addendum 52: a multi-step backend walk (a document
+// cursor, a SCAN cursor) runs under ONE absolute deadline from
+// the walk's start — each step spends only what remains, the
+// addendum-40 funnel pattern. Per-step bounds alone let a
+// slow-drip server hold a walk for steps × latency with no
+// total bound.
+const walkStepTimeoutMs = (deadlineMs: number, operation: string, timeoutMs: number): number => {
+	const remainingMs = deadlineMs - performance.now()
+	if (!(remainingMs > 0)) {
+		fail('backend-failed', `the auth-state backend ${operation} walk did not settle within ${timeoutMs}ms`, { operation, timeoutMs })
+	}
+
+	return Math.max(1, Math.min(Math.ceil(remainingMs), MAX_BACKEND_TIMER_MS))
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && probeIsArray(value) === false
 
@@ -2465,11 +2480,12 @@ const checkOptionsShape = (options: AuthStateOptions, extraKeys: readonly string
 // every instance built over the same backend object and namespace.
 // clearAll on instance A used to wait only its own tails while a
 // sibling instance B's in-flight creds save landed after the sweep
-// and resurrected the logged-out credentials. Keyed weakly by the
-// backend object, so the registry never keeps a backend alive; it
-// is a per-module-copy coordination aid, not state assumed single
-// across the dual ESM/CJS copies — separate backend objects or
-// processes still need one instance per namespace (see clearAll).
+// and resurrected the logged-out credentials. The registry rides
+// the backend object under a global-registry symbol (HB-1043
+// addendum 50), so the dual ESM/CJS copies over one backend share
+// the one epoch/clearDepth instead of splitting the cleared guard
+// per copy; separate backend objects or processes still need one
+// instance per namespace (see clearAll).
 interface SharedNamespaceChains {
 	tails: Map<string, Promise<void>>
 	epoch: number
@@ -2496,6 +2512,44 @@ interface SharedNamespaceChains {
 
 const sharedChainsByBackend = new WeakMap<object, Map<string, SharedNamespaceChains>>()
 
+/**
+ * HB-1043 addendum 50: the shared chains live on the
+ * backend object itself, under a global-registry
+ * symbol — the WeakMap alone is per module copy, so
+ * an ESM instance and a CJS instance over one backend
+ * each kept their own epoch/clearDepth and a save
+ * from one copy landed after the other copy's
+ * clearAll, resurrecting cleared records. Symbol.for
+ * is shared across the dual copies in one realm, so
+ * both copies find the one registry. A backend that
+ * refuses the property (frozen, hostile) falls back
+ * to the per-copy WeakMap — its cross-copy
+ * coordination degrades to the pre-addendum shape,
+ * never to a raw throw.
+ */
+const SHARED_CHAINS_SYMBOL = Symbol.for('aunucore.auth-state.shared-chains.v1')
+
+const sharedChainsRegistryFor = (store: AuthKeyValueStore): Map<string, SharedNamespaceChains> => {
+	try {
+		const existing: unknown = (store as unknown as Record<symbol, unknown>)[SHARED_CHAINS_SYMBOL]
+		if (existing instanceof Map) {
+			return existing as Map<string, SharedNamespaceChains>
+		}
+
+		const registry = new Map<string, SharedNamespaceChains>()
+		Object.defineProperty(store, SHARED_CHAINS_SYMBOL, { value: registry, configurable: true })
+		return registry
+	} catch {
+		let byNamespace = sharedChainsByBackend.get(store)
+		if (byNamespace === undefined) {
+			byNamespace = new Map()
+			sharedChainsByBackend.set(store, byNamespace)
+		}
+
+		return byNamespace
+	}
+}
+
 const sharedChainsFor = (store: AuthKeyValueStore, namespace: string): SharedNamespaceChains => {
 	// fix1277 (HB-1004 addendum 340): a primitive store
 	// (null, a string, a number from an unfilled config
@@ -2506,11 +2560,7 @@ const sharedChainsFor = (store: AuthKeyValueStore, namespace: string): SharedNam
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs an AuthKeyValueStore with get/set/delete/list methods')
 	}
 
-	let byNamespace = sharedChainsByBackend.get(store)
-	if (byNamespace === undefined) {
-		byNamespace = new Map()
-		sharedChainsByBackend.set(store, byNamespace)
-	}
+	const byNamespace = sharedChainsRegistryFor(store)
 
 	let shared = byNamespace.get(namespace)
 	if (shared === undefined) {
@@ -2695,10 +2745,19 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	}
 	const get = async (inner: string): Promise<string | undefined> => {
 		assertOpen()
+		// HB-1015 addendum 43: the latch is re-judged
+		// after the backend settles — a load issued
+		// before dispose() used to resolve its value
+		// into a torn-down auth state, where a load
+		// issued after dispose refuses closed. The
+		// value a disposed store answers is the closed
+		// verdict either way.
+		const text = await storeMethods.get(key(inner))
+		assertOpen()
 		// HB-1015: validate the backend's answer here, the one
 		// funnel every load path shares, so a non-string value can
 		// never leak out typed as a stored string.
-		return checkBackendValue(await storeMethods.get(key(inner)), 'a stored value')
+		return checkBackendValue(text, 'a stored value')
 	}
 	const set = async (inner: string, value: string): Promise<void> => {
 		assertOpen()
@@ -2715,7 +2774,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// backend volunteered cannot refuse the list — but a key
 		// that IS ours and past the cap (or NUL-bearing) is a
 		// corrupt record, never a verbatim peer address.
-		const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list')
+		const listed = await storeMethods.list(key(innerPrefix))
+		// HB-1015 addendum 43: a listing issued before
+		// dispose() answers the closed verdict, not
+		// its keys (see get).
+		assertOpen()
+		const full = snapshotBackendKeys(listed, 'a backend key list')
 		return assertBackendKeyCaps(
 			full.filter((entry) => entry.startsWith(key(innerPrefix))),
 			'a backend key list'
@@ -2758,10 +2822,15 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// the plain list() refused at 50.001 keys and the
 		// trim died with it on SQL/Mongo/Redis.
 		if (storeMethods.listForTrim !== undefined) {
-			return validateTrimListing(await storeMethods.listForTrim(fullPrefix, acceptFull), 'a backend key list', acceptFull)
+			const trimListing = await storeMethods.listForTrim(fullPrefix, acceptFull)
+			// HB-1015 addendum 43: see get.
+			assertOpen()
+			return validateTrimListing(trimListing, 'a backend key list', acceptFull)
 		}
 
-		return snapshotBackendKeysBounded(await storeMethods.list(fullPrefix), 'a backend key list', acceptFull)
+		const listed = await storeMethods.list(fullPrefix)
+		assertOpen()
+		return snapshotBackendKeysBounded(listed, 'a backend key list', acceptFull)
 	}
 
 	/**
@@ -2800,7 +2869,10 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// veto (see snapshotBackendKeysForEnumeration).
 		assertOpen()
 		const fullPrefix = key(innerPrefix)
-		return snapshotBackendKeysForEnumeration(await storeMethods.list(fullPrefix), 'a backend key list', (entry) =>
+		const listed = await storeMethods.list(fullPrefix)
+		// HB-1015 addendum 43: see get.
+		assertOpen()
+		return snapshotBackendKeysForEnumeration(listed, 'a backend key list', (entry) =>
 			entry.startsWith(fullPrefix) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry)
 		)
 	}
@@ -3370,47 +3442,71 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			})
 		},
 		async clear(): Promise<void> {
-			// fix1282 (HB-732 addendum 6): both deletes
-			// are attempted and failures reported after,
-			// clearAll's discipline — a window delete
-			// failing behind a landed creds delete used
-			// to leave the old identity's spent pairing
-			// budget stored for the next identity, and a
-			// creds delete failing first hid the window
-			// state entirely.
-			let firstFailure: unknown
-			let failureCount = 0
-			const noteFailure = (err: unknown): void => {
-				failureCount += 1
-				if (firstFailure === undefined) firstFailure = err
-			}
-
+			assertOpen()
+			// HB-1043 addendum 49: the clear takes
+			// clearAll's epoch discipline — the two
+			// deletes used to ride their own chains with
+			// no generation bump, so a creds save issued
+			// after the creds delete landed (while the
+			// window delete was still in flight) chained
+			// onto a settled tail and survived the clear
+			// it was issued inside. Bumping the epoch and
+			// raising the sweep depth in one synchronous
+			// step refuses every queued or mid-sweep save
+			// structured; the tails are waited out so an
+			// in-flight save lands BEFORE the deletes,
+			// never after them.
+			sharedChains.epoch += 1
+			sharedChains.clearDepth += 1
 			try {
-				await serializeCollection('creds', async () => {
-					await del('creds')
-				})
-			} catch (err) {
-				noteFailure(err)
-			}
+				await Promise.all([collectionTails.get('creds') ?? Promise.resolve(), collectionTails.get('pairing-window') ?? Promise.resolve()])
+				assertOpen()
+				// fix1282 (HB-732 addendum 6): both deletes
+				// are attempted and failures reported after,
+				// clearAll's discipline — a window delete
+				// failing behind a landed creds delete used
+				// to leave the old identity's spent pairing
+				// budget stored for the next identity, and a
+				// creds delete failing first hid the window
+				// state entirely.
+				let firstFailure: unknown
+				let failureCount = 0
+				const noteFailure = (err: unknown): void => {
+					failureCount += 1
+					if (firstFailure === undefined) firstFailure = err
+				}
 
-			// HB-732 addendum 5: the pairing budget is per
-			// creds identity — clearing the credentials
-			// clears the window with them (on its own
-			// chain, preserving issue order against window
-			// saves), or the next identity paired on this
-			// store inherits a spent budget and starts in
-			// `failed`. clearAll already removed both;
-			// clear() now matches.
-			try {
-				await serializeCollection('pairing-window', async () => {
-					await del('pairing-window')
-				})
-			} catch (err) {
-				noteFailure(err)
-			}
+				try {
+					await storeMethods.delete(key('creds'))
+				} catch (err) {
+					noteFailure(err)
+				}
 
-			if (failureCount > 0) {
-				throw firstFailure
+				// HB-732 addendum 5: the pairing budget is per
+				// creds identity — clearing the credentials
+				// clears the window with them, or the next
+				// identity paired on this store inherits a
+				// spent budget and starts in `failed`.
+				// clearAll already removed both; clear()
+				// now matches.
+				try {
+					await storeMethods.delete(key('pairing-window'))
+				} catch (err) {
+					noteFailure(err)
+				}
+
+				// HB-1043 addendum 49: a delete that lost
+				// its timeout race must not land after
+				// the clear reopens the chains and delete
+				// a post-clear save (clearAll's drain).
+				await storeMethods.drainWrites()
+				if (failureCount > 0) {
+					throw firstFailure
+				}
+			} finally {
+				await storeMethods.drainWrites()
+				sharedChains.clearDepth -= 1
+				sharedChains.epoch += 1
 			}
 		},
 		async loadPairingWindow(): Promise<PairingAttemptWindow | undefined> {
@@ -3431,11 +3527,12 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// attempts count past the written cap and a
 			// fractional or astronomical window start are
 			// corrupt records, not a spent budget.
-			// HB-732 addenda 3/4: the two fields cohere or the
-			// record is corrupt — attempts spent without a
-			// window start, or a window start with no attempts,
-			// is a shape no writer produces (the cleared state
-			// is {0, 0}).
+			// HB-732 addendum 4: a window start with no
+			// attempts is a shape no writer produces (the
+			// cleared state is {0, 0}). HB-907 addendum 5:
+			// attempts beside a zero start are a window
+			// that began at the epoch (a clock reading
+			// exactly 0 stamps it) and load as one.
 			if (
 				typeof attempts !== 'number' ||
 				!Number.isSafeInteger(attempts) ||
@@ -3445,7 +3542,6 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				!Number.isSafeInteger(windowStartedAt) ||
 				windowStartedAt < 0 ||
 				windowStartedAt > MAX_EPOCH_MS ||
-				(attempts > 0 && windowStartedAt === 0) ||
 				(attempts === 0 && windowStartedAt > 0) ||
 				// HB-907 addendum 3: the load domain mirrors
 				// the save domain — a far-future start is a
@@ -3495,16 +3591,17 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				!Number.isSafeInteger(windowStartedAt) ||
 				windowStartedAt < 0 ||
 				windowStartedAt > MAX_EPOCH_MS ||
-				// HB-732 addenda 3/4: the fields cohere or the
-				// save refuses — attempts without a window start
-				// (addendum 3) and a window start without
-				// attempts (addendum 4) both exempted themselves
-				// from the monotonic guard below (its stale check
-				// keys on a non-zero start and a lower count),
-				// overwrote a live spent window, and refunded
-				// the pairing budget. The cleared state {0, 0}
-				// is the one zero-start shape that stays legal.
-				(attempts > 0 && windowStartedAt === 0) ||
+				// HB-732 addendum 4: a window start without
+				// attempts exempts itself from the monotonic
+				// guard below, overwrites a live spent
+				// window, and refunds the pairing budget —
+				// that mirror shape stays refused. HB-907
+				// addendum 5: attempts beside a zero start
+				// are an epoch-start window (a clock reading
+				// exactly 0 stamps it); the guard below
+				// judges the epoch start as the oldest real
+				// start, so the refund stays guarded. The
+				// cleared state is {0, 0}.
 				(attempts === 0 && windowStartedAt > 0) ||
 				// HB-907 addendum 1: refuse a far-future start at the
 				// boundary — accepted, it poisoned the monotonic guard
@@ -3537,7 +3634,10 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				// its attempt count is lower. The cleared state
 				// (windowStartedAt 0, written by reset/validation) is never
 				// stale: it carries no window to be older than.
-				if (snapshot.windowStartedAt !== 0) {
+				// HB-907 addendum 5: only the cleared state
+				// {0, 0} is never stale — an epoch-start
+				// window is the oldest real start.
+				if (!(snapshot.attempts === 0 && snapshot.windowStartedAt === 0)) {
 					const currentText = await get('pairing-window')
 					if (currentText !== undefined) {
 						let current: PairingAttemptWindow | undefined
@@ -3559,12 +3659,13 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 								Number.isSafeInteger(startedAt) &&
 								startedAt >= 0 &&
 								startedAt <= MAX_EPOCH_MS &&
-								// HB-732 addenda 3/4: an incoherent
-								// stored shape is corrupt like a
-								// far-future one — leaving `current`
-								// absent lets the coherent save land
-								// and overwrite it.
-								!(currentAttempts > 0 && startedAt === 0) &&
+								// HB-732 addendum 4: a start-without-
+								// attempts stored shape is corrupt
+								// like a far-future one — leaving
+								// `current` absent lets the coherent
+								// save land and overwrite it. An
+								// epoch-start window ({attempts > 0,
+								// 0}) is coherent (HB-907 addendum 5).
 								!(currentAttempts === 0 && startedAt > 0) &&
 								!isFarFuturePairingWindowStart(startedAt)
 							) {
@@ -3579,7 +3680,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 
 						if (
 							current !== undefined &&
-							current.windowStartedAt !== 0 &&
+							!(current.attempts === 0 && current.windowStartedAt === 0) &&
 							(snapshot.windowStartedAt < current.windowStartedAt || (snapshot.windowStartedAt === current.windowStartedAt && snapshot.attempts < current.attempts))
 						) {
 							return
@@ -3978,6 +4079,20 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				}
 
 				assertSerializedSessionConsistent(parsedSession, (reason) => fail('corrupt-record', reason))
+
+				// HB-1046 addendum 8: refresh the session's
+				// write-order recency on every load hit, like
+				// every sibling capped collection. Sessions
+				// were exempted on the premise that saves ride
+				// every operation, but failed/duplicate
+				// decrypts and provider snapshot reads load a
+				// session without saving it — a load-hot,
+				// save-cold peer aged at its last save (or the
+				// baseline) and was the first eviction victim
+				// past the cap.
+				const fullKey = key(`session:${validAddress}`)
+				stampWriteOrder('session:', fullKey, MAX_ADAPTER_SESSIONS)
+				baselineByCollection.get('session:')?.delete(fullKey)
 			}
 
 			return text
@@ -4260,13 +4375,25 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// chat-clear purge. The value is the canonical base64
 		// of the 32-byte secret, decoded under the same
 		// canonical discipline as every other slot.
-		async saveMessageSecret(chatId: string, messageId: string, secret: Uint8Array): Promise<void> {
+		// HB-795 addendum 107: a save may carry the secret's
+		// expiry — it rides as a `<expiresAtMs>.` prefix on
+		// the value ('.' is outside the base64 alphabet, so
+		// pre-expiry records stay readable verbatim), and
+		// the load enforces it like the memory store.
+		async saveMessageSecret(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void> {
 			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
 			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
 			if (validChatId.includes(':') || validMessageId.includes(':')) {
 				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
 			}
-			const encoded = encodeB64(reqKeyBytes(secret, 'message secret', 32))
+			// HB-795 addendum 107 + HB-974 addendum 82: the
+			// expiry takes the full epoch-ms domain at this
+			// boundary too, ceiling included.
+			if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS)) {
+				fail('invalid-record', 'message secret expiresAtMs must be a positive epoch-millisecond integer within the epoch-ms domain when present')
+			}
+			const encodedSecret = encodeB64(reqKeyBytes(secret, 'message secret', 32))
+			const encoded = expiresAtMs === undefined ? encodedSecret : `${expiresAtMs}.${encodedSecret}`
 			const inner = `message-secret:${validChatId}:${validMessageId}`
 			await serializeCollection('message-secret:', async (rescueOrigin) => {
 				await setWithCeilingTrimRetry(inner, encoded, () => enforceCap('message-secret:', MAX_ADAPTER_MESSAGE_SECRETS, false, 'messageSecret', key(inner), encoded, rescueOrigin))
@@ -4283,7 +4410,28 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			if (text === undefined) {
 				return undefined
 			}
-			const bytes = decodeB64(text, 'message secret')
+			// HB-795 addendum 107: split the optional expiry
+			// prefix and enforce it — an expired secret is
+			// dropped and answered undefined, never handed
+			// back past the surface it protects. A malformed
+			// prefix is corruption, like any other slot.
+			let encodedSecret = text
+			const separator = text.indexOf('.')
+			if (separator !== -1) {
+				const stampText = text.slice(0, separator)
+				encodedSecret = text.slice(separator + 1)
+				const expiresAtMs = /^(0|[1-9][0-9]*)$/.test(stampText) ? Number(stampText) : Number.NaN
+				if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS) {
+					fail('corrupt-record', 'a stored message secret carries an expiry outside the epoch-ms domain')
+				}
+				if (Date.now() >= expiresAtMs) {
+					await serializeCollection('message-secret:', async () => {
+						await del(`message-secret:${validChatId}:${validMessageId}`)
+					})
+					return undefined
+				}
+			}
+			const bytes = decodeB64(encodedSecret, 'message secret')
 			if (bytes.length !== 32) {
 				fail('corrupt-record', 'a stored message secret is not 32 bytes')
 			}
@@ -4305,6 +4453,14 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// current slots only; the `peer-previous:` fallback
 		// prefix is its own type.
 		async listIds(type: SignalStoreKeyType): Promise<string[]> {
+			// HB-1015 addendum 44: the dispose latch is
+			// judged before the type verdict — an
+			// unrecognised type used to fall through the
+			// switch and answer undefined silently, even
+			// on a disposed adapter whose valid types
+			// refuse closed. An unknown type is a
+			// structured refusal, never an empty answer.
+			assertOpen()
 			const enumerateSuffixes = async (innerPrefix: string, what: string): Promise<string[]> => {
 				const keys = await listInnerForEnumeration(innerPrefix)
 				const suffixes: string[] = []
@@ -4351,6 +4507,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					)
 				case 'message-secret':
 					return enumerateSuffixes('message-secret:', 'a message-secret id')
+				default:
+					return fail('invalid-key-type', 'a signal store key type must be one of pre-key, signed-pre-key, session, peer-identity, sender-key, sender-key-previous, message-secret')
 			}
 		},
 		async loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined> {
@@ -4366,7 +4524,14 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// in-memory store's load recency — a hot slot
 			// read on every group message was evicted ahead
 			// of cold filler it had outlived by use.
-			stampWriteOrder('sender-key:', key(`sender-key:${validStateKey}`), MAX_ADAPTER_SENDER_KEY_STATES)
+			const fullKey = key(`sender-key:${validStateKey}`)
+			stampWriteOrder('sender-key:', fullKey, MAX_ADAPTER_SENDER_KEY_STATES)
+			// HB-695 addendum 18: drop the slot from the
+			// flooded-backend baseline like every sibling
+			// stamp site — without it, once the capped stamp
+			// map evicted this stamp the slot aged at 0 again
+			// and a hot slot was evicted ahead of cold ones.
+			baselineByCollection.get('sender-key:')?.delete(fullKey)
 			return state
 		},
 		async saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void> {
@@ -5537,6 +5702,10 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			// re-establishes the stamp); only a stat that still
 			// fails keeps the historical trust-the-cache fallback.
 			const now = await this.statStamp()
+			// HB-631 addendum 30: a dispose landing during
+			// the stat must refuse here — the cache-hit path
+			// used to hand the map back after teardown.
+			this.assertOpen()
 			if (now !== undefined) {
 				const changed =
 					!this.stampKnown ||
@@ -5566,6 +5735,9 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			// mtime is older than TEMP_STALE_MS, so it can never
 			// touch a live writer's temp.
 			await this.sweepStaleTemps()
+			// HB-631 addendum 30: dispose during the sweep
+			// refuses before the read starts.
+			this.assertOpen()
 			// HB-755 addendum 2: the stamp recorded for the cache
 			// must describe the bytes actually read. The old shape
 			// read the file first and stat-ed it afterwards
@@ -5648,8 +5820,13 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 						const afterMiss = await this.statStamp()
 						if (afterMiss === undefined) {
+							// HB-631 addendum 30: judge disposal
+							// after the awaits settle, before
+							// the cache fills or answers.
+							this.assertOpen()
 							this.cache = new Map()
 							await this.refreshStamp()
+							this.assertOpen()
 							return this.cache
 						}
 
@@ -5665,6 +5842,9 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 
 						// Absent at both observations: the empty
 						// cache is current and is stamped as such.
+						// HB-631 addendum 30: disposal judged
+						// after the read/stat settles.
+						this.assertOpen()
 						this.cache = new Map()
 						this.fileStamp = null
 						this.stampKnown = true
@@ -5786,12 +5966,18 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					continue
 				}
 
+				// HB-631 addendum 30: a dispose landing during
+				// the read/parse/stat settles refuses here —
+				// the load used to fill the cache and hand
+				// creds values back after teardown.
+				this.assertOpen()
 				this.cache = entries
 				if (after !== undefined) {
 					this.fileStamp = after
 					this.stampKnown = true
 				} else {
 					await this.refreshStamp()
+					this.assertOpen()
 				}
 
 				return entries
@@ -7459,13 +7645,17 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 
 			keys.push(docId as string)
 		}
+		// HB-1043 addendum 52: one absolute deadline for the
+		// whole cursor walk — each step spends only what
+		// remains of it.
+		const walkDeadlineMs = performance.now() + this.backendTimeoutMs
 		if (typeof next === 'function') {
 			try {
 				for (;;) {
 					const doc: unknown = await callBackend(
 						'find',
 						() => (next as (this: unknown) => Promise<unknown>).call(cursor),
-						this.backendTimeoutMs
+						walkStepTimeoutMs(walkDeadlineMs, 'find', this.backendTimeoutMs)
 					)
 					if (doc === null) {
 						break
@@ -7625,13 +7815,16 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 
 			return true
 		}
+		// HB-1043 addendum 52: one absolute deadline for the
+		// whole cursor walk (see list()).
+		const walkDeadlineMs = performance.now() + this.backendTimeoutMs
 		if (typeof next === 'function') {
 			try {
 				for (;;) {
 					const doc: unknown = await callBackend(
 						'find',
 						() => (next as (this: unknown) => Promise<unknown>).call(cursor),
-						this.backendTimeoutMs
+						walkStepTimeoutMs(walkDeadlineMs, 'find', this.backendTimeoutMs)
 					)
 					if (doc === null || !judgeDoc(doc)) {
 						break
@@ -7747,6 +7940,11 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 	private readonly delCommand: RedisAuthClient['del']
 	private readonly keysCommand: RedisAuthClient['keys']
 	private readonly scanCommand: RedisAuthClient['scan']
+	// HB-1043 addendum 52: the raw scan + bound, so a SCAN
+	// walk can spend one absolute deadline across its steps
+	// instead of a fresh full bound per batch.
+	private readonly scanRaw: RedisAuthClient['scan']
+	private readonly backendTimeoutMs: number
 	private readonly keyPrefix: string
 	/** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
 	private readonly writeTracker: BackendWriteTracker = { pending: new Set() }
@@ -7807,7 +8005,16 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 		this.keysCommand = (pattern) => callBackend('keys', () => keys.call(client, pattern), backendTimeoutMs)
 		this.scanCommand =
 			typeof scan === 'function' ? (cursor, pattern, count) => callBackend('scan', () => scan.call(client, cursor, pattern, count), backendTimeoutMs) : undefined
+		this.scanRaw = typeof scan === 'function' ? (cursor, pattern, count) => scan.call(client, cursor, pattern, count) : undefined
+		this.backendTimeoutMs = backendTimeoutMs
 		this.keyPrefix = keyPrefix
+	}
+
+	// HB-1043 addendum 52: one SCAN step under the walk's
+	// absolute deadline — the step spends only what remains.
+	private async scanStep(cursor: string, pattern: string, deadlineMs: number): Promise<unknown> {
+		const scan = this.scanRaw as NonNullable<RedisAuthClient['scan']>
+		return callBackend('scan', () => scan(cursor, pattern, REDIS_SCAN_COUNT), walkStepTimeoutMs(deadlineMs, 'scan', this.backendTimeoutMs))
 	}
 
 	async get(key: string): Promise<string | undefined> {
@@ -7947,17 +8154,25 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 			return true
 		}
 		if (this.scanCommand !== undefined) {
-			const scan = this.scanCommand
 			let batches = 0
 			let cursor = '0'
+			// HB-1043 addendum 52: one absolute deadline for
+			// the whole SCAN walk.
+			const walkDeadlineMs = performance.now() + this.backendTimeoutMs
 			for (;;) {
 				batches += 1
-				if (batches > MAX_TRIM_WALK) {
+				// HB-982 addendum 185: the batch bound matches
+				// scanKeys (MAX_BACKEND_KEY_ENUMERATION) —
+				// MAX_TRIM_WALK counts entries, and an empty-
+				// batch cycling cursor never raised it, so
+				// this walk burned a million round-trips
+				// inside every collection save.
+				if (batches > MAX_BACKEND_KEY_ENUMERATION) {
 					truncated = true
 					break
 				}
 
-				const answer: unknown = await scan(cursor, pattern, REDIS_SCAN_COUNT)
+				const answer: unknown = await this.scanStep(cursor, pattern, walkDeadlineMs)
 				let nextCursorRaw: unknown
 				let batchRaw: unknown
 				try {
@@ -8035,6 +8250,14 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 					break
 				}
 
+				// HB-982 addendum 185: a cursor that answers
+				// itself makes no progress — stop the walk
+				// (truncated) instead of cycling.
+				if ((nextCursor as string) === cursor && cursor !== '0') {
+					truncated = true
+					break
+				}
+
 				cursor = nextCursor as string
 				if (cursor === '0') {
 					break
@@ -8099,19 +8322,21 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 
 	/** HB-982 addendum 110: the SCAN cursor walk behind list() — see there. */
 	private async scanKeys(pattern: string): Promise<string[]> {
-		const scan = this.scanCommand as NonNullable<RedisAuthClient['scan']>
 		const collected: string[] = []
 		const seen = new Set<string>()
 		let examined = 0
 		let batches = 0
 		let cursor = '0'
+		// HB-1043 addendum 52: one absolute deadline for the
+		// whole SCAN walk.
+		const walkDeadlineMs = performance.now() + this.backendTimeoutMs
 		for (;;) {
 			batches += 1
 			if (batches > MAX_BACKEND_KEY_ENUMERATION) {
 				fail('corrupt-record', `a redis key list scan walks more than ${MAX_BACKEND_KEY_ENUMERATION} batches`)
 			}
 
-			const answer: unknown = await scan(cursor, pattern, REDIS_SCAN_COUNT)
+			const answer: unknown = await this.scanStep(cursor, pattern, walkDeadlineMs)
 			let nextCursorRaw: unknown
 			let batchRaw: unknown
 			try {
@@ -8197,6 +8422,14 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 				if (!walkFinished) {
 					closeIterator(batchIterator)
 				}
+			}
+
+			// HB-982 addendum 185: a cursor that answers
+			// itself is a walk that makes no progress —
+			// refuse it now instead of burning the whole
+			// batch bound on round-trips.
+			if ((nextCursor as string) === cursor && cursor !== '0') {
+				fail('corrupt-record', 'a redis key list scan cursor does not advance')
 			}
 
 			cursor = nextCursor as string

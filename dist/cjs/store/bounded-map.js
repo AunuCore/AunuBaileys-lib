@@ -203,7 +203,12 @@ class BoundedMap {
         // object would let later mutation silently change the cap or TTL.
         this.maxEntries = maxEntries;
         this.ttlMs = ttlMs;
-        this.now = now ?? Date.now;
+        // fix1348 (HB-974 addendum 77): TTL is a pure in-memory
+        // duration, so the default clock is monotonic — a wall
+        // clock jump must not stretch or kill a live entry. An
+        // injected clock is still honoured as the host's own
+        // time source.
+        this.now = now ?? (() => performance.now());
         this.onEvict = onEvict;
     }
     get size() {

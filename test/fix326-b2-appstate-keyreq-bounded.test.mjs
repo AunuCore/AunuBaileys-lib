@@ -69,6 +69,14 @@ test('HB-1035 add. 42: marks clear on transport close, so the next session reque
 		holder.transport.drop()
 		await waitFor(() => holder.transports.length >= 2, 'the reconnect transport')
 		await waitFor(() => client.session.state() === 'registered', 'the second session registers')
+		// HB-1035 addendum 59: the fetch rides the dirty
+		// mark, so the second session's request follows the
+		// server's mark, not registration alone.
+		holder.transport.sendNode({
+			tag: 'ib',
+			attrs: {},
+			content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: '222' } }]
+		})
 		await waitFor(() => requested.length >= 2, 'the second session requests the key again')
 		assert.deepEqual(requested, ['key-session', 'key-session'])
 	} finally {

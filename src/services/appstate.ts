@@ -35,7 +35,7 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
 
 import type { SessionPort } from '../client/client.js'
-import { classifyAddress } from '../identity/identity.js'
+import { classifyAddress, foldedUserServer } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
@@ -44,7 +44,7 @@ import { adoptThenable } from '../kernel/thenable.js'
 import { hkdfSha256 } from '../kernel/session/crypto.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 import type { DomainService } from './host.js'
-import { isValidMediaDirectPathWithQuery } from './media.js'
+import { normalizeServerIssuedDirectPath } from './media.js'
 import { SERVER_JID, attrOf, childOf, childrenNamed, isCleanIdentifier, stanzaErrorOf } from './iq.js'
 
 // HB-1004 addenda 219/231/233: shape probes and catch-block
@@ -479,7 +479,38 @@ export interface AppStateSnapshotDownloader {
 // HB-1035 addendum 50: server-issued snapshot directPaths carry
 // their auth query; the plain media predicate refused every
 // genuine external reference before any download (diag.15b).
-const isValidSnapshotDirectPath = (value: string): boolean => isValidMediaDirectPathWithQuery(value)
+// HB-1035 addendum 52: the addendum-50 predicate still refused
+// the genuine server shape on the live server (diag.16). The
+// snapshot validator now uses the server-issued variant
+// (base64 query values, full-URL form normalized) and a
+// rejection names the locator's shape — lengths, segment and
+// charset flags, query key names only, never values — so the
+// next field capture identifies the exact clause instead of
+// repeating the same opaque refusal.
+const snapshotDirectPathShape = (value: string): string => {
+	const queryStart = value.indexOf('?')
+	const pathname = queryStart === -1 ? value : value.slice(0, queryStart)
+	const query = queryStart === -1 ? '' : value.slice(queryStart + 1)
+	const segments = pathname.split('/').slice(1)
+	const pairs = query.length === 0 ? [] : query.split('&')
+	const keys = pairs.map((pair) => pair.slice(0, Math.max(pair.indexOf('='), 0))).filter((key) => /^[A-Za-z0-9_-]+$/.test(key)).slice(0, 8)
+	return [
+		`len=${value.length}`,
+		`http=${/^https?:\/\//.test(value) ? 1 : 0}`,
+		`segs=${segments.length}`,
+		`emptySeg=${segments.some((segment) => segment.length === 0) ? 1 : 0}`,
+		`dotSeg=${segments.some((segment) => segment === '.' || segment === '..') ? 1 : 0}`,
+		`encSep=${/%(?:2e|2f|5c)/i.test(pathname) ? 1 : 0}`,
+		`qkeys=${keys.join(',')}`,
+		`vEq=${pairs.some((pair) => pair.slice(pair.indexOf('=') + 1).includes('=')) ? 1 : 0}`,
+		`vSlash=${pairs.some((pair) => pair.slice(pair.indexOf('=') + 1).includes('/')) ? 1 : 0}`,
+		`secondQ=${query.includes('?') ? 1 : 0}`,
+		`frag=${value.includes('#') ? 1 : 0}`,
+		`bslash=${value.includes('\\') ? 1 : 0}`
+	].join(' ')
+}
+
+const normalizeSnapshotDirectPath = (value: string): string | undefined => normalizeServerIssuedDirectPath(value)
 
 /**
  * HB-1035 addendum 45: classify a snapshot node's bytes.
@@ -521,13 +552,14 @@ const parseExternalSnapshotRef = (fields: ProtoField[], collection: string): Ext
 		throw syncFailed(collection, 'the external snapshot reference directPath is not UTF-8')
 	}
 
-	if (!isValidSnapshotDirectPath(directPath)) {
-		throw syncFailed(collection, 'the external snapshot reference carries an unusable directPath')
+	const normalizedDirectPath = normalizeSnapshotDirectPath(directPath)
+	if (normalizedDirectPath === undefined) {
+		throw syncFailed(collection, `the external snapshot reference carries an unusable directPath (${snapshotDirectPathShape(directPath)})`)
 	}
 
 	return {
 		mediaKey: new Uint8Array(mediaKey),
-		directPath,
+		directPath: normalizedDirectPath,
 		...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
 		fileSha256: new Uint8Array(fileSha256),
 		...(fileEncSha256 !== undefined ? { fileEncSha256: new Uint8Array(fileEncSha256) } : {})
@@ -2575,7 +2607,14 @@ export const validateBroadcastListRecord = (input: unknown): BroadcastListRecord
 			return broadcastListFail('every broadcast-list participant must be a user address', { index })
 		}
 
-		const canonical = `${parsed.user.replace(/^0+(?=\d)/, '')}@${parsed.server}`
+		// HB-795 addendum 104 (fix1482): the member
+		// canonical kept the server verbatim, so one
+		// participant stated plain and hosted passed
+		// the dedupe as two members of the validated
+		// record. The member folds hosted into its
+		// plain class before the dedupe, like every
+		// other canonical user spelling.
+		const canonical = `${parsed.user.replace(/^0+(?=\d)/, '')}@${foldedUserServer(parsed.server)}`
 		if (!seen.has(canonical)) {
 			seen.add(canonical)
 			members.push(canonical)

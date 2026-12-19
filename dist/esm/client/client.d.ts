@@ -292,6 +292,14 @@ export interface ClientOptions {
      */
     headers?: Record<string, string>;
     routingInfo?: Uint8Array;
+    /**
+     * Announce presence 'available' at registration (and re-announce
+     * when the account name lands). Default true. A host running a
+     * companion that must stay unannounced (the recorded flight with
+     * markOnlineOnConnect off sends no presence at login) pins false
+     * (HB-1035 addendum 53).
+     */
+    announcePresence?: boolean;
     payloadOptions?: ClientPayloadOptions;
     /**
      * Fetch port for the latest wire application version, consulted at

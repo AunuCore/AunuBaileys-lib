@@ -5,7 +5,7 @@
 // and out so callers can never mutate stored bytes by aliasing.
 import { createHash } from 'node:crypto';
 import { ConfigError, SignalError } from '../kernel/errors.js';
-import { hasLoneSurrogate } from '../kernel/safe-render.js';
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js';
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
 import { settleThenable } from '../kernel/thenable.js';
 import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength, isCanonicalCurvePoint, isLowOrderCurvePoint, legacyEvictedRanges, MAX_EVICTED_RANGES, mergeEvictedRanges, tombstoneEvictionCoherent } from './signal-store.js';
@@ -16,6 +16,9 @@ const MAX_SIGNED_PRE_KEYS = 1_000;
 const MAX_SESSIONS = 2_000;
 const MAX_PEER_IDENTITIES = 10_000;
 const MAX_SENDER_KEY_STATES = 1_000;
+// HB-795 addendum 93: retained message secrets, oldest evicted
+// first — the retention the chat-clear purge enumerates.
+const MAX_MESSAGE_SECRETS = 10_000;
 // Per-entry caps mirroring the provider's load guards (HB-625
 // addendum 7): a state the provider would refuse on every load must
 // not be storable here in the first place.
@@ -196,9 +199,11 @@ const reqId = (value, what, min = 0, max = Number.MAX_SAFE_INTEGER) => {
         // HB-1004 addendum 85: echoing the rejected value must
         // not itself throw (a toString-throwing id escaped as
         // that raw throw instead of this structured refusal).
+        // HB-982 addendum 177: the echo is also capped at 512
+        // well-formed code units.
         let echoed;
         try {
-            echoed = String(value);
+            echoed = sliceWellFormed(String(value), 512);
         }
         catch {
             echoed = `<${value === null ? 'null' : typeof value}>`;
@@ -307,7 +312,12 @@ const copySignedPreKey = (record) => {
 const assertSaveRecordKeys = (record, allowed, what) => {
     for (const recordKey of hostRead(() => Object.keys(record))) {
         if (!allowed.has(recordKey)) {
-            throw new SignalError('invalid-record', `${what} carries an unknown key "${recordKey}"`);
+            // HB-982 addendum 174: the refused key is host
+            // text of unbounded length — cap its echo at
+            // 512 well-formed code units so a 100.000-char
+            // key cannot ride whole into the error message
+            // and every log line that prints it.
+            throw new SignalError('invalid-record', `${what} carries an unknown key "${sliceWellFormed(recordKey, 512)}"`);
         }
     }
 };
@@ -622,6 +632,7 @@ export class InMemorySignalStore {
     retiredSenderKeyIds = new Map();
     groupSenderKeyHolders = new Map();
     sessionPruneTombstones = new Map();
+    messageSecrets = new Map();
     // HB-625 addendum 21: fingerprint of the identity each signed
     // pre-key verified against at save, mirroring the adapter's
     // stamp. A load under a different identity returns the
@@ -664,8 +675,10 @@ export class InMemorySignalStore {
         }
         for (const optionKey of optionKeys) {
             if (optionKey !== 'onEvict') {
-                throw new ConfigError('invalid-options', `InMemorySignalStore options carry an unknown key "${optionKey}"`, {
-                    key: optionKey
+                // HB-982 addendum 174: cap the refused
+                // key's echo in message and context alike.
+                throw new ConfigError('invalid-options', `InMemorySignalStore options carry an unknown key "${sliceWellFormed(optionKey, 512)}"`, {
+                    key: sliceWellFormed(optionKey, 512)
                 });
             }
         }
@@ -698,7 +711,8 @@ export class InMemorySignalStore {
             signedPreKey: this.evictionCountsByKind.get('signedPreKey') ?? 0,
             session: this.evictionCountsByKind.get('session') ?? 0,
             peerIdentity: this.evictionCountsByKind.get('peerIdentity') ?? 0,
-            senderKey: this.evictionCountsByKind.get('senderKey') ?? 0
+            senderKey: this.evictionCountsByKind.get('senderKey') ?? 0,
+            messageSecret: this.evictionCountsByKind.get('messageSecret') ?? 0
         };
     }
     notifyingEvictions = false;
@@ -1056,6 +1070,73 @@ export class InMemorySignalStore {
     /** HB-975 addendum 60: enumerate the stored sender-key state keys for a migration emptiness proof. */
     async senderKeyStateKeys() {
         return [...this.senderKeyStates.keys()];
+    }
+    // HB-795 addendum 93: the message-secret slot key. Chat
+    // and message ids are entry keys in their own right, and
+    // neither may carry the ':' separator — the composite
+    // `<chatId>:<messageId>` id the enumeration answers must
+    // split back unambiguously for the chat purge.
+    messageSecretKey(chatId, messageId) {
+        const validChatId = reqEntryKey(chatId, 'a message-secret chat id');
+        const validMessageId = reqEntryKey(messageId, 'a message-secret message id');
+        if (validChatId.includes(':') || validMessageId.includes(':')) {
+            throw new SignalError('invalid-record', 'message-secret chat and message ids must not contain ":"');
+        }
+        return `${validChatId}:${validMessageId}`;
+    }
+    async saveMessageSecret(chatId, messageId, secret, expiresAtMs) {
+        const key = this.messageSecretKey(chatId, messageId);
+        const copied = copy(reqBytes(secret, 'message secret', 32));
+        // HB-795 addendum 91: the expiry takes the epoch-ms
+        // domain — a fractional, negative or unsafe stamp
+        // would poison the load-time verdict below.
+        if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0)) {
+            throw new SignalError('invalid-record', 'message secret expiresAtMs must be a positive epoch-millisecond integer when present');
+        }
+        const record = { secret: copied, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) };
+        this.noteEvictions('messageSecret', key, copied, setBounded(this.messageSecrets, MAX_MESSAGE_SECRETS, key, record));
+    }
+    async loadMessageSecret(chatId, messageId) {
+        const key = this.messageSecretKey(chatId, messageId);
+        const record = this.messageSecrets.get(key);
+        if (record === undefined) {
+            return undefined;
+        }
+        // HB-795 addendum 91: an expired secret is dropped,
+        // not handed back — its message is gone, and an
+        // edit/revoke proof built on it would outlive the
+        // surface it protects.
+        if (record.expiresAtMs !== undefined && Date.now() >= record.expiresAtMs) {
+            this.messageSecrets.delete(key);
+            return undefined;
+        }
+        return copy(record.secret);
+    }
+    async removeMessageSecret(chatId, messageId) {
+        this.messageSecrets.delete(this.messageSecretKey(chatId, messageId));
+    }
+    // HB-795 addendum 93: ids-only enumeration per key type.
+    // 'sender-key' answers current slots only — the
+    // `peer-previous:` fallback prefix is disambiguated into
+    // its own type so a mass operation over current chains
+    // never sweeps retained fallback chains with it.
+    async listIds(type) {
+        switch (type) {
+            case 'pre-key':
+                return [...this.preKeys.keys()].map((id) => String(id));
+            case 'signed-pre-key':
+                return [...this.signedPreKeys.keys()].map((id) => String(id));
+            case 'session':
+                return [...this.sessions.keys()];
+            case 'peer-identity':
+                return [...this.peerIdentities.keys()];
+            case 'sender-key':
+                return [...this.senderKeyStates.keys()].filter((key) => !key.startsWith('peer-previous:'));
+            case 'sender-key-previous':
+                return [...this.senderKeyStates.keys()].filter((key) => key.startsWith('peer-previous:'));
+            case 'message-secret':
+                return [...this.messageSecrets.keys()];
+        }
     }
     async loadSenderKeyState(stateKey) {
         // HB-1015 addendum 14: mirror the save-boundary key guard.

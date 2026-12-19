@@ -2226,22 +2226,49 @@ export class RecentMessageStore {
 			return undefined
 		}
 
+		const nowMs = this.clockNow()
+		// HB-631 addendum 28 (fix1510): the clock is host
+		// code — it can reenter dispose/clear/remember
+		// before answering. Acting on the pre-clock
+		// snapshot resurrected an entry dispose meant to
+		// destroy, overwrote a replacement remembered
+		// during the reading, or dropped that fresh
+		// replacement under the stale entry's expiry
+		// verdict. The expiry verdict below judges the
+		// snapshot against this reading, but every
+		// action on the map — the drop, the recency
+		// refresh — applies only to the entry the map
+		// holds NOW: a disposed store holds nothing, a
+		// cleared slot stays empty, and a replacement
+		// survives a verdict that was never its own.
+		if (this.disposed) {
+			return undefined
+		}
+
 		// HB-974 addendum 49: a negative age (the entry
 		// was stamped ahead of the recovered clock) is
 		// stale, not fresh — it used to satisfy the TTL
 		// test until the stamp's own year arrived,
 		// retaining view-once credentials for decades.
-		const ageMs = this.clockNow() - entry.storedAt
+		const ageMs = nowMs - entry.storedAt
 		if (ageMs < 0 || ageMs > this.ttlMs) {
-			this.dropEntry(key)
+			if (this.entries.get(key) === entry) {
+				this.dropEntry(key)
+			}
+
+			return undefined
+		}
+
+		const current = this.entries.get(key)
+		if (current === undefined) {
 			return undefined
 		}
 
 		this.entries.delete(key)
-		this.entries.set(key, entry)
+		this.entries.set(key, current)
 		// HB-1004 addendum 8: hand out a copy, so a consumer's
 		// mutation cannot poison the stored recovery copy.
-		return copyMessageData(entry.message) as StoredMessage
+		return copyMessageData(current.message) as StoredMessage
 	}
 
 	get size(): number {

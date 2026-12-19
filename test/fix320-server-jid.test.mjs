@@ -1,13 +1,13 @@
-// HB-1035 addendum 32 (correcting addendum 14): server-directed
-// iqs address the server with a JID pair carrying an empty user
-// — `11 fa 00 03` — the byte form the recorded donor encoder
-// emits. Addendum 14 read the same address as the plain
-// dictionary token (`11 03`) and this file pinned that token
-// form; the addendum-32 donor dive refuted the token reading,
-// diag. 11 proved the server accepts the JID-pair form
-// without regression (syncd resolved, offline batch
-// delivered), and addendum 38 refuted it as the ping
-// discriminator — the form lands as donor alignment.
+// HB-1035 addendum 54 (superseding addendum 32): server-directed
+// iqs address the server with the plain dictionary token
+// (`11 03`) — the byte form the donor encoder emits, because
+// its writeString checks the token dictionary before the JID
+// path. Addendum 14 read the address this way and was right;
+// addendum 32's donor dive read writeJid in isolation and
+// pinned the JID-pair form (fa 00 03), which the server's
+// ping handler drops silently (diag.17/18: every iq resolved
+// except ping, session closed at ~50s). The @ spelling has
+// no token and keeps the JID-pair form, donor parity.
 // The golden ping bytes below are the donor encoding of the
 // stanza, attribute order included (id, to, type, xmlns). The
 // node-level canonical spelling stays the bare domain
@@ -24,7 +24,7 @@ import { startFakeServer } from './helpers/fake-server.mjs'
 
 const hex = (bytes) => Buffer.from(bytes).toString('hex')
 
-test('HB-1035 add. 32: ping addressed to the server encodes byte-identical to the recorded donor flow', () => {
+test('HB-1035 add. 54: ping addressed to the server encodes byte-identical to the donor encoder output', () => {
 	const ping = {
 		tag: 'iq',
 		attrs: { id: 'A1B2C3D4E5F60708', to: SERVER_JID, type: 'get', xmlns: 'w:p' },
@@ -32,7 +32,7 @@ test('HB-1035 add. 32: ping addressed to the server encodes byte-identical to th
 	}
 	// 11 fa 00 03 = to: JID pair, empty user, server token 3
 	// ('s.whatsapp.net'); addendum 14 pinned 11 03 here.
-	assert.equal(hex(encodeNode(ping)), '00f80a1908fb08a1b2c3d4e5f6070811fa000304291657f801f80156')
+	assert.equal(hex(encodeNode(ping)), '00f80a1908fb08a1b2c3d4e5f60708110304291657f801f80156')
 })
 
 test('HB-1035 add. 32: the canonical server address spelling stays the bare domain', () => {
@@ -44,20 +44,27 @@ test('HB-1035 add. 32: the canonical server address spelling stays the bare doma
 	assert.equal(isServerJid('628123@s.whatsapp.net'), false)
 })
 
-test('HB-1035 add. 32: server addresses encode as a JID pair with empty user, in either spelling', () => {
-	for (const [address, token, decoded] of [
-		['s.whatsapp.net', 3, '@s.whatsapp.net'],
-		['@s.whatsapp.net', 3, '@s.whatsapp.net'],
-		['g.us', 28, '@g.us'],
-		['@g.us', 28, '@g.us']
+test('HB-1035 add. 54: bare server addresses encode as their token; @ spellings keep the JID pair', () => {
+	for (const [address, token, decoded, paired] of [
+		['s.whatsapp.net', 3, 's.whatsapp.net', false],
+		['@s.whatsapp.net', 3, '@s.whatsapp.net', true],
+		['g.us', 28, 'g.us', false],
+		['@g.us', 28, '@g.us', true]
 	]) {
 		const node = { tag: 'a', attrs: { zz: address } }
 		const encoded = encodeNode(node)
-		assert.ok(
-			Buffer.from(encoded).indexOf(Buffer.from([250, 0, token])) >= 0,
-			`${address} must carry the JID pair fa 00 ${token.toString(16)}`
-		)
-		assert.equal(decodeNode(encoded).attrs.zz, decoded, `${address} decodes to the JID-pair spelling`)
+		if (paired) {
+			assert.ok(
+				Buffer.from(encoded).indexOf(Buffer.from([250, 0, token])) >= 0,
+				`${address} must carry the JID pair fa 00 ${token.toString(16)}`
+			)
+		} else {
+			assert.ok(
+				Buffer.from(encoded).indexOf(Buffer.from([250, 0, token])) < 0,
+				`${address} must not carry the JID pair`
+			)
+		}
+		assert.equal(decodeNode(encoded).attrs.zz, decoded, `${address} roundtrips in its donor spelling`)
 	}
 })
 
@@ -76,7 +83,7 @@ test('HB-1035 add. 14: identity parsing still rejects the empty user', () => {
 	assert.equal(parseJid('@g.us'), undefined)
 })
 
-test('HB-1035 add. 32: the client keepalive ping and passive iq address the server JID-pair form', async () => {
+test('HB-1035 add. 54: the client keepalive ping and passive iq address the server token form', async () => {
 	const identity = generateX25519KeyPair()
 	const noise = generateX25519KeyPair()
 	const rig = await startFakeServer({
@@ -118,10 +125,20 @@ test('HB-1035 add. 32: the client keepalive ping and passive iq address the serv
 		}
 
 		assert.ok(ping, 'keepalive ping must reach the rig')
-		assert.equal(ping.attrs.to, '@s.whatsapp.net')
-		const passive = rig.receivedNodes.find((node) => node.tag === 'iq' && node.attrs?.xmlns === 'passive')
+		assert.equal(ping.attrs.to, 's.whatsapp.net')
+		// HB-1035 addendum 57: passive rides the sequential
+		// establishment chain behind count + upload, so it can
+		// land after the first keepalive ping under load.
+		let passive
+		while (Date.now() < deadline && !passive) {
+			passive = rig.receivedNodes.find((node) => node.tag === 'iq' && node.attrs?.xmlns === 'passive')
+			if (!passive) {
+				await new Promise((resolve) => setTimeout(resolve, 5))
+			}
+		}
+
 		assert.ok(passive, 'passive iq must reach the rig')
-		assert.equal(passive.attrs.to, '@s.whatsapp.net')
+		assert.equal(passive.attrs.to, 's.whatsapp.net')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()

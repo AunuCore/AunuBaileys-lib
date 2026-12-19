@@ -318,6 +318,12 @@ test('HB-750 add. 3: bookkeeping replacement during a reconnect promotion is not
 		assert.equal(client.session.state(), 'registered')
 		assert.equal(client.session.creds()?.me?.id, '6212345@s.whatsapp.net')
 		assert.ok(credsEvents.length >= 1, 'the creds event fires for the completed pairing')
+		// HB-1035 addendum 57: the props iq rides the sequential
+		// establishment chain, so wait for it to land.
+		await waitFor(
+			() => rig.receivedPlain.some((node) => node.tag === 'iq' && Array.isArray(node.content) && node.content[0]?.tag === 'props'),
+			'the housekeeping props iq'
+		)
 		const propsQueries = rig.receivedPlain.filter(
 			(node) => node.tag === 'iq' && Array.isArray(node.content) && node.content[0]?.tag === 'props'
 		)

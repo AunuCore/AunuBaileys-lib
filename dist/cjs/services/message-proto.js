@@ -9,7 +9,7 @@
 // structured KernelError whose code starts with 'content/'. Nothing is
 // silently coerced, truncated or stubbed.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.parseMessageProto = exports.wrapDeviceSentMessageBytes = exports.buildSenderKeyDistributionProto = exports.buildMessageProto = exports.unwrapMessageRecord = exports.MESSAGE_ENVELOPE_KEYS = exports.parseUnCountedAssociatedMessageBytesList = exports.buildUnCountedAssociatedMessageBytesList = exports.parseUnCountedAssociatedMessageList = exports.buildUnCountedAssociatedMessageList = exports.uncountedEntryFromContent = exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES = exports.buildLivePhotoPairing = exports.parseMessageAssociationRecord = exports.validateMessageAssociation = exports.PAIRED_MEDIA_MOTION_PHOTO_CHILD = exports.PAIRED_MEDIA_MOTION_PHOTO_PARENT = exports.PAIRED_MEDIA_ASSOCIATION_TYPE = exports.MESSAGE_ASSOCIATION_TYPES = exports.richInlineImageSubmessage = exports.richLatexSubmessage = exports.richTableSubmessage = exports.richCodeSubmessage = exports.RICH_SUBMESSAGE_TYPE = exports.contentKindOf = exports.BOT_CAPABILITY_TYPES = exports.MAX_MESSAGE_PROTO_BYTES = exports.isDigitUserAddress = void 0;
+exports.parseMessageProto = exports.wrapDeviceSentMessageBytes = exports.buildSenderKeyDistributionProto = exports.buildMessageProto = exports.unwrapMessageRecord = exports.MESSAGE_ENVELOPE_KEYS = exports.parseUnCountedAssociatedMessageBytesList = exports.buildUnCountedAssociatedMessageBytesList = exports.parseUnCountedAssociatedMessageList = exports.buildUnCountedAssociatedMessageList = exports.uncountedEntryFromContent = exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES = exports.buildLivePhotoPairing = exports.parseMessageAssociationRecord = exports.validateMessageAssociation = exports.PAIRED_MEDIA_MOTION_PHOTO_CHILD = exports.PAIRED_MEDIA_MOTION_PHOTO_PARENT = exports.PAIRED_MEDIA_ASSOCIATION_TYPE = exports.MESSAGE_ASSOCIATION_TYPES = exports.richInlineImageSubmessage = exports.richLatexSubmessage = exports.richTableSubmessage = exports.richCodeSubmessage = exports.RICH_SUBMESSAGE_TYPE = exports.isGroupStatusAddonKind = exports.GROUP_STATUS_CONTEXT_FIELD = exports.GROUP_STATUS_WRAPPER_FIELD = exports.contentKindOf = exports.BOT_CAPABILITY_TYPES = exports.MAX_MESSAGE_PROTO_BYTES = exports.isDigitUserAddress = void 0;
 const node_crypto_1 = require("node:crypto");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
@@ -49,12 +49,23 @@ const USER_SERVERS = new Set(['s.whatsapp.net', 'hosted', 'lid', 'hosted.lid']);
 // cap the send path enforces.
 const MAX_DIGIT_ADDRESS_LENGTH = 256;
 const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+/**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the send/receive bindings took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * a ghost address encoded into message keys and
+ * content bindings no real message can carry.
+ */
+const isNonZeroDigitSegment = (segment) => isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0';
 const isDigitUserAddress = (value) => {
     if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
         return false;
     }
     const parsed = (0, jid_js_1.parseJid)(value);
-    return parsed !== undefined && USER_SERVERS.has(parsed.server) && isCappedDigitSegment(parsed.user);
+    // fix1292: the keyable-device arm joins the segment
+    // verdict (the send path's addendum 19 verdict) — a
+    // suffix past the keyable range names no device.
+    return parsed !== undefined && USER_SERVERS.has(parsed.server) && isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255);
 };
 exports.isDigitUserAddress = isDigitUserAddress;
 const isInteropChatAddress = (value) => {
@@ -62,7 +73,7 @@ const isInteropChatAddress = (value) => {
         return false;
     }
     const parsed = (0, interop_js_1.parseInteropJid)(value);
-    return parsed !== undefined && isCappedDigitSegment(parsed.user);
+    return parsed !== undefined && isNonZeroDigitSegment(parsed.user);
 };
 /** An author address: a digit user, or the recorded interop form an interop author carries. */
 const isDigitAuthorAddress = (value) => (0, exports.isDigitUserAddress)(value) || isInteropChatAddress(value);
@@ -76,7 +87,7 @@ const isDigitGroupAddress = (value) => {
         return false;
     }
     const segments = parsed.user.split('-');
-    return segments.length <= 2 && segments.every(isCappedDigitSegment);
+    return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && (parsed.device === undefined || parsed.device === 0);
 };
 const isDigitChatAddress = (value) => {
     if (value.length > MAX_DIGIT_ADDRESS_LENGTH) {
@@ -94,14 +105,18 @@ const isDigitChatAddress = (value) => {
         case 'hosted':
         case 'lid':
         case 'hosted.lid':
+            return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255);
         case 'newsletter':
-            return isCappedDigitSegment(parsed.user);
+            // fix1292: a channel address carries no
+            // device suffix (the send path's addendum
+            // 22 verdict).
+            return isNonZeroDigitSegment(parsed.user) && (parsed.device === undefined || parsed.device === 0);
         case 'g.us': {
             const segments = parsed.user.split('-');
-            return segments.length <= 2 && segments.every(isCappedDigitSegment);
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && (parsed.device === undefined || parsed.device === 0);
         }
         case 'broadcast':
-            return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
+            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
         default:
             return false;
     }
@@ -352,6 +367,8 @@ const MAX_UINT32 = 0xff_ff_ff_ff;
 // (2100-01-01) bounds it — past the ceiling the stamped value
 // is not a time any conformant peer can read back.
 const MAX_WIRE_TIMESTAMP_MS = 4_102_444_800_000;
+/** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
+const MAX_EPOCH_SECONDS = 4_102_444_800;
 const optTimestampMs = (value, what) => {
     const result = optCount(value, what);
     if (result !== undefined && result > MAX_WIRE_TIMESTAMP_MS) {
@@ -415,9 +432,9 @@ const MAX_WAVEFORM_BYTES = 1024;
 /** Largest blob the media downloader accepts (its 1 GiB cap ceiling) — a fileLength past it names nothing downloadable. */
 const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024;
 /**
- * The seconds a media builder stamps (HB-1073): an explicit
- * caller seconds always wins; without one, the duration
- * computed from the caller's media bytes stamps when the
+ * The seconds a media builder stamps (HB-1073): without
+ * an explicit caller seconds, the duration computed
+ * from the caller's media bytes stamps when the
  * computation proves one — its 64 MiB input cap and the
  * stampable whole-second domain [1, 4294967295] are the
  * computation's own, so bytes past the cap or outside the
@@ -425,19 +442,36 @@ const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024;
  * A mediaBytes that is not a byte array at all is a caller
  * shape error and refuses structured, like every other
  * byte field at this boundary.
+ *
+ * HB-1073 addendum 22: an explicit seconds is judged
+ * against the computed duration like every sibling
+ * computed fact (dimensions, canvas, hashes) — a claim
+ * the held bytes refute refuses structured instead of
+ * stamping a duration the proto's own bytes deny, and
+ * an explicit 0 is no duration claim at all (the
+ * stampable domain starts at 1), so it takes the
+ * computed stamp like an absent claim. Bytes proving
+ * no duration leave the caller's claim standing.
  */
 const mediaSecondsOf = (explicitSeconds, mediaBytes, what) => {
     const explicit = optUint32(explicitSeconds, what);
-    if (explicit !== undefined) {
-        return explicit;
-    }
     if (mediaBytes === undefined) {
-        return undefined;
+        return explicit === 0 ? undefined : explicit;
     }
     if (!isBytesValue(mediaBytes)) {
         fail('invalid-bytes', `${what} mediaBytes must be a Uint8Array when present`, { what });
     }
-    return (0, media_inspect_js_1.computeMediaMetadata)(mediaBytes).seconds;
+    const computed = (0, media_inspect_js_1.computeMediaMetadata)(mediaBytes).seconds;
+    if (computed === undefined) {
+        return explicit === 0 ? undefined : explicit;
+    }
+    if (explicit === undefined || explicit === 0) {
+        return computed;
+    }
+    if (explicit !== computed) {
+        fail('invalid-number', `${what} contradicts the duration computed from mediaBytes`, { what });
+    }
+    return explicit;
 };
 /**
  * The dimensions a video builder stamps (HB-1073
@@ -509,6 +543,38 @@ const stickerFactsOf = (explicitWidth, explicitHeight, explicitAnimated, mediaBy
         fail('invalid-boolean', `${what}.isAnimated contradicts the animation computed from mediaBytes`, { what: `${what}.isAnimated` });
     }
     return { width: width ?? canvas.width, height: height ?? canvas.height, isAnimated: isAnimated ?? computedAnimated };
+};
+/**
+ * The dimensions an image builder stamps (HB-1073
+ * addendum 23): the sticker canvas judgement without
+ * the animation fact — the image builder discarded
+ * the mediaBytes snapshot, so a WebP image stamped
+ * caller dimensions its own bytes refuted (or none
+ * while the bytes proved the canvas) and receivers
+ * rendered a wrongly-sized placeholder until the
+ * download. Absent dimensions stamp the proven
+ * canvas; a stated dimension the canvas refutes
+ * refuses structured. Bytes proving no canvas (a
+ * JPEG or PNG payload, whose dimensions this tree
+ * does not compute) leave caller claims standing.
+ */
+const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
+    const width = optDimension(explicitWidth, 'image.width');
+    const height = optDimension(explicitHeight, 'image.height');
+    if (mediaBytes === undefined) {
+        return { width, height };
+    }
+    const canvas = (0, sticker_exif_js_1.webpCanvasSize)(mediaBytes);
+    if (canvas === undefined) {
+        return { width, height };
+    }
+    if (width !== undefined && width !== canvas.width) {
+        fail('invalid-number', 'image.width contradicts the canvas width computed from mediaBytes', { what: 'image.width' });
+    }
+    if (height !== undefined && height !== canvas.height) {
+        fail('invalid-number', 'image.height contradicts the canvas height computed from mediaBytes', { what: 'image.height' });
+    }
+    return { width: width ?? canvas.width, height: height ?? canvas.height };
 };
 /**
  * HB-957 addendum 6: the mediaBytes a builder holds are
@@ -913,7 +979,9 @@ const pinContentForEncode = (content, kind) => {
         // recorded root facets beside the shape key.
         for (const key of Object.keys(record)) {
             if (key !== kind && !ROOT_FACET_KEYS.has(key)) {
-                fail('invalid-content', `content received an unrecognised key: ${key}`, { key });
+                // HB-982 addendum 175: cap the refused-key echo at 512
+                // well-formed units, the messages-service discipline.
+                fail('invalid-content', `content received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
             }
         }
         const slot = record[kind];
@@ -1062,7 +1130,7 @@ const rejectUnknownShapeKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail('invalid-content', `${what} received an unrecognised key: ${key}`, { what, key });
+            fail('invalid-content', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { what, key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
         }
     }
 };
@@ -1092,7 +1160,7 @@ const rejectUnknownThemeKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail('invalid-chat-theme', `${what} received an unrecognised key: ${key}`, { what, key });
+            fail('invalid-chat-theme', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { what, key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
         }
     }
 };
@@ -1169,6 +1237,26 @@ const buildChatThemeWallpaperBytes = (value) => {
     const fileSha256 = optBytes(wallpaper['fileSha256'], 'chatTheme.wallpaper.fileSha256', 32);
     if (fileSha256 !== undefined) {
         inner.bytesField(4, fileSha256);
+    }
+    // fix1268 (HB-1018 addendum 113): the wallpaper arm
+    // takes the media core's decryptability gate
+    // (addendum 86) — a 32-byte media key, or the
+    // plaintext hash pair. Without it the encoder
+    // published a wallpaper no peer could decrypt,
+    // including the keyless arm a wrong-length wire key
+    // leaves behind at parse.
+    // The enc hash is what claims encryption: an arm
+    // carrying fileSha256 with NO enc hash claims a
+    // plaintext blob the sha identifies (the shape a
+    // wrong-length wire enc hash leaves at parse,
+    // HB-982 addendum 153), so it stays relayable; an
+    // enc hash standing without a key — alone or
+    // beside a differing sha — claims an encrypted
+    // blob nobody can open and refuses.
+    const wallpaperPlaintextClaim = fileSha256 !== undefined &&
+        (fileEncSha256 === undefined || fileEncSha256.every((byte, index) => byte === fileSha256[index]));
+    if (mediaKey === undefined && !wallpaperPlaintextClaim) {
+        fail('invalid-media-key', 'chatTheme.wallpaper.customImage requires a media key or the plaintext hash pair', { what: 'chatTheme.wallpaper.mediaKey' });
     }
     const chunks = [inner.finish()];
     const dim = optFloat32(wallpaper['dimLevel'], 'chatTheme.wallpaper.dimLevel');
@@ -1366,6 +1454,33 @@ const fUint32 = (fields, field) => {
     const value = fNum(fields, field);
     return value !== undefined && value <= MAX_UINT32 ? value : undefined;
 };
+/**
+ * An epoch-millisecond timestamp off the wire (HB-1022
+ * addendum 6): the parse twin of optTimestampMs — the
+ * 2100 wire ceiling the encoder enforces binds here
+ * too, so a past-ceiling value reads as absent instead
+ * of committing a record the relay refuses.
+ */
+const fTimestampMs = (fields, field) => {
+    const value = fNum(fields, field);
+    return value !== undefined && value <= MAX_WIRE_TIMESTAMP_MS ? value : undefined;
+};
+/** An epoch-seconds timestamp off the wire (HB-1022 addendum 6): the parse twin of optEpochSeconds. */
+const fEpochSeconds = (fields, field) => {
+    const value = fNum(fields, field);
+    return value !== undefined && value <= MAX_EPOCH_SECONDS ? value : undefined;
+};
+/**
+ * A stamped media duration off the wire (HB-1073
+ * addendum 22): the stampable domain starts at 1, so
+ * a wire 0 is no duration claim and reads as absent,
+ * matching the builder — otherwise a peer's 0 would
+ * commit a duration the relay then drops.
+ */
+const fSeconds = (fields, field) => {
+    const value = fNum(fields, field);
+    return value !== undefined && value >= 1 && value <= MAX_UINT32 ? value : undefined;
+};
 const fBool = (fields, field) => {
     const value = fNum(fields, field);
     return value === undefined ? undefined : value !== 0;
@@ -1526,7 +1641,7 @@ const rejectUnknownAttributionKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail('invalid-status-attribution', `${what} received an unrecognised key: ${key}`, { what, key });
+            fail('invalid-status-attribution', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { what, key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
         }
     }
 };
@@ -1605,20 +1720,117 @@ const parseFeatureEligibilities = (bytes) => {
     const canBeReshared = fBool((0, proto_js_1.readProtoFields)(bytes), 4);
     return canBeReshared !== undefined ? { canBeReshared } : {};
 };
+/**
+ * Group status wire facts (HB-795 addenda 87/89, spec
+ * content-catalog.md D-2387-A): ContextInfo field 66 carries
+ * the `isGroupStatus` flag on the inner message, Message
+ * field 103 carries the group-status wrapper (the
+ * future-proof shape: field 1 holds the wrapped message),
+ * and the stanza carries an `is_group_status` meta. The
+ * message context info (Message field 35) stays OUTSIDE the
+ * wrapper. Add-on/protocol shapes are never wrapped — the
+ * recorded unwrapped set below travels plain under the
+ * meta alone, judged on the effective shape through any
+ * forward layers. The recorded set names wire shapes this
+ * layer carries as: reaction, pollVote (poll update),
+ * secretEncryptedMessage (the encrypted add-on carrier),
+ * pin, senderKeyDistribution, and every protocol-message
+ * shape (delete, disappearingSetting, limitSharing,
+ * memberLabel, statusMention, chatTheme,
+ * appStateSyncKeyRequest, sharePhoneNumber). Recorded
+ * add-on names with no content kind in this layer
+ * (comment/keep-in-chat shapes) have nothing to wrap here.
+ */
+exports.GROUP_STATUS_WRAPPER_FIELD = 103;
+exports.GROUP_STATUS_CONTEXT_FIELD = 66;
+const GROUP_STATUS_ADDON_KINDS = new Set([
+    'reaction',
+    'pollVote',
+    'secretEncryptedMessage',
+    'pin',
+    'senderKeyDistribution',
+    'delete',
+    'disappearingSetting',
+    'limitSharing',
+    'memberLabel',
+    'statusMention',
+    'chatTheme',
+    'appStateSyncKeyRequest',
+    'sharePhoneNumber'
+]);
+/**
+ * The group status mark on one content value, validated:
+ * the inner shape's `groupStatus` facet, or the root facet
+ * beside the string (text) slot. A present non-boolean
+ * refuses like the context boundary always has.
+ */
+const groupStatusMarkOf = (content, kind) => {
+    const record = content;
+    let mark;
+    try {
+        const slot = record[kind];
+        mark =
+            typeof slot === 'string'
+                ? record['groupStatus']
+                : slot !== null && typeof slot === 'object'
+                    ? slot['groupStatus']
+                    : undefined;
+    }
+    catch {
+        return fail('invalid-group-status', 'the group status mark could not be read (an accessor threw)');
+    }
+    if (mark === undefined) {
+        return false;
+    }
+    if (typeof mark !== 'boolean') {
+        return fail('invalid-group-status', 'groupStatus must be a boolean when present');
+    }
+    return mark;
+};
+/**
+ * The effective shape and group status mark through any
+ * forward layers (HB-795 addendum 89): the add-on verdict
+ * and the wrapper decision judge the innermost shape, and
+ * a mark at any layer marks the whole value.
+ */
+const groupStatusShapeOf = (content) => {
+    let current = content;
+    let marked = false;
+    for (let depth = 0; depth <= 32; depth += 1) {
+        const kind = (0, exports.contentKindOf)(current);
+        if (groupStatusMarkOf(current, kind)) {
+            marked = true;
+        }
+        if (kind !== 'forward') {
+            return { kind, marked };
+        }
+        const inner = current['forward'];
+        if (inner === null || typeof inner !== 'object') {
+            return { kind, marked };
+        }
+        current = inner['content'];
+        if (current === null || typeof current !== 'object') {
+            return { kind: 'forward', marked };
+        }
+    }
+    return { kind: (0, exports.contentKindOf)(current), marked };
+};
+/** True when the effective shape is a group-status add-on shape that travels unwrapped (HB-795 addendum 89). */
+const isGroupStatusAddonKind = (kind) => GROUP_STATUS_ADDON_KINDS.has(kind);
+exports.isGroupStatusAddonKind = isGroupStatusAddonKind;
 const buildContextInfo = (patch, depth = 0) => {
     // Two recorded context facets carry field NAMES but no recorded
     // field NUMBER anywhere in the tree's sources. Encoding either
     // would mean inventing wire bytes, and dropping either silently
     // would hide a caller-requested facet — so both refuse by name
     // until a number is recorded (catalog entries D-1501-A / D-1506-A).
+    // The group status flag is no longer one of them: its field
+    // number (66) is recorded (HB-795 addendum 87) and encodes below.
     if (patch.forwardedNewsletter !== undefined) {
         fail('forwarded-newsletter-wire-unrecorded', 'the context field number for the forwarded-channel attribution is not recorded; refusing to invent it');
     }
     if (patch.isSpoiler === true) {
         fail('spoiler-wire-unrecorded', 'the context field number for the media spoiler flag is not recorded; refusing to invent it');
-    }
-    if (patch.isGroupStatus === true) {
-        fail('group-status-wire-unrecorded', 'the context field number for the group status flag is not recorded; refusing to invent it');
     }
     const writer = new proto_js_1.ProtoWriter();
     let any = false;
@@ -1671,6 +1883,10 @@ const buildContextInfo = (patch, depth = 0) => {
     }
     if (patch.pairedMediaType !== undefined) {
         writer.varintField(59, patch.pairedMediaType);
+        any = true;
+    }
+    if (patch.isGroupStatus === true) {
+        writer.boolField(exports.GROUP_STATUS_CONTEXT_FIELD, true);
         any = true;
     }
     return any ? writer.finish() : undefined;
@@ -1874,6 +2090,13 @@ const parseContextInfo = (bytes, depth = 0) => {
     if (pairedMediaType === exports.PAIRED_MEDIA_MOTION_PHOTO_PARENT || pairedMediaType === exports.PAIRED_MEDIA_MOTION_PHOTO_CHILD) {
         patch.pairedMediaType = pairedMediaType;
     }
+    // HB-795 addendum 87: ContextInfo field 66 is the group
+    // status flag. Only a stated true surfaces, like the
+    // forwarded flag above — a false or absent field is no
+    // mark, never a fabricated one.
+    if (fBool(fields, exports.GROUP_STATUS_CONTEXT_FIELD) === true) {
+        patch.isGroupStatus = true;
+    }
     const attributions = [];
     for (const entryBytes of fAllBytes(fields, 65)) {
         if (attributions.length >= MAX_STATUS_ATTRIBUTIONS) {
@@ -1896,6 +2119,9 @@ const parseContextInfo = (bytes, depth = 0) => {
     return patch;
 };
 const applyContext = (target, patch) => {
+    if (patch.isGroupStatus === true) {
+        target.groupStatus = true;
+    }
     if (patch.mentions !== undefined) {
         target.mentions = patch.mentions;
     }
@@ -2305,30 +2531,59 @@ const parseBotMetadata = (bytes) => {
     }
     const capabilityBytes = fBytes(fields, 13);
     if (capabilityBytes !== undefined) {
+        // HB-1022 addendum 3: a capability is an enum-range
+        // integer (0..0x7fffffff, the encoder's domain) —
+        // a wire value outside it reads as absent, the
+        // fNum discipline, instead of committing a cap no
+        // relay can re-encode. Packed values decode with
+        // BigInt under the kernel's 10-byte varint cap:
+        // 32-bit shift arithmetic wrapped a 2^35 value
+        // into a plausible 8 and turned 2^32-1 into -1.
+        // HB-982 addendum 182: the committed list takes
+        // the encoder's cap — decoding stops at the cap
+        // instead of materialising one entry per packed
+        // byte up to the whole-proto bound.
         const caps = [];
+        const pushCap = (value) => {
+            if (value >= 0n && value <= 0x7fffffffn && caps.length < MAX_RICH_TAG_CARD_CAPS) {
+                caps.push(Number(value));
+            }
+        };
         for (const entry of (0, proto_js_1.readProtoFields)(capabilityBytes)) {
+            if (caps.length >= MAX_RICH_TAG_CARD_CAPS) {
+                break;
+            }
             if (entry.field !== 1) {
                 continue;
             }
             if (entry.varint !== undefined) {
-                caps.push(Number(entry.varint));
+                pushCap(entry.varint);
             }
             else if (entry.bytes !== undefined) {
                 // Packed varints: decode the byte stream value by value.
                 let offset = 0;
-                while (offset < entry.bytes.length) {
-                    let value = 0;
-                    let shift = 0;
-                    while (offset < entry.bytes.length) {
+                while (offset < entry.bytes.length && caps.length < MAX_RICH_TAG_CARD_CAPS) {
+                    let value = 0n;
+                    let shift = 0n;
+                    let terminated = false;
+                    for (let read = 0; read < 10 && offset < entry.bytes.length; read++) {
                         const byte = entry.bytes[offset];
                         offset += 1;
-                        value |= (byte & 0x7f) << shift;
+                        value |= BigInt(byte & 0x7f) << shift;
                         if ((byte & 0x80) === 0) {
+                            terminated = true;
                             break;
                         }
-                        shift += 7;
+                        shift += 7n;
                     }
-                    caps.push(value);
+                    if (!terminated) {
+                        // A truncated or overlong packed
+                        // varint names no capability —
+                        // the remainder reads as absent
+                        // rather than a partial value.
+                        break;
+                    }
+                    pushCap(value);
                 }
             }
         }
@@ -2418,6 +2673,21 @@ const parseMessageKey = (bytes) => {
     }
     return key;
 };
+/**
+ * Whether a parsed key clears the encoder's own bar
+ * (HB-609 addendum 138, fix1429): buildMessageKey
+ * refuses an empty chat or id, a chat outside the
+ * digit chat addresses, and a participant that is
+ * not a digit author address (the empty participant
+ * parseMessageKey answers for a malformed one
+ * included). A key-bearing shape whose key falls
+ * short is a ghost the parse must refuse, not a
+ * record the relay later rejects.
+ */
+const isCompleteMessageKey = (key) => key.chat.length > 0 &&
+    key.id.length > 0 &&
+    isDigitChatAddress(key.chat) &&
+    (key.participant === undefined || isDigitAuthorAddress(key.participant));
 // ---- message association + uncounted associated lists (HB-1049 addenda 1-2) ----
 /**
  * Recorded MessageAssociation.AssociationType values
@@ -2981,8 +3251,6 @@ const MEDIA_MIMETYPE_DEFAULTS = {
 // rides whole. One plain file name: no separator, no
 // control, at most 255 characters.
 const MAX_MEDIA_FILE_NAME_LENGTH = 255;
-/** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
-const MAX_EPOCH_SECONDS = 4_102_444_800;
 /** Optional epoch-seconds field (HB-982 addendum 141): the seconds-domain twin of optTimestampMs. */
 const optEpochSeconds = (value, what) => {
     const result = optCount(value, what);
@@ -3317,6 +3585,16 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
     // readers below receive — read it here once and fold it
     // into the patch every context-carrying shape encodes, so
     // the publish path actually puts fields 65/49 on the wire.
+    // HB-795 addenda 87/89: the group status mark rides the
+    // context patch — every context-carrying shape stamps
+    // field 66 on its inner context, and a plain text under
+    // the patch takes the extended-text form, the recorded
+    // conversation conversion inside the wrapper. Add-on
+    // shapes carry no context slot and stay plain; the
+    // wrapper decision itself lives in buildMessageProto.
+    if (groupStatusMarkOf(content, kind)) {
+        forwardPatch = { ...forwardPatch, isGroupStatus: true };
+    }
     const rootAttributionRaw = content['channelStatusAttribution'];
     if (rootAttributionRaw !== undefined) {
         if (ATTRIBUTIONLESS_KINDS.has(kind)) {
@@ -3365,6 +3643,17 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const inner = new proto_js_1.ProtoWriter().stringField(1, reqString(record['text'], 'extendedText.text'));
             const matchedText = optString(record['matchedText'], 'extendedText.matchedText');
             if (matchedText !== undefined) {
+                // fix1272 (HB-1018 addendum 114): matchedText
+                // takes the locator domain the preview
+                // builder enforces — no whitespace or
+                // control/bidi marks. A tab-bearing
+                // matchedText encoded verbatim and a
+                // recipient's URL parser stripped the tab,
+                // landing on a different target than the
+                // written bytes name.
+                if (matchedText.length > media_js_1.MAX_MEDIA_LOCATOR_LENGTH || CONTROL_OR_SPACE.test(matchedText)) {
+                    fail('invalid-string', 'extendedText.matchedText must be a locator without whitespace or control marks', { what: 'extendedText.matchedText' });
+                }
                 // HB-878 addendum 20: matchedText is the
                 // previewed URL a peer renders — a URL
                 // carrying userinfo published the caller's
@@ -3385,11 +3674,16 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
                 }
                 inner.stringField(2, matchedText);
             }
-            const description = optString(record['description'], 'extendedText.description');
+            // fix1272 (HB-1018 addendum 114): the preview
+            // title and description are display text and
+            // take the media display-text domain, like a
+            // caption — an ESC- or bidi-bearing preview
+            // used to encode verbatim.
+            const description = optMediaText(record['description'], 'extendedText.description');
             if (description !== undefined) {
                 inner.stringField(5, description);
             }
-            const title = optString(record['title'], 'extendedText.title');
+            const title = optMediaText(record['title'], 'extendedText.title');
             if (title !== undefined) {
                 inner.stringField(6, title);
             }
@@ -3405,12 +3699,14 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const input = content.image;
             reqRecord(input, 'image');
             const inner = new proto_js_1.ProtoWriter();
-            writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, allowedMediaHosts, 'image');
-            const height = optDimension(input.height, 'image.height');
+            const mediaBytesSnapshot = writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, allowedMediaHosts, 'image');
+            // HB-1073 addendum 23: absent dimensions stamp
+            // the proven WebP canvas; stated dimensions
+            // the bytes refute refuse (imageDimensionsOf).
+            const { width, height } = imageDimensionsOf(input.width, input.height, mediaBytesSnapshot);
             if (height !== undefined) {
                 inner.varintField(6, height);
             }
-            const width = optDimension(input.width, 'image.width');
             if (width !== undefined) {
                 inner.varintField(7, width);
             }
@@ -4191,7 +4487,16 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
                 fail('invalid-forward', 'forward.content is required');
             }
             const score = optCount(record['score'], 'forward.score');
-            const patch = { isForwarded: true, ...(score !== undefined ? { forwardingScore: score } : {}) };
+            // HB-795 addendum 89: the group status mark crosses
+            // the forward layer in the patch — the inner shape
+            // stamps field 66 exactly as an unforwarded post
+            // does, and the wrapper verdict judges the inner
+            // shape through this layer.
+            const patch = {
+                isForwarded: true,
+                ...(score !== undefined ? { forwardingScore: score } : {}),
+                ...(forwardPatch?.isGroupStatus === true ? { isGroupStatus: true } : {})
+            };
             return encodeShape(record['content'], patch, depth + 1, allowedMediaHosts);
         }
         case 'delete': {
@@ -5383,12 +5688,14 @@ const encodePreviewShape = (content, forwardPatch, depth) => {
             const input = content.image;
             reqRecord(input, 'image');
             const inner = new proto_js_1.ProtoWriter();
-            writeMediaPreviewCore(inner, input, { mimetype: 2, caption: 3, fileLength: 5, jpegThumbnail: 16 }, 'image');
-            const height = optDimension(input.height, 'image.height');
+            const mediaBytesSnapshot = writeMediaPreviewCore(inner, input, { mimetype: 2, caption: 3, fileLength: 5, jpegThumbnail: 16 }, 'image');
+            // HB-1073 addendum 23: the preview builder
+            // takes the same canvas judgement as the
+            // full builder (imageDimensionsOf).
+            const { width, height } = imageDimensionsOf(input.width, input.height, mediaBytesSnapshot);
             if (height !== undefined) {
                 inner.varintField(6, height);
             }
-            const width = optDimension(input.width, 'image.width');
             if (width !== undefined) {
                 inner.varintField(7, width);
             }
@@ -5796,6 +6103,9 @@ const buildMessageProto = (content, options = {}, depth = 0) => {
             received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
     }
+    if (options.groupStatus !== undefined && typeof options.groupStatus !== 'boolean') {
+        fail('invalid-options', 'buildMessageProto groupStatus must be a boolean when supplied', { what: 'groupStatus' });
+    }
     checkDepth(depth);
     // HB-1004 addendum 300: pin the content top level once
     // at this public boundary — the association validation,
@@ -5827,7 +6137,31 @@ const buildMessageProto = (content, options = {}, depth = 0) => {
         }
         allowedMediaHosts = hosts;
     }
+    // HB-795 addenda 87/89: resolve the group status mark
+    // once — the option or the content-level mark at any
+    // forward layer. An option-only mark is stamped onto a
+    // shallow copy of the pinned content so the encoder's
+    // context patch stamps field 66 exactly as a
+    // content-marked value does; the caller's record is
+    // never mutated.
+    const groupStatusShape = groupStatusShapeOf(content);
+    const groupStatus = options.groupStatus === true || groupStatusShape.marked;
+    if (options.groupStatus === true && !groupStatusShape.marked) {
+        const kind = (0, exports.contentKindOf)(content);
+        const record = content;
+        const slot = record[kind];
+        content = (typeof slot === 'string'
+            ? { [kind]: slot, groupStatus: true }
+            : { [kind]: { ...slot, groupStatus: true } });
+    }
     let bytes = encodeShape(content, undefined, depth, allowedMediaHosts);
+    if (groupStatus && !GROUP_STATUS_ADDON_KINDS.has(groupStatusShape.kind)) {
+        // The wrapper carries the inner message alone: the
+        // message context info appended below stays outside
+        // it (HB-795 addendum 89).
+        const wrapped = new proto_js_1.ProtoWriter().bytesField(1, bytes).finish();
+        bytes = new proto_js_1.ProtoWriter().bytesField(exports.GROUP_STATUS_WRAPPER_FIELD, wrapped).finish();
+    }
     // HB-982 addendum 142: the built proto's total size is
     // capped at this boundary with the content verdict —
     // per-dimension collection caps and per-string caps
@@ -5989,13 +6323,36 @@ const parseInteractive = (bytes, depth = 0) => {
     if (carouselBytes !== undefined) {
         const carousel = (0, proto_js_1.readProtoFields)(carouselBytes);
         const cardEntries = fAllBytes(carousel, 1);
-        checkCollectionCap(cardEntries.length, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards');
+        // HB-953 addendum 10: the parse mirrors the
+        // encoder's card dedupe — cards key on the
+        // hash of their encoded bytes, the first
+        // copy wins, and the cap counts unique
+        // cards. The key is rebuilt from the parsed
+        // card exactly as the relay re-encodes it; a
+        // card the re-encode refuses (a nested
+        // carousel) keys on its wire bytes instead,
+        // so byte-identical copies still dedupe
+        // without the parse gaining a new refusal.
+        const seenCards = new Set();
         const cards = [];
         for (const card of cardEntries) {
             const parsedCard = parseInteractive(card, depth + 1);
-            if (parsedCard !== undefined) {
-                cards.push(parsedCard);
+            if (parsedCard === undefined) {
+                continue;
             }
+            let cardKey;
+            try {
+                cardKey = `enc:${sha256BytesHex(encodeInteractive(parsedCard, undefined, false, depth + 1))}`;
+            }
+            catch {
+                cardKey = `raw:${sha256BytesHex(card)}`;
+            }
+            if (seenCards.has(cardKey)) {
+                continue;
+            }
+            seenCards.add(cardKey);
+            checkCollectionCap(cards.length + 1, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards');
+            cards.push(parsedCard);
         }
         if (cards.length > 0) {
             input.cards = cards;
@@ -6027,6 +6384,9 @@ const parseCore = (fields, depth = 0) => {
     // extended-text branch always put them.
     const applyCtx = (target, patch) => {
         applyContext(target, patch);
+        if (patch.isGroupStatus === true) {
+            result.groupStatus = true;
+        }
         if (patch.isForwarded === true) {
             result.forwarded = true;
         }
@@ -6041,20 +6401,40 @@ const parseCore = (fields, depth = 0) => {
     // It produces no text content here (another shape on the
     // wire may still win; otherwise the parse ends in the
     // structured unknown-shape refusal below).
-    if (conversation !== undefined && conversation.length > 0) {
+    // fix1361 (HB-982 addendum 173): the build-side string
+    // cap binds at parse too — a 300k text parsed, committed
+    // and upserted whole, then every relay refused it
+    // 'content/invalid-text': a committed record that could
+    // never relay. An over-cap conversation is the same
+    // invalid shape as an empty one.
+    if (conversation !== undefined && conversation.length > 0 && conversation.length <= MAX_CONTENT_STRING_LENGTH) {
         result.content = { text: conversation };
         return result;
     }
     const distribution = present(2);
     if (distribution !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(distribution);
-        result.content = {
-            senderKeyDistribution: {
-                groupId: fString(inner, 1) ?? '',
-                distribution: fBytes(inner, 2) ?? new Uint8Array(0)
-            }
-        };
-        return result;
+        const groupId = fString(inner, 1) ?? '';
+        const distributionBytes = fBytes(inner, 2) ?? new Uint8Array(0);
+        // fix1316 (HB-609 addendum 136): a distribution naming
+        // no digit group or carrying no bytes is a ghost
+        // shape — the encoder refuses both (reqGroupAddress /
+        // reqBytes), so committing it stored a record no
+        // relay could ever send and, on the channel plaintext
+        // path, shadowed the valid post behind it. It
+        // produces no content here, like the empty
+        // conversation above; another shape on the wire may
+        // still win, otherwise the parse ends in the
+        // structured unknown-shape refusal.
+        if (isDigitGroupAddress(groupId) && distributionBytes.length > 0) {
+            result.content = {
+                senderKeyDistribution: {
+                    groupId,
+                    distribution: distributionBytes
+                }
+            };
+            return result;
+        }
     }
     const image = present(3);
     if (image !== undefined) {
@@ -6142,18 +6522,26 @@ const parseCore = (fields, depth = 0) => {
         // extended content; the parse falls through like
         // the empty conversation above.
         const extendedText = fString(inner, 1);
-        if (extendedText !== undefined && extendedText.length > 0) {
+        // fix1361 (HB-982 addendum 173): the string cap
+        // binds the extended text like the conversation —
+        // over-cap text is the same invalid shape.
+        if (extendedText !== undefined && extendedText.length > 0 && extendedText.length <= MAX_CONTENT_STRING_LENGTH) {
             const parsed = { text: extendedText };
+            // fix1272 (HB-1018 addendum 114): the parse
+            // mirrors the encoder's domains — a preview
+            // field outside its domain reads as absent
+            // instead of relaying verbatim to the next
+            // peer, the caption discipline.
             const matchedText = fString(inner, 2);
-            if (matchedText !== undefined) {
+            if (matchedText !== undefined && matchedText.length <= media_js_1.MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(matchedText)) {
                 parsed.matchedText = matchedText;
             }
             const description = fString(inner, 5);
-            if (description !== undefined) {
+            if (description !== undefined && mediaTextInDomain(description)) {
                 parsed.description = description;
             }
             const title = fString(inner, 6);
-            if (title !== undefined) {
+            if (title !== undefined && mediaTextInDomain(title)) {
                 parsed.title = title;
             }
             const jpegThumbnail = fBytes(inner, 16);
@@ -6204,7 +6592,7 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {
             ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, 'audio')
         };
-        const seconds = fUint32(inner, 5);
+        const seconds = fSeconds(inner, 5);
         if (seconds !== undefined) {
             parsed.seconds = seconds;
         }
@@ -6216,21 +6604,26 @@ const parseCore = (fields, depth = 0) => {
         // HB-982 addendum 97: the encoder's waveform cap
         // binds on parse too — an oversize peer waveform is
         // omitted rather than relayed into a proto the
-        // encoder would refuse.
-        if (waveform !== undefined && waveform.length <= MAX_WAVEFORM_BYTES) {
+        // encoder would refuse. fix1267 (addendum 166): the
+        // floor binds too — a 0-byte waveform carries no
+        // amplitude fact and the encoder refuses empty
+        // bytes, so it reads as absent like the thumbnail
+        // floor instead of failing the whole relay.
+        if (waveform !== undefined && waveform.length > 0 && waveform.length <= MAX_WAVEFORM_BYTES) {
             parsed.waveform = waveform;
         }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { audio: parsed };
         return result;
     }
-    const videoBytes = present(9) ?? present(66);
+    const videoField9 = present(9);
+    const videoBytes = videoField9 ?? present(66);
     if (videoBytes !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(videoBytes);
         const parsed = {
             ...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, 'video')
         };
-        const seconds = fUint32(inner, 5);
+        const seconds = fSeconds(inner, 5);
         if (seconds !== undefined) {
             parsed.seconds = seconds;
         }
@@ -6252,12 +6645,22 @@ const parseCore = (fields, depth = 0) => {
         if (motionOffset !== undefined && motionOffset <= MAX_MOTION_PHOTO_OFFSET_MS) {
             parsed.motionPhotoPresentationOffsetMs = motionOffset;
         }
-        if (present(66) !== undefined) {
-            parsed.ptv = true;
+        // fix1270 (HB-729 addendum 51): ptv names the
+        // field the video was actually parsed from. A
+        // field 66 standing beside a parsed field 9 is an
+        // unparsed sibling and stamps nothing; a field 66
+        // that is the source classifies only when it
+        // yields an encodable video core, so an empty
+        // field 66 produces no ghost video content.
+        const fromPtvField = videoField9 === undefined;
+        if (!fromPtvField || (parsed.url !== '' && parsed.fileSha256 !== undefined)) {
+            if (fromPtvField) {
+                parsed.ptv = true;
+            }
+            applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
+            result.content = { video: parsed };
+            return result;
         }
-        applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
-        result.content = { video: parsed };
-        return result;
     }
     const protocol = present(12);
     if (protocol !== undefined) {
@@ -6480,13 +6883,27 @@ const parseCore = (fields, depth = 0) => {
     if (contactsArray !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(contactsArray);
         const contactEntries = fAllBytes(inner, 2);
-        checkCollectionCap(contactEntries.length, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
-        const parsed = {
-            list: contactEntries.map((cardBytes) => {
-                const card = (0, proto_js_1.readProtoFields)(cardBytes);
-                return { displayName: fString(card, 1) ?? '', vcard: fString(card, 16) ?? '' };
-            })
-        };
+        // HB-953 addendum 10: the parse mirrors the
+        // encoder's card dedupe — a card is its
+        // (displayName, vcard) pair, the first copy
+        // wins, and the cap counts unique cards
+        // instead of refusing a list the encoder
+        // builds from the same copies.
+        const seenCards = new Set();
+        const list = [];
+        for (const cardBytes of contactEntries) {
+            const card = (0, proto_js_1.readProtoFields)(cardBytes);
+            const displayName = fString(card, 1) ?? '';
+            const vcard = fString(card, 16) ?? '';
+            const cardKey = JSON.stringify([displayName, vcard]);
+            if (seenCards.has(cardKey)) {
+                continue;
+            }
+            seenCards.add(cardKey);
+            checkCollectionCap(list.length + 1, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
+            list.push({ displayName, vcard });
+        }
+        const parsed = { list };
         const displayName = fString(inner, 1);
         if (displayName !== undefined) {
             parsed.displayName = displayName;
@@ -6566,7 +6983,7 @@ const parseCore = (fields, depth = 0) => {
             const audioParsed = {
                 ...readMediaCore(audioInner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, 'audio')
             };
-            const seconds = fUint32(audioInner, 5);
+            const seconds = fSeconds(audioInner, 5);
             if (seconds !== undefined) {
                 audioParsed.seconds = seconds;
             }
@@ -6574,7 +6991,9 @@ const parseCore = (fields, depth = 0) => {
                 audioParsed.ptt = true;
             }
             const stickerAudioWaveform = fBytes(audioInner, 19);
-            if (stickerAudioWaveform !== undefined && stickerAudioWaveform.length <= MAX_WAVEFORM_BYTES) {
+            // fix1267 (HB-982 addendum 166): the 0-byte
+            // floor binds here too, the audio site's twin.
+            if (stickerAudioWaveform !== undefined && stickerAudioWaveform.length > 0 && stickerAudioWaveform.length <= MAX_WAVEFORM_BYTES) {
                 audioParsed.waveform = stickerAudioWaveform;
             }
             // HB-984 addendum 10: field 26's mere presence
@@ -6633,7 +7052,7 @@ const parseCore = (fields, depth = 0) => {
             groupJid: fString(inner, 1) ?? '',
             inviteCode: fString(inner, 2) ?? ''
         };
-        const inviteExpiration = fNum(inner, 3);
+        const inviteExpiration = fEpochSeconds(inner, 3);
         if (inviteExpiration !== undefined) {
             parsed.inviteExpiration = inviteExpiration;
         }
@@ -6914,7 +7333,7 @@ const parseCore = (fields, depth = 0) => {
             key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
             text: fString(inner, 2) ?? ''
         };
-        const senderTimestampMs = fNum(inner, 4);
+        const senderTimestampMs = fTimestampMs(inner, 4);
         if (senderTimestampMs !== undefined) {
             parsed.senderTimestampMs = senderTimestampMs;
         }
@@ -6945,6 +7364,14 @@ const parseCore = (fields, depth = 0) => {
         if (pollOptions.some((option) => option.trim().length === 0)) {
             fail('invalid-poll-options', 'every parsed poll option must be a non-blank string');
         }
+        // HB-953 addendum 10: the encoder refuses a
+        // repeated option name (its vote hash would
+        // collide with itself) — the parse refuses it
+        // beside the blank-name refusal instead of
+        // committing a poll no relay can rebuild.
+        if (new Set(pollOptions).size !== pollOptions.length) {
+            fail('invalid-poll-options', 'parsed pollCreation.options must not repeat an option name');
+        }
         const parsed = { name: pollName, options: pollOptions };
         const encKey = fBytes(inner, 1);
         if (encKey !== undefined) {
@@ -6959,8 +7386,14 @@ const parseCore = (fields, depth = 0) => {
             }
             parsed.encKey = encKey;
         }
+        // HB-1022 addendum 4: selectableCount names how
+        // many of the options may be chosen, so its
+        // domain is 1..options.length — a wire value
+        // outside it reads as absent, the addendum 2
+        // degradation, instead of committing a poll
+        // the relay refuses.
         const selectableCount = fNum(inner, 4);
-        if (selectableCount !== undefined) {
+        if (selectableCount !== undefined && selectableCount >= 1 && selectableCount <= pollOptions.length) {
             parsed.selectableCount = selectableCount;
         }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 5), depth));
@@ -6978,7 +7411,7 @@ const parseCore = (fields, depth = 0) => {
             encPayload: fBytes(vote, 1) ?? new Uint8Array(0),
             encIv: fBytes(vote, 2) ?? new Uint8Array(0)
         };
-        const senderTimestampMs = fNum(inner, 4);
+        const senderTimestampMs = fTimestampMs(inner, 4);
         if (senderTimestampMs !== undefined) {
             parsed.senderTimestampMs = senderTimestampMs;
         }
@@ -6993,8 +7426,13 @@ const parseCore = (fields, depth = 0) => {
     const scheduledCreation = present(61);
     if (scheduledCreation !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(scheduledCreation);
+        // HB-1022 addendum 6: the required timestamp
+        // takes the wire ceiling like the encoder's
+        // reqTimestampMs — past it the field degrades
+        // to 0, the absent reading, never a committed
+        // value the relay refuses.
         const parsed = {
-            scheduledTimestampMs: fNum(inner, 1) ?? 0
+            scheduledTimestampMs: fTimestampMs(inner, 1) ?? 0
         };
         const callType = fNum(inner, 2);
         if (callType === 1) {
@@ -7014,8 +7452,17 @@ const parseCore = (fields, depth = 0) => {
     if (scheduledEdit !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(scheduledEdit);
         const keyBytes = fBytes(inner, 1);
+        // HB-609 addendum 138 (fix1429): an edit without a
+        // complete target key is a ghost shape — it used
+        // to commit naming the empty key, a record the
+        // encoder refuses to relay. Refuse it here,
+        // like the type 25 arm above.
+        const editKey = keyBytes === undefined ? undefined : parseMessageKey(keyBytes);
+        if (editKey === undefined || !isCompleteMessageKey(editKey)) {
+            fail('unknown-shape', 'scheduled call edit message carried no complete target key');
+        }
         const parsed = {
-            key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' }
+            key: editKey
         };
         if (fNum(inner, 2) === 1) {
             parsed.editType = 'cancel';
@@ -7027,11 +7474,20 @@ const parseCore = (fields, depth = 0) => {
     if (pin !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(pin);
         const keyBytes = fBytes(inner, 1);
+        // HB-609 addendum 138 (fix1429): a pin without a
+        // complete target key is a ghost shape — it used
+        // to commit naming the empty key, a record the
+        // encoder refuses to relay. Refuse it here,
+        // like the type 25 arm above.
+        const pinKey = keyBytes === undefined ? undefined : parseMessageKey(keyBytes);
+        if (pinKey === undefined || !isCompleteMessageKey(pinKey)) {
+            fail('unknown-shape', 'pin message carried no complete target key');
+        }
         const parsed = {
-            key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
+            key: pinKey,
             type: fNum(inner, 2) === 2 ? 'unpin' : 'pin'
         };
-        const senderTimestampMs = fNum(inner, 3);
+        const senderTimestampMs = fTimestampMs(inner, 3);
         if (senderTimestampMs !== undefined) {
             parsed.senderTimestampMs = senderTimestampMs;
         }
@@ -7041,15 +7497,19 @@ const parseCore = (fields, depth = 0) => {
     const event = present(75);
     if (event !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(event);
+        // HB-1022 addendum 6: the required start takes
+        // the wire ceiling like the encoder's
+        // reqTimestampMs — past it the field degrades
+        // to 0, the absent reading.
         const parsed = {
             name: fString(inner, 3) ?? '',
-            startTime: fNum(inner, 7) ?? 0
+            startTime: fTimestampMs(inner, 7) ?? 0
         };
         const description = fString(inner, 4);
         if (description !== undefined) {
             parsed.description = description;
         }
-        const endTime = fNum(inner, 8);
+        const endTime = fTimestampMs(inner, 8);
         // HB-974 addendum 9: an end before its start is not
         // an event window — on the parse side it is omitted,
         // never committed as a fact the encoder would refuse
@@ -7139,6 +7599,14 @@ const parseCore = (fields, depth = 0) => {
         if (videoCount !== undefined) {
             parsed.expectedVideoCount = videoCount;
         }
+        // HB-609 addendum 138 (fix1429): an album header
+        // with neither expected count is a ghost shape —
+        // it used to commit as an empty album record the
+        // encoder refuses to relay ('invalid-album').
+        // Refuse it here, like the type 25 arm above.
+        if (imageCount === undefined && videoCount === undefined) {
+            fail('unknown-shape', 'album message carried no expected counts');
+        }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { album: parsed };
         return result;
@@ -7147,37 +7615,80 @@ const parseCore = (fields, depth = 0) => {
     if (stickerPack !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(stickerPack);
         const stickerEntries = fAllBytes(inner, 4);
-        checkCollectionCap(stickerEntries.length, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers');
+        // HB-953 addendum 9: the parse mirrors the
+        // encoder's dedupe in the encoder's order —
+        // emojis dedupe first-wins before their caps
+        // (a repeated emoji is one emoji, not cap
+        // spent 65 times), then stickers dedupe by
+        // the encoder's key before the sticker cap.
+        // Counting raw entries refused packs the
+        // encoder builds and committed duplicates
+        // the relay silently rewrote.
         let parsedEmojiTotal = 0;
+        const parsedStickers = [];
+        const seenStickers = new Set();
+        for (const stickerBytes of stickerEntries) {
+            const stickerFields = (0, proto_js_1.readProtoFields)(stickerBytes);
+            const entry = {};
+            const fileName = fString(stickerFields, 1);
+            if (fileName !== undefined) {
+                // HB-1018 addendum 110: the parse side of
+                // the plain-name domain — a traversal or
+                // control-bearing wire name normalises
+                // like a document's, so the surfaced pack
+                // is storable and relayable.
+                entry.fileName = parseMediaFileName(fileName);
+            }
+            if (fBool(stickerFields, 2) === true) {
+                entry.isAnimated = true;
+            }
+            const seenEmojis = new Set();
+            const emojis = [];
+            for (const emojiBytes of fAllBytes(stickerFields, 3)) {
+                const emoji = new TextDecoder().decode(emojiBytes);
+                if (seenEmojis.has(emoji)) {
+                    continue;
+                }
+                seenEmojis.add(emoji);
+                emojis.push(emoji);
+            }
+            checkCollectionCap(emojis.length, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis');
+            parsedEmojiTotal += emojis.length;
+            checkCollectionCap(parsedEmojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total');
+            if (emojis.length > 0) {
+                entry.emojis = emojis;
+            }
+            // The encoder's sticker key: the file name
+            // when one is stated, else the hash of the
+            // sticker's encoded bytes — rebuilt here
+            // from the parsed entry exactly as the
+            // relay re-encodes it.
+            let stickerKey;
+            if (entry.fileName !== undefined) {
+                stickerKey = `name:${entry.fileName}`;
+            }
+            else {
+                const stickerWriter = new proto_js_1.ProtoWriter();
+                if (entry.isAnimated === true) {
+                    stickerWriter.boolField(2, true);
+                }
+                for (const emoji of emojis) {
+                    stickerWriter.stringField(3, emoji);
+                }
+                stickerKey = `bytes:${sha256BytesHex(stickerWriter.finish())}`;
+            }
+            if (seenStickers.has(stickerKey)) {
+                continue;
+            }
+            seenStickers.add(stickerKey);
+            checkCollectionCap(parsedStickers.length + 1, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers');
+            parsedStickers.push(entry);
+        }
         const parsed = {
             stickerPackId: fString(inner, 1) ?? '',
             name: fString(inner, 2) ?? '',
             publisher: fString(inner, 3) ?? '',
-            stickers: stickerEntries.map((stickerBytes) => {
-                const stickerFields = (0, proto_js_1.readProtoFields)(stickerBytes);
-                const entry = {};
-                const fileName = fString(stickerFields, 1);
-                if (fileName !== undefined) {
-                    // HB-1018 addendum 110: the parse side of
-                    // the plain-name domain — a traversal or
-                    // control-bearing wire name normalises
-                    // like a document's, so the surfaced pack
-                    // is storable and relayable.
-                    entry.fileName = parseMediaFileName(fileName);
-                }
-                if (fBool(stickerFields, 2) === true) {
-                    entry.isAnimated = true;
-                }
-                const emojiEntries = fAllBytes(stickerFields, 3);
-                checkCollectionCap(emojiEntries.length, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis');
-                parsedEmojiTotal += emojiEntries.length;
-                checkCollectionCap(parsedEmojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total');
-                const emojis = emojiEntries.map((emoji) => new TextDecoder().decode(emoji));
-                if (emojis.length > 0) {
-                    entry.emojis = emojis;
-                }
-                return entry;
-            })
+            stickers: parsedStickers
         };
         // HB-974 addendum 64 / HB-982 addendum 152 /
         // HB-1018 addendum 110: the parse normalises the
@@ -7266,17 +7777,31 @@ const parseCore = (fields, depth = 0) => {
     if (pollResult !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(pollResult);
         const voteEntries = fAllBytes(inner, 2);
-        if (voteEntries.length > MAX_POLL_RESULT_VOTES) {
-            fail('invalid-poll-result', `a parsed pollResult carries at most ${MAX_POLL_RESULT_VOTES} votes, got ${voteEntries.length}`, {
-                count: voteEntries.length
-            });
+        // HB-953 addendum 10: the parse mirrors the
+        // encoder's vote dedupe — the first row for
+        // an option name wins and a duplicate spends
+        // no cap, instead of the raw count refusing
+        // a result the encoder builds or the relay
+        // silently dropping the later count.
+        const seenVoteOptions = new Set();
+        const votes = [];
+        for (const voteBytes of voteEntries) {
+            const vote = (0, proto_js_1.readProtoFields)(voteBytes);
+            const optionName = fString(vote, 1) ?? '';
+            if (seenVoteOptions.has(optionName)) {
+                continue;
+            }
+            seenVoteOptions.add(optionName);
+            if (votes.length + 1 > MAX_POLL_RESULT_VOTES) {
+                fail('invalid-poll-result', `a parsed pollResult carries at most ${MAX_POLL_RESULT_VOTES} votes, got ${votes.length + 1}`, {
+                    count: votes.length + 1
+                });
+            }
+            votes.push({ optionName, count: fNum(vote, 2) ?? 0 });
         }
         const parsed = {
             name: fString(inner, 1) ?? '',
-            votes: voteEntries.map((voteBytes) => {
-                const vote = (0, proto_js_1.readProtoFields)(voteBytes);
-                return { optionName: fString(vote, 1) ?? '', count: fNum(vote, 2) ?? 0 };
-            })
+            votes
         };
         applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth));
         result.content = { pollResult: parsed };
@@ -7535,7 +8060,13 @@ const parseCore = (fields, depth = 0) => {
     const statusLinkPreview = present(130);
     if (statusLinkPreview !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(statusLinkPreview);
-        result.content = { statusLinkPreview: { style: fNum(inner, 1) ?? 0 } };
+        // HB-1022 addendum 5: style is a recorded enum
+        // (0..3) the encoder requires — a wire value
+        // outside it reads as the absent default 0
+        // instead of committing a preview no relay can
+        // rebuild.
+        const style = fNum(inner, 1);
+        result.content = { statusLinkPreview: { style: style !== undefined && style <= 3 ? style : 0 } };
         return result;
     }
     const botPlatformRegistrationSuccess = present(131);
@@ -7567,7 +8098,7 @@ const parseCore = (fields, depth = 0) => {
         if (caption !== undefined) {
             parsed.caption = caption;
         }
-        const inviteExpiration = fNum(inner, 5);
+        const inviteExpiration = fEpochSeconds(inner, 5);
         if (inviteExpiration !== undefined) {
             parsed.inviteExpiration = inviteExpiration;
         }
@@ -7587,8 +8118,12 @@ const parseCore = (fields, depth = 0) => {
         if (originalKeyBytes !== undefined) {
             parsed.originalMessageKey = parseMessageKey(originalKeyBytes);
         }
+        // HB-1022 addendum 5: type is a recorded enum
+        // (0..4) — a wire value outside it reads as
+        // absent instead of committing a notification
+        // the relay refuses.
         const type = fNum(inner, 3);
-        if (type !== undefined) {
+        if (type !== undefined && type <= 4) {
             parsed.type = type;
         }
         result.content = { statusNotification: parsed };
@@ -7598,8 +8133,12 @@ const parseCore = (fields, depth = 0) => {
     if (statusQuoted !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(statusQuoted);
         const parsed = {};
+        // HB-1022 addendum 5: the only recorded type
+        // value is 1 — any other wire value (0
+        // included) reads as absent instead of
+        // committing a quote the relay refuses.
         const type = fNum(inner, 1);
-        if (type !== undefined) {
+        if (type === 1) {
             parsed.type = type;
         }
         const text = fString(inner, 2);
@@ -7629,8 +8168,12 @@ const parseCore = (fields, depth = 0) => {
         if (stickerKey !== undefined) {
             parsed.stickerKey = stickerKey;
         }
+        // HB-1022 addendum 5: type is a recorded enum
+        // (0..1) — a wire value outside it reads as
+        // absent instead of committing an interaction
+        // the relay refuses.
         const type = fNum(inner, 3);
-        if (type !== undefined) {
+        if (type !== undefined && type <= 1) {
             parsed.type = type;
         }
         result.content = { statusStickerInteraction: parsed };
@@ -7693,6 +8236,15 @@ const parseMessageProto = (bytes, depth = 0) => {
     // the intrinsic subarray so every downstream read sees
     // the same true bytes.
     const snapshot = new Uint8Array(bytes);
+    // fix1361 (HB-982 addendum 173): the total proto cap
+    // binds at parse like it binds at build — a 3 MB proto
+    // parsed whole past the 2 MiB build ceiling and
+    // committed a record no relay could rebuild.
+    if (snapshot.byteLength > exports.MAX_MESSAGE_PROTO_BYTES) {
+        fail('message-too-large', `the parsed message exceeds the ${exports.MAX_MESSAGE_PROTO_BYTES}-byte message cap`, {
+            length: snapshot.byteLength
+        });
+    }
     const fields = (0, proto_js_1.readProtoFields)(snapshot);
     // Own-device copy envelope (HB-1057): field 31 wraps the
     // message one of our devices sent, naming the destination
@@ -7741,7 +8293,55 @@ const parseMessageProto = (bytes, depth = 0) => {
             return parsed;
         }
     }
+    // Group status wrapper (HB-795 addenda 87/89): field 103
+    // carries the inner post message at its field 1. Unwrap
+    // it like the wrappers above and surface the mark; the
+    // message context info (field 35) sits OUTSIDE the
+    // wrapper, so the outer fields' context is applied to
+    // the unwrapped parse below. The content value itself
+    // takes the mark too, so a relay rebuilds the wrapper
+    // from the content alone (invariant D).
+    const groupStatusWrapped = fBytes(fields, exports.GROUP_STATUS_WRAPPER_FIELD);
+    if (groupStatusWrapped !== undefined) {
+        const inner = fBytes((0, proto_js_1.readProtoFields)(groupStatusWrapped), 1);
+        if (inner === undefined) {
+            fail('invalid-group-status', 'group status wrapper carries no inner message');
+        }
+        const parsed = (0, exports.parseMessageProto)(inner, depth + 1);
+        parsed.groupStatus = true;
+        try {
+            const kind = (0, exports.contentKindOf)(parsed.content);
+            const record = parsed.content;
+            const slot = record[kind];
+            if (slot !== null && typeof slot === 'object') {
+                ;
+                slot['groupStatus'] = true;
+            }
+            else if (typeof slot === 'string') {
+                record['groupStatus'] = true;
+            }
+        }
+        catch {
+            // The mark stands on the parse result; a content
+            // value that cannot take it still relays through
+            // the parsed mark the relay path threads.
+        }
+        applyMessageContextInfo(parsed, fields);
+        return parsed;
+    }
     const parsed = parseCore(fields, depth);
+    applyMessageContextInfo(parsed, fields);
+    return parsed;
+};
+exports.parseMessageProto = parseMessageProto;
+/**
+ * Apply the outer message context info (Message field 35:
+ * the messageSecret stamp, the association, the bot
+ * metadata label) to a parsed message. Shared by the plain
+ * parse and the group-status unwrap, whose wrapper keeps
+ * this context outside itself (HB-795 addendum 89).
+ */
+const applyMessageContextInfo = (parsed, fields) => {
     const contextInfoBytes = fBytes(fields, 35);
     if (contextInfoBytes !== undefined) {
         const contextInfo = (0, proto_js_1.readProtoFields)(contextInfoBytes);
@@ -7792,7 +8392,5 @@ const parseMessageProto = (bytes, depth = 0) => {
             }
         }
     }
-    return parsed;
 };
-exports.parseMessageProto = parseMessageProto;
 //# sourceMappingURL=message-proto.js.map

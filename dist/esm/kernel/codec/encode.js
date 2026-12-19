@@ -116,28 +116,32 @@ const writeString = (writer, value) => {
         writeRawString(writer, value);
         return;
     }
-    // HB-1035 addendum 32: a bare server address encodes as
-    // a JID pair with an empty user (fa 00 03 for the main
-    // server) — the donor form diag. 11 proved the server
-    // accepts without regression (syncd resolved, offline
-    // batch delivered). This supersedes addendum 14's
-    // token-only reading; the ping hypothesis itself was
-    // refuted by addendum 38, the form lands as donor
-    // alignment. Both spellings ('s.whatsapp.net' and
-    // '@s.whatsapp.net') encode identically.
-    const serverAddress = parseServerAddress(value) ?? parseServerAddress(`@${value}`);
-    if (serverAddress) {
-        writer.byte(TAG.JID_PAIR);
-        writer.byte(TAG.LIST_EMPTY);
-        writeServerName(writer, serverAddress);
-        return;
-    }
+    // HB-1035 addendum 54: the bare server address encodes as
+    // its dictionary token (03 for the main server), the form
+    // the donor encoder actually emits — its writeString checks
+    // the token dictionary before the JID path, so
+    // 's.whatsapp.net' never reaches writeJid. Addendum 32's
+    // JID-pair form (fa 00 03) decodes server-side to an
+    // empty-user JID, and the server's ping handler — the one
+    // iq handler keyed on the exact 'to' string — drops it
+    // silently: every diag since addendum 32 showed all iqs
+    // resolved except ping, with the session closed at the
+    // ~50s establishment deadline (diag.17/18 field captures).
+    // The '@s.whatsapp.net' spelling has no token and keeps
+    // the JID-pair form, matching the donor's jid path.
     const token = lookupToken(value);
     if (token) {
         if (token.dict !== undefined) {
             writer.byte(TAG.DICTIONARY_0 + token.dict);
         }
         writer.byte(token.index);
+        return;
+    }
+    const serverAddress = parseServerAddress(value) ?? parseServerAddress(`@${value}`);
+    if (serverAddress) {
+        writer.byte(TAG.JID_PAIR);
+        writer.byte(TAG.LIST_EMPTY);
+        writeServerName(writer, serverAddress);
         return;
     }
     if (value.length <= TAG.PACKED_MAX && NIBBLE_CHARS.test(value)) {

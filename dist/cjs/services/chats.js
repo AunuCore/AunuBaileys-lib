@@ -13,12 +13,13 @@
 // buildDirectChatThemeContent below, which a host sends through the
 // messages service like any other content.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TcTokenManager = exports.isTcTokenTimestampLive = exports.isTcTokenRegularUser = exports.MAX_TC_TOKEN_INDEX_ENTRIES = exports.MAX_TC_TOKEN_NODES_EXAMINED = exports.MAX_TC_TOKEN_BYTES = exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS = exports.TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = exports.TC_TOKEN_BUCKET_SECONDS = exports.TC_TOKEN_INDEX_KEY = exports.TC_TOKEN_NAMESPACE = exports.ChatsService = void 0;
+exports.TcTokenManager = exports.isTcTokenTimestampLive = exports.isTcTokenRegularUser = exports.MAX_TC_TOKEN_INDEX_ENTRIES = exports.MAX_TC_TOKEN_NODES_EXAMINED = exports.MAX_TC_TOKEN_BYTES = exports.MAX_TC_TOKEN_PEER_QUEUE_DEPTH = exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS = exports.TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = exports.TC_TOKEN_BUCKET_SECONDS = exports.TC_TOKEN_INDEX_KEY = exports.TC_TOKEN_NAMESPACE = exports.ChatsService = void 0;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const tokens_js_1 = require("../kernel/codec/tokens.js");
 const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
+const stored_json_js_1 = require("../kernel/stored-json.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const proto_js_1 = require("../kernel/session/proto.js");
 const appstate_js_1 = require("./appstate.js");
@@ -268,7 +269,7 @@ const rejectUnknownThemeKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            throw new errors_js_1.KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key });
+            throw new errors_js_1.KernelError('service/invalid-request', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
         }
     }
 };
@@ -367,6 +368,8 @@ class ChatsService {
      * raw after the patch had already landed.
      */
     busEmit;
+    /** HB-795 addendum 93: the pinned chat-secret purge hook, snapshotted like the emit slot. */
+    purgeChatSecretsHook;
     /**
      * HB-631 addendum 4: the disposed latch. dispose() was a
      * no-op — patches still departed and emits still published
@@ -403,7 +406,13 @@ class ChatsService {
             throw new errors_js_1.KernelError('service/disposed', 'the chats service was disposed', {});
         }
     }
-    constructor(port, bus, patcher) {
+    constructor(port, bus, patcher, 
+    // HB-795 addendum 93: the chat-clear secret purge
+    // hook — clearing or deleting a chat must purge its
+    // retained message secrets, or the records outlive
+    // the chat on disk. Optional: a host without secret
+    // retention wires nothing.
+    hooks) {
         this.bus = bus;
         // HB-975 addendum 25: the constructor validated nothing —
         // an array port/bus/patcher constructed cleanly and the
@@ -447,8 +456,43 @@ class ChatsService {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
         }
+        if (hooks !== undefined) {
+            if (!isRecordValue(hooks)) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService hooks must be an object', {});
+            }
+            let purgeSlot;
+            try {
+                purgeSlot = hooks.purgeChatSecrets;
+            }
+            catch {
+                throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService hooks.purgeChatSecrets could not be read', {});
+            }
+            if (purgeSlot !== undefined) {
+                if (typeof purgeSlot !== 'function' || !isLiveCallable(purgeSlot)) {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService hooks.purgeChatSecrets must be a function', {});
+                }
+                this.purgeChatSecretsHook = purgeSlot.bind(hooks);
+            }
+        }
         this.ownsPatcher = patcher === undefined;
         this.patcher = patcher ?? new appstate_js_1.AppStatePatcher(port);
+    }
+    // HB-795 addendum 93: purge the chat's retained message
+    // secrets after its clear/delete patch landed. The patch
+    // already departed, so a purge failure surfaces as its
+    // own structured error — the caller can retry the purge
+    // (it is idempotent) instead of believing the secrets
+    // are gone.
+    async purgeChatSecrets(chatId) {
+        if (this.purgeChatSecretsHook === undefined) {
+            return;
+        }
+        try {
+            await this.purgeChatSecretsHook(chatId);
+        }
+        catch (err) {
+            throw new errors_js_1.KernelError('service/store-failed', `chatModify: purging the retained message secrets of the cleared chat failed: ${(0, errors_js_1.safeErrorMessage)(err)}`, { chatId });
+        }
     }
     start() {
         // HB-631 addendum 14: only a revive moves the epoch —
@@ -571,7 +615,7 @@ class ChatsService {
         }
         for (const key of modKeys) {
             if (key !== 'archive' && key !== 'pin' && key !== 'mute' && key !== 'markRead' && key !== 'delete' && key !== 'clear' && key !== 'star') {
-                throw new errors_js_1.KernelError('service/invalid-request', `chatModify received an unrecognised modification key: ${key}`, { key });
+                throw new errors_js_1.KernelError('service/invalid-request', `chatModify received an unrecognised modification key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
             }
         }
         // A modification object may carry several keys at once; each one
@@ -643,6 +687,13 @@ class ChatsService {
         if (deleteValue === true && clearValue === true) {
             throw new errors_js_1.KernelError('service/invalid-request', 'chatModify delete and clear cannot be combined in one modification', {});
         }
+        // fix1308: delete+star is the addendum-48 combination
+        // one branch later — the star patch ran after the
+        // delete and announced an update on a chat the same
+        // call deleted. Refuse the combination up front.
+        if (deleteValue === true && starRaw !== undefined) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'chatModify delete and star cannot be combined in one modification', {});
+        }
         let star;
         if (starRaw !== undefined) {
             // HB-758 / HB-729 add. 2 / add. 3: the whole star payload is
@@ -671,7 +722,7 @@ class ChatsService {
             }
             for (const key of starKeys) {
                 if (key !== 'messageId' && key !== 'starred' && key !== 'fromMe' && key !== 'participant') {
-                    throw new errors_js_1.KernelError('service/invalid-request', `chatModify star received an unrecognised key: ${key}`, { key });
+                    throw new errors_js_1.KernelError('service/invalid-request', `chatModify star received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
                 }
             }
             // HB-1004 addendum 123: same guarded read for the star
@@ -787,6 +838,9 @@ class ChatsService {
                 // The deleteChat patch is the recorded wire path for a chat
                 // leaving the list: announce it as a deletion, not an update.
                 this.emitEvent('chats.delete', { ids: [chatId] }, epochAtSend);
+                // HB-795 addendum 93: a deleted chat's retained
+                // message secrets purge with it.
+                await this.purgeChatSecrets(chatId);
             }
             applied = true;
         }
@@ -803,6 +857,9 @@ class ChatsService {
                 actionInner: new Uint8Array(0)
             }, epochAtSend);
             this.emitEvent('chats.update', { chats: [{ id: chatId, cleared: true }] }, epochAtSend);
+            // HB-795 addendum 93: a cleared chat's retained
+            // message secrets purge with the clear.
+            await this.purgeChatSecrets(chatId);
             applied = true;
         }
         if (star !== undefined) {
@@ -959,7 +1016,12 @@ class ChatsService {
                 // the domain — a ghost favorite id refuses
                 // before any patch is built.
                 const chatId = canonicalChatId(jid);
-                if (seenFavorites.has(chatId)) {
+                // HB-795 addendum 79: the dedupe key folds
+                // the hosted class — one chat listed plain
+                // and hosted patched and emitted twice and
+                // spent the total cap on the twin. The
+                // first stated form patches.
+                if (seenFavorites.has((0, identity_js_1.userIdentityKeyOf)(chatId))) {
                     continue;
                 }
                 if (jidList.length >= MAX_FAVORITES_TOTAL) {
@@ -968,7 +1030,7 @@ class ChatsService {
                         max: MAX_FAVORITES_TOTAL
                     });
                 }
-                seenFavorites.add(chatId);
+                seenFavorites.add((0, identity_js_1.userIdentityKeyOf)(chatId));
                 jidList.push(chatId);
             }
         }
@@ -1114,6 +1176,8 @@ exports.TC_TOKEN_BUCKET_SECONDS = 604_800;
 exports.TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = exports.TC_TOKEN_BUCKET_SECONDS;
 /** HB-1069 addendum 2: distinct peers with tc-token work in flight (locks and issuances). */
 exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS = 256;
+/** HB-1069 addendum 9 (fix1347): operations queued behind one peer's tc-token lock, the running head included. */
+exports.MAX_TC_TOKEN_PEER_QUEUE_DEPTH = 32;
 /** HB-1069: longest token bytes stored or attached. */
 exports.MAX_TC_TOKEN_BYTES = 8192;
 /** HB-1069: token nodes one issuance result examines. */
@@ -1132,7 +1196,20 @@ const canonicalTcUserAddressOf = (value) => {
         return undefined;
     }
     const parsed = (0, jid_js_1.parseJid)(value);
-    return parsed !== undefined && TC_TOKEN_CANONICAL_USERPART.test(parsed.user) ? `${parsed.user}@${parsed.server}` : undefined;
+    if (parsed === undefined || !TC_TOKEN_CANONICAL_USERPART.test(parsed.user)) {
+        return undefined;
+    }
+    // HB-1069 addendum 10 (fix1371): the hosted and plain
+    // spellings are one address class, but keeping the
+    // server verbatim split them into two storage and
+    // binding identities — an issuance answer naming the
+    // peer in hosted form was discarded as another peer,
+    // and a token stored under the hosted form was
+    // unreadable from the plain form. The canonical
+    // address folds hosted into its plain class, so
+    // storage, binding and reads all name one peer.
+    const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
+    return `${parsed.user}@${server}`;
 };
 /**
  * HB-1069: the regular-user gate — PN/LID/hosted user domains
@@ -1197,6 +1274,15 @@ const decodeTcTokenEntry = (raw, nowSeconds) => {
     if (raw === undefined || raw.length === 0 || raw.length > 65_536) {
         return undefined;
     }
+    // HB-1015 addendum 42: duplicate-key text is foreign
+    // or corrupt by construction (the writer stringifies
+    // each key once) — a last-wins parse read the second
+    // token and let an expired-then-live timestamp pair
+    // resurrect an expired token. Unreadable, like every
+    // other malformed entry here; never throws.
+    if ((0, stored_json_js_1.storedJsonHasDuplicateKeys)(raw)) {
+        return undefined;
+    }
     let parsed;
     try {
         parsed = JSON.parse(raw);
@@ -1219,6 +1305,10 @@ const decodeTcTokenEntry = (raw, nowSeconds) => {
     const senderTimestamp = strictTcTimestamp(parsed['senderTimestamp'], nowSeconds);
     if (senderTimestamp !== undefined) {
         entry.senderTimestamp = senderTimestamp;
+    }
+    const issuanceAttemptTimestamp = strictTcTimestamp(parsed['issuanceAttemptTimestamp'], nowSeconds);
+    if (issuanceAttemptTimestamp !== undefined) {
+        entry.issuanceAttemptTimestamp = issuanceAttemptTimestamp;
     }
     return entry;
 };
@@ -1259,6 +1349,7 @@ class TcTokenManager {
     resolveStorageJid;
     resolveIssuanceJid;
     issueToLid;
+    storeTimeoutMs;
     inFlight = new Map();
     // HB-1069 addendum 2: the read-modify-write cycles
     // (entry store, expiry clear, index update) serialize
@@ -1266,6 +1357,13 @@ class TcTokenManager {
     // used to lose index entries and let an older token
     // overwrite a newer one.
     peerLocks = new Map();
+    // fix1347 (HB-1069 addendum 9): depth of each peer's
+    // lock chain, the running head included. The peer-count
+    // cap alone left one peer's chain unbounded — a store
+    // operation that never settles parked every later
+    // same-peer call as a retained promise node with no
+    // structured refusal.
+    peerLockDepths = new Map();
     indexLock = Promise.resolve();
     async withPeerLock(storageJid, run) {
         if (!this.peerLocks.has(storageJid) && this.peerLocks.size >= exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
@@ -1273,6 +1371,13 @@ class TcTokenManager {
                 limit: exports.MAX_TC_TOKEN_IN_FLIGHT_PEERS
             });
         }
+        const depth = this.peerLockDepths.get(storageJid) ?? 0;
+        if (depth >= exports.MAX_TC_TOKEN_PEER_QUEUE_DEPTH) {
+            throw new errors_js_1.KernelError('service/send-failed', 'too many tc-token operations already queued for this peer', {
+                limit: exports.MAX_TC_TOKEN_PEER_QUEUE_DEPTH
+            });
+        }
+        this.peerLockDepths.set(storageJid, depth + 1);
         const previous = this.peerLocks.get(storageJid) ?? Promise.resolve();
         const settled = previous.then(() => run(), () => run());
         const tracked = settled.then(() => undefined, () => undefined);
@@ -1281,6 +1386,13 @@ class TcTokenManager {
             return await settled;
         }
         finally {
+            const remaining = (this.peerLockDepths.get(storageJid) ?? 1) - 1;
+            if (remaining <= 0) {
+                this.peerLockDepths.delete(storageJid);
+            }
+            else {
+                this.peerLockDepths.set(storageJid, remaining);
+            }
             if (this.peerLocks.get(storageJid) === tracked) {
                 this.peerLocks.delete(storageJid);
             }
@@ -1309,6 +1421,7 @@ class TcTokenManager {
         let resolveStorageJid;
         let resolveIssuanceJid;
         let issueToLid;
+        let storeTimeoutMs;
         try {
             depKeys = Object.keys(deps);
             const record = deps;
@@ -1318,6 +1431,7 @@ class TcTokenManager {
             resolveStorageJid = record['resolveStorageJid'];
             resolveIssuanceJid = record['resolveIssuanceJid'];
             issueToLid = record['issueToLid'];
+            storeTimeoutMs = record['storeTimeoutMs'];
         }
         catch {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager deps could not be read', {});
@@ -1328,8 +1442,9 @@ class TcTokenManager {
                 key !== 'now' &&
                 key !== 'resolveStorageJid' &&
                 key !== 'resolveIssuanceJid' &&
-                key !== 'issueToLid') {
-                throw new errors_js_1.KernelError('service/invalid-request', `TcTokenManager received an unrecognised deps key: ${key}`, { key });
+                key !== 'issueToLid' &&
+                key !== 'storeTimeoutMs') {
+                throw new errors_js_1.KernelError('service/invalid-request', `TcTokenManager received an unrecognised deps key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
             }
         }
         const readStoreSlot = (name) => {
@@ -1367,6 +1482,10 @@ class TcTokenManager {
         if (issueToLid !== undefined && typeof issueToLid !== 'boolean') {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager issueToLid must be a boolean when supplied', {});
         }
+        if (storeTimeoutMs !== undefined &&
+            (typeof storeTimeoutMs !== 'number' || !Number.isFinite(storeTimeoutMs) || storeTimeoutMs <= 0)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager storeTimeoutMs must be a positive finite number when supplied', {});
+        }
         // HB-1004 addendum 311: the validated snapshot is
         // what the manager keeps — the slots are bound to
         // the deps record so a later flip cannot retarget
@@ -1383,6 +1502,31 @@ class TcTokenManager {
             throw new errors_js_1.KernelError('service/invalid-request', 'TcTokenManager dep slots could not be bound', {});
         }
         this.issueToLid = issueToLid ?? false;
+        this.storeTimeoutMs = Math.min(Math.trunc(storeTimeoutMs ?? 30_000), 2_147_483_647);
+    }
+    // fix1309: every store call races a bound — one store
+    // write that never settles used to hold the single index
+    // chain (and its peer lock) forever, wedging every peer
+    // behind it. The timeout refuses structured and frees
+    // both chains; the late write, if it ever lands, is the
+    // store's own idempotent entry/index write.
+    async boundedStore(call) {
+        let timer;
+        try {
+            return await Promise.race([
+                (0, thenable_js_1.adoptThenable)(call()),
+                new Promise((_resolve, reject) => {
+                    timer = setTimeout(() => {
+                        reject(new errors_js_1.KernelError('service/send-failed', 'the tc-token store did not settle within its bound', {}));
+                    }, this.storeTimeoutMs);
+                })
+            ]);
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+        }
     }
     nowSeconds() {
         // HB-1004 addendum 320: the clock port was read
@@ -1438,7 +1582,7 @@ class TcTokenManager {
     }
     async readStoredEntry(storageJid) {
         try {
-            return decodeTcTokenEntry(await (0, thenable_js_1.adoptThenable)(this.storeGet(this.storageKey(storageJid))), this.nowSeconds());
+            return decodeTcTokenEntry(await this.boundedStore(() => this.storeGet(this.storageKey(storageJid))), this.nowSeconds());
         }
         catch {
             return undefined;
@@ -1459,7 +1603,7 @@ class TcTokenManager {
     async readStoredEntryForWrite(storageJid) {
         let raw;
         try {
-            raw = await (0, thenable_js_1.adoptThenable)(this.storeGet(this.storageKey(storageJid)));
+            raw = await this.boundedStore(() => this.storeGet(this.storageKey(storageJid)));
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -1476,7 +1620,7 @@ class TcTokenManager {
     }
     async writeStoredEntry(storageJid, entry) {
         try {
-            await (0, thenable_js_1.adoptThenable)(this.storeSet(this.storageKey(storageJid), encodeTcTokenEntry(entry)));
+            await this.boundedStore(() => this.storeSet(this.storageKey(storageJid), encodeTcTokenEntry(entry)));
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -1501,7 +1645,7 @@ class TcTokenManager {
         // corrupt stored index still reads as absent.
         let raw;
         try {
-            raw = await (0, thenable_js_1.adoptThenable)(this.storeGet(this.storageKey(exports.TC_TOKEN_INDEX_KEY)));
+            raw = await this.boundedStore(() => this.storeGet(this.storageKey(exports.TC_TOKEN_INDEX_KEY)));
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -1539,7 +1683,7 @@ class TcTokenManager {
             index.shift();
         }
         try {
-            await (0, thenable_js_1.adoptThenable)(this.storeSet(this.storageKey(exports.TC_TOKEN_INDEX_KEY), JSON.stringify(index)));
+            await this.boundedStore(() => this.storeSet(this.storageKey(exports.TC_TOKEN_INDEX_KEY), JSON.stringify(index)));
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -1596,9 +1740,16 @@ class TcTokenManager {
                                 };
                             }
                         }
-                        // Clear the token, preserve the sender timestamp.
+                        // Clear the token, preserve the sender timestamp
+                        // and the issuance attempt marker (HB-1069
+                        // addendum 12): dropping the marker here would
+                        // revive the tokenless re-query loop the
+                        // marker exists to bound.
                         await this.writeStoredEntry(storageJid, {
-                            ...(reread?.senderTimestamp !== undefined ? { senderTimestamp: reread.senderTimestamp } : {})
+                            ...(reread?.senderTimestamp !== undefined ? { senderTimestamp: reread.senderTimestamp } : {}),
+                            ...(reread?.issuanceAttemptTimestamp !== undefined
+                                ? { issuanceAttemptTimestamp: reread.issuanceAttemptTimestamp }
+                                : {})
                         });
                         return undefined;
                     });
@@ -1660,8 +1811,17 @@ class TcTokenManager {
             if (tag !== 'token' || (0, iq_js_1.attrOf)(tokenNode, 'type') !== tokens_js_1.TC_TOKEN_TYPE_TRUSTED_CONTACT) {
                 continue;
             }
-            const timestamp = strictTcTimestamp((0, iq_js_1.attrOf)(tokenNode, 't'), this.nowSeconds());
-            if (timestamp === undefined) {
+            const nowSeconds = this.nowSeconds();
+            const timestamp = strictTcTimestamp((0, iq_js_1.attrOf)(tokenNode, 't'), nowSeconds);
+            // HB-1069 addendum 11 (fix1439): the strict
+            // domain alone accepted a token already outside
+            // the four-bucket live window — the store
+            // reported success for a token that could never
+            // attach, and its old timestamp then regressed
+            // senderTimestamp below. The store refuses a
+            // non-live timestamp, the same judgement the
+            // attach side makes (addendum 5).
+            if (timestamp === undefined || !(0, exports.isTcTokenTimestampLive)(timestamp, nowSeconds)) {
                 continue;
             }
             // HB-1069 addendum 6 (fix1238): bind the token
@@ -1710,10 +1870,22 @@ class TcTokenManager {
                 if (existing?.timestamp !== undefined && existing.timestamp > timestamp) {
                     return false;
                 }
+                // HB-1069 addendum 11 (fix1439):
+                // senderTimestamp never regresses. The
+                // newer-wins gate above compares token
+                // timestamps only, so a stored entry whose
+                // timestamp was cleared while a newer
+                // senderTimestamp survived let an older
+                // token write senderTimestamp backwards —
+                // and a regressed senderTimestamp makes
+                // issuance fall due again at once.
                 await this.writeStoredEntry(storageJid, {
                     token: bytesToBase64(bytes),
                     timestamp,
-                    senderTimestamp: timestamp
+                    senderTimestamp: existing?.senderTimestamp !== undefined ? Math.max(existing.senderTimestamp, timestamp) : timestamp,
+                    ...(existing?.issuanceAttemptTimestamp !== undefined
+                        ? { issuanceAttemptTimestamp: existing.issuanceAttemptTimestamp }
+                        : {})
                 });
                 await this.updateIndex(storageJid);
                 return true;
@@ -1757,12 +1929,44 @@ class TcTokenManager {
             this.inFlight.delete(storageJid);
         }
     }
+    // HB-1069 addendum 12 (fix1465): record that a
+    // completed issuance query ran at nowSeconds. The
+    // marker is separate from senderTimestamp and never
+    // regresses, so one bucket's issuance — above all a
+    // tokenless answer, which advances nothing else —
+    // cannot be re-queried until the next bucket. The
+    // write preserves whatever token state is stored;
+    // a failed write-path read refuses the write like
+    // every other write here (addendum 4).
+    async recordIssuanceAttempt(storageJid, nowSeconds) {
+        await this.withPeerLock(storageJid, async () => {
+            const existing = await this.readStoredEntryForWrite(storageJid);
+            await this.writeStoredEntry(storageJid, {
+                ...(existing?.token !== undefined ? { token: existing.token } : {}),
+                ...(existing?.timestamp !== undefined ? { timestamp: existing.timestamp } : {}),
+                ...(existing?.senderTimestamp !== undefined ? { senderTimestamp: existing.senderTimestamp } : {}),
+                issuanceAttemptTimestamp: existing?.issuanceAttemptTimestamp !== undefined
+                    ? Math.max(existing.issuanceAttemptTimestamp, nowSeconds)
+                    : nowSeconds
+            });
+            await this.updateIndex(storageJid);
+        });
+    }
     async issueTcToken(canonical, storageJid) {
         const stored = await this.readStoredEntry(storageJid);
         const nowSeconds = this.nowSeconds();
         const senderTimestamp = stored?.senderTimestamp;
-        const due = senderTimestamp === undefined || tcTokenBucketOf(nowSeconds) > tcTokenBucketOf(senderTimestamp);
-        if (!due) {
+        const senderDue = senderTimestamp === undefined || tcTokenBucketOf(nowSeconds) > tcTokenBucketOf(senderTimestamp);
+        // HB-1069 addendum 12 (fix1465): a completed
+        // issuance in the current bucket already asked
+        // the server — a tokenless answer left
+        // senderTimestamp untouched, so due alone stayed
+        // true and every call re-queried without bound.
+        // The attempt marker bounds re-querying to the
+        // issuance cadence: once per bucket.
+        const attemptTimestamp = stored?.issuanceAttemptTimestamp;
+        const attemptedThisBucket = attemptTimestamp !== undefined && tcTokenBucketOf(nowSeconds) <= tcTokenBucketOf(attemptTimestamp);
+        if (!senderDue || attemptedThisBucket) {
             return false;
         }
         if (this.query === undefined) {
@@ -1804,7 +2008,19 @@ class TcTokenManager {
         if (!result || typeof result !== 'object' || result.tag !== 'iq') {
             throw new errors_js_1.KernelError('service/invalid-response', 'the tc-token issuance received no usable iq response', {});
         }
-        return this.storeTcTokenFromResult(result, storageJid);
+        // HB-1069 addendum 12 (fix1465): the query
+        // completed, so its outcome is memoised for this
+        // bucket whether or not a usable token landed —
+        // a tokenless answer (no tokens node, another
+        // peer's token, only an expired token) and a live
+        // token stamped in an older bucket both leave
+        // senderTimestamp in an older bucket, and without
+        // the marker each would re-query on the next
+        // call. A query that failed above throws before
+        // this point and is never memoised.
+        const storedToken = await this.storeTcTokenFromResult(result, storageJid);
+        await this.recordIssuanceAttempt(storageJid, nowSeconds);
+        return storedToken;
     }
 }
 exports.TcTokenManager = TcTokenManager;

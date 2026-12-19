@@ -935,9 +935,15 @@ export const composeClientPayload = (
 	// HB-1035 addendum 14: the locale country rides only when
 	// the caller states it — the recorded healthy flow carries
 	// the configured country alone, never an invented default.
-	if (opts.countryCode !== undefined) {
-		userAgent.localeCountryIso31661Alpha2 = requireStringField(opts.countryCode, 'countryCode')
-	}
+	// HB-1035 addendum 53: the recorded healthy flow's
+	// configuration default IS a country ('US' in the donor
+	// socket defaults the flight runs on), so the flight
+	// always carries localeCountryIso31661Alpha2 while an
+	// unstated v3 country composed none — the only structural
+	// login-payload difference from the flight (byte-compare,
+	// 19 Dec 2026). The default now matches the flight;
+	// a stated country still wins.
+	userAgent.localeCountryIso31661Alpha2 = opts.countryCode !== undefined ? requireStringField(opts.countryCode, 'countryCode') : 'US'
 
 	if (opts.manufacturer !== undefined) {
 		userAgent.manufacturer = requireStringField(opts.manufacturer, 'manufacturer')

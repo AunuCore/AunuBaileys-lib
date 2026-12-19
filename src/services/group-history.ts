@@ -31,7 +31,7 @@
 
 import { deflateSync, inflateSync } from 'node:zlib'
 
-import { foldedUserServer } from '../identity/identity.js'
+import { foldedUserServer, userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
@@ -46,6 +46,13 @@ export const GROUP_HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 export const GROUP_HISTORY_MAX_PINNED = 1
 /** Local bound on a decompressed history payload (invariant A). */
 export const GROUP_HISTORY_MAX_PLAIN_BYTES = 8 * 1024 * 1024
+/** HB-982 addendum 186 (fix1544): candidates one selection examines — the host array is snapshotted under this bound, never materialised whole for a 100-message result. */
+export const GROUP_HISTORY_MAX_CANDIDATES_EXAMINED = 16_384
+/** HB-1004 addendum 359 (fix1545): linked alternates one retry verdict enumerates. */
+export const GROUP_HISTORY_MAX_ALTERNATES_EXAMINED = 64
+/** HB-982 addendum 187 (fix1546): poll options one add-option list carries (the content catalog's poll bound) and the longest poll name/option text it surfaces. */
+export const GROUP_HISTORY_MAX_POLL_OPTIONS = 64
+export const GROUP_HISTORY_MAX_POLL_TEXT_LENGTH = 1024
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`group-history/${code}`, message, context)
@@ -170,7 +177,41 @@ const reqCandidates = (value: unknown): GroupHistoryCandidate[] => {
 		fail('invalid-input', 'group history candidates must be an array')
 	}
 
-	return (value as unknown[]).map((entry, index) => reqCandidate(entry, index))
+	// HB-982 addendum 186 (fix1544): the snapshot read
+	// every index through .map with no examined bound —
+	// a 200,000-candidate host array was read and
+	// validated whole for a 100-message selection, and
+	// an index accessor that throws escaped as a raw
+	// Error without a code. The length pins once under
+	// a guard, at most GROUP_HISTORY_MAX_CANDIDATES_EXAMINED
+	// entries are read (each under the same guard), and
+	// a read failure is this site's structured verdict.
+	const list = value as unknown[]
+	let length: number
+	try {
+		length = list.length
+	} catch {
+		return fail('invalid-input', 'group history candidates could not be read (an accessor threw)')
+	}
+
+	if (!Number.isSafeInteger(length) || length < 0) {
+		fail('invalid-input', 'group history candidates must be an array')
+	}
+
+	const examined = Math.min(length, GROUP_HISTORY_MAX_CANDIDATES_EXAMINED)
+	const candidates: GroupHistoryCandidate[] = []
+	for (let index = 0; index < examined; index += 1) {
+		let entry: unknown
+		try {
+			entry = list[index]
+		} catch {
+			return fail('invalid-input', `a group history candidate at index ${index} could not be read (an accessor threw)`, { index })
+		}
+
+		candidates.push(reqCandidate(entry, index))
+	}
+
+	return candidates
 }
 
 const reqNowMs = (value: unknown): number => {
@@ -260,13 +301,34 @@ export const selectGroupHistoryMessages = (candidates: unknown, nowMs: unknown):
 			continue
 		}
 
-		const key = `${candidate.id}:${candidate.participant}:${candidate.fromMe ? '1' : '0'}`
+		// HB-795 addendum 109 (fix1505): the dedupe key is a
+		// structured tuple, and the participant component
+		// folds to its identity key — the old
+		// `id:participant:fromMe` string split one sender
+		// across device/hosted spellings (the same message
+		// selected twice) and collided distinct pairs at
+		// the ':' separator (id `a:b` + participant `c`
+		// against id `a` + participant `b:c`, suppressing
+		// a different message from the share).
+		const key = JSON.stringify([candidate.id, userIdentityKeyOf(candidate.participant), candidate.fromMe])
 		if (seen.has(key)) {
 			continue
 		}
 
 		seen.add(key)
 		selected.push(candidate)
+		// HB-982 addendum 186 (fix1544): the selection
+		// window stays bounded during the scan — only
+		// the newest GROUP_HISTORY_MAX_MESSAGES can
+		// survive the final slice, so past a working
+		// window the oldest surplus drops instead of
+		// the whole examined set being retained and
+		// sorted. The seen set is bounded by the
+		// examined cap on reqCandidates.
+		if (selected.length >= GROUP_HISTORY_MAX_MESSAGES * 8) {
+			selected.sort((a, b) => b.timestampMs - a.timestampMs)
+			selected.length = GROUP_HISTORY_MAX_MESSAGES * 2
+		}
 	}
 
 	selected.sort((a, b) => a.timestampMs - b.timestampMs)
@@ -347,17 +409,62 @@ export const buildPollAddOptionLists = (selected: unknown): PollAddOptionList[] 
 			continue
 		}
 
-		if (typeof name !== 'string' || !Array.isArray(options)) {
+		// HB-982 addendum 187 (fix1546): the poll name
+		// and its options rode unbounded — one candidate
+		// carried 5,000 options and a 100,000-char name
+		// whole into the add-option list. A list states
+		// at most the content catalog's poll bound
+		// (GROUP_HISTORY_MAX_POLL_OPTIONS) with name and
+		// option text within the poll text cap; a poll
+		// past either bound is not a list a receiver can
+		// render, so it is skipped like the malformed
+		// shapes above. The options read is index-guarded
+		// and examined-bounded, so a throwing accessor
+		// skips the poll instead of escaping raw.
+		let optionsIsArray = false
+		try {
+			optionsIsArray = Array.isArray(options)
+		} catch {
+			optionsIsArray = false
+		}
+
+		if (typeof name !== 'string' || name.length > GROUP_HISTORY_MAX_POLL_TEXT_LENGTH || !optionsIsArray) {
+			continue
+		}
+
+		const optionList = options as unknown[]
+		let optionsLength: number
+		try {
+			optionsLength = optionList.length
+		} catch {
+			continue
+		}
+
+		if (!Number.isSafeInteger(optionsLength) || optionsLength < 0) {
 			continue
 		}
 
 		const cleanOptions: string[] = []
 		const seenOptions = new Set<string>()
-		for (const option of options as unknown[]) {
-			if (typeof option === 'string' && option.length > 0 && !seenOptions.has(option)) {
+		let pollReadable = true
+		const examinedOptions = Math.min(optionsLength, GROUP_HISTORY_MAX_POLL_OPTIONS * 64)
+		for (let index = 0; index < examinedOptions; index += 1) {
+			let option: unknown
+			try {
+				option = optionList[index]
+			} catch {
+				pollReadable = false
+				break
+			}
+
+			if (typeof option === 'string' && option.length > 0 && option.length <= GROUP_HISTORY_MAX_POLL_TEXT_LENGTH && !seenOptions.has(option)) {
 				seenOptions.add(option)
 				cleanOptions.push(option)
 			}
+		}
+
+		if (!pollReadable || cleanOptions.length > GROUP_HISTORY_MAX_POLL_OPTIONS) {
+			continue
 		}
 
 		lists.push({ pollMessageId: candidate.id, name, options: cleanOptions })
@@ -429,16 +536,55 @@ const addressForms = (jid: string | undefined, alternatesOf: GroupHistoryRetryAu
 
 	forms.add(addressKeyOf(jid))
 	if (alternatesOf !== undefined) {
-		let alternates: readonly string[] = []
+		// HB-1004 addendum 354 (fix1506): the hook's answer
+		// is host data — only an array is iterated. A
+		// non-iterable answer (42, null, an object) used
+		// to throw a raw TypeError out of this predicate,
+		// even for a requester matching the recipient
+		// directly, and a string answer iterated per
+		// character into a silent false verdict. Anything
+		// but an array states no alternates: fail closed,
+		// never throw. The snapshot runs under the same
+		// guard, so a hostile element getter cannot
+		// escape raw either.
+		// HB-1004 addendum 359 (fix1545): the snapshot
+		// copied the whole answer — a 500,000-entry
+		// alternates array was materialised whole for
+		// one verdict. At most
+		// GROUP_HISTORY_MAX_ALTERNATES_EXAMINED entries
+		// are read by index under the same guard; a
+		// throwing length or index states no further
+		// alternates.
+		let answered: unknown[] | undefined
 		try {
-			alternates = alternatesOf(jid)
+			const raw: unknown = alternatesOf(jid)
+			if (Array.isArray(raw)) {
+				answered = raw as unknown[]
+			}
 		} catch {
-			alternates = []
+			answered = undefined
 		}
 
-		for (const alternate of alternates) {
-			if (typeof alternate === 'string' && alternate.length > 0) {
-				forms.add(addressKeyOf(alternate))
+		if (answered !== undefined) {
+			let length: number
+			try {
+				length = answered.length
+			} catch {
+				length = 0
+			}
+
+			const examined = Number.isSafeInteger(length) && length > 0 ? Math.min(length, GROUP_HISTORY_MAX_ALTERNATES_EXAMINED) : 0
+			for (let index = 0; index < examined; index += 1) {
+				let alternate: unknown
+				try {
+					alternate = answered[index]
+				} catch {
+					break
+				}
+
+				if (typeof alternate === 'string' && alternate.length > 0) {
+					forms.add(addressKeyOf(alternate))
+				}
 			}
 		}
 	}

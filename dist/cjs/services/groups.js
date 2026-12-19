@@ -800,7 +800,11 @@ const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'groups/i
             continue;
         }
         record['jid'] = boundJid;
-        const requestKey = record['jid'];
+        // HB-795 addendum 79: the dedupe key folds the
+        // hosted class — the same requester stated plain
+        // and hosted is one request, and the first stated
+        // jid form stays the record's jid.
+        const requestKey = (0, identity_js_1.userIdentityKeyOf)(record['jid']);
         const existingRequest = seenRequests.get(requestKey);
         if (existingRequest !== undefined) {
             for (const [name, value] of Object.entries(record)) {
@@ -906,22 +910,57 @@ const completeGroupMetadataFrom = (target, source) => {
     if (target.subject === '' && source.subject !== '') {
         target.subject = source.subject;
     }
-    fill('subjectAuthor');
-    fill('subjectAuthorPn');
-    fill('subjectAuthorUsername');
-    fill('subjectSetAt');
+    // fix1306: paired fields complete only as the unit the
+    // parser and the merge keep paired — a description body
+    // pairs only with its own id and attribution, subject
+    // attribution describes only the subject it accompanied,
+    // and a PN pairing stands only against the author it
+    // was stated for. Per-field completion fabricated
+    // pairings no copy ever stated.
+    if (source.subject === target.subject) {
+        fill('subjectAuthor');
+        fill('subjectSetAt');
+        if (target.subjectAuthorPn === undefined) {
+            const paired = pairedPnOf(source.subjectAuthorPn, target.subjectAuthor);
+            if (paired !== undefined) {
+                target.subjectAuthorPn = paired;
+            }
+        }
+        if (source.subjectAuthor !== undefined && source.subjectAuthor === target.subjectAuthor) {
+            fill('subjectAuthorUsername');
+        }
+    }
     fill('owner');
-    fill('ownerPn');
-    fill('ownerUsername');
+    if (target.ownerPn === undefined) {
+        const paired = pairedPnOf(source.ownerPn, target.owner);
+        if (paired !== undefined) {
+            target.ownerPn = paired;
+        }
+    }
+    if (source.owner !== undefined && source.owner === target.owner) {
+        fill('ownerUsername');
+    }
     fill('creation');
     fill('size');
     fill('ephemeralDuration');
     fill('description');
-    fill('descriptionId');
-    fill('descriptionAuthor');
-    fill('descriptionAuthorPn');
-    fill('descriptionAuthorUsername');
-    fill('descriptionSetAt');
+    const descriptionPaired = source.description !== undefined && source.description === target.description;
+    if (target.descriptionId === undefined && source.descriptionId !== undefined && (target.description === undefined || descriptionPaired)) {
+        target.descriptionId = source.descriptionId;
+    }
+    if (descriptionPaired) {
+        fill('descriptionAuthor');
+        fill('descriptionSetAt');
+        if (target.descriptionAuthorPn === undefined) {
+            const paired = pairedPnOf(source.descriptionAuthorPn, target.descriptionAuthor);
+            if (paired !== undefined) {
+                target.descriptionAuthorPn = paired;
+            }
+        }
+        if (source.descriptionAuthor !== undefined && source.descriptionAuthor === target.descriptionAuthor) {
+            fill('descriptionAuthorUsername');
+        }
+    }
     fill('memberAddMode');
     fill('linkedParent');
     if (target.encryptionKeys === undefined && source.encryptionKeys !== undefined) {
@@ -932,6 +971,15 @@ const completeGroupMetadataFrom = (target, source) => {
     }
     if (target.participants.length === 0 && source.participants.length > 0) {
         target.participants = source.participants.map((participant) => ({ ...participant }));
+        // HB-795 addendum 84: the completed roster raises
+        // the size floor with it — the sparse copy's size
+        // (the parser always states one, so the fill above
+        // never fires) stayed below the roster it now
+        // carries, publishing the impossible
+        // size < participants.length the parser's own
+        // floor forbids. The completed size is the
+        // largest of the two stated sizes and the roster.
+        target.size = Math.max(target.size ?? 0, source.size ?? 0, target.participants.length);
         return target.participants.length;
     }
     return 0;
@@ -1282,6 +1330,9 @@ examinedBudget) => {
     // identity map keeps a slot (undefined: counted, not
     // stored) for every unique participant under the
     // examined budget.
+    // HB-795 addendum 77: both maps key on the folded
+    // class+userpart identity key, never the verbatim
+    // stated spelling (see the match below).
     const seenIdentities = new Map();
     // HB-795 addendum 71: the PN/LID claims each roster slot
     // stands on, keyed by every identity the slot is known
@@ -1505,24 +1556,34 @@ examinedBudget) => {
                 // entries — not evidence of one person.
                 const entryPn = idIsLid ? phoneNumber?.split('@')[0] : idUser;
                 const entryLid = idIsLid ? idUser : lid?.split('@')[0];
+                // HB-795 addendum 77: the dedupe keys fold
+                // the hosted class (class+userpart) — the
+                // verbatim server keyed one person stated
+                // plain and hosted as two roster slots, the
+                // hosted copy's admin flag stranded in the
+                // second. The first stated form stays the
+                // slot's id; only the key folds, so a
+                // hosted copy still reads as a cross-form
+                // match and completes the first copy.
                 let matched = false;
-                let matchedIdentity;
+                let matchedKey;
                 let existing;
                 for (const identity of identities) {
-                    if (seenIdentities.has(identity)) {
+                    const identityKey = (0, identity_js_1.userIdentityKeyOf)(identity);
+                    if (seenIdentities.has(identityKey)) {
                         matched = true;
-                        matchedIdentity = identity;
-                        existing = seenIdentities.get(identity);
+                        matchedKey = identityKey;
+                        existing = seenIdentities.get(identityKey);
                         break;
                     }
                 }
                 let standAlone = false;
                 if (matched) {
-                    const claims = slotClaims.get(matchedIdentity);
+                    const claims = slotClaims.get(matchedKey);
                     const pnConflict = claims?.pn !== undefined && entryPn !== undefined && claims.pn !== entryPn;
                     const lidConflict = claims?.lid !== undefined && entryLid !== undefined && claims.lid !== entryLid;
                     if (pnConflict || lidConflict) {
-                        if (matchedIdentity === participantId) {
+                        if (matchedKey === (0, identity_js_1.userIdentityKeyOf)(participantId)) {
                             // The entry's primary identity is
                             // already the slot's: same person,
                             // contradictory pairing field. Omit
@@ -1547,10 +1608,10 @@ examinedBudget) => {
                             // omitted and the matched slot is
                             // left untouched.
                             standAlone = true;
-                            if (matchedIdentity === lid) {
+                            if (lid !== undefined && matchedKey === (0, identity_js_1.userIdentityKeyOf)(lid)) {
                                 lid = undefined;
                             }
-                            if (matchedIdentity === phoneNumber) {
+                            if (phoneNumber !== undefined && matchedKey === (0, identity_js_1.userIdentityKeyOf)(phoneNumber)) {
                                 phoneNumber = undefined;
                             }
                         }
@@ -1580,7 +1641,7 @@ examinedBudget) => {
                         }
                     }
                     const keptIdentities = [participantId, phoneNumber, lid].filter((identity) => identity !== undefined);
-                    const claims = slotClaims.get(matchedIdentity) ?? {};
+                    const claims = slotClaims.get(matchedKey) ?? {};
                     if (claims.pn === undefined && phoneNumber !== undefined) {
                         claims.pn = phoneNumber.split('@')[0];
                     }
@@ -1594,8 +1655,9 @@ examinedBudget) => {
                         claims.lid = idUser;
                     }
                     for (const identity of keptIdentities) {
-                        seenIdentities.set(identity, existing);
-                        slotClaims.set(identity, claims);
+                        const identityKey = (0, identity_js_1.userIdentityKeyOf)(identity);
+                        seenIdentities.set(identityKey, existing);
+                        slotClaims.set(identityKey, claims);
                     }
                 }
                 else {
@@ -1623,8 +1685,9 @@ examinedBudget) => {
                         ...(idIsLid ? { lid: idUser } : lid !== undefined ? { lid: lid.split('@')[0] } : {})
                     };
                     for (const identity of keptIdentities) {
-                        seenIdentities.set(identity, stored);
-                        slotClaims.set(identity, claims);
+                        const identityKey = (0, identity_js_1.userIdentityKeyOf)(identity);
+                        seenIdentities.set(identityKey, stored);
+                        slotClaims.set(identityKey, claims);
                     }
                 }
             }
@@ -1905,15 +1968,18 @@ const rejectUnknownOptionKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            throw new errors_js_1.KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key });
+            throw new errors_js_1.KernelError('service/invalid-request', `${what} received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
         }
     }
 };
-const GROUPS_SERVICE_OPTION_KEYS = new Set(['metadataCacheSize']);
+const GROUPS_SERVICE_OPTION_KEYS = new Set(['metadataCacheSize', 'metadataCacheBytes']);
 const GET_GROUP_METADATA_OPTION_KEYS = new Set(['fresh']);
 const DEFAULT_METADATA_CACHE_SIZE = 256;
 /** HB-975 addendum 19: ceiling for a host-configured metadata cache — past it the cache is a memory sink, not a bound. */
 const MAX_METADATA_CACHE_SIZE = 100_000;
+/** HB-795 addendum 83: default aggregate byte budget of the metadata cache; the ceiling mirrors the send queue's retained-byte bound class. */
+const DEFAULT_METADATA_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_METADATA_CACHE_BYTES = 256 * 1024 * 1024;
 // HB-795 addendum 59: distinct ids with a metadata fetch
 // in flight were unbounded — the cache cap bounds stored
 // entries, never the fetches running at once. This written
@@ -1921,12 +1987,71 @@ const MAX_METADATA_CACHE_SIZE = 100_000;
 // still coalesce and a fresh fetch replacing its own id's
 // flight stays admitted.
 const MAX_METADATA_IN_FLIGHT = 64;
+/**
+ * HB-795 addendum 83: retained-byte estimate of one cached
+ * metadata record — strings charge their length, byte
+ * fields their true length, every other node a fixed
+ * overhead (the send queue's charging, fix1298). Cached
+ * records are parser-built plain data, so the walk
+ * terminates; shared references charge once.
+ */
+const metadataBytesOf = (metadata) => {
+    let total = 0;
+    const seen = new Set();
+    const walk = (value) => {
+        if (typeof value === 'string') {
+            total += value.length + 16;
+            return;
+        }
+        if (value === null || typeof value !== 'object') {
+            total += 16;
+            return;
+        }
+        if (seen.has(value)) {
+            return;
+        }
+        seen.add(value);
+        total += 16;
+        let isBytes = false;
+        try {
+            isBytes = value instanceof Uint8Array;
+        }
+        catch {
+            isBytes = false;
+        }
+        if (isBytes) {
+            total += (0, safe_render_js_1.intrinsicByteLength)(value);
+            return;
+        }
+        try {
+            if (Array.isArray(value)) {
+                for (const entry of value) {
+                    walk(entry);
+                }
+            }
+            else {
+                for (const entry of Object.values(value)) {
+                    walk(entry);
+                }
+            }
+        }
+        catch {
+            // A record that cannot be walked charges what was measured before the throw.
+        }
+    };
+    walk(metadata);
+    return total;
+};
 class GroupsService {
     port;
     bus;
     name = 'groups';
     iq;
     metadataCache = new Map();
+    /** HB-795 addendum 83: per-entry retained-byte charge and the running aggregate the byte budget judges. */
+    metadataEntryBytes = new Map();
+    metadataCacheBytesTotal = 0;
+    metadataCacheBytes;
     metadataInFlight = new Map();
     /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
     metadataFetchTicket = new Map();
@@ -2097,8 +2222,10 @@ class GroupsService {
         // HB-1004 addendum 123: a throwing options getter is the
         // structured invalid-request verdict, never a raw escape.
         let size;
+        let byteBudget;
         try {
             size = options?.metadataCacheSize;
+            byteBudget = options?.metadataCacheBytes;
         }
         catch {
             throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService options could not be read', {});
@@ -2112,10 +2239,19 @@ class GroupsService {
                 // raw for a null-prototype or hostile-toString
                 // size, replacing this structured refusal.
                 // Render through the safe stringifier.
-                metadataCacheSize: (0, errors_js_1.safeStringify)(size)
+                metadataCacheSize: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(size), 512)
+            });
+        }
+        // HB-795 addendum 83: the byte budget takes the size
+        // discipline — only an absent budget defaults, and a
+        // present one must sit inside the written ceiling.
+        if (byteBudget !== undefined && (!Number.isSafeInteger(byteBudget) || byteBudget < 0 || byteBudget > MAX_METADATA_CACHE_BYTES)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'GroupsService metadataCacheBytes must be a safe integer within the byte-budget cap', {
+                metadataCacheBytes: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(byteBudget), 512)
             });
         }
         this.metadataCacheSize = size === undefined ? DEFAULT_METADATA_CACHE_SIZE : size;
+        this.metadataCacheBytes = byteBudget === undefined ? DEFAULT_METADATA_CACHE_BYTES : byteBudget;
         this.iq = new iq_js_1.IqClient(port);
         this.subscribeCacheListeners();
         // HB-899 addendum 20: the participating-sync
@@ -2551,7 +2687,7 @@ class GroupsService {
         this.groupParticipantsHandler = undefined;
         this.releaseCacheSubscription('groups.update', groupsUpdateHandler, unsubscribeGroupsUpdate);
         this.releaseCacheSubscription('group-participants.update', groupParticipantsHandler, unsubscribeGroupParticipantsUpdate);
-        this.metadataCache.clear();
+        this.clearMetadataCache();
         this.metadataInFlight.clear();
         this.metadataFetchTicket.clear();
         this.metadataCacheSeq.clear();
@@ -2616,15 +2752,25 @@ class GroupsService {
             // HB-795 add. 5: every key the service knows about keeps
             // a moved sequence, so a bulk result snapshotted before
             // the total invalidation cannot repopulate any of them.
+            // HB-795 addendum 98: a key whose sequence was pruned
+            // is known only through its prune mark — the total
+            // bump skipped it, so a bulk sent before the
+            // invalidation read the same absent sequence and
+            // the same mark on both sides and refilled the
+            // cache the invalidation had just emptied. The
+            // mark-only keys ride the bump set too; the bump
+            // re-creates their sequence (or re-prunes it under
+            // a moved mark), and either trace stales the bulk.
             for (const key of new Set([
                 ...this.metadataCache.keys(),
                 ...this.metadataCacheSeq.keys(),
+                ...this.metadataPrunedSeq.keys(),
                 ...this.metadataFetchTicket.keys(),
                 ...this.metadataInFlight.keys()
             ])) {
                 this.bumpCacheSeq(key);
             }
-            this.metadataCache.clear();
+            this.clearMetadataCache();
             // HB-795 add. 3: retiring the tickets is what stops a
             // fetch that was already in flight from writing its
             // stale snapshot back over the invalidation when it
@@ -2642,7 +2788,7 @@ class GroupsService {
             return;
         }
         const key = normalizeGroupId(jid);
-        this.metadataCache.delete(key);
+        this.dropMetadataEntry(key);
         // HB-795 add. 2 + add. 5: moving (not dropping) the sequence
         // marks the key changed — a bulk result snapshotted before
         // this invalidation sees a different sequence and must not
@@ -2658,6 +2804,38 @@ class GroupsService {
         // caller starts a fresh query instead of attaching to the
         // pre-invalidation snapshot.
         this.metadataInFlight.delete(key);
+    }
+    /** HB-795 addendum 83: drop one cached entry and release its byte charge. */
+    dropMetadataEntry(key) {
+        if (this.metadataCache.delete(key)) {
+            this.metadataCacheBytesTotal -= this.metadataEntryBytes.get(key) ?? 0;
+            this.metadataEntryBytes.delete(key);
+        }
+    }
+    /** HB-795 addendum 83: empty the cache and its byte accounting together. */
+    clearMetadataCache() {
+        this.metadataCache.clear();
+        this.metadataEntryBytes.clear();
+        this.metadataCacheBytesTotal = 0;
+    }
+    /**
+     * HB-795 addendum 83: evict oldest entries until both the
+     * count cap and the byte budget hold. The newest entry is
+     * always retained — one entry past the budget still serves
+     * its next read, and the per-field caps bound it.
+     */
+    evictMetadataOverflow() {
+        while (this.metadataCache.size > this.metadataCacheSize ||
+            (this.metadataCacheBytesTotal > this.metadataCacheBytes && this.metadataCache.size > 1)) {
+            const oldest = this.metadataCache.keys().next().value;
+            this.dropMetadataEntry(oldest);
+            // HB-795 addendum 47: the evicted key's
+            // sequence stays as a tombstone — deleting
+            // it made the bulk guard read the eviction
+            // as a newer write and drop the evicted
+            // key's fresh bulk record from the return.
+            // The tombstone budget bounds the residue.
+        }
     }
     cacheMetadata(metadata, expectedEpoch) {
         // HB-631 add. 1: a write landing after dispose() (an
@@ -2678,27 +2856,30 @@ class GroupsService {
         if (this.disposedFlag || (expectedEpoch !== undefined && expectedEpoch !== this.metadataCacheEpoch)) {
             return;
         }
-        if (this.metadataCacheSize === 0) {
-            return;
-        }
-        this.metadataCache.delete(metadata.id);
-        this.metadataCache.set(metadata.id, metadata);
         // HB-795 add. 2: record the write in the per-key sequence.
         // HB-795 addendum 45: the value is globally unique, so an
         // evicted-then-refetched key never re-enters at a value a
         // bulk snapshot already holds.
+        // HB-795 addendum 99: the sequence moves even at
+        // cache size 0 — the early return used to skip the
+        // bump, so on the lawful cache-off configuration no
+        // write left the freshness trace the bulk guard
+        // consults, and an older bulk landing after a newer
+        // write won the return and the emit. The freshness
+        // mark is separate from storage: the bump (and its
+        // tombstone pruning) runs, only the store is skipped.
         this.metadataSeqCounter += 1;
         this.metadataCacheSeq.set(metadata.id, this.metadataSeqCounter);
-        while (this.metadataCache.size > this.metadataCacheSize) {
-            const oldest = this.metadataCache.keys().next().value;
-            this.metadataCache.delete(oldest);
-            // HB-795 addendum 47: the evicted key's
-            // sequence stays as a tombstone — deleting
-            // it made the bulk guard read the eviction
-            // as a newer write and drop the evicted
-            // key's fresh bulk record from the return.
-            // The tombstone budget bounds the residue.
+        if (this.metadataCacheSize === 0 || this.metadataCacheBytes === 0) {
+            this.pruneSeqTombstones();
+            return;
         }
+        this.dropMetadataEntry(metadata.id);
+        this.metadataCache.set(metadata.id, metadata);
+        const charge = metadataBytesOf(metadata);
+        this.metadataEntryBytes.set(metadata.id, charge);
+        this.metadataCacheBytesTotal += charge;
+        this.evictMetadataOverflow();
         this.pruneSeqTombstones();
     }
     /**
@@ -3131,6 +3312,14 @@ class GroupsService {
         if (mergedChanged) {
             this.metadataCache.delete(key);
             this.metadataCache.set(key, cached);
+            // HB-795 addendum 83: the merge rewrote fields in
+            // place — re-charge the entry and re-judge the
+            // aggregate before it can drift past the budget.
+            this.metadataCacheBytesTotal -= this.metadataEntryBytes.get(key) ?? 0;
+            const charge = metadataBytesOf(cached);
+            this.metadataEntryBytes.set(key, charge);
+            this.metadataCacheBytesTotal += charge;
+            this.evictMetadataOverflow();
         }
         // The ticket retirement and sequence move for this merge
         // already landed above the cached check (HB-795 add. 4 B2 /
@@ -3342,13 +3531,16 @@ class GroupsService {
                 // domain binding — a non-user address refuses
                 // here, before any stanza is sent.
                 const participantId = canonicalOutboundParticipant(participant, 'createGroup');
-                if (seenCreateParticipants.has(participantId)) {
+                // HB-795 addendum 78: the same hosted-class
+                // fold as participantsUpdate — one member
+                // listed in both spellings is one member.
+                if (seenCreateParticipants.has((0, identity_js_1.userIdentityKeyOf)(participantId))) {
                     continue;
                 }
                 if (participantList.length >= MAX_PARTICIPANTS) {
                     throw new errors_js_1.KernelError('service/invalid-request', `createGroup accepts at most ${MAX_PARTICIPANTS} participants per group, got more than ${MAX_PARTICIPANTS}`, { count: participantList.length + 1, max: MAX_PARTICIPANTS });
                 }
-                seenCreateParticipants.add(participantId);
+                seenCreateParticipants.add((0, identity_js_1.userIdentityKeyOf)(participantId));
                 participantList.push(participantId);
             }
         }
@@ -3685,7 +3877,12 @@ class GroupsService {
                 // domain binding — a non-user address refuses
                 // here, before any stanza is sent.
                 const participantId = canonicalOutboundParticipant(participant, 'participantsUpdate');
-                if (seenUpdateParticipants.has(participantId)) {
+                // HB-795 addendum 78: the request dedupe
+                // folds the hosted class — one participant
+                // listed plain and hosted departed twice
+                // and spent the total cap on the twin. The
+                // first stated form departs.
+                if (seenUpdateParticipants.has((0, identity_js_1.userIdentityKeyOf)(participantId))) {
                     continue;
                 }
                 if (participantList.length >= MAX_PARTICIPANTS_UPDATE_TOTAL) {
@@ -3694,7 +3891,7 @@ class GroupsService {
                         max: MAX_PARTICIPANTS_UPDATE_TOTAL
                     });
                 }
-                seenUpdateParticipants.add(participantId);
+                seenUpdateParticipants.add((0, identity_js_1.userIdentityKeyOf)(participantId));
                 participantList.push(participantId);
             }
         }
@@ -4027,7 +4224,16 @@ class GroupsService {
         // container used to shadow the records behind it
         // (the community list shape).
         let records = [];
-        const seenRecordKeys = new Set();
+        // HB-795 addendum 85: the cross-container merge
+        // completes per attribute, like the parser's own
+        // within-container dedupe (addendum 68) — a sparse
+        // record in the first container used to swallow
+        // the rich copy in the second whole. The key
+        // folds the hosted class (addendum 79), so the
+        // same requester stated in either spelling
+        // completes one record; the first stated jid
+        // form stays.
+        const seenRecords = new Map();
         let sawRequests = false;
         let sawCleanParse = false;
         let firstError;
@@ -4048,14 +4254,21 @@ class GroupsService {
             sawRequests = true;
             try {
                 for (const record of (0, exports.parseApprovalRequestRecords)(node, examinedBudget)) {
+                    const recordKey = record['jid'] !== undefined ? `jid:${(0, identity_js_1.userIdentityKeyOf)(record['jid'])}` : JSON.stringify(record);
+                    const existingRecord = seenRecords.get(recordKey);
+                    if (existingRecord !== undefined) {
+                        for (const [name, value] of Object.entries(record)) {
+                            if (existingRecord[name] === undefined) {
+                                existingRecord[name] = value;
+                            }
+                        }
+                        continue;
+                    }
                     if (records.length >= exports.MAX_APPROVAL_REQUESTS) {
                         break;
                     }
-                    const recordKey = record['jid'] !== undefined ? `jid:${record['jid']}` : JSON.stringify(record);
-                    if (!seenRecordKeys.has(recordKey)) {
-                        seenRecordKeys.add(recordKey);
-                        records.push(record);
-                    }
+                    seenRecords.set(recordKey, record);
+                    records.push(record);
                 }
                 sawCleanParse = true;
             }
@@ -4105,13 +4318,15 @@ class GroupsService {
                     throw new errors_js_1.KernelError('service/invalid-request', 'requestParticipantsUpdate participants must be non-empty string jids', {});
                 }
                 const participantId = canonicalOutboundParticipant(participant, 'requestParticipantsUpdate');
-                if (seenParticipants.has(participantId)) {
+                // HB-795 addendum 78: the same hosted-class
+                // fold as participantsUpdate.
+                if (seenParticipants.has((0, identity_js_1.userIdentityKeyOf)(participantId))) {
                     continue;
                 }
                 if (participantList.length >= MAX_PARTICIPANTS) {
                     throw new errors_js_1.KernelError('service/invalid-request', `requestParticipantsUpdate accepts at most ${MAX_PARTICIPANTS} participants per call`, {});
                 }
-                seenParticipants.add(participantId);
+                seenParticipants.add((0, identity_js_1.userIdentityKeyOf)(participantId));
                 participantList.push(participantId);
             }
         }
@@ -4572,7 +4787,7 @@ class GroupsService {
         }
         for (const key of settingKeys) {
             if (key !== 'announce' && key !== 'restrict' && key !== 'memberAddMode') {
-                throw new errors_js_1.KernelError('service/invalid-request', `group settingUpdate received an unrecognised setting key: ${key}`, { key });
+                throw new errors_js_1.KernelError('service/invalid-request', `group settingUpdate received an unrecognised setting key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
             }
         }
         // HB-1004 add. 16: snapshot each field exactly once.

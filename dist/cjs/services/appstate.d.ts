@@ -174,7 +174,12 @@ export declare class AppStatePatcher implements DomainService {
     private readonly applyQueueDepth;
     /** Bumped by dispose() so patches still queued at dispose never compute or send (HB-631 add. 2). */
     private generation;
-    constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined, snapshotDownloader?: AppStateSnapshotDownloader);
+    /** fix1310: resolvers of downloads waiting on dispose; dispose() settles every one. */
+    private readonly disposeWaiters;
+    private readonly snapshotDownloadTimeoutMs;
+    constructor(port: SessionPort, keysProvider?: AppStateKeysProvider | undefined, snapshotDownloader?: AppStateSnapshotDownloader, options?: {
+        snapshotDownloadTimeoutMs?: number;
+    });
     start(): void;
     dispose(): void;
     /** True when key material is available and patches can be sent. */

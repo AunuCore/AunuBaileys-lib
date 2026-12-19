@@ -104,6 +104,15 @@ export interface StoredMessage {
      * attribute. Absent when the stanza carried none.
      */
     participantUsername?: string;
+    /**
+     * The message is a group status post (HB-795 addenda
+     * 87/89): outbound, the caller's content mark; inbound,
+     * the stanza's `is_group_status` meta or the proto
+     * wrapper/flag. Preserved so a redelivery's receipt keeps
+     * the `status` class and a retry re-send rebuilds the
+     * wrapper and meta.
+     */
+    groupStatus?: boolean;
 }
 export interface MessageStore {
     /**
@@ -149,8 +158,9 @@ export type MessagesEventMap = {
     };
     /**
      * One stanza could not be decrypted (or its plaintext
-     * could not be read). `hidden` marks the recorded
-     * hidden-failure shape (HB-1064): a stanza typed
+     * could not be read). `hidden` carries the verdict
+     * candidate's mark (HB-1064 addendum 2, fix1285):
+     * true for the recorded hidden-failure shape — a stanza typed
      * `reaction`, or an `<enc decrypt-fail="hide">` child —
      * the sender asked that the failure stay invisible, so
      * the host must not render a "message unavailable"
@@ -162,7 +172,7 @@ export type MessagesEventMap = {
         chatId: string;
         id: string;
         code: string;
-        hidden?: true;
+        hidden?: boolean;
     };
     /**
      * Consecutive decrypt failures from one peer reached the escalation
@@ -657,6 +667,8 @@ export declare class MessagesService implements DomainService {
     private readonly bundleFetchFailures;
     /** The failure code behind each bundleFetchFailures TTL entry (HB-1056 addendum 3), so a suppressed fetch keeps its transient/permanent class. */
     private readonly bundleFetchFailureCodes;
+    /** The server stanza code behind each bundleFetchFailures TTL entry (HB-1056 addendum 7, fix1294), so a suppressed iq/error fetch keeps the class its stanza code earned. */
+    private readonly bundleFetchFailureStanzaCodes;
     /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
     private readonly portNoteAppStateSyncKeyShare;
     private readonly portNoteHistorySyncCommitted;
@@ -699,6 +711,9 @@ export declare class MessagesService implements DomainService {
     private readonly dedupEvicted;
     private readonly dedup;
     private readonly deadLetterList;
+    /** HB-795 addendum 82: per-entry byte charge and the running aggregate the byte budget judges. */
+    private readonly deadLetterEntryBytes;
+    private deadLetterBytesTotal;
     /**
      * HB-1043 addendum 5: second retention tiers for the three
      * ack tables below, the HB-825 mirror pattern — a capacity
@@ -880,9 +895,54 @@ export declare class MessagesService implements DomainService {
      * count above.
      */
     private readonly fanoutEncryptInFlight;
+    /**
+     * Lock-work progress counters per address form (batch
+     * 3.0.29 regression repair): every bounded-phase
+     * transition — a phase note starting or ending, one
+     * roster member resolved, one device encrypted — bumps
+     * the counter for the chat's forms. The abandon
+     * watchdog re-arms only when the counter moved since
+     * its last check (or a group distribution is in
+     * flight, whose head await cannot transition until
+     * it settles): a phase still in flight with no
+     * transition across a whole horizon window is not
+     * advancing, and re-arming on its mere presence let a
+     * never-settling encrypt hold the lock through its
+     * retry loop instead of abandoning at the K5 horizon.
+     * Entries are dropped with the in-flight counts they
+     * shadow (noteFanoutEncryptEnd / distribution end at
+     * zero, dispose), so the map stays bounded by the
+     * chats with work running.
+     */
+    private readonly lockWorkProgress;
+    private noteLockWorkProgress;
+    private lockWorkProgressFor;
+    /**
+     * Stanza-handoff bound expiries per address form: a
+     * handoff that consumed its whole bound (the abandon
+     * horizon itself) and expired into the retry loop is
+     * not forward progress — its retry re-notes the phase
+     * and the progress counter moves, but the send went
+     * backward, not forward. The abandon watchdog credits
+     * a window's progress only when no handoff bound
+     * expired inside it, so a never-settling transport
+     * abandons at the first horizon instead of riding
+     * its retry cycle one credited window late (the
+     * encrypt phases need no such mark: their bound is
+     * thirty lock bounds, so a window with no transition
+     * already abandons long before their expiry could
+     * manufacture progress). Counts are monotonic per
+     * form; the map is capped like its neighbours, and
+     * an evicted form's count restarts at zero, which
+     * can only mis-credit one window of one chat whose
+     * handoffs expired a thousand chats ago.
+     */
+    private readonly handoffBoundExpiries;
+    private noteHandoffBoundExpiry;
+    private handoffBoundExpiriesFor;
     private noteFanoutEncryptStart;
     private noteFanoutEncryptEnd;
-    /** Whether lock-holding work (a group distribution or a 1:1 fan-out encrypt) for any of these address forms is in flight. */
+    /** Whether lock-holding work (a group distribution, or a bounded encrypt/handoff phase noted through noteFanoutEncryptStart — HB-981 addendum 7) for any of these address forms is in flight. */
     private lockWorkInFlightFor;
     /**
      * Per-message retry-receipt stamp counts (HB-609 addendum
@@ -1278,6 +1338,15 @@ export declare class MessagesService implements DomainService {
      * whitespace-free string widens or canonicalises anything;
      * callers fall back to the JID they already hold.
      */
+    /**
+     * HB-1027 addendum 11: one identity-map call, isolated — a
+     * throwing pnFor used to abort the shared try around both
+     * lookups, so lidFor never ran and one peer took two locks
+     * (the widening-lock race) or lost its alternate form. A
+     * failing call reads as no known form; the sibling call
+     * still runs.
+     */
+    private identityLookupOf;
     private identityFormOf;
     deadLetters(): DeadLetterEntry[];
     private copyDeadLetterEntry;
@@ -1570,6 +1639,17 @@ export declare class MessagesService implements DomainService {
      */
     private fetchBundleForDeviceDetailed;
     /**
+     * Every session slot a bundle-fetch TTL entry for
+     * this device may sit under (HB-1056 addendum 7,
+     * fix1453): the canonical slot, the spelling's own
+     * slot, and each linked alternate's slot at the
+     * device's index — the failureKeysFor space
+     * applied to the TTL maps.
+     */
+    private bundleFetchSlotsFor;
+    /** Drop the bundle-fetch TTL entry (stamp, code, stanza code) under every given slot (HB-1056 addendum 7). */
+    private clearBundleFetchFailure;
+    /**
      * Establish a session from a fetched bundle (HB-1056):
      * fetch, process, report. 'unavailable' when the port
      * offers no query (establishment stays caller/receipt
@@ -1695,6 +1775,58 @@ export declare class MessagesService implements DomainService {
      * space, applied to the stamp map.
      */
     private retryStampPeerIdsFor;
+    /**
+     * Every bookkeeping name one peer account may sit
+     * under right now (HB-609 addendum 141 family): the
+     * canonical name, the spelling's own qualified name,
+     * and each linked alternate's qualified name. Caps
+     * and budgets keyed by peer name read the maximum
+     * across these names and write the canonical one,
+     * mirroring failureKeysFor/setDecryptFailureRun — a
+     * LID<->PN link learned mid-series otherwise flips
+     * the canonical name and opens a second budget
+     * beside the spent one. An unlinked LID peer's set
+     * holds only its `lid-` name, so a same-digits PN
+     * peer's budget is never read into it (HB-684
+     * addendum 8); the bare-digit legacy name rides the
+     * PN form's canonical name once the link is known.
+     */
+    private linkedPeerNamesOf;
+    /**
+     * Every session slot a retry-stamp series for this
+     * sender may sit under, derived from the canonical
+     * sender JID and the slot that just failed
+     * (HB-609 addendum 141, fix1449): the slot itself,
+     * each linked name's slot at the slot's device,
+     * and the legacy names — the retryStampPeerIdsFor
+     * space for callers that hold no raw sender
+     * spelling. The device comes from the slot alone:
+     * the canonical JID is bare, and widening to its
+     * device 0 would import the primary device's
+     * series into a companion's.
+     */
+    private retryStampPeerIdsLinked;
+    /** The stamp keys of one (sender, message) series across every linked slot, with the current slot's key canonical (HB-609 addendum 141). */
+    private retryStampKeysLinked;
+    /**
+     * One stamp series read across its linked keys
+     * (HB-609 addendum 141): the committed stamp is
+     * the maximum any form reached, and reservations
+     * held under any form count — a build that
+     * reserved under the pre-link key and a build
+     * after the flip must not stamp the same count.
+     */
+    private retryStampAcross;
+    /**
+     * The recovery series cap across linked stamp
+     * keys (HB-609 addendum 141): at the cap the
+     * message dead-letters once — the exhausted mark
+     * is read across every form and written on the
+     * canonical key, so a link learned mid-series
+     * cannot dead-letter the same message twice.
+     * Returns true when the series is exhausted.
+     */
+    private recoverySeriesExhausted;
     /** The channel's consecutive-failure count across every linked form (HB-630 addendum 2). */
     private decryptFailureRunOf;
     /** Write the run onto the canonical key and canonicalise away the other forms' entries (HB-630 addendum 2). */
@@ -1792,6 +1924,14 @@ export declare class MessagesService implements DomainService {
     private alternateFormsOf;
     private buildReceiptNode;
     /**
+     * HB-795 addenda 87/89: a group stanza is a group-status
+     * stanza when it carries the `is_group_status` meta —
+     * the pre-decrypt verdict every receipt on the receive
+     * path answers by (the proto wrapper/flag confirms it
+     * after decrypt for wrapped posts).
+     */
+    private isGroupStatusStanza;
+    /**
      * Awaited store access (HB-676 addendum 28): a host store may
      * answer asynchronously, and every site must see the settled
      * result — an unawaited commit rejection used to leave dedup,
@@ -1852,10 +1992,50 @@ export declare class MessagesService implements DomainService {
      * so a late settlement is consumed, never orphaned.
      */
     private raceWithBound;
+    /**
+     * The retry-receipt hop bound (HB-885 addenda 5/6),
+     * progress-aware: raceWithBound's fixed window cut a
+     * handler whose bounded phases were still settling —
+     * under scheduler delay the phases' own timers and
+     * the bound timer race, and a distribution failure
+     * landing one phase past the window was abandoned
+     * and its failure signal suppressed as post-abandon
+     * (addendum 12's guard) even though the handler had
+     * advanced through every phase inside its own bound.
+     * Each phase transition the handler notes re-arms
+     * the window; a phase still in flight when a window
+     * expires (a distribution encrypt crossing the bound
+     * is addendum 12's case) abandons exactly as the
+     * fixed bound did. The 1:1 lookup scan's per-form
+     * settles deliberately note nothing: the scan is one
+     * search phase, and a cumulative slow scan abandons
+     * at the window exactly as addendum 11 pins.
+     * Disposal settles like raceWithBound's.
+     */
+    private raceHopBound;
     /** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
     private storeGetInbound;
     /** Commit one record, awaited (HB-676 addendum 28): a rejection propagates to the caller's commit-failure path. */
     private storeUpsert;
+    /**
+     * Retain one committed record's message secret (HB-795
+     * addendum 91). Status secrets expire with their
+     * surface: a status-broadcast or group-status record's
+     * secret lives 24h past the message timestamp, the
+     * recorded status lifetime. A disappearing message's
+     * secret follows its expiration where the record states
+     * one — this layer's records carry the wrapper verdict
+     * only, so no expiry is invented for them here.
+     */
+    private retainCommittedSecret;
+    /**
+     * Forget one message's retained secret under every
+     * address form of its chat (HB-795 addendum 91): the
+     * capture keyed the commit's chat spelling, and a
+     * revoke naming the linked form must still reach it.
+     * Best-effort and settled, like the capture.
+     */
+    private forgetRetainedSecret;
     /**
      * Whether a stored record's author is this stanza's sender, in
      * any linked address form (HB-627 addendum 5): the durable
@@ -1962,8 +2142,26 @@ export declare class MessagesService implements DomainService {
      * id forms the stanza itself names, plus the stanza id; the
      * candidate targets are the account's own ids (its phone-number
      * form and, when the identity map links one, its LID form).
+     *
+     * HB-1038 addendum 15 (fix1291): open the stanza's bot
+     * msmsg candidates in preference order. A candidate
+     * whose bytes do not open under the resolved secret
+     * yields to the next — the first msmsg used to be the
+     * only one tried, so a broken first payload shadowed
+     * a genuine second one exactly as a broken first enc
+     * did before addendum 125. The secret resolves once
+     * for the whole walk; a transient secret verdict
+     * (unavailable, stopped, none) ends it at once, since
+     * no later candidate can open without the secret
+     * either. The decrypt-failure event and the
+     * failed-open charge belong to the final verdict
+     * only: one emit, with the last candidate's code.
      */
-    private decryptBotMsmsg;
+    private decryptBotMsmsgCandidates;
+    /** Resolve the bot secret once for one stanza's candidate walk (fix1291): 'none' when the host supplied no secret surface, 'unavailable' on a transient resolver verdict, 'stopped' when disposal cut the resolve short. */
+    private resolveBotMsmsgSecret;
+    /** Open one bot msmsg candidate under an already-resolved secret (fix1291): the candidate message ids are the id forms the stanza itself names, plus the stanza id; the candidate targets are the account's own ids. Throws the structured meta-ai verdict on a failed open. */
+    private openBotMsmsg;
     /**
      * Interop recognition: a committed inbound message whose sender
      * or chat is an interop JID is re-emitted on the service bus as
@@ -2271,7 +2469,11 @@ export declare class MessagesService implements DomainService {
      * dead-letters once, observably. Returns true when
      * the stanza declines its ack.
      */
+    private groupMacDeclines;
+    private groupSignatureDeclines;
     private groupLoadPhaseDeclines;
+    private transientInfraDeclines;
+    private spendGroupDeclineBudget;
     /**
      * A group signature failure (HB-609 addendum 117):
      * surfaced like a validation failure, but counted for
@@ -2561,15 +2763,21 @@ export declare class MessagesService implements DomainService {
     private bundleInjectionCountOf;
     private setBundleInjectionCount;
     private deleteBundleInjectionCount;
+    /** Bundle-injection budget consumption across every linked form (HB-614 addendum 23, fix1452). */
+    private bundleInjectionCountFor;
+    /** Write the bundle-injection count onto the canonical key, canonicalising the other linked forms away (HB-614 addendum 23). */
+    private setBundleInjectionCountFor;
     /**
      * Return one bundle-injection budget unit to a peer (HB-614
      * addendum 7): a counted unit is returned when the re-send the
      * injection enabled SUCCEEDED, so a peer whose session keeps
      * being rebuilt by successful recoveries never runs dry over a
      * long service lifetime. Refunding also re-arms the exhaustion
-     * announcement for the next episode.
+     * announcement for the next episode. HB-614 addendum 23
+     * (fix1452): the refund follows the canonical key across
+     * linked forms, like the charge.
      */
-    private refundBundleInjection;
+    private refundBundleInjectionFor;
     /**
      * Consume one bundle-injection budget unit for a peer (HB-614
      * addendum 6): true while the peer is under
@@ -2579,9 +2787,29 @@ export declare class MessagesService implements DomainService {
      * in the store) still holds; what changes is that a flood of
      * bundle-carrying receipts can no longer rebuild the session
      * without bound. A refusal is announced once per episode
-     * (HB-614 addendum 7).
+     * (HB-614 addendum 7). HB-684 addendum 8 (fix1384): the
+     * budget keys on the class-qualified canonical name — the
+     * bare peer name shared one budget (and its exhausted flag)
+     * between a phone-number peer and an unlinked LID peer of
+     * the same digits. HB-614 addendum 23 (fix1452): the count
+     * reads the maximum across linked forms and writes
+     * canonically, so a link learned mid-series cannot open a
+     * second injection budget beside the spent one.
      */
-    private tryConsumeBundleInjection;
+    private tryConsumeBundleInjectionFor;
+    /**
+     * Charge one retry-cap unit across the linked key
+     * set (HB-1045 addendum 6, fix1450; HB-555 facet 4,
+     * fix1451): the count is the maximum any linked
+     * form reached, written onto the canonical key
+     * with the other forms canonicalised away, like
+     * setDecryptFailureRun. Keying the charge on the
+     * arrival-time canonical name alone let a link
+     * learned mid-series open a second full budget
+     * beside the spent one — ten re-send frames
+     * against a five-unit cap.
+     */
+    private chargeRetryCountAcross;
     /**
      * Undo one retry-cap charge (HB-614 addendum 2): the
      * handler charged exactly one unit, so the undo
@@ -2598,8 +2826,13 @@ export declare class MessagesService implements DomainService {
      * exactly like refundBundleInjection. The
      * countBefore snapshot stays in the signature as
      * the callers' record of the charge they made.
+     * HB-1045 addendum 6: the current count is the
+     * maximum across the linked keys and the undo
+     * lands on the canonical key, so a charge made
+     * before a mid-series link is undone where the
+     * series now lives.
      */
-    private restoreRetryCount;
+    private restoreRetryCountAcross;
     /**
      * The registration id a retry receipt stamps as a bare
      * `<registration>` child, outside any `<keys>` bundle

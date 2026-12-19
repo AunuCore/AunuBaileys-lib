@@ -393,10 +393,35 @@ export class ContactsService implements DomainService {
 	 * the host's lifecycle (the chats shape).
 	 */
 	private disposedFlag = false
+	/**
+	 * HB-631 addendum 27 (fix1502): the lifecycle epoch,
+	 * the chats addendum 14 shape. The latch alone cannot
+	 * tell a call that began before a dispose -> start
+	 * cycle from one that began after it — the latch is
+	 * clear again in the new lifecycle, so a pre-dispose
+	 * mutator still in flight published its emit into
+	 * the new lifecycle, regressing the host store to
+	 * pre-dispose values (a stale block landing after
+	 * the new lifecycle's unblock). Mutators pin the
+	 * epoch at their head; dispose and a revive start
+	 * move it.
+	 */
+	private lifecycleEpoch = 0
 	private readonly ownsPatcher: boolean
 
 	private assertLive(): void {
 		if (this.disposedFlag) {
+			throw new KernelError('service/disposed', 'the contacts service was disposed', {})
+		}
+	}
+
+	private epochCurrent(epochAtSend: number): boolean {
+		return this.lifecycleEpoch === epochAtSend
+	}
+
+	/** Refuse a patch that would depart from a dead lifecycle epoch. */
+	private assertEpoch(epochAtSend: number): void {
+		if (!this.epochCurrent(epochAtSend)) {
 			throw new KernelError('service/disposed', 'the contacts service was disposed', {})
 		}
 	}
@@ -507,11 +532,21 @@ export class ContactsService implements DomainService {
 	}
 
 	start(): void {
+		// HB-631 addendum 27 (fix1502): only a revive moves
+		// the epoch — a redundant start on a live service
+		// must not kill in-flight calls with a disposed
+		// verdict.
+		if (!this.disposedFlag) {
+			return
+		}
+
 		this.disposedFlag = false
+		this.lifecycleEpoch += 1
 	}
 
 	dispose(): void {
 		this.disposedFlag = true
+		this.lifecycleEpoch += 1
 		if (this.ownsPatcher) {
 			try {
 				this.patcher.dispose()
@@ -533,8 +568,11 @@ export class ContactsService implements DomainService {
 	 * passes through, anything else is the app-state
 	 * provider verdict.
 	 */
-	private async applyPatch(spec: AppStatePatchSpec): Promise<void> {
+	private async applyPatch(spec: AppStatePatchSpec, epochAtSend: number): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 27 (fix1502): a patch departs
+		// only under the epoch its call pinned.
+		this.assertEpoch(epochAtSend)
 		let result: Promise<void>
 		try {
 			result = this.patcher.applyPatch(spec)
@@ -557,11 +595,15 @@ export class ContactsService implements DomainService {
 	 * fail a call whose query or patch already landed
 	 * (the group-service shape).
 	 */
-	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K]): void {
+	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K], epochAtSend: number): void {
 		// HB-631 addendum 6: no emit leaves a disposed
 		// service, including a call still in flight when
-		// dispose() lands.
-		if (this.disposedFlag || this.busEmit === undefined) {
+		// dispose() lands. Addendum 27 (fix1502): nor
+		// into a lifecycle that replaced the call's own —
+		// a patch or query that landed before a
+		// dispose -> start cycle keeps its result for
+		// its caller but announces nothing there.
+		if (this.disposedFlag || !this.epochCurrent(epochAtSend) || this.busEmit === undefined) {
 			return
 		}
 
@@ -1269,6 +1311,10 @@ export class ContactsService implements DomainService {
 
 	async fetchBlocklist(): Promise<string[]> {
 		this.assertLive()
+		// HB-631 addendum 27 (fix1502): pin the lifecycle
+		// epoch — the emit below publishes only while it
+		// stands.
+		const epochAtSend = this.lifecycleEpoch
 		const result = await this.iq.queryIq({ to: SERVER_JID, xmlns: 'blocklist', type: 'get' })
 		const listNode = childOf(result, 'list')
 		if (!listNode) {
@@ -1336,12 +1382,16 @@ export class ContactsService implements DomainService {
 		// share one array instance, so a synchronous listener
 		// mutating the payload rewrote the caller's result.
 		// The emit carries its own copy.
-		this.emitEvent('blocklist.set', { blocklist: [...blocklist] })
+		this.emitEvent('blocklist.set', { blocklist: [...blocklist] }, epochAtSend)
 		return blocklist
 	}
 
 	async updateBlockStatus(jid: string, action: 'block' | 'unblock'): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 27 (fix1502): pin the lifecycle
+		// epoch — the emit below publishes only while it
+		// stands.
+		const epochAtSend = this.lifecycleEpoch
 		// HB-934: a non-string or empty jid was dropped by the
 		// encoder, so the iq departed without a `jid` attr, the call
 		// resolved as a silent success, and the blocklist.update
@@ -1385,11 +1435,15 @@ export class ContactsService implements DomainService {
 			type: 'set',
 			child: { tag: 'item', attrs: { action, jid: canonicalJid } }
 		})
-		this.emitEvent('blocklist.update', { blocklist: [canonicalJid], action })
+		this.emitEvent('blocklist.update', { blocklist: [canonicalJid], action }, epochAtSend)
 	}
 
 	async addOrEditContact(jid: string, contact: { fullName: string; firstName?: string }): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 27 (fix1502): pin the lifecycle
+		// epoch — the patch and emit below depart only
+		// while it stands.
+		const epochAtSend = this.lifecycleEpoch
 		// HB-729 addendum 17: an unrecognised contact key
 		// (a typo'd 'fristName') was dropped while the
 		// recognised fields patched and the call resolved
@@ -1482,14 +1536,18 @@ export class ContactsService implements DomainService {
 			operation: 'SET',
 			actionField: SYNC_ACTION_FIELD.contact,
 			actionInner: writer.finish()
-		})
+		}, epochAtSend)
 		this.emitEvent('contacts.upsert', {
 			contacts: [{ jid: contactJid, name: fullName, ...(firstName ? { firstName } : {}) }]
-		})
+		}, epochAtSend)
 	}
 
 	async removeContact(jid: string): Promise<void> {
 		this.assertLive()
+		// HB-631 addendum 27 (fix1502): pin the lifecycle
+		// epoch — the patch below departs only while it
+		// stands.
+		const epochAtSend = this.lifecycleEpoch
 		// HB-935: a non-string jid rode verbatim into the patch
 		// index (["contact", 42]) and the REMOVE resolved as a
 		// silent success against an index naming no contact.
@@ -1517,6 +1575,6 @@ export class ContactsService implements DomainService {
 			operation: 'REMOVE',
 			actionField: SYNC_ACTION_FIELD.contact,
 			actionInner: new Uint8Array(0)
-		})
+		}, epochAtSend)
 	}
 }

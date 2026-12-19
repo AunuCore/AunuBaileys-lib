@@ -28,10 +28,20 @@ const rejectsWithCode = async (promise, code) => {
 const T = Date.now() - 60_000
 
 test('HB-732 add.3: {attempts>0, start:0} refuses and the live window survives (adapter)', async () => {
+	// HB-907 addendum 5 (batch 3.0.31) superseded the add.3
+	// refusal: an epoch-start window is coherent (a clock
+	// reading exactly 0 stamps it) and the monotonic guard
+	// judges it the oldest real start, so it still cannot
+	// refund a live window — it simply loses instead of
+	// refusing.
 	const auth = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
 	await auth.credsStore.savePairingWindow({ attempts: 3, windowStartedAt: T })
-	await rejectsWithCode(auth.credsStore.savePairingWindow({ attempts: 1, windowStartedAt: 0 }), 'auth-state/invalid-pairing-window')
+	await auth.credsStore.savePairingWindow({ attempts: 1, windowStartedAt: 0 })
 	assert.deepEqual(await auth.credsStore.loadPairingWindow(), { attempts: 3, windowStartedAt: T })
+	// With no live window the epoch-start shape persists.
+	const fresh = makeAuthStateFromStore(new MemoryAuthKeyValueStore())
+	await fresh.credsStore.savePairingWindow({ attempts: 1, windowStartedAt: 0 })
+	assert.deepEqual(await fresh.credsStore.loadPairingWindow(), { attempts: 1, windowStartedAt: 0 })
 })
 
 test('HB-732 add.4: {attempts:0, start>0} refuses and the live window survives (adapter)', async () => {
@@ -51,8 +61,10 @@ test('HB-732 add.3/4: the cleared state {0,0} still saves and loads (adapter)', 
 test('HB-732 add.3/4: incoherent stored windows read as corrupt-record (adapter)', async () => {
 	const backend = new MemoryAuthKeyValueStore()
 	const auth = makeAuthStateFromStore(backend)
+	// HB-907 addendum 5: the epoch-start shape reads back as
+	// the coherent window it is.
 	await backend.set('default:pairing-window', JSON.stringify({ attempts: 1, windowStartedAt: 0 }))
-	await rejectsWithCode(auth.credsStore.loadPairingWindow(), 'auth-state/corrupt-record')
+	assert.deepEqual(await auth.credsStore.loadPairingWindow(), { attempts: 1, windowStartedAt: 0 })
 	await backend.set('default:pairing-window', JSON.stringify({ attempts: 0, windowStartedAt: T }))
 	await rejectsWithCode(auth.credsStore.loadPairingWindow(), 'auth-state/corrupt-record')
 	// A coherent save overwrites the corrupt record (recovery).
@@ -63,7 +75,10 @@ test('HB-732 add.3/4: incoherent stored windows read as corrupt-record (adapter)
 test('HB-732 add.3/4: the memory creds store refuses the same shapes', async () => {
 	const store = new MemoryCredsStore()
 	await store.savePairingWindow({ attempts: 3, windowStartedAt: T })
-	await rejectsWithCode(store.savePairingWindow({ attempts: 1, windowStartedAt: 0 }), 'session/bad-pairing-window')
+	// HB-907 addendum 5: the epoch-start shape loses to the
+	// live window instead of refusing.
+	await store.savePairingWindow({ attempts: 1, windowStartedAt: 0 })
+	assert.deepEqual(await store.loadPairingWindow(), { attempts: 3, windowStartedAt: T })
 	await rejectsWithCode(store.savePairingWindow({ attempts: 0, windowStartedAt: T }), 'session/bad-pairing-window')
 	assert.deepEqual(await store.loadPairingWindow(), { attempts: 3, windowStartedAt: T })
 	await store.savePairingWindow({ attempts: 0, windowStartedAt: 0 })

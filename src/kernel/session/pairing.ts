@@ -336,7 +336,13 @@ export class PairingMachine {
 	 * machine to `failed` through the ordinary edges.
 	 */
 	chargeAttempt(): boolean {
-		this.pruneWindow()
+		// HB-676 addendum 157: one clock snapshot per charge,
+		// taken before any state judgement — the stamp below
+		// used to read the host clock after the terminal
+		// check, so a clock that reentrantly closed the
+		// machine still saw its attempt counted.
+		const observedNow = this.now()
+		this.pruneWindow(observedNow)
 		// HB-516 addendum 1: a terminal machine spends
 		// nothing — charging in `closed`/`failed` used to
 		// move the counter for a session that can never
@@ -347,7 +353,7 @@ export class PairingMachine {
 		}
 
 		if (this._attempts === 0) {
-			this._windowStartedAt = this.now()
+			this._windowStartedAt = observedNow
 		}
 
 		// HB-516 addendum 1: the counter clamps at the
@@ -438,8 +444,11 @@ export class PairingMachine {
 		// only meaningful alongside a positive count), breaking
 		// the restore→snapshot→save round-trip. A zero count
 		// means no window, whatever start rode along.
-		this._windowStartedAt = (attempts as number) > 0 ? ((windowStartedAt as number) > 0 ? (windowStartedAt as number) : this.now()) : undefined
-		this.pruneWindow()
+		// HB-676 addendum 159: the orphan start and the
+		// prune judgement share one clock snapshot.
+		const observedNow = this.now()
+		this._windowStartedAt = (attempts as number) > 0 ? ((windowStartedAt as number) > 0 ? (windowStartedAt as number) : observedNow) : undefined
+		this.pruneWindow(observedNow)
 		if (this._attempts >= this.maxAttempts && this._state === 'idle') {
 			this._state = 'failed'
 		}
@@ -451,24 +460,41 @@ export class PairingMachine {
 	 * stops being a latch. Runs at every observation point so no timer
 	 * is needed to shift the window.
 	 */
-	private pruneWindow(): void {
+	private pruneWindow(observedNow: number = this.now()): void {
 		if (this._windowStartedAt === undefined) {
 			return
 		}
 
+		// HB-676 addendum 159: one clock reading per
+		// observation — the clamp and the shift judgement
+		// used to read the injected clock up to three
+		// times, so a clock flipping between reads clamped
+		// the start to its first answer and then measured
+		// the shift against its second, refunding the
+		// budget inside a single observation. Callers that
+		// stamp from the same observation pass their own
+		// snapshot in (HB-676 addendum 157).
 		// A window start in the future is a corrupt or clock-skewed
 		// store: left alone, `now - start` stays negative for years and
 		// the window never shifts, latching `failed` permanently — the
 		// exact latch spec Bagian 10 forbids. Clamp the start to now:
 		// the spent budget still applies, but only for one real window
 		// measured from the clamp.
-		if (this._windowStartedAt > this.now()) {
-			this._windowStartedAt = this.now()
+		if (this._windowStartedAt > observedNow) {
+			this._windowStartedAt = observedNow
 		}
 
-		if (this.now() - this._windowStartedAt >= this.attemptWindowMs) {
+		if (observedNow - this._windowStartedAt >= this.attemptWindowMs) {
 			this._attempts = 0
 			this._windowStartedAt = undefined
+			// HB-1028 addendum 3: a shifted window is a
+			// fresh attempt allowance — the reissue
+			// counters re-arm with it. They used to
+			// survive the shift, so an attempt whose
+			// budget the window had refunded still met
+			// a spent reissue cap with no pending
+			// challenge and no reset edge.
+			this.clearReissues()
 		}
 	}
 
@@ -581,7 +607,19 @@ export class PairingMachine {
 			throw new SessionError('bad-dispatch-options', 'pairing dispatch options could not be read (an accessor threw)')
 		}
 
-		this.pruneWindow()
+		// HB-676 addendum 157: the clock snapshot is taken
+		// before the transition lookup and every later
+		// stamp in this dispatch spends it — the charge
+		// stamp used to read the host clock after the
+		// transition was found, so a clock that
+		// reentrantly dispatched `close` saw the outer
+		// frame write its stale transition over the
+		// closed machine and resurrect it. With the
+		// snapshot first, host code runs before any state
+		// judgement and the lookup judges the state the
+		// reentrant dispatch left behind.
+		const observedNow = this.now()
+		this.pruneWindow(observedNow)
 		const transition = PAIRING_TRANSITIONS.find((t) => t.from === this._state && t.event === event)
 		if (!transition) {
 			throw new SessionError('illegal-transition', `pairing event "${sliceWellFormed(safeStringify(event), 512)}" is not valid in state "${this._state}"`, {
@@ -648,7 +686,7 @@ export class PairingMachine {
 						transition.from === 'registered')))
 		) {
 			if (this._attempts === 0) {
-				this._windowStartedAt = this.now()
+				this._windowStartedAt = observedNow
 			}
 
 			// HB-516 addendum 1: the dispatch charge clamps

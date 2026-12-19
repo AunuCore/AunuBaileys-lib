@@ -133,12 +133,23 @@ const isBytesValue = (value: unknown): value is Uint8Array => {
 	}
 }
 
+// HB-1004 addendum 363: a bare instanceof on a thrown
+// revoked proxy throws afresh inside the catch — the
+// guarded probe the sibling media surfaces carry.
+const isKernelError = (value: unknown): value is KernelError => {
+	try {
+		return value instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
 /** One host-object field read under guard: a throwing accessor answers the site's structured refusal, never a raw throw (HB-1004 addendum 350). */
 const hostRead = <T>(read: () => T, what: string): T => {
 	try {
 		return read()
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -183,7 +194,7 @@ const awaitPortBounded = async <T>(start: () => Promise<T> | T, timeoutMs: numbe
 			started.then(resolve, reject)
 		})
 	} catch (error) {
-		if (error instanceof KernelError) {
+		if (isKernelError(error)) {
 			throw error
 		}
 
@@ -386,12 +397,101 @@ export const buildStoredZip = (entries: readonly { name: string; bytes: Uint8Arr
 	return zip
 }
 
+/** Encoder string domain ceiling for pack name/publisher (the reqString cap). */
+const MAX_PACK_TEXT_LENGTH = 262_144
+/** Encoder media-text domain for caption/packDescription (the optMediaText cap + control refusal). */
+const MAX_PACK_MEDIA_TEXT_LENGTH = 65_536
+const PACK_MEDIA_TEXT_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/
+/** Encoder emoji caps: unique entries per sticker, and across the pack. */
+const MAX_PACK_STICKER_EMOJIS = 64
+const MAX_PACK_EMOJIS_TOTAL = 1024
+
 const reqPackText = (value: unknown, what: string): string => {
-	if (typeof value !== 'string' || value.trim().length === 0) {
-		return fail('invalid-request', `${what} must be a non-blank string`)
+	// HB-1043 addendum 51: name/publisher take the
+	// encoder's string domain (non-empty, well-formed,
+	// capped) here, before any upload — a lone
+	// surrogate or an over-cap name used to build and
+	// upload whole, then meet the encoder's refusal
+	// with the blob already orphaned.
+	if (
+		typeof value !== 'string' ||
+		value.trim().length === 0 ||
+		value.length > MAX_PACK_TEXT_LENGTH ||
+		hasLoneSurrogate(value)
+	) {
+		return fail('invalid-request', `${what} must be a non-blank well-formed string of at most ${MAX_PACK_TEXT_LENGTH} characters`)
 	}
 
 	return value
+}
+
+/**
+ * HB-1043 addendum 51: caption/packDescription take
+ * the encoder's media-text domain (well-formed,
+ * capped, no control or bidi marks) at request
+ * snapshot time — they were read after the upload
+ * and stamped verbatim, so an out-of-domain caption
+ * orphaned the uploaded blob and a caller mutation
+ * during the upload swapped the returned text.
+ */
+const reqPackMediaText = (value: unknown, what: string): string | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	if (
+		typeof value !== 'string' ||
+		value.length > MAX_PACK_MEDIA_TEXT_LENGTH ||
+		hasLoneSurrogate(value) ||
+		PACK_MEDIA_TEXT_CONTROL.test(value)
+	) {
+		return fail('invalid-request', `${what} must be display text within the media text cap, without control or bidi marks`)
+	}
+
+	return value
+}
+
+/**
+ * HB-1043 addendum 51: one sticker's emojis are
+ * snapshotted into a fresh array under the
+ * encoder's domain (well-formed strings, the
+ * per-sticker unique cap) — the caller's array rode
+ * by reference into the returned input, so a
+ * mutation during or after the build changed the
+ * pack, and a non-string entry met the encoder's
+ * refusal only after the upload landed. The length
+ * is pinned once and entries are read by index, so
+ * a length that changes between reads cannot widen
+ * the snapshot past the judgement.
+ */
+const snapshotPackEmojis = (value: unknown, what: string): string[] | undefined => {
+	if (value === undefined) {
+		return undefined
+	}
+
+	if (!isArrayValue(value)) {
+		return fail('invalid-request', `${what} must be an array of strings`)
+	}
+
+	const pinnedLength = value.length
+	const snapshot: string[] = []
+	const seen = new Set<string>()
+	for (let index = 0; index < pinnedLength; index += 1) {
+		const emoji: unknown = value[index]
+		if (typeof emoji !== 'string' || hasLoneSurrogate(emoji)) {
+			return fail('invalid-request', `${what} entries must be well-formed strings`)
+		}
+
+		snapshot.push(emoji)
+		if (!seen.has(emoji)) {
+			seen.add(emoji)
+			if (seen.size > MAX_PACK_STICKER_EMOJIS) {
+				return fail('invalid-request', `${what} carries at most ${MAX_PACK_STICKER_EMOJIS} distinct emojis`)
+			}
+		}
+	}
+
+	return snapshot
 }
 
 /**
@@ -486,14 +586,39 @@ const verifyUploadDescriptor = (
 	mediaType: 'sticker-pack' | 'thumbnail-sticker-pack',
 	what: string
 ): { directPath: string; mediaKey: Uint8Array; fileSha256: Uint8Array; fileEncSha256: Uint8Array } => {
-	if (!uploaded || typeof uploaded !== 'object') {
-		return fail('invalid-upload', `${what} upload returned no descriptor`)
+	// HB-1004 addendum 364: the descriptor fields are
+	// snapshotted exactly once under guard — the raw
+	// reads let a getter answer a valid directPath to
+	// the judgement and an unvalidated one to the
+	// return (the encoder only optStrings it), and a
+	// throwing getter escaped raw instead of the
+	// invalid-upload verdict. Judgement and return
+	// share the one snapshot.
+	let mediaKeyRaw: unknown
+	let fileSha256Raw: unknown
+	let fileEncSha256Raw: unknown
+	let directPathRaw: unknown
+	try {
+		if (!uploaded || typeof uploaded !== 'object') {
+			return fail('invalid-upload', `${what} upload returned no descriptor`)
+		}
+
+		mediaKeyRaw = uploaded.mediaKey
+		fileSha256Raw = uploaded.fileSha256
+		fileEncSha256Raw = uploaded.fileEncSha256
+		directPathRaw = uploaded.directPath
+	} catch (error) {
+		if (isKernelError(error)) {
+			throw error
+		}
+
+		return fail('invalid-upload', `${what} upload descriptor could not be read`)
 	}
 
-	const mediaKey = reqUploadBytes(uploaded.mediaKey, `${what}.mediaKey`)
-	const fileSha256 = reqUploadBytes(uploaded.fileSha256, `${what}.fileSha256`)
-	const fileEncSha256 = reqUploadBytes(uploaded.fileEncSha256, `${what}.fileEncSha256`)
-	if (!isValidMediaDirectPath(uploaded.directPath)) {
+	const mediaKey = reqUploadBytes(mediaKeyRaw, `${what}.mediaKey`)
+	const fileSha256 = reqUploadBytes(fileSha256Raw, `${what}.fileSha256`)
+	const fileEncSha256 = reqUploadBytes(fileEncSha256Raw, `${what}.fileEncSha256`)
+	if (!isValidMediaDirectPath(directPathRaw)) {
 		return fail('invalid-upload', `${what}.directPath is not a valid media direct path`)
 	}
 
@@ -505,15 +630,100 @@ const verifyUploadDescriptor = (
 		return fail('invalid-upload', `${what}.fileEncSha256 does not match the uploaded bytes under its media key`)
 	}
 
-	return { directPath: uploaded.directPath, mediaKey, fileSha256, fileEncSha256 }
+	return { directPath: directPathRaw, mediaKey, fileSha256, fileEncSha256 }
 }
 
+/** Encoder pixel domain ceiling (HB-1022 addendum 1): a dimension past uint32 truncates mod 2^32 in a conformant parser. */
+const MAX_THUMBNAIL_DIMENSION = 0xff_ff_ff_ff
+
 const reqThumbnailDimension = (value: unknown, what: string): number => {
-	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
-		return fail('invalid-sticker', `${what} must be a positive safe integer`)
+	// HB-974 addendum 80: the dimension takes the
+	// encoder's uint32 pixel domain — a safe integer
+	// past it was stamped whole and read back
+	// truncated, so the stamped value was never the
+	// sent one.
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0 || value > MAX_THUMBNAIL_DIMENSION) {
+		return fail('invalid-sticker', `${what} must be a positive integer within the uint32 pixel domain`)
 	}
 
 	return value
+}
+
+/**
+ * HB-974 addendum 80: the dimensions a thumbnail's
+ * own header proves — the JPEG SOF segment or the
+ * WebP canvas. The port's stated dimensions were
+ * stamped for bytes never judged as an image, so a
+ * dimension claim for non-image bytes published as
+ * thumbnail fact. Bytes proving no readable header
+ * answer undefined and the thumbnail facets stay
+ * absent (the non-fatal thumbnail shape).
+ */
+const thumbnailHeaderDimensions = (bytes: Uint8Array): { width: number; height: number } | undefined => {
+	const canvas = webpCanvasSize(bytes)
+	if (canvas !== undefined) {
+		return canvas
+	}
+
+	// JPEG: SOI, then length-prefixed marker segments
+	// until a start-of-frame segment names the frame
+	// size (precision, height, width).
+	if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+		return undefined
+	}
+
+	let at = 2
+	while (at + 1 < bytes.length) {
+		if (bytes[at] !== 0xff) {
+			return undefined
+		}
+
+		let markerAt = at + 1
+		while (markerAt < bytes.length && bytes[markerAt] === 0xff) {
+			markerAt += 1
+		}
+
+		if (markerAt >= bytes.length) {
+			return undefined
+		}
+
+		const marker = bytes[markerAt] as number
+		// EOI or start-of-scan before any SOF: no frame
+		// header was readable.
+		if (marker === 0xd9 || marker === 0xda) {
+			return undefined
+		}
+
+		// Standalone markers carry no length.
+		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+			at = markerAt + 1
+			continue
+		}
+
+		if (markerAt + 2 >= bytes.length) {
+			return undefined
+		}
+
+		const segmentLength = ((bytes[markerAt + 1] as number) << 8) | (bytes[markerAt + 2] as number)
+		if (segmentLength < 2 || markerAt + 1 + segmentLength > bytes.length) {
+			return undefined
+		}
+
+		// Start-of-frame markers (all but DHT, JPG, DAC).
+		if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+			if (segmentLength < 7) {
+				return undefined
+			}
+
+			const height = ((bytes[markerAt + 4] as number) << 8) | (bytes[markerAt + 5] as number)
+			const width = ((bytes[markerAt + 6] as number) << 8) | (bytes[markerAt + 7] as number)
+			return height > 0 && width > 0 ? { width, height } : undefined
+		}
+
+		at = markerAt + 1 + segmentLength
+	}
+
+	return undefined
 }
 
 /**
@@ -554,14 +764,36 @@ export const buildStickerPack = async (
 	const timeoutMs = sanitizePortTimeoutMs(hostRead(() => ports.portTimeoutMs, 'stickerPack ports'))
 	const name = reqPackText(hostRead(() => request.name, 'stickerPack request'), 'stickerPack.name')
 	const publisher = reqPackText(hostRead(() => request.publisher, 'stickerPack request'), 'stickerPack.publisher')
+	// HB-1043 addendum 51: caption/packDescription
+	// are snapshotted and judged with the other
+	// request fields, before the first upload — the
+	// post-upload reads let a caller mutation during
+	// the upload swap the returned text.
+	const packDescription = reqPackMediaText(
+		hostRead(() => request.packDescription, 'stickerPack request'),
+		'stickerPack.packDescription'
+	)
+	const caption = reqPackMediaText(hostRead(() => request.caption, 'stickerPack request'), 'stickerPack.caption')
 	const stickersInput = hostRead(() => request.stickers, 'stickerPack request')
-	if (!isArrayValue(stickersInput) || stickersInput.length === 0) {
+	if (!isArrayValue(stickersInput)) {
 		return fail('invalid-request', 'stickerPack.stickers must be a non-empty array')
 	}
 
-	if (stickersInput.length > STICKER_PACK_MAX_STICKERS) {
+	// HB-982 addendum 191: the sticker count is
+	// pinned from one length read and the sources are
+	// walked by index under it — re-reading length
+	// for the cap and again inside map let a
+	// length-swap array answer 1 to the cap and 300
+	// to the walk, processing and uploading 300
+	// stickers the encoder then refused.
+	const pinnedStickerCount = hostRead(() => stickersInput.length, 'stickerPack request')
+	if (pinnedStickerCount === 0) {
+		return fail('invalid-request', 'stickerPack.stickers must be a non-empty array')
+	}
+
+	if (pinnedStickerCount > STICKER_PACK_MAX_STICKERS) {
 		return fail('invalid-request', `a sticker pack carries at most ${STICKER_PACK_MAX_STICKERS} stickers`, {
-			count: stickersInput.length
+			count: pinnedStickerCount
 		})
 	}
 
@@ -579,23 +811,43 @@ export const buildStickerPack = async (
 		return fail('invalid-request', `the tray icon exceeds the ${STICKER_PACK_MAX_COVER_BYTES}-byte cap`)
 	}
 
-	const stickerSources = (stickersInput as StickerPackStickerSource[]).map((source) => {
+	// HB-982 addendum 191: sources are read by index
+	// under the pinned count, never through a fresh
+	// length read — examined equals pinned by
+	// construction.
+	const stickerSources: { bytes: Uint8Array | undefined; emojis: string[] | undefined }[] = []
+	for (let index = 0; index < pinnedStickerCount; index += 1) {
 		// HB-1004 addendum 350: a revoked sticker source reads
 		// as an unusable sticker (skipped), never a raw throw.
 		let sourceBytes: unknown
 		let sourceEmojis: string[] | undefined
 		try {
-			sourceBytes = source?.bytes
-			sourceEmojis = source?.emojis
-		} catch {
-			return { bytes: undefined, emojis: undefined }
+			const source: unknown = (stickersInput as unknown[])[index]
+			sourceBytes = (source as StickerPackStickerSource | null | undefined)?.bytes
+			// HB-1043 addendum 51: emojis snapshot under
+			// the encoder domain with the source — a
+			// readable but out-of-domain emojis value
+			// refuses the build here, before any
+			// upload; an unreadable source keeps the
+			// skip shape above.
+			sourceEmojis = snapshotPackEmojis(
+				(source as StickerPackStickerSource | null | undefined)?.emojis,
+				'stickerPack.stickers[].emojis'
+			)
+		} catch (error) {
+			if (isKernelError(error)) {
+				throw error
+			}
+
+			stickerSources.push({ bytes: undefined, emojis: undefined })
+			continue
 		}
 
-		return {
+		stickerSources.push({
 			bytes: isBytesValue(sourceBytes) ? copyIntrinsicBytes(sourceBytes) : undefined,
 			emojis: sourceEmojis
-		}
-	})
+		})
+	}
 
 	const stickerPackIdInput = hostRead(() => request.stickerPackId, 'stickerPack request')
 	const stickerPackId = stickerPackIdInput === undefined ? generateMessageId() : reqPackId(stickerPackIdInput)
@@ -675,6 +927,19 @@ export const buildStickerPack = async (
 		return fail('invalid-sticker', 'no sticker survived validation or conversion')
 	}
 
+	// HB-1043 addendum 51: the pack-wide emoji cap
+	// binds the prepared stickers before the ZIP is
+	// built or uploaded — the encoder counts unique
+	// emojis across the pack, and meeting its refusal
+	// after the upload orphaned the blob.
+	let emojiTotal = 0
+	for (const entry of prepared) {
+		emojiTotal += new Set(entry.emojis ?? []).size
+		if (emojiTotal > MAX_PACK_EMOJIS_TOTAL) {
+			return fail('invalid-request', `a sticker pack carries at most ${MAX_PACK_EMOJIS_TOTAL} distinct emojis in total`)
+		}
+	}
+
 	// fix1417 (HB-795 addendum 86): a tray icon named like a
 	// sticker would make the archive ambiguous on extraction.
 	if (prepared.some((entry) => entry.fileName === trayIconFileName)) {
@@ -710,14 +975,12 @@ export const buildStickerPack = async (
 		// StickerPackOrigin.USER_CREATED (recorded enum).
 		stickerPackOrigin: 2
 	}
-	const packDescriptionInput = hostRead(() => request.packDescription, 'stickerPack request')
-	if (packDescriptionInput !== undefined) {
-		input.packDescription = packDescriptionInput
+	if (packDescription !== undefined) {
+		input.packDescription = packDescription
 	}
 
-	const captionInput = hostRead(() => request.caption, 'stickerPack request')
-	if (captionInput !== undefined) {
-		input.caption = captionInput
+	if (caption !== undefined) {
+		input.caption = caption
 	}
 
 	// HB-1004 addendum 350: a present-but-dead thumbnail port
@@ -744,6 +1007,22 @@ export const buildStickerPack = async (
 
 				const height = reqThumbnailDimension(thumbnailRaw.height, 'stickerPack.thumbnailHeight')
 				const width = reqThumbnailDimension(thumbnailRaw.width, 'stickerPack.thumbnailWidth')
+				// HB-974 addendum 80: the stated dimensions
+				// are bound to the header the thumbnail
+				// bytes themselves prove, before the
+				// second upload — bytes with no readable
+				// image header stamp no dimension claim.
+				const headerDimensions = thumbnailHeaderDimensions(thumbnailBytes)
+				if (headerDimensions === undefined) {
+					return fail('invalid-sticker', 'the pack thumbnail bytes carry no readable JPEG or WebP header')
+				}
+
+				if (headerDimensions.height !== height || headerDimensions.width !== width) {
+					return fail('invalid-sticker', 'the pack thumbnail dimensions contradict its image header', {
+						headerHeight: headerDimensions.height,
+						headerWidth: headerDimensions.width
+					})
+				}
 				const thumbUploadedRaw = await awaitPortBounded(
 					() =>
 						pinnedUpload.call(uploadPort, copyIntrinsicBytes(thumbnailBytes), {
@@ -765,7 +1044,7 @@ export const buildStickerPack = async (
 				input.imageDataHash = createHash('sha256').update(thumbnailBytes).digest('base64')
 			}
 		} catch (error) {
-			if (error instanceof KernelError && error.code === 'sticker-pack/invalid-upload') {
+			if (isKernelError(error) && error.code === 'sticker-pack/invalid-upload') {
 				// A descriptor that does not verify is not a
 				// soft thumbnail failure — surface it with
 				// the pack upload attached for retry.

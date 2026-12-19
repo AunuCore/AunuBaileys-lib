@@ -47,6 +47,7 @@
 // whose code starts with 'runtime/'.
 import { backoffDelay } from '../kernel/transport/index.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
+import { sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 const fail = (code, message, context) => {
     throw new KernelError(`runtime/${code}`, message, context);
@@ -130,6 +131,8 @@ export const RECONNECT_ANTI_BAN_COOLDOWN_MS = 900_000;
 export const RECONNECT_TERMINAL_CLOSE_CODES = new Set([401, 403, 411, 440]);
 /** HB-1053 addendum 5: pre-open 515 restarts exempt from the attempt budget in a row; past this the restart charges (mirrors the client's burst cap). */
 const MAX_RESTART_515_BURST = 3;
+/** HB-1053 addendum 8: a connected session at least this old counts as stable — its post-open 515 starts a fresh burst, exactly as the client's stability window verdicts it. Measured on the monotonic clock: session age is a duration, and a wall-clock jump must not age a just-opened session past the window. */
+const RESTART_515_STABLE_MS = 30_000;
 /** HB-992 addendum 2: the epoch-ms domain the injected clock must answer inside (the JS Date range); anything outside is not a clock reading. */
 const MAX_EPOCH_MS = 8_640_000_000_000_000;
 const sanitizeAttempts = (value) => {
@@ -137,7 +140,7 @@ const sanitizeAttempts = (value) => {
         return undefined;
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-        fail('reconnect-invalid-options', 'maxAttempts must be a positive safe integer when present', { maxAttempts: safeStringify(value) });
+        fail('reconnect-invalid-options', 'maxAttempts must be a positive safe integer when present', { maxAttempts: sliceWellFormed(safeStringify(value), 512) });
     }
     return value;
 };
@@ -146,7 +149,7 @@ const sanitizeTimeoutMs = (value, fallback, name) => {
         return fallback;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-        fail('reconnect-invalid-options', `${name} must be a positive finite number of milliseconds when present`, { [name]: safeStringify(value) });
+        fail('reconnect-invalid-options', `${name} must be a positive finite number of milliseconds when present`, { [name]: sliceWellFormed(safeStringify(value), 512) });
     }
     // Floor at 1 ms: a positive fraction below 0.5 must not round to
     // a 0 ms bound that settles instantly (HB-547 add. 4).
@@ -170,7 +173,7 @@ const rejectUnknownReconnectKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail('reconnect-invalid-options', `${what} received an unrecognised key: ${key}`, { key });
+            fail('reconnect-invalid-options', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) });
         }
     }
 };
@@ -197,7 +200,7 @@ const sanitizeAntiBan = (value) => {
     }
     // HB-975 addendum 29: an array is not an anti-ban options record.
     if (value !== undefined && (value === null || typeof value !== 'object' || isArrayValue(value))) {
-        fail('reconnect-invalid-options', 'antiBan must be an options object or false when present', { antiBan: safeStringify(value) });
+        fail('reconnect-invalid-options', 'antiBan must be an options object or false when present', { antiBan: sliceWellFormed(safeStringify(value), 512) });
     }
     const opts = value ?? {};
     if (value !== undefined) {
@@ -274,7 +277,7 @@ const sanitizeAntiBan = (value) => {
     const rawThreshold = hostRead(() => opts.threshold);
     if (rawThreshold !== undefined) {
         if (typeof rawThreshold !== 'number' || !Number.isSafeInteger(rawThreshold) || rawThreshold < 1) {
-            fail('reconnect-invalid-options', 'antiBan.threshold must be a positive safe integer when present', { threshold: safeStringify(rawThreshold) });
+            fail('reconnect-invalid-options', 'antiBan.threshold must be a positive safe integer when present', { threshold: sliceWellFormed(safeStringify(rawThreshold), 512) });
         }
         threshold = rawThreshold;
     }
@@ -403,10 +406,10 @@ class ReconnectManagerImpl {
     attemptCount = 0;
     /** Failures since the last successful connect: the backoff exponent and the maxAttempts budget (HB-985). Total attempts stay in attemptCount. */
     consecutiveFailures = 0;
-    /** Consecutive pre-open 515 failures in the current burst (HB-1053 addendum 5); any other outcome resets it. */
+    /** Consecutive 515 restarts in the current burst, pre-open (addendum 5) and post-open (addendum 8); any non-515 outcome — or a stable session's 515 — resets it. */
     restart515Burst = 0;
     antiBan;
-    /** Timestamps of recent dangerous closes, pruned to the policy window and capped at the threshold (HB-992 + addendum 2); cleared once a cooldown settles the streak. */
+    /** Monotonic stamps of recent dangerous closes, pruned to the policy window and capped at the threshold (HB-992 + addenda 2, 5); cleared once a cooldown settles the streak. */
     dangerousCloseTimes = [];
     waitingInfo;
     /** Consecutive injected-sleep waits that resolved without a macrotask passing (HB-676 addendum 33 spin guard). */
@@ -657,7 +660,7 @@ class ReconnectManagerImpl {
                 // (settleConnectReset in the anti-ban and
                 // backoff paths).
                 if (outcome.kind === 'connected' && !outcome.instantCycle) {
-                    this.settleConnectReset(false, info?.code);
+                    this.settleConnectReset(false, info?.code, outcome.sessionAgeMs);
                 }
                 // HB-1053 addendum 5: a 515 that lands before the
                 // socket opened is the same restart-required
@@ -677,6 +680,16 @@ class ReconnectManagerImpl {
                         this.consecutiveFailures = Math.max(0, this.consecutiveFailures - 1);
                     }
                 }
+                else if (outcome.kind === 'connected' && info?.code === 515) {
+                    // HB-1053 addendum 8: a post-open 515 is
+                    // counted by settleConnectReset, not
+                    // forgiven here — this branch used to
+                    // reset the burst on every connected
+                    // outcome, so the cap could never bite
+                    // on the post-open path and a
+                    // pathological 515 cadence looped at
+                    // the base delay forever.
+                }
                 else {
                     this.restart515Burst = 0;
                 }
@@ -691,7 +704,7 @@ class ReconnectManagerImpl {
                         // the backoff wait does — an instant
                         // cycle behind an instant cooldown
                         // keeps its charge.
-                        this.settleConnectReset(outcome.kind === 'connected' && outcome.instantCycle, info.code);
+                        this.settleConnectReset(outcome.kind === 'connected' && outcome.instantCycle, info.code, outcome.kind === 'connected' ? outcome.sessionAgeMs : 0);
                         // HB-992 addendum 1: the anti-ban wait must
                         // not bypass the attempt budget — when the
                         // dangerous-close threshold is reached exactly
@@ -706,7 +719,7 @@ class ReconnectManagerImpl {
                         continue;
                     }
                 }
-                if (!(await this.backoffOrGiveUp(info?.code, outcome.kind === 'connected' && outcome.instantCycle))) {
+                if (!(await this.backoffOrGiveUp(info?.code, outcome.kind === 'connected' && outcome.instantCycle, outcome.kind === 'connected' ? outcome.sessionAgeMs : 0))) {
                     return;
                 }
             }
@@ -966,6 +979,11 @@ class ReconnectManagerImpl {
         // an instant wait keeps the charge this attempt
         // opened with.
         this.pendingConnectReset = true;
+        // HB-1053 addendum 8: stamp the connect on the
+        // monotonic clock — the post-open 515 burst verdict
+        // needs the session's age at its close, and age is
+        // a duration a wall-clock jump must not rewrite.
+        const connectedAtMono = performance.now();
         // The first successful connect settles start().
         this.settleFirst?.();
         if (closeInfo !== undefined) {
@@ -978,7 +996,7 @@ class ReconnectManagerImpl {
                 this.teardownSocket();
             }
             await this.endQuietly(socket);
-            return { kind: 'connected', closeInfo, instantCycle: !cycleMark.macrotaskPassed };
+            return { kind: 'connected', closeInfo, instantCycle: !cycleMark.macrotaskPassed, sessionAgeMs: performance.now() - connectedAtMono };
         }
         if (!this.running || generation !== this.generation) {
             // Dispose raced a connect() that then succeeded (HB-681
@@ -1010,7 +1028,7 @@ class ReconnectManagerImpl {
         // above.
         this.teardownSocket();
         await this.endQuietly(socket);
-        return { kind: 'connected', closeInfo: info, instantCycle: !cycleMark.macrotaskPassed };
+        return { kind: 'connected', closeInfo: info, instantCycle: !cycleMark.macrotaskPassed, sessionAgeMs: performance.now() - connectedAtMono };
     }
     safeIsLoggedOut(info) {
         try {
@@ -1055,18 +1073,21 @@ class ReconnectManagerImpl {
             return undefined;
         }
         const now = this.safeNow();
-        // HB-992 addendum 2: an entry dated after `now` (the
-        // clock stepped backwards) can never age out under the
-        // plain window test — a frozen or rewound clock kept
-        // every entry forever and the array grew without
-        // bound, re-filtered quadratically. Future-dated
-        // entries are not inside any window ending now, so
-        // they prune with the expired ones; the push is then
-        // capped at the threshold (the streak only ever needs
-        // to prove it reached the threshold), keeping the
-        // collection bounded under every clock behaviour.
-        this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => at <= now && now - at < policy.windowMs);
-        this.dangerousCloseTimes.push(now);
+        // fix1341 (HB-992 addendum 5): the streak window is
+        // a duration, so its stamps are monotonic — a wall
+        // clock jump forward aged the whole streak out and
+        // a jump backward future-dated its entries into the
+        // addendum-2 prune, and either way the anti-ban
+        // cooldown never triggered for a real dangerous
+        // streak. resumesAt below stays epoch for the host
+        // surface; only the window arithmetic moves.
+        // HB-992 addendum 2: the push is capped at the
+        // threshold (the streak only ever needs to prove
+        // it reached the threshold), keeping the collection
+        // bounded under every clock behaviour.
+        const monoNow = performance.now();
+        this.dangerousCloseTimes = this.dangerousCloseTimes.filter((at) => at <= monoNow && monoNow - at < policy.windowMs);
+        this.dangerousCloseTimes.push(monoNow);
         if (this.dangerousCloseTimes.length > policy.threshold) {
             this.dangerousCloseTimes.splice(0, this.dangerousCloseTimes.length - policy.threshold);
         }
@@ -1131,7 +1152,7 @@ class ReconnectManagerImpl {
      * once. Returns false when the loop must stop — gave up, disposed,
      * or superseded during the wait.
      */
-    async backoffOrGiveUp(closeCode, instantCycle) {
+    async backoffOrGiveUp(closeCode, instantCycle, sessionAgeMs = 0) {
         if (!this.running) {
             return false;
         }
@@ -1139,12 +1160,18 @@ class ReconnectManagerImpl {
         // its budget verdict waits for settleConnectReset
         // below, and its delay is the base delay (HB-985).
         // Failed cycles keep the pre-wait budget verdict.
+        // HB-1053 addendum 8: a post-open 515 past its burst
+        // cap charges like any failure, so its delay reads
+        // the streak the settle below will keep — the delay
+        // is chosen before that settle runs, hence the
+        // prediction.
         if (!this.pendingConnectReset && this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
             this.giveUp(closeCode);
             return false;
         }
         const generation = this.generation;
-        const delay = Math.min(backoffDelay(this.pendingConnectReset ? 0 : Math.max(0, this.consecutiveFailures - 1), {
+        const pendingCharges = this.pendingConnectReset && closeCode === 515 && this.postOpen515WillCharge(sessionAgeMs);
+        const delay = Math.min(backoffDelay(this.pendingConnectReset && !pendingCharges ? 0 : Math.max(0, this.consecutiveFailures - 1), {
             baseMs: RECONNECT_BASE_DELAY_MS,
             factor: 2,
             maxMs: RECONNECT_MAX_DELAY_MS
@@ -1157,12 +1184,17 @@ class ReconnectManagerImpl {
             this.giveUp(closeCode);
             return false;
         }
-        this.settleConnectReset(instantCycle, closeCode);
+        this.settleConnectReset(instantCycle, closeCode, sessionAgeMs);
         if (this.maxAttempts !== undefined && this.consecutiveFailures >= this.maxAttempts) {
             this.giveUp(closeCode);
             return false;
         }
         return this.running && generation === this.generation;
+    }
+    /** HB-1053 addendum 8: whether this cycle's post-open 515 will charge — the burst count settleConnectReset is about to record, predicted for the delay chosen before it runs. */
+    postOpen515WillCharge(sessionAgeMs) {
+        const burst = sessionAgeMs >= RESTART_515_STABLE_MS ? 0 : this.restart515Burst;
+        return burst + 1 > MAX_RESTART_515_BURST;
     }
     /**
      * Settle a pending HB-985 streak reset (HB-992
@@ -1173,19 +1205,37 @@ class ReconnectManagerImpl {
      * with, so the budget spends and the spin guard
      * accumulates. Every other connected cycle resets
      * the streak and the spin guard, exactly as HB-985
-     * prescribes. A post-open 515 always resets: it is
-     * the server's restart-required signal after a
-     * successful connect, never a failure (HB-1053
-     * addendum 5) — its exemption is code-based, not
-     * timing-based, and the wait's macrotask yield keeps
-     * even a pathological 515 cadence responsive.
+     * prescribes. A post-open 515 resets only inside its
+     * burst cap (HB-1053 addendum 8): the exemption used
+     * to be code-based and unbounded, so a pathological
+     * 515 cadence reset the streak every cycle, the
+     * attempt budget never spent, and the loop reconnected
+     * at the base delay forever — the one 515 path with no
+     * cap, where the client and this manager's own
+     * pre-open path both cap theirs. Past the cap the
+     * restart charges like any failure; a session that
+     * lived past the stability window starts a fresh
+     * burst, so a legitimate restart of a working session
+     * stays free.
      */
-    settleConnectReset(instantCycle, closeCode) {
+    settleConnectReset(instantCycle, closeCode, sessionAgeMs = 0) {
         if (!this.pendingConnectReset) {
             return;
         }
         this.pendingConnectReset = false;
-        if (closeCode !== 515 && instantCycle && this.lastWaitInstant) {
+        if (closeCode === 515) {
+            if (sessionAgeMs >= RESTART_515_STABLE_MS) {
+                this.restart515Burst = 0;
+            }
+            this.restart515Burst += 1;
+            if (this.restart515Burst > MAX_RESTART_515_BURST) {
+                return;
+            }
+            this.consecutiveFailures = 0;
+            this.instantWaits = 0;
+            return;
+        }
+        if (instantCycle && this.lastWaitInstant) {
             return;
         }
         this.consecutiveFailures = 0;

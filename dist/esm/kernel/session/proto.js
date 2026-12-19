@@ -447,6 +447,17 @@ const encodeCertificate = (cert) => {
 };
 const decodeCertificate = (data) => {
     const fields = readProtoFields(data);
+    // HB-609 addendum 130 (fix1299): the certificate
+    // decoders take the handshake envelope's wire
+    // discipline — a known field arriving twice (or
+    // with the wrong wire type) is malformed input, not
+    // a first-wins choice: a duplicated key or expiry
+    // let a peer smuggle a second interpretation of
+    // the certificate past verification.
+    for (const field of [1, 2]) {
+        assertFieldWire(fields, field, 2, 'bad-certificate', 'noise certificate field has the wrong wire type');
+        assertSingleField(fields, field, 'bad-certificate', 'noise certificate carries a duplicate field');
+    }
     const details = fieldBytes(fields, 1);
     const signature = fieldBytes(fields, 2);
     if (!details || !signature) {
@@ -461,6 +472,12 @@ export const encodeCertChain = (chain) => {
 };
 export const decodeCertChain = (data) => {
     const fields = readProtoFields(data);
+    // fix1299: duplicate leaf/intermediate fields are
+    // malformed, not first-wins (see decodeCertificate).
+    for (const field of [1, 2]) {
+        assertFieldWire(fields, field, 2, 'bad-certificate', 'certificate chain field has the wrong wire type');
+        assertSingleField(fields, field, 'bad-certificate', 'certificate chain carries a duplicate field');
+    }
     const leaf = fieldBytes(fields, 1);
     const intermediate = fieldBytes(fields, 2);
     if (!leaf || !intermediate) {
@@ -497,6 +514,13 @@ export const decodeCertificateDetails = (data) => {
     assertFieldWire(fields, 3, 2, 'bad-certificate', 'certificate details key has the wrong wire type');
     assertFieldWire(fields, 4, 0, 'bad-certificate', 'certificate details notBefore has the wrong wire type');
     assertFieldWire(fields, 5, 0, 'bad-certificate', 'certificate details notAfter has the wrong wire type');
+    // fix1299: a duplicated details field decoded
+    // first-wins — two keys or two expiries in one
+    // certificate let the peer choose which reading
+    // verification saw by field order alone.
+    for (const field of [1, 2, 3, 4, 5]) {
+        assertSingleField(fields, field, 'bad-certificate', 'certificate details carry a duplicate field');
+    }
     const serial = fieldVarint(fields, 1);
     const key = fieldBytes(fields, 3);
     const notAfter = fieldVarint(fields, 5);
@@ -537,6 +561,10 @@ const decodeAppVersion = (data) => {
     const fields = readProtoFields(data);
     for (const versionFieldNo of [1, 2, 3, 4, 5]) {
         assertFieldWire(fields, versionFieldNo, 0, 'bad-client-payload', 'app version field has the wrong wire type');
+    }
+    // fix1300: duplicate known fields are malformed, not first-wins
+    for (const versionFieldNo of [1, 2, 3, 4, 5]) {
+        assertSingleField(fields, versionFieldNo, 'bad-client-payload', 'app version field arrived more than once');
     }
     const av = {
         primary: varintToSafeNumber(fieldVarint(fields, 1) ?? 0n, 'bad-client-payload', 'app version primary'),
@@ -618,6 +646,9 @@ const decodeUserAgent = (data) => {
         assertFieldWire(fields, stringFieldNo, 2, 'bad-client-payload', 'user agent string field has the wrong wire type');
     }
     assertFieldWire(fields, 10, 0, 'bad-client-payload', 'user agent releaseChannel has the wrong wire type');
+    for (const uaFieldNo of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+        assertSingleField(fields, uaFieldNo, 'bad-client-payload', 'user agent field arrived more than once');
+    }
     const ua = {};
     const platform = fieldVarint(fields, 1);
     if (platform !== undefined) {
@@ -701,6 +732,9 @@ const decodeHistorySyncConfig = (data) => {
     for (const boolFieldNo of [4, 6, 7, 8, 9, 10, 11, 12, 14, 15]) {
         assertFieldWire(fields, boolFieldNo, 0, 'bad-client-payload', 'history sync flag has the wrong wire type');
     }
+    for (const historyFieldNo of [3, 4, 6, 7, 8, 9, 10, 11, 12, 14, 15]) {
+        assertSingleField(fields, historyFieldNo, 'bad-client-payload', 'history sync field arrived more than once');
+    }
     const config = {};
     const storageQuotaMb = fieldVarint(fields, 3);
     if (storageQuotaMb !== undefined) {
@@ -756,6 +790,9 @@ const decodeDeviceProps = (data) => {
     assertFieldWire(fields, 3, 0, 'bad-client-payload', 'device props platformType has the wrong wire type');
     assertFieldWire(fields, 4, 0, 'bad-client-payload', 'device props requireFullSync has the wrong wire type');
     assertFieldWire(fields, 5, 2, 'bad-client-payload', 'device props historySyncConfig has the wrong wire type');
+    for (const propsFieldNo of [1, 2, 3, 4, 5]) {
+        assertSingleField(fields, propsFieldNo, 'bad-client-payload', 'device props field arrived more than once');
+    }
     const props = {};
     const os = fieldString(fields, 1);
     if (os !== undefined) {
@@ -803,6 +840,9 @@ const decodeDevicePairingRegistration = (data) => {
     const fields = readProtoFields(data);
     for (const bytesFieldNo of [1, 2, 3, 4, 5, 6, 7, 8]) {
         assertFieldWire(fields, bytesFieldNo, 2, 'bad-client-payload', 'device pairing registration field has the wrong wire type');
+    }
+    for (const regFieldNo of [1, 2, 3, 4, 5, 6, 7, 8]) {
+        assertSingleField(fields, regFieldNo, 'bad-client-payload', 'device pairing registration field arrived more than once');
     }
     const eRegid = fieldBytes(fields, 1);
     const eKeytype = fieldBytes(fields, 2);
@@ -900,6 +940,9 @@ export const decodeClientPayload = (data) => {
     assertFieldWire(fields, 19, 2, 'bad-client-payload', 'client payload devicePairingData has the wrong wire type');
     assertFieldWire(fields, 33, 0, 'bad-client-payload', 'client payload pull has the wrong wire type');
     assertFieldWire(fields, 41, 0, 'bad-client-payload', 'client payload lidDbMigrated has the wrong wire type');
+    for (const payloadFieldNo of [1, 3, 5, 6, 7, 12, 13, 18, 19, 33, 41]) {
+        assertSingleField(fields, payloadFieldNo, 'bad-client-payload', 'client payload field arrived more than once');
+    }
     const payload = {};
     const username = fieldVarint(fields, 1);
     if (username !== undefined) {
@@ -917,6 +960,7 @@ export const decodeClientPayload = (data) => {
     if (webBytes) {
         const webFields = readProtoFields(webBytes);
         assertFieldWire(webFields, 4, 0, 'bad-client-payload', 'web info webSubPlatform has the wrong wire type');
+        assertSingleField(webFields, 4, 'bad-client-payload', 'web info webSubPlatform arrived more than once');
         const webSubPlatform = fieldVarint(webFields, 4);
         payload.webInfo =
             webSubPlatform === undefined ? {} : { webSubPlatform: varintToSafeNumber(webSubPlatform, 'bad-client-payload', 'web info webSubPlatform') };

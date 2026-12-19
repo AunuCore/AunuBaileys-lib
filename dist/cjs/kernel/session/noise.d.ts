@@ -75,11 +75,14 @@ export declare class FrameReassembler {
     private readonly onPartialFrameTimeout;
     private partialTimer;
     private expiredError;
+    /** HB-527 addendum 6: frames completed by the push that surfaced a parked expiry — that push throws, so its frames wait here for the next push instead of vanishing with the throw. Bounded by MAX_FRAMES_PER_PUSH like one push's output. */
+    private parkedFrames;
     private disposed;
     /** HB-1023 addendum 1: consecutive zero-length headers dropped since the last complete frame. */
     private zeroHeaders;
     constructor(options?: FrameReassemblerOptions);
     push(chunk: Uint8Array): Uint8Array[];
+    private pushChunk;
     get bufferedBytes(): number;
     /** Whether the partial-frame deadline timer is currently armed (lifecycle assertions in tests). */
     get partialTimeoutPending(): boolean;
@@ -128,6 +131,36 @@ export declare class TransportCipher {
     });
     encrypt(plaintext: Uint8Array): Buffer;
     decrypt(ciphertext: Uint8Array): Buffer;
+    /** The receive counter the next in-order frame must carry. */
+    recvCounterValue(): number;
+    /**
+     * Probe whether a frame that failed the in-order decrypt is
+     * authenticated at a counter AHEAD of the receive counter
+     * (HB-899 add. 2, 3.0.29 regression): a frame the client
+     * dropped locally — ghost data refused by the detached-
+     * transport guard — leaves the receive counter one step
+     * behind the peer's send counter, so the next genuine frame
+     * fails authentication although the session itself is
+     * healthy. A frame that authenticates at counter+gap is
+     * proven peer output at that counter; the caller buffers it
+     * until the missing counters arrive instead of failure-
+     * closing a live session over a local drop. A frame that
+     * authenticates nowhere in the window is garbage and the
+     * caller keeps the HB-813 failure close. The probe never
+     * advances the counter and answers undefined for input the
+     * in-order decrypt would refuse outright.
+     */
+    decryptAhead(ciphertext: Uint8Array, maxGap: number): {
+        counter: number;
+        plaintext: Buffer;
+    } | undefined;
+    /**
+     * Consume the current receive counter without decrypting:
+     * the caller already holds plaintext authenticated at this
+     * counter by decryptAhead and routes it now that every
+     * earlier counter has been consumed in order.
+     */
+    advanceRecvCounter(): void;
 }
 /**
  * Verify a server certificate chain against a pinned root. Returns the leaf's

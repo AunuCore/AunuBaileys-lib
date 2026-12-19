@@ -59,7 +59,7 @@ export declare class MemoryAuthKeyValueStore implements AuthKeyValueStore {
     list(prefix: string): Promise<string[]>;
 }
 /** Which signal collection an adapter capacity eviction came from (mirrors the in-memory store's kinds). */
-export type AuthStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey';
+export type AuthStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey' | 'messageSecret';
 export interface AuthStoreEviction {
     kind: AuthStoreEvictionKind;
     /** The evicted record's inner key (without the namespace prefix). Key material itself is never reported. */
@@ -501,6 +501,7 @@ export declare class ObjectStorageKeyValueStore implements AuthKeyValueStore {
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;
+    drainBackendWrites(): Promise<void>;
     list(prefix: string): Promise<string[]>;
     /** HB-725 addendum 9 shape: the trim listing over the object walk, prefix stripped. */
     listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing>;
@@ -515,6 +516,7 @@ export declare class ObjectStorageKeyValueStore implements AuthKeyValueStore {
  */
 export declare class InMemoryObjectStorageClient implements ObjectStorageClient {
     private readonly objects;
+    private checkObjectKey;
     getObject(key: string): Promise<string | undefined>;
     putObject(key: string, value: string): Promise<void>;
     deleteObject(key: string): Promise<void>;

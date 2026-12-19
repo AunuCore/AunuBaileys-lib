@@ -417,13 +417,23 @@ test('HB-1035 add.14 facet 3: a landed key share fires the resync; the snapshot 
 })
 
 test('HB-1035 add.14 facet 3: ib offline (drain complete) fires the resync from the persisted version', async () => {
+	// HB-1035 addendum 59 (batch 3.0.31) superseded the
+	// registration and drain-completion triggers: only the
+	// dirty mark (and key share) fires the resync, so the
+	// server's dirty delivery is never raced by a proactive
+	// sync. The resync still resumes from the persisted
+	// version.
 	const server = seededServer()
 	const { rig, client } = await startClient(server, {}, { appStateSyncKeys: [keyRecord()] })
 	try {
-		await waitFor(() => client.creds()?.appStateCollections?.regular?.version === 1, 'registration resync adopted')
+		await pushDirty(rig, 222)
+		await waitFor(() => client.creds()?.appStateCollections?.regular?.version === 1, 'dirty resync adopted')
 		const before = syncIqs(rig).length
 		await pushNode(rig, { tag: 'ib', attrs: {}, content: [{ tag: 'offline' }] })
-		await waitFor(() => syncIqs(rig).length > before, 'a resync iq after ib offline')
+		await new Promise((resolve) => setTimeout(resolve, 1000))
+		assert.equal(syncIqs(rig).length, before, 'drain completion alone fires no resync')
+		await pushDirty(rig, 333)
+		await waitFor(() => syncIqs(rig).length > before, 'a resync iq after the dirty mark')
 		const latest = syncIqs(rig).at(-1)
 		for (const entry of latest.content[0].content) {
 			assert.equal(entry.attrs.version, '1', 'the fetch resumes from the persisted version')
@@ -479,6 +489,9 @@ test('HB-1035 add.14 facet 3: patches fold onto the persisted state and surface 
 	const server = seededServer()
 	const { rig, client } = await startClient(server, {}, { appStateSyncKeys: [keyRecord()], lastAccountSyncTimestamp: 111 })
 	try {
+		// HB-1035 addendum 59: the initial adoption rides the
+		// dirty mark, not registration.
+		await pushDirty(rig, 222)
 		await waitFor(() => client.creds()?.appStateCollections?.regular?.version === 1, 'snapshot adopted')
 		// The server advances every collection to version 2
 		// with a second record.
@@ -501,8 +514,15 @@ test('HB-1035 add.14 facet 3: patches fold onto the persisted state and surface 
 			regular.actions.some((action) => action.index[0] === 'mute' && action.index[1] === '628222'),
 			'the patch action surfaced'
 		)
-		await waitFor(() => cleanIq(rig) !== undefined, 'the clean after the successful resync')
-		assert.equal(cleanIq(rig).content[0].attrs.timestamp, '111')
+		// The first dirty's clean carries 111; the patch sync's
+		// clean (the second one) carries the mark persisted by
+		// the first sync, 222.
+		const cleans = () =>
+			rig.receivedNodes.filter(
+				(node) => node.tag === 'iq' && node.attrs?.xmlns === 'urn:xmpp:whatsapp:dirty' && node.content?.[0]?.tag === 'clean'
+			)
+		await waitFor(() => cleans().length >= 2, 'the clean after the patch resync')
+		assert.equal(cleans().at(-1).content[0].attrs.timestamp, '222')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()

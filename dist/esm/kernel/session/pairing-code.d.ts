@@ -129,6 +129,28 @@ export interface PairingCodeCredsHost {
     isRegistered(): boolean;
     /** HB-1050 addendum 2: called after a rollback's restored set has been persisted, so the host can announce the set that now stands. */
     onCredsRestored?: (creds: Credentials) => void;
+    /**
+     * HB-1028 addendum 2: called once per request that is
+     * about to put its companion-hello query on the wire,
+     * after the provisional set is staged. The host counts
+     * the issuance against its per-attempt reissue budget
+     * here and refuses structured when the budget is spent
+     * — the refusal rolls the provisional set back and no
+     * query leaves. Local refusals before this point
+     * (cooldown, pending, registered) never reach it and
+     * spend nothing.
+     */
+    onCodeIssuing?: () => void;
+    /**
+     * Called when an issuance that passed the onCodeIssuing gate
+     * is definitively refused by the server (a classified error
+     * reply, thrown or returned, or an answer with no usable
+     * pairing reference): nothing was emitted, so the host
+     * refunds the budget charge the gate made. Transport throws
+     * (server state unknown), host cancellation, and intervening
+     * registration do not call it — an emission may have landed.
+     */
+    onCodeIssuanceRefused?: () => void;
 }
 export interface PairingCodeManagerOptions {
     port: PairingCodePort;
@@ -159,9 +181,11 @@ export declare class PairingCodeManager {
     private resetRollback;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     private inFlightRequest;
-    /** HB-721 addendum 6: epoch ms until which a classified 429 cooldown refuses new requests locally, before any query leaves. */
-    private rateLimitCooldownUntil;
-    /** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm rateLimitCooldownUntil. While set, the gate refuses locally (fail closed). */
+    /** HB-721 addendum 6: monotonic ms until which a classified 429 cooldown refuses new requests locally, before any query leaves (fix1342: the deadline is performance.now()-based — a wall-clock jump must neither kill the cooldown into hammering nor stretch it past the server's retryAfter). */
+    private rateLimitCooldownMonoUntil;
+    /** Wall-clock companion of the monotonic cooldown deadline: a wall reading landing just past it is observed passage and expires the cooldown; landing far past it is a clock correction the monotonic deadline overrules (CLOCK_CORRECTION_OVERSHOOT_MS). */
+    private rateLimitCooldownWallUntil;
+    /** HB-721 addendum 8: a classified 429 whose arming clock read threw — the retryAfterMs awaiting the first answering clock read to arm the cooldown deadline. While set, the gate refuses locally (fail closed). */
     private rateLimitCooldownPendingMs;
     /** HB-731 add. 1: set by dispose(); a disposed manager refuses new pairing-code requests instead of rolling a fresh snapshot back over a successor's credentials. */
     private closed;
@@ -215,6 +239,10 @@ export declare class PairingCodeManager {
     private hostIsRegistered;
     private hostGetCreds;
     private hostSetCreds;
+    /** HB-1028 addendum 2: run the host's issuance gate — a structured refusal (the reissue budget spent) passes through with its identity; any other host throw takes the boundary verdict. */
+    private hostOnCodeIssuing;
+    /** Refund the gate's budget charge after a definitive server refusal. A host throw here must not replace the refusal being surfaced, so it is contained. */
+    private hostOnCodeIssuanceRefused;
     /**
      * HB-676 addendum 103: the registration probe at a
      * post-staging gate — a host read failing there must
@@ -231,16 +259,6 @@ export declare class PairingCodeManager {
      * (HB-676 addendum 4).
      */
     private nowOrThrow;
-    /**
-     * The clock for the notification path (HB-676 addendum 13):
-     * unlike the request path, a throwing clock must never fail
-     * validation here — the throw escaped the handler, was
-     * swallowed by the stanza router, and a perfectly valid
-     * primary_hello notification vanished with no finish ever
-     * sent. Degrade to the wall clock, the same degradation
-     * nowOrThrow already applies to a non-finite reading.
-     */
-    private nowForNotification;
     /** The pending code, exposed only after the server returned a ref (the pending state exists only from that moment). */
     get pendingCode(): string | undefined;
     get companionFinishAttempts(): number;

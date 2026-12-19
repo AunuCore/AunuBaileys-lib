@@ -98,7 +98,7 @@ test('HB-1035 add. 14: the login payload declares a full-sync companion (hybrid 
 		assert.equal(payload.pull, true, 'login pull')
 		assert.equal(payload.webInfo?.webSubPlatform, 0, 'WEB_BROWSER default matches the registered companion platform (HB-1035 add. 21)')
 		assert.equal(payload.pushName, undefined, 'the stored name is not a payload source')
-		assert.equal(payload.userAgent?.localeCountryIso31661Alpha2, undefined, 'no invented locale country')
+		assert.equal(payload.userAgent?.localeCountryIso31661Alpha2, 'US', 'the flight-default locale country rides out (HB-1035 addendum 53)')
 		assert.equal(payload.userAgent?.localeLanguageIso6391, 'en')
 		assert.equal(payload.userAgent?.platform, 14, 'userAgent platform WEB')
 		assert.equal(payload.connectType, 1)

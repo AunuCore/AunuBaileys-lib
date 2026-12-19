@@ -28,11 +28,16 @@
 // per-chat timestamp map is bounded). The waiting-entry list itself
 // is capped (maxQueueSize, default 500 — HB-615): a send that
 // arrives at a full queue rejects with 'runtime/send-queue-full'
-// instead of growing the list without bound.
+// instead of growing the list without bound. The retained
+// snapshot bytes across waiting and in-flight entries are
+// capped the same way (maxQueueBytes, HB-615 addendum 1):
+// the count alone let 500 maximum-size snapshots retain
+// gigabytes while pacing drained.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createSendQueue = exports.SendQueue = void 0;
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 const content_js_1 = require("./content.js");
 const interop_js_1 = require("./interop.js");
@@ -78,7 +83,9 @@ const isKernelErrorValue = (error) => {
 const safeErrorMessage = (error) => {
     try {
         const text = error instanceof Error ? error.message : String(error);
-        return typeof text === 'string' ? text.slice(0, 512) : 'unknown error';
+        // HB-1018 addendum 121: cap through the kernel renderer so a
+        // slice between surrogate halves drops whole, never U+FFFD.
+        return typeof text === 'string' ? (0, safe_render_js_1.sliceWellFormed)(text, 512) : 'unknown error';
     }
     catch {
         return 'unknown error';
@@ -121,6 +128,15 @@ const MAX_CHAT_ID_LENGTH = 256;
  */
 const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 /**
+ * HB-858 addendum 24 (fix1292): user "0" is no account —
+ * the send path's binding took the non-zero segment
+ * (HB-688 addendum 4) while this copy stayed capped, so
+ * a ghost target passed the queue gate, waited out its
+ * pacing, stamped the per-minute window, and only then
+ * earned the port's refusal.
+ */
+const isNonZeroDigitSegment = (segment) => isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0';
+/**
  * The keyable device index a JID carries, mirroring the
  * send path's deviceIndexOf (HB-858 addendum 23): the bare
  * form is device 0, a decimal suffix names its device
@@ -144,7 +160,7 @@ const deviceIndexOf = (jid) => {
 const isDigitChatAddress = (value) => {
     const interop = (0, interop_js_1.parseInteropJid)(value);
     if (interop !== undefined) {
-        return isCappedDigitSegment(interop.user);
+        return isNonZeroDigitSegment(interop.user);
     }
     const parsed = (0, jid_js_1.parseJid)(value);
     if (parsed === undefined) {
@@ -155,21 +171,28 @@ const isDigitChatAddress = (value) => {
         case 'hosted':
         case 'lid':
         case 'hosted.lid':
-        case 'newsletter':
             // HB-858 addendum 23: this copy never took
             // addendum 19's device verdict — a device
             // suffix past the keyable range passed the
             // gate, burned its pacing window, and only
             // then earned the port's refusal.
-            return isCappedDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
+        case 'newsletter':
+            // fix1292: a channel address carries no
+            // device suffix (the send path's addendum
+            // 22 verdict) — this arm shared the user
+            // arm's keyable test, so a device-suffixed
+            // channel passed the gate and burned its
+            // window before the port refused it.
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) === 0;
         case 'g.us': {
             const segments = parsed.user.split('-');
             // HB-858 addendum 23: a group id carries no
             // device suffix (addendum 19's group arm).
-            return segments.length <= 2 && segments.every(isCappedDigitSegment) && deviceIndexOf(value) === 0;
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0;
         }
         case 'broadcast':
-            return parsed.user === 'status' || isCappedDigitSegment(parsed.user);
+            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
         default:
             return false;
     }
@@ -213,7 +236,7 @@ const sanitizeGap = (value, what) => {
         return 0;
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-        fail('send-queue-invalid-options', `${what} must be a non-negative safe integer`, { [what]: (0, errors_js_1.safeStringify)(value) });
+        fail('send-queue-invalid-options', `${what} must be a non-negative safe integer`, { [what]: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512) });
     }
     return Math.min(MAX_TIMER_MS, value);
 };
@@ -222,7 +245,7 @@ const sanitizePerMinute = (value) => {
         return undefined;
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_PER_MINUTE_LIMIT) {
-        fail('send-queue-invalid-options', `maxPerMinute must be an integer in 1..${MAX_PER_MINUTE_LIMIT}`, { maxPerMinute: (0, errors_js_1.safeStringify)(value) });
+        fail('send-queue-invalid-options', `maxPerMinute must be an integer in 1..${MAX_PER_MINUTE_LIMIT}`, { maxPerMinute: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512) });
     }
     return value;
 };
@@ -236,7 +259,7 @@ const sanitizePortTimeout = (value) => {
         return undefined;
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-        fail('send-queue-invalid-options', 'portTimeoutMs must be a positive safe integer', { portTimeoutMs: (0, errors_js_1.safeStringify)(value) });
+        fail('send-queue-invalid-options', 'portTimeoutMs must be a positive safe integer', { portTimeoutMs: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512) });
     }
     return Math.min(MAX_TIMER_MS, value);
 };
@@ -248,10 +271,93 @@ const sanitizeQueueSize = (value) => {
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_SIZE_LIMIT) {
         fail('send-queue-invalid-options', `maxQueueSize must be an integer in 1..${MAX_QUEUE_SIZE_LIMIT}`, {
-            maxQueueSize: (0, errors_js_1.safeStringify)(value)
+            maxQueueSize: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512)
         });
     }
     return value;
+};
+// HB-615 addendum 1 (fix1298): the aggregate retained-byte
+// budget. 32 MiB holds two snapshots at the 16 MiB
+// per-entry cap, so no single legitimate entry is ever
+// refused by the aggregate alone; the ceiling keeps a
+// misconfigured budget from re-opening the unbounded
+// retention the budget exists to close.
+const DEFAULT_MAX_QUEUE_BYTES = 32 * 1024 * 1024;
+const MAX_QUEUE_BYTES_LIMIT = 256 * 1024 * 1024;
+const sanitizeQueueBytes = (value) => {
+    if (value === undefined) {
+        return DEFAULT_MAX_QUEUE_BYTES;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_BYTES_LIMIT) {
+        fail('send-queue-invalid-options', `maxQueueBytes must be an integer in 1..${MAX_QUEUE_BYTES_LIMIT}`, {
+            maxQueueBytes: (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512)
+        });
+    }
+    return value;
+};
+/**
+ * Retained-byte estimate of one content snapshot
+ * (fix1298): strings charge their length, byte fields
+ * their true length, every other node a fixed overhead
+ * — the same charging the snapshot budget itself uses
+ * (content.ts), so the aggregate measures what the
+ * per-entry cap measured. The snapshot is already
+ * node- and byte-bounded, and shared/cyclic references
+ * charge once through the seen set, so the walk
+ * terminates on every snapshot the queue can hold.
+ */
+const snapshotBytesOf = (snapshot) => {
+    let total = 0;
+    const seen = new Set();
+    const walk = (value) => {
+        if (typeof value === 'string') {
+            total += value.length + 16;
+            return;
+        }
+        if (value === null || typeof value !== 'object') {
+            total += 16;
+            return;
+        }
+        if (seen.has(value)) {
+            return;
+        }
+        seen.add(value);
+        total += 16;
+        let isBytes = false;
+        try {
+            isBytes = value instanceof Uint8Array;
+        }
+        catch {
+            isBytes = false;
+        }
+        if (isBytes) {
+            try {
+                const length = value.length;
+                total += Number.isSafeInteger(length) && length > 0 ? length : 0;
+            }
+            catch {
+                // An unmeasurable view charges its node overhead only; the snapshot copy already refused unmeasurable fields.
+            }
+            return;
+        }
+        try {
+            if (Array.isArray(value)) {
+                for (const entry of value) {
+                    walk(entry);
+                }
+            }
+            else {
+                for (const entry of Object.values(value)) {
+                    walk(entry);
+                }
+            }
+        }
+        catch {
+            // A snapshot that cannot be walked charges what was measured before the throw; snapshots are plain copies, so this is a belt-and-braces stop.
+        }
+    };
+    walk(snapshot);
+    return total;
 };
 // The default pacing wait is owned by the queue instance (below) so
 // dispose() can clear its timer; there is no module-level sleep whose
@@ -263,6 +369,9 @@ class SendQueue {
     perChatDelayMs;
     maxPerMinute;
     maxQueueSize;
+    maxQueueBytes;
+    /** Snapshot bytes retained by waiting and in-flight entries (HB-615 addendum 1); charged at enqueue, released exactly once per entry as it settles. */
+    retainedBytes = 0;
     canonicalizeChatId;
     portTimeoutMs;
     now;
@@ -328,6 +437,7 @@ class SendQueue {
         let perChatDelayMs;
         let maxPerMinute;
         let maxQueueSize;
+        let maxQueueBytes;
         let canonicalizeChatIdOption;
         let portTimeoutMsOption;
         let nowOption;
@@ -342,6 +452,7 @@ class SendQueue {
                 'perChatDelayMs',
                 'maxPerMinute',
                 'maxQueueSize',
+                'maxQueueBytes',
                 'canonicalizeChatId',
                 'portTimeoutMs',
                 'now',
@@ -356,6 +467,7 @@ class SendQueue {
             perChatDelayMs = options.perChatDelayMs;
             maxPerMinute = options.maxPerMinute;
             maxQueueSize = options.maxQueueSize;
+            maxQueueBytes = options.maxQueueBytes;
             canonicalizeChatIdOption = options.canonicalizeChatId;
             portTimeoutMsOption = options.portTimeoutMs;
             nowOption = options.now;
@@ -369,6 +481,7 @@ class SendQueue {
         this.perChatDelayMs = sanitizeGap(perChatDelayMs, 'perChatDelayMs');
         this.maxPerMinute = sanitizePerMinute(maxPerMinute);
         this.maxQueueSize = sanitizeQueueSize(maxQueueSize);
+        this.maxQueueBytes = sanitizeQueueBytes(maxQueueBytes);
         // HB-1004 addendum 246: the function verdicts probe
         // liveness, not just typeof — a revoked callable
         // passes typeof, so construction used to accept a
@@ -390,7 +503,14 @@ class SendQueue {
         if (sleepOption !== undefined && !isLiveFunction(sleepOption)) {
             fail('send-queue-invalid-options', 'sleep must be a function when supplied', { sleep: typeof sleepOption });
         }
-        this.now = nowOption ?? Date.now;
+        // fix1338 (HB-858 addendum 25): pacing is measured
+        // on a monotonic clock — a forward wall jump erased
+        // the global gap, the per-chat gap and the
+        // per-minute window at once, bursting past the caps
+        // this queue exists to enforce. An injected now is
+        // honoured as the host's own monotonic source; the
+        // default is performance.now().
+        this.now = nowOption ?? (() => performance.now());
         this.sleep = sleepOption;
         this.disposedSignal = new Promise((resolve) => {
             this.resolveDisposed = resolve;
@@ -406,6 +526,18 @@ class SendQueue {
     /** Timed-out port calls still in flight (HB-676 addendum 123): observability for the zombie cap. */
     get zombieCount() {
         return this.zombies.size;
+    }
+    /** Snapshot bytes retained by waiting and in-flight entries (HB-615 addendum 1): observability for the aggregate byte budget. */
+    get pendingBytes() {
+        return this.retainedBytes;
+    }
+    /** Release one entry's retained bytes exactly once (fix1298): the settle paths overlap (a timed-out entry's verdict settles while its port call still holds the snapshot), so the release rides the port call's own settle where one ran, and the reject paths where none did. */
+    releaseEntryBytes(entry) {
+        if (entry.bytesReleased === true) {
+            return;
+        }
+        entry.bytesReleased = true;
+        this.retainedBytes = Math.max(0, this.retainedBytes - entry.bytes);
     }
     /**
      * Enqueue one message. The returned promise settles with the send
@@ -450,8 +582,26 @@ class SendQueue {
         catch (error) {
             return Promise.reject(error);
         }
+        // HB-615 addendum 1 (fix1298): the aggregate
+        // retained-byte budget — the count ceiling
+        // alone let 500 snapshots at the 16 MiB
+        // per-entry cap retain gigabytes while pacing
+        // drained. The snapshot is measured (never the
+        // caller's live object, whose getters could
+        // lie about its size), and a send that would
+        // pass the budget takes the same send-queue-full
+        // verdict as the count ceiling.
+        const entryBytes = snapshotBytesOf(snapshot);
+        if (this.retainedBytes + entryBytes > this.maxQueueBytes) {
+            return Promise.reject(new errors_js_1.KernelError('runtime/send-queue-full', `this send queue is full (${this.retainedBytes} of ${this.maxQueueBytes} retained bytes); the send was not enqueued`, {
+                maxQueueBytes: this.maxQueueBytes,
+                retainedBytes: this.retainedBytes,
+                entryBytes
+            }));
+        }
+        this.retainedBytes += entryBytes;
         return new Promise((resolve, reject) => {
-            this.entries.push({ chatId, content: snapshot, resolve, reject });
+            this.entries.push({ chatId, content: snapshot, resolve, reject, bytes: entryBytes });
             // HB-676 addendum 123: wake a pump waiting on
             // zombies — this entry may name an unblocked
             // chat and must not wait for another chat's
@@ -569,6 +719,12 @@ class SendQueue {
         // then() returning a rejected promise cannot
         // orphan that rejection.
         const portPromise = (0, thenable_js_1.adoptThenable)(this.port(entry.chatId, entry.content));
+        // fix1298: the entry's snapshot stays retained
+        // while the port call runs — past its timeout
+        // verdict too, as a zombie — so the byte release
+        // rides the port call's own settle, not the
+        // verdict the pump observes.
+        void portPromise.then(() => this.releaseEntryBytes(entry), () => this.releaseEntryBytes(entry));
         if (this.portTimeoutMs === undefined) {
             return portPromise;
         }
@@ -671,6 +827,7 @@ class SendQueue {
         }
         const waiting = this.entries.splice(0, this.entries.length);
         for (const entry of waiting) {
+            this.releaseEntryBytes(entry);
             entry.reject(new errors_js_1.KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
         }
         this.lastChatStartAt.clear();
@@ -695,6 +852,7 @@ class SendQueue {
                 if (this.disposed) {
                     const waiting = this.entries.splice(0, this.entries.length);
                     for (const entry of waiting) {
+                        this.releaseEntryBytes(entry);
                         entry.reject(new errors_js_1.KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
                     }
                     break;
@@ -811,6 +969,7 @@ class SendQueue {
                         break;
                     }
                     if (this.disposed) {
+                        this.releaseEntryBytes(entry);
                         entry.reject(new errors_js_1.KernelError('runtime/send-queue-disposed', 'this send queue has been disposed'));
                         continue;
                     }
@@ -849,6 +1008,7 @@ class SendQueue {
                     }
                 }
                 catch (error) {
+                    this.releaseEntryBytes(entry);
                     entry.reject(isKernelErrorValue(error)
                         ? error
                         : new errors_js_1.KernelError('runtime/send-queue-wait-failed', 'the send queue pacing wait failed for this entry', {
@@ -868,19 +1028,22 @@ class SendQueue {
      * passes the constructor's typeof check, and the raw value used
      * to spin waitForSlot forever (waitMs NaN is never <= 0, and
      * sleep(NaN) resolves in ~1 ms) with the caller's promise never
-     * settling. A non-finite reading falls back to the wall clock,
-     * the pattern content.ts already uses for its injected clock.
+     * settling. A non-finite reading falls back to the monotonic
+     * clock (fix1338), the domain the pacing stamps live in.
      */
     safeNow() {
         // HB-1004 addendum 109: a clock that throws when called
-        // degrades to the wall clock — the raw throw used to
-        // escape the pacing wait as a foreign error.
+        // degrades to the fallback clock — the raw throw used
+        // to escape the pacing wait as a foreign error.
+        // fix1338: the fallback is the monotonic clock, the
+        // same domain the stamps live in — an epoch fallback
+        // would read as a ~54-year pacing jump.
         try {
             const value = this.now();
-            return Number.isFinite(value) ? value : Date.now();
+            return Number.isFinite(value) ? value : performance.now();
         }
         catch {
-            return Date.now();
+            return performance.now();
         }
     }
     /**
@@ -922,7 +1085,7 @@ class SendQueue {
         let previousWaitMs = Number.POSITIVE_INFINITY;
         let stagnantWaits = 0;
         let firstWaitMs;
-        const waitStartedAt = Date.now();
+        const waitStartedAt = performance.now();
         for (let iteration = 0;; iteration++) {
             if (iteration > 10_000) {
                 fail('send-queue-wait-failed', 'the send queue pacing wait did not converge');
@@ -986,7 +1149,7 @@ class SendQueue {
             if (firstWaitMs === undefined) {
                 firstWaitMs = waitMs;
             }
-            else if (Date.now() - waitStartedAt > firstWaitMs + 1_000) {
+            else if (performance.now() - waitStartedAt > firstWaitMs + 1_000) {
                 // Real time already covers the whole first wait, yet
                 // the pacing clock still demands more: it is frozen
                 // behind a real sleep (the wedge facet).

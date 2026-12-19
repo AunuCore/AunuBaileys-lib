@@ -7163,3 +7163,30 @@ HB-982 add. 74, HB-695 add. 5, HB-799, HB-800, HB-895,
 HB-899, HB-516, HB-721, HB-930). Build dual rc 0; suite
 penuh per chunk 6.925 tes hijau sesudah adjudikasi + rerun
 chunk terpengaruh.
+
+## Batch 3.0.31 (19 Desember 2026) — 98 FIXED + 2 PARKIR
+
+Antrean 100 item fix1468–fix1568 (run-3067–3070) diimplementasikan
+koordinator + 5 builder kelompok. 98 FIXED (termasuk 6 item
+pra-pohon terverifikasi: fix1508/1512/1513/1524/1540/1543; item 8
+faset no-ref CLOSED-BY-3.0.30, faset refund/charge FIXED 3.0.31),
+2 PARKIR jujur tanpa mengarang wire: item 3 fix1470
+(reporting-token: tabel field + derivasi token belum tercatat di
+spec) dan item 17 fix1485 (upiQrImageMessage: field 143 vs 142
+wajib verifikasi bundle WA Web) — catatan DEFERRED di
+spec/content-catalog.md. Tes regresi fix331-*: 78 berkas, 239 tes,
+terbukti gagal tanpa fix per builder. Adjudikasi suite koordinator:
+regresi nyata diperbaiki di kode (fix1564 latch baca targets dua
+kali → snapshot preRead; blackbox add.356 over-redact kunci data
+→ kunci non-identifier turun keyless, nama identifier >40 tetap
+judgement nama asli); kontrak sah berubah diamendemen beranotasi
+(HB-715 golden localeCountry 'US' add.53; fixture subset
+provisional koheren fix1533; jendela epoch-start HB-907 add.5;
+fold host callback fix1504/1506; alamat token add.54; urutan
+housekeeping sekuensial add.57 termasuk rig e2e/b2 menjawab iq;
+trigger resync dirty-only add.59 di fix322+fix329+add.26+add.42;
+LRU recency sesi HB-1046 add.8; HB-703 store outage sesudah commit
+pertama fix1528). Flake kontensi hijau rerun terisolasi/part
+(item 388, HB-636 add.43, item 331). Build dual rc 0; suite penuh
+per part 8.955/8.955 hijau. MD5 kanonik pohon
+7c727fdc6e651b748f6a4c3e62e4800c.

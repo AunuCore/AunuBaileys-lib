@@ -103,6 +103,27 @@ export declare class CommunitiesService implements DomainService {
      * 54, mirrored).
      */
     private readonly seenCommunityIds;
+    /**
+     * HB-795 addendum 92: the per-id write sequence the
+     * bulk guard consults (the group bulk pass's add. 2/33
+     * discipline, mirrored). Mutators and single reads
+     * move it; a bulk query snapshots it at send, and a
+     * record whose sequence moved since is older than
+     * the write that moved it. Pruned sequences record
+     * a prune mark so a snapshot spanning the prune
+     * stales that key alone; only a prune-mark overflow
+     * moves the sequence epoch (the group addendum 47
+     * shape). The fresh copies are the latest full
+     * records this service itself published — a stale
+     * bulk record is replaced by its fresh copy in the
+     * return, or by absence when none is held.
+     */
+    private readonly communityWriteSeq;
+    private readonly communityWritePrunedSeq;
+    private readonly communityFreshRecords;
+    private communityWriteSeqCounter;
+    private communityWritePruneCounter;
+    private communityWriteSeqEpoch;
     /** HB-1035 addendum 36: unsubscribe handle for the core participating-sync subscription. */
     private unsubscribeParticipatingSync;
     /** HB-1035 addendum 36: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
@@ -123,6 +144,10 @@ export declare class CommunitiesService implements DomainService {
     private subscribeParticipatingSync;
     /** HB-795 addendum 60: remember one seen community id under the seen cap, oldest first out. */
     private noteSeenCommunity;
+    /** HB-795 addendum 92: move one id's write sequence — a write landed for it after any bulk snapshot taken before this move. */
+    private bumpCommunityWriteSeq;
+    /** HB-795 addendum 92: keep the fresh full copy a stale bulk record is replaced by, under the seen cap. */
+    private storeFreshCommunityRecord;
     /**
      * HB-1004 addendum 204: forward one event through the
      * bound snapshot, isolated — a host emit that throws

@@ -476,6 +476,9 @@ const MAX_PARTICIPANTS = 1024
 /** HB-982 addendum 41: roster entries examined per group parse — the participant cap counts valid unique participants, so invalid/duplicate entries ahead of a valid one no longer spend it; this separate budget keeps the scan itself bounded. HB-982 addendum 108: the budget counts every child examined, whatever its tag, in the node parse and the outcome scans below. */
 const MAX_PARTICIPANT_EXAMINE = 8192
 
+/** HB-897 addendum 16 (fix1558): children the field-only scan examines after the participant budget is spent, so stated fields behind a junk prefix still settle before the record is judged complete. */
+const MAX_GROUP_FIELD_SCAN_EXAMINE = 65_536
+
 /** HB-982 addendum 98: children examined per group response scan (metadata, invite code, accept-invite candidates) — the candidate filters count usable answers, so this separate budget bounds the raw scan itself; every child examined spends it, whatever its tag. */
 const MAX_RESPONSE_CHILD_EXAMINE = 8192
 
@@ -634,9 +637,24 @@ export const parseParticipantOutcomes = (
 		throw new KernelError(errorCode, `${operation} participant list must be an array of participant ids`, {})
 	}
 
+	// HB-982 addendum 189 (fix1552): the snapshot read
+	// the whole list unbounded — 50,000 entries were
+	// read for one outcome, and the requestedByClass
+	// loop below grew with it. The snapshot examines
+	// at most MAX_PARTICIPANTS_UPDATE_TOTAL entries
+	// (the sibling snapshot bound in this file) and
+	// refuses past it, so the examined work stays
+	// bounded however long the host list runs.
 	const requestedList: string[] = []
 	try {
-		for (const entry of participantList as unknown[]) {
+		const list = participantList as unknown[]
+		const length = list.length
+		if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PARTICIPANTS_UPDATE_TOTAL) {
+			throw new KernelError(errorCode, `${operation} participant list exceeds the examined bound`, { limit: MAX_PARTICIPANTS_UPDATE_TOTAL })
+		}
+
+		for (let index = 0; index < length; index += 1) {
+			const entry: unknown = list[index]
 			if (typeof entry !== 'string') {
 				throw new KernelError(errorCode, `${operation} participant list entries must be participant id strings`, {})
 			}
@@ -808,9 +826,34 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
 		throw new KernelError('groups/invalid-response', 'fillMissingOutcomes requires outcome and participant arrays', {})
 	}
 
+	// HB-982 addendum 190 (fix1553): both lists were
+	// walked unbounded and the fill pushed without a
+	// cap — 200,000 participants grew the caller's
+	// outcomes array to 200,000 entries. Both lists
+	// snapshot under the sibling examined bound
+	// (MAX_PARTICIPANTS_UPDATE_TOTAL), the needed
+	// fills are counted before any push lands (a
+	// refusal leaves the caller's array untouched),
+	// and the filled total caps at MAX_PARTICIPANTS,
+	// the outcome cap parseParticipantOutcomes
+	// already enforces.
 	const answeredJids = new Set<string>()
 	try {
-		for (const entry of outcomes as unknown[]) {
+		const snapshotList = (list: unknown[], label: string): unknown[] => {
+			const length = list.length
+			if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PARTICIPANTS_UPDATE_TOTAL) {
+				throw new KernelError('groups/invalid-response', `fillMissingOutcomes ${label} exceeds the examined bound`, { limit: MAX_PARTICIPANTS_UPDATE_TOTAL })
+			}
+
+			const snapshot: unknown[] = []
+			for (let index = 0; index < length; index += 1) {
+				snapshot.push(list[index])
+			}
+
+			return snapshot
+		}
+
+		for (const entry of snapshotList(outcomes as unknown[], 'outcomes')) {
 			if (!isRecordValue(entry) || typeof entry['jid'] !== 'string') {
 				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes outcomes must carry string jids', {})
 			}
@@ -818,14 +861,24 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
 			answeredJids.add(entry['jid'])
 		}
 
-		for (const participant of participantList as unknown[]) {
+		const missing: string[] = []
+		for (const participant of snapshotList(participantList as unknown[], 'participants')) {
 			if (typeof participant !== 'string') {
 				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes participant entries must be participant id strings', {})
 			}
 
 			if (!answeredJids.has(participant)) {
-				outcomes.push({ jid: participant, status: 'missing' })
+				answeredJids.add(participant)
+				missing.push(participant)
 			}
+		}
+
+		if (outcomes.length + missing.length > MAX_PARTICIPANTS) {
+			throw new KernelError('groups/invalid-response', 'fillMissingOutcomes filled outcomes exceed the participant cap', { limit: MAX_PARTICIPANTS })
+		}
+
+		for (const participant of missing) {
+			outcomes.push({ jid: participant, status: 'missing' })
 		}
 	} catch (error) {
 		if (isKernelError(error)) {
@@ -1643,18 +1696,49 @@ const parseGroupNodeWithTruncation = (
 	const rosterProvablyComplete = (): boolean =>
 		statedSize !== undefined && seenParticipantCount === statedSize && participants.length === seenParticipantCount
 	let rosterTruncated = false
+	// HB-897 addendum 16 (fix1558): the budget stop
+	// judged only the roster — fields stated behind
+	// the stop point (announcement, member_add_mode)
+	// were never read, yet a provably complete roster
+	// in front of the junk marked the record complete
+	// and the defaults (announce=false,
+	// memberAddMode=admin) were published AND cached
+	// as the group's stated settings. fieldsSettled
+	// above was defined for exactly this and never
+	// wired. A budget stop now continues as a bounded
+	// field-only scan (participants no longer spend
+	// work): fields behind the stop point settle, and
+	// only when the field scan itself runs out of
+	// budget with fields still unsettled does the stop
+	// truncate on field grounds. A field scan that
+	// reaches the end of the children proves the
+	// unstated fields absent, so the addendum 14
+	// tail-junk case (no fields anywhere) stays
+	// complete and cacheable.
+	let budgetSpent = false
+	let fieldScanExamined = 0
 	for (const { tag, node: entry } of iterateChildren(group)) {
 		childrenExamined += 1
-		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
-			rosterTruncated = !rosterProvablyComplete()
-			break
+		if (!budgetSpent && childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			budgetSpent = true
 		}
 
-		if (examinedBudget !== undefined) {
+		if (!budgetSpent && examinedBudget !== undefined) {
 			examinedBudget.remaining -= 1
 			if (examinedBudget.remaining < 0) {
-				rosterTruncated = !rosterProvablyComplete()
+				budgetSpent = true
+			}
+		}
+
+		if (budgetSpent) {
+			fieldScanExamined += 1
+			if (fieldScanExamined > MAX_GROUP_FIELD_SCAN_EXAMINE) {
+				rosterTruncated = !(rosterProvablyComplete() && fieldsSettled())
 				break
+			}
+
+			if (tag === 'participant') {
+				continue
 			}
 		}
 
@@ -1986,6 +2070,14 @@ const parseGroupNodeWithTruncation = (
 		// feed the size fallback, so the scan runs until the
 		// examined budget is spent (the budget break at the
 		// head of the loop, HB-982 addendum 108).
+	}
+
+	// HB-897 addendum 16 (fix1558): a field scan that
+	// reached the end of the children read every field
+	// the node states — truncation then judges the
+	// roster alone, exactly the addendum 14 proof.
+	if (budgetSpent && fieldScanExamined <= MAX_GROUP_FIELD_SCAN_EXAMINE) {
+		rosterTruncated = !rosterProvablyComplete()
 	}
 
 	// HB-897 add. 1: sanitizeInt CLAMPS a finite-but-invalid size

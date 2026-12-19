@@ -583,6 +583,14 @@ export interface ClientOptions {
 	 */
 	headers?: Record<string, string>
 	routingInfo?: Uint8Array
+	/**
+	 * Announce presence 'available' at registration (and re-announce
+	 * when the account name lands). Default true. A host running a
+	 * companion that must stay unannounced (the recorded flight with
+	 * markOnlineOnConnect off sends no presence at login) pins false
+	 * (HB-1035 addendum 53).
+	 */
+	announcePresence?: boolean
 	payloadOptions?: ClientPayloadOptions
 	/**
 	 * Fetch port for the latest wire application version, consulted at
@@ -848,6 +856,7 @@ const CLIENT_OPTION_KEYS = new Set([
 	'transportFactory',
 	'headers',
 	'routingInfo',
+	'announcePresence',
 	'payloadOptions',
 	'fetchLatestVersion',
 	'pairingMode',
@@ -1972,6 +1981,7 @@ class ClientFacade implements Client, SessionPort {
 	private readonly sendTimeoutMs: number
 	private readonly keepAliveIntervalMs: number
 	private readonly fireInitQueries: boolean
+	private readonly announcePresence: boolean
 	private readonly signedPreKeyRotationMs: number
 	private readonly prewarmDelayMs: number
 	private readonly flushTimeoutMs: number
@@ -2384,6 +2394,7 @@ class ClientFacade implements Client, SessionPort {
 		const sendTimeoutMsOption = hostRead(() => options.sendTimeoutMs)
 		const keepAliveIntervalMsOption = hostRead(() => options.keepAliveIntervalMs)
 		const fireInitQueriesOption = hostRead(() => options.fireInitQueries)
+		const announcePresenceOption = hostRead(() => options.announcePresence)
 		const partialFrameTimeoutMsOption = hostRead(() => options.partialFrameTimeoutMs)
 		const signedPreKeyRotationMsOption = hostRead(() => options.signedPreKeyRotationMs)
 		const prewarmDelayMsOption = hostRead(() => options.prewarmDelayMs)
@@ -2652,6 +2663,11 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		this.fireInitQueries = fireInitQueriesOption ?? true
+		if (announcePresenceOption !== undefined && typeof announcePresenceOption !== 'boolean') {
+			throw new ConfigError('bad-client-options', `announcePresence must be a boolean, got ${typeof announcePresenceOption}`)
+		}
+
+		this.announcePresence = announcePresenceOption ?? true
 		this.signedPreKeyRotationMs = sanitizeRotationMs(signedPreKeyRotationMsOption)
 		this.prewarmDelayMs = sanitizePrewarmDelayMs(prewarmDelayMsOption)
 		this.flushTimeoutMs = sanitizeFlushTimeout(flushTimeoutMsOption)
@@ -4147,6 +4163,27 @@ class ClientFacade implements Client, SessionPort {
 		} catch {
 			// The drain below owns what happens next.
 		}
+		// HB-705 addendum 2: join the pre-key pass chain —
+		// a rotation or replenishment pass in flight at
+		// end() used to outlive it, minting (and marking
+		// unpublished) after teardown returned. The
+		// passes are individually bounded, and the join
+		// takes the same per-link bound as the creds
+		// drain below, so a provider that never settles
+		// cannot park teardown.
+		{
+			let boundTimer: ReturnType<typeof setTimeout> | undefined
+			const bound = new Promise<void>((resolve) => {
+				boundTimer = setTimeout(resolve, this.credsLoadTimeoutMs)
+			})
+			try {
+				await Promise.race([this.preKeyPassChain, bound])
+			} finally {
+				if (boundTimer !== undefined) {
+					clearTimeout(boundTimer)
+				}
+			}
+		}
 		// HB-944 / HB-948 add. 2: the manager dispose above joins
 		// the manager's own saves, but THIS client's saves (the
 		// finishPairing completion save, the doConnect recovery
@@ -4651,8 +4688,11 @@ class ClientFacade implements Client, SessionPort {
 			// HB-1035 addendum 22: housekeeping waits for the
 			// success stanza; when it already landed during the
 			// save, launch now, otherwise the success handler
-			// launches it on arrival.
-			if (this.successForTransport === this.transport) {
+			// launches it on arrival. HB-898 addendum 4: the
+			// gate names a live transport — post-detach both
+			// sides are undefined and bare equality passed
+			// vacuously.
+			if (this.transport !== undefined && this.successForTransport === this.transport) {
 				this.onRegistered()
 			}
 
@@ -4691,7 +4731,7 @@ class ClientFacade implements Client, SessionPort {
 		// HB-1035 addendum 22: same success gate as the
 		// registered branch above — the success stanza that
 		// follows pair-success launches the housekeeping.
-		if (this.successForTransport === this.transport) {
+		if (this.transport !== undefined && this.successForTransport === this.transport) {
 			this.onRegistered()
 		}
 	}
@@ -4785,7 +4825,23 @@ class ClientFacade implements Client, SessionPort {
 			'session/pairing-no-ref',
 			'session/pairing-query-failed',
 			'session/pairing-query-timeout',
-			'session/creds-save-failed'
+			'session/creds-save-failed',
+			// HB-1028 addendum 3: the post-gate local
+			// failures refund the reissue budget (no
+			// pending state was born), so the attempt
+			// budget is what bounds their repetition —
+			// and the exhausted refusal itself charges:
+			// it reaches this gate only with no pending
+			// pairing (a live pending conflicts
+			// earlier), so charging it drives the
+			// machine to `failed` and the reset edge
+			// instead of wedging awaiting-code with a
+			// spent reissue budget, no pending, and no
+			// timer (the QR channel's 408 parity).
+			'session/clock-failed',
+			'session/pairing-timer-failed',
+			'session/pairing-host-failed',
+			'session/challenge-reissue-exhausted'
 		])
 		if (!chargeCodes.has(err.code)) {
 			return
@@ -4845,7 +4901,22 @@ class ClientFacade implements Client, SessionPort {
 	// ---- pre-key replenishment (HB-528) -------------------------------------
 
 	async rotateSignedPreKey(): Promise<void> {
+		// HB-705 addendum 2: a disposed client mints
+		// nothing — the rotation used to run the provider
+		// mint after dispose() and commit a signed
+		// pre-key no live session could publish. Refuse
+		// structured like every other post-close surface;
+		// the pass re-checks below for an end() landing
+		// while this pass queues on the chain.
+		if (this.ended) {
+			throw new SessionError('client-closed', 'the client has been closed')
+		}
+
 		await this.runPreKeyPass(async () => {
+			if (this.ended) {
+				throw new SessionError('client-closed', 'the client has been closed')
+			}
+
 			try {
 				const resolved = await this.boundPreKeyCall(
 					() => this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true }),
@@ -4983,10 +5054,15 @@ class ClientFacade implements Client, SessionPort {
 		void this.runRegisteredHousekeeping().catch(() => {
 			// Best-effort housekeeping; nothing further to surface.
 		})
-		// HB-1035 addendum 14: a registered session holding
-		// app-state keys resyncs on open — the reconnect case of
-		// the recorded resync triggers. Keys-gated inside.
-		this.triggerAppStateResync()
+		// HB-1035 addendum 59: NO proactive resync at
+		// registration. The recorded healthy flow syncs only
+		// on the dirty mark (and on key share); a proactive
+		// sync iq completes server-side and clears the dirty
+		// bits before the dirty stanza is delivered, so the
+		// clean never fires and establishment never completes
+		// (diag.17-22: sync 5/5, dirty absent, ping withheld).
+		// The dirty-triggered resync in handleIb carries the
+		// registration case.
 		// HB-1035 addendum 14 (facet 5): registered
 		// housekeeping has launched — replay the ib stanzas
 		// queued from the early-frame window. Addendum 22
@@ -4997,18 +5073,41 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	private async runRegisteredHousekeeping(): Promise<void> {
-		// HB-1035 addendum 14: launched in the recorded healthy
-		// order — unified session, props, blocklist, privacy,
-		// pre-key count, passive 'active', presence, digest
-		// (flight iq ids -1..-7). The count leg used to launch
-		// beside housekeeping (behind key minting) and land
-		// after passive/digest. Launch order is the recorded
-		// order; nothing waits on another leg's ANSWER — a
-		// server (or rig) that leaves one query unanswered
-		// must not park the announcements or the pre-key
-		// outcome behind that query's timeout. The
-		// replenishment pass consumes the prefetched count
-		// when it settles instead of re-asking.
+		// HB-1035 addendum 57: the recorded healthy flow runs
+		// the establishment legs SEQUENTIALLY — pre-key count,
+		// upload, passive 'active', key-bundle digest — and
+		// only then announces (unified session, init queries,
+		// presence). Field captures diag.17-20 show the
+		// parallel launch completing every leg yet drawing no
+		// dirty stanza, no ping answer, and the ~50s
+		// establishment close: the server tracks the order,
+		// and passive-active ahead of the pre-key upload
+		// leaves the session unestablished. Each leg stays
+		// best-effort — a failed leg does not park the rest —
+		// but a leg launches only after its predecessor
+		// settles.
+		const serverCount = await this.queryServerPreKeyCount().catch(() => undefined)
+		if (!this.ended && this.isOpen) {
+			await this.ensurePreKeyUpload({ count: serverCount }).catch(() => {
+				// ensurePreKeyUpload reports failures on the
+				// 'prekeys.upload' event and never throws by
+				// design; this catch is the no-orphan guarantee
+				// should that contract ever break.
+			})
+		}
+
+		await this.query({
+			tag: 'iq',
+			attrs: { to: SERVER_JID, type: 'set', xmlns: 'passive' },
+			content: [{ tag: 'active', attrs: {} }]
+		}).catch(() => {
+			// Best-effort announcement; the steps below still run.
+		})
+		await this.digestKeyBundle().catch(() => {
+			// A failed digest already triggered its upload
+			// fallback inside digestKeyBundle; registration
+			// stands either way.
+		})
 		this.sendUnifiedSession()
 		// HB-1035 addendum 6: the recorded healthy flow fires the
 		// init queries (props, blocklist, privacy) on connection
@@ -5019,37 +5118,8 @@ class ClientFacade implements Client, SessionPort {
 		// the housekeeping: a failed init query must not fail
 		// registration.
 		const initQueries = this.fireInitQueries ? this.runInitQueries() : Promise.resolve()
-		// The count iq itself is the -4 step; it fires directly
-		// (no key minting in front of it).
-		const countPromise = this.queryServerPreKeyCount()
-		const passive = this.query({
-			tag: 'iq',
-			attrs: { to: SERVER_JID, type: 'set', xmlns: 'passive' },
-			content: [{ tag: 'active', attrs: {} }]
-		}).catch(() => {
-			// Best-effort announcement; the steps below still run.
-		})
 		this.sendPresenceAvailable()
-		const digest = this.digestKeyBundle().catch(() => {
-			// A failed digest already triggered its upload
-			// fallback inside digestKeyBundle; registration
-			// stands either way.
-		})
-		const preKeyPass = countPromise
-			.then(async (serverCount) => {
-				if (this.ended || !this.isOpen) {
-					return
-				}
-
-				await this.ensurePreKeyUpload({ count: serverCount })
-			})
-			.catch(() => {
-				// ensurePreKeyUpload reports failures on the
-				// 'prekeys.upload' event and never throws by design; this
-				// catch is the no-orphan guarantee should that contract
-				// ever break.
-			})
-		await Promise.all([initQueries, passive, digest, preKeyPass])
+		await initQueries
 	}
 
 	/**
@@ -5232,7 +5302,7 @@ class ClientFacade implements Client, SessionPort {
 	 * open and lets the name follow when it lands.
 	 */
 	private sendPresenceAvailable(): void {
-		if (!this.isOpen || this.ended) {
+		if (!this.announcePresence || !this.isOpen || this.ended) {
 			return
 		}
 
@@ -5824,7 +5894,16 @@ class ClientFacade implements Client, SessionPort {
 	 * in flight.
 	 */
 	private handleCompanionRegRefresh(node: BinaryNode): void {
-		if (this.ended || attrOf(node, 'type') !== 'companion_reg_refresh') {
+		// HB-1032 addendum 4: the refresh is a server
+		// signal — only the server itself (an absent
+		// `from`, or the bare server address in either
+		// spelling) may rotate the adv secret and
+		// re-render the QR. A peer notification carrying
+		// the refresh shape rotated the secret mid-
+		// pairing, invalidating the QR already scanned
+		// or about to be, like every sibling session
+		// handler's binding (HB-1032 addendum 1).
+		if (this.ended || !isServerStanza(node) || attrOf(node, 'type') !== 'companion_reg_refresh') {
 			return
 		}
 
@@ -6078,12 +6157,10 @@ class ClientFacade implements Client, SessionPort {
 		if (hasChild('offline')) {
 			// Drain complete: the next preview is a new drain window.
 			this.offlineBatchRequestedAt = 0
-			// HB-1035 addendum 14 (facet 3): drain completion is
-			// the recorded app-state resync trigger (the healthy
-			// flow starts its sync when the offline drain
-			// completes) — keys-gated inside, and a key share
-			// landing later fires it then instead.
-			this.triggerAppStateResync()
+			// HB-1035 addendum 59: drain completion does NOT
+			// resync — the dirty mark is the sync trigger (see
+			// the registration note). A drain-triggered sync
+			// races dirty delivery the same way.
 		}
 
 		// HB-1035 addendum 9: one ib may carry several dirty marks
@@ -7264,6 +7341,13 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	private ensurePreKeyUpload(prefetch?: { count: number | undefined }): Promise<void> {
+		// HB-705 addendum 2: a disposed client mints
+		// nothing — the replenishment pass shares the
+		// rotation's ended guard.
+		if (this.ended) {
+			return Promise.resolve()
+		}
+
 		if (this.preKeyUploadInFlight) {
 			return this.preKeyUploadInFlight
 		}
@@ -7284,6 +7368,12 @@ class ClientFacade implements Client, SessionPort {
 	}
 
 	private async executePreKeyUpload(prefetch?: { count: number | undefined }): Promise<void> {
+		// HB-705 addendum 2: a pass queued before end()
+		// mints nothing once teardown has begun.
+		if (this.ended) {
+			return
+		}
+
 		try {
 			// Pass one mints no one-time keys: it only guarantees a local
 			// signed pre-key exists and reports whether it changed.
@@ -7583,10 +7673,43 @@ class ClientFacade implements Client, SessionPort {
 	 * factory that throws a structured error of its own keeps it —
 	 * that is the host's own failure surface, not a shape problem.
 	 */
+	/**
+	 * HB-1035 addendum 55: the wss connect URL carries the edge
+	 * routing blob as the ED query parameter (base64url), the
+	 * donor's socket construction. Without it the connection
+	 * lands on a generic edge that authenticates the device but
+	 * does not hold its offline queue or dirty state: field
+	 * captures diag.17-19 show success + offline count=0, no
+	 * dirty/offline_preview, ping unanswered, and a ~50s
+	 * establishment close, while the healthy flight (ED param
+	 * present) receives dirty, preview, batch, and ping
+	 * answers. A host-supplied ED parameter is left untouched;
+	 * ws: urls and absent routing info connect verbatim.
+	 */
+	private connectUrl(): string {
+		if (!this.routingInfo || this.routingInfo.length === 0) {
+			return this.url
+		}
+
+		let parsed: URL
+		try {
+			parsed = new URL(this.url)
+		} catch {
+			return this.url
+		}
+
+		if (parsed.protocol !== 'wss:' || parsed.searchParams.has('ED')) {
+			return this.url
+		}
+
+		parsed.searchParams.append('ED', Buffer.from(this.routingInfo).toString('base64url'))
+		return parsed.toString()
+	}
+
 	private buildTransport(): Transport {
 		let transport: Transport
 		try {
-			transport = this.transportFactory(this.url)
+			transport = this.transportFactory(this.connectUrl())
 		} catch (err) {
 			if (isKernelError(err)) {
 				throw err
@@ -7857,6 +7980,23 @@ class ClientFacade implements Client, SessionPort {
 				})
 			}
 
+			// HB-898 addendum 4: the same synchronous emit
+			// can carry a transport close instead of end()
+			// — a pairingState listener closing the
+			// transport (or the socket dying inside the
+			// validation transition) detached it while
+			// `ended` stayed false, the wasOpen gate in
+			// onTransportClosed skipped recovery for a
+			// session that had never opened, and this
+			// block then opened a zombie: connect()
+			// resolved registered with no transport and no
+			// reconnect ever scheduled. Re-validate the
+			// attachment the handshake ran on before
+			// opening; the throw takes the ordinary
+			// attempt-failed path, which schedules the
+			// reconnect the close skipped.
+			this.assertTransportAttached(transport)
+
 			this.isOpen = true
 			this.sessionOpenedAt = performance.now() // fix1301
 			// HB-1053 addendum 2: a reconnect inside a 515
@@ -7872,6 +8012,12 @@ class ClientFacade implements Client, SessionPort {
 			// sends are legal — before the QR chain starts, so
 			// the server sees the result ahead of any challenge.
 			this.flushPendingPairDeviceIq()
+			// HB-898 addendum 4: the flush sends — a close
+			// landing inside it detaches the transport
+			// exactly as one inside the transition does,
+			// so the attachment is re-validated once more
+			// before 'open' is announced.
+			this.assertTransportAttached(transport)
 			this.events.emit('connection', { state: 'open' })
 			// HB-690 addendum 6: the open emit is synchronous —
 			// a listener calling end() on it started teardown
@@ -7900,7 +8046,12 @@ class ClientFacade implements Client, SessionPort {
 			// launches here; otherwise handleServerSuccess
 			// launches when the stanza arrives, and a success
 			// that never arrives leaves no orphan queries.
-			if (this.machine.state === 'registered' && this.successForTransport === this.transport) {
+			// HB-898 addendum 4: the success gate names a
+			// live transport — after a detach both sides
+			// are undefined and the bare equality passed
+			// vacuously, launching housekeeping on a dead
+			// session.
+			if (this.machine.state === 'registered' && this.transport !== undefined && this.successForTransport === this.transport) {
 				this.onRegistered()
 			}
 		} catch (err) {

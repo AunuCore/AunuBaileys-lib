@@ -39,14 +39,17 @@ const makeNotifications = () => {
 test('item 265: a hosted PN peer device change reaches the callback', async () => {
 	const { service, updates, emit } = makeNotifications()
 	await emit('628111@hosted', '628111:3@hosted')
-	assert.deepEqual(updates, [{ user: '628111@hosted', action: 'add', devices: ['628111:3@hosted'] }])
+	// fix1504 (HB-657 addendum 12): the callback user folds
+	// the hosted host to the canonical user form; the device
+	// jids keep their hosted form.
+	assert.deepEqual(updates, [{ user: '628111@s.whatsapp.net', action: 'add', devices: ['628111:3@hosted'] }])
 	service.dispose()
 })
 
 test('item 265: a hosted-LID peer device change reaches the callback', async () => {
 	const { service, updates, emit } = makeNotifications()
 	await emit('628999@hosted.lid', '628999:2@hosted.lid')
-	assert.deepEqual(updates, [{ user: '628999@hosted.lid', action: 'add', devices: ['628999:2@hosted.lid'] }])
+	assert.deepEqual(updates, [{ user: '628999@lid', action: 'add', devices: ['628999:2@hosted.lid'] }])
 	service.dispose()
 })
 

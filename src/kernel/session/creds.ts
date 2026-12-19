@@ -816,6 +816,58 @@ const assertAdvSecretNotPrivateKey = (advSecretKey: Uint8Array | undefined, pair
  * offending field. Partial restores fail here, loudly, instead of deep
  * inside the handshake.
  */
+/**
+ * HB-795 addendum 112: the provisional pairing markers
+ * cohere or the record refuses — the manager stages them
+ * as one set (code + ephemeral first, ref + generatedAt
+ * once the server answers), so a partial subset (a ref
+ * with no code to finish, a code with no ephemeral to
+ * finish with, a generation stamp with no ref) is a
+ * shape no writer produces. Accepted, it read as
+ * provisional forever: the placeholder `me` never counts
+ * as registered, yet no pending state exists to expire
+ * or complete it.
+ * HB-974 addendum 79: the generation stamp also takes
+ * the far-future bound — a stamp at the year-2100
+ * ceiling passed the epoch domain, round-tripped the
+ * stores, and validated no ref (its age is negative
+ * for every real clock), stranding the provisional set
+ * the same way.
+ */
+const assertProvisionalPairingCoherence = (fields: {
+	pairingCode: boolean
+	pairingEphemeralKeyPair: boolean
+	pairingCodeRef: boolean
+	pairingCodeGeneratedAt: number | undefined
+	registered: boolean
+}): void => {
+	// A registered identity's markers are residue of a
+	// completed pairing, not a provisional set: nothing
+	// is pending to strand, and refusing the record
+	// would brick a working session over inert fields
+	// (the HB-1018 boundary verdict accepts a
+	// registered record carrying a pairingCode).
+	if (fields.registered) {
+		return
+	}
+
+	if (fields.pairingCode !== fields.pairingEphemeralKeyPair) {
+		throw new SessionError('bad-credentials', 'credentials.pairingCode and credentials.pairingEphemeralKeyPair must be present together')
+	}
+
+	if (fields.pairingCodeRef && (!fields.pairingCode || fields.pairingCodeGeneratedAt === undefined)) {
+		throw new SessionError('bad-credentials', 'credentials.pairingCodeRef requires credentials.pairingCode and credentials.pairingCodeGeneratedAt')
+	}
+
+	if (fields.pairingCodeGeneratedAt !== undefined && !fields.pairingCodeRef) {
+		throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt requires credentials.pairingCodeRef')
+	}
+
+	if (fields.pairingCodeGeneratedAt !== undefined && fields.pairingCodeGeneratedAt > Date.now() + PAIRING_WINDOW_MAX_FUTURE_SKEW_MS) {
+		throw new SessionError('bad-credentials', 'credentials.pairingCodeGeneratedAt must not be far in the future')
+	}
+}
+
 export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	if (!raw || typeof raw !== 'object' || isArrayValue(raw)) {
 		throw new SessionError('bad-credentials', 'credentials are missing or not an object')
@@ -1001,6 +1053,17 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 
 		creds.pairingCodeGeneratedAt = pairingCodeGeneratedAtRaw
 	}
+
+	// HB-795 addendum 112 / HB-974 addendum 79: the
+	// provisional set coheres and its stamp is not
+	// far-future (see assertProvisionalPairingCoherence).
+	assertProvisionalPairingCoherence({
+		pairingCode: creds.pairingCode !== undefined,
+		pairingEphemeralKeyPair: creds.pairingEphemeralKeyPair !== undefined,
+		pairingCodeRef: creds.pairingCodeRef !== undefined,
+		pairingCodeGeneratedAt: creds.pairingCodeGeneratedAt,
+		registered: creds.me !== undefined && isRegisteredIdentityId(creds.me.id)
+	})
 
 	if (lastAccountSyncTimestampRaw !== undefined) {
 		if (!isEpochSeconds(lastAccountSyncTimestampRaw)) {
@@ -1326,6 +1389,17 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 		copy.pairingCodeGeneratedAt = pairingCodeGeneratedAtRaw
 	}
 
+	// HB-795 addendum 112 / HB-974 addendum 79: the
+	// snapshot boundary takes the same provisional
+	// coherence and far-future bound as normalize.
+	assertProvisionalPairingCoherence({
+		pairingCode: copy.pairingCode !== undefined,
+		pairingEphemeralKeyPair: copy.pairingEphemeralKeyPair !== undefined,
+		pairingCodeRef: copy.pairingCodeRef !== undefined,
+		pairingCodeGeneratedAt: copy.pairingCodeGeneratedAt,
+		registered: copy.me !== undefined && isRegisteredIdentityId(copy.me.id)
+	})
+
 	if (lastAccountSyncTimestampRaw !== undefined) {
 		if (!isEpochSeconds(lastAccountSyncTimestampRaw)) {
 			throw new SessionError('bad-credentials', 'credentials.lastAccountSyncTimestamp must be an epoch-second safe integer within the year-2100 ceiling')
@@ -1642,15 +1716,20 @@ const assertPairingWindowShape = (window: PairingAttemptWindow): PairingAttemptW
 		attempts < 0 ||
 		attempts > MAX_PAIRING_ATTEMPTS ||
 		!isEpochMs(windowStartedAt) ||
-		// HB-732 addenda 3/4: the fields cohere or the shape
-		// refuses — attempts without a window start and a
-		// window start without attempts both exempted
-		// themselves from the monotonic guard below (its stale
-		// check keys on a non-zero start and a lower count),
-		// overwrote a live spent window, and refunded the
-		// pairing budget. The cleared state {0, 0} is the one
-		// zero-start shape that stays legal.
-		(attempts > 0 && windowStartedAt === 0) ||
+		// HB-732 addendum 4: a window start without attempts
+		// exempts itself from the monotonic guard below,
+		// overwrites a live spent window, and refunds the
+		// pairing budget — that mirror shape stays refused.
+		// HB-907 addendum 5: attempts beside a zero start
+		// are a window that began at the epoch, not an
+		// incoherence — a machine whose clock reads
+		// exactly 0 stamps that shape, and refusing it
+		// left its budget unpersistable (every restart
+		// refunded it). The monotonic guard below judges
+		// the epoch start as the oldest real start, so
+		// the refund the addendum-3 refusal guarded
+		// against stays guarded. The cleared state is
+		// {0, 0}.
 		(attempts === 0 && windowStartedAt > 0) ||
 		isFarFuturePairingWindowStart(windowStartedAt)
 	) {
@@ -1698,9 +1777,13 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 		// stale: it carries no window to be older than.
 		const current = this.pairingWindow
 		if (
-			snapshot.windowStartedAt !== 0 &&
+			// HB-907 addendum 5: only the cleared state
+			// {0, 0} is never stale — an epoch-start
+			// window ({attempts > 0, 0}) is the oldest
+			// real start and loses to any later window.
+			!(snapshot.attempts === 0 && snapshot.windowStartedAt === 0) &&
 			current !== undefined &&
-			current.windowStartedAt !== 0 &&
+			!(current.attempts === 0 && current.windowStartedAt === 0) &&
 			// HB-907 addendum 1: a stored far-future start is corrupt,
 			// not newer — it must not veto the real/clamped save that
 			// recovers the budget (see PAIRING_WINDOW_MAX_FUTURE_SKEW_MS).

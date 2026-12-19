@@ -83,6 +83,13 @@ const isNonBlankId = iq_js_1.isCleanIdentifier;
  * phone-number address, a device suffix drops, leading zeros
  * drop. A value naming no user domain keeps its spelling, so the
  * binding still refuses it against any real answer.
+ * HB-1007 addendum 12: the canonical spelling also folds
+ * the hosted class — a USync answer naming the requested
+ * peer in its hosted spelling compared unequal to the
+ * plain request and was refused as a stranger, and the
+ * blocklist dedupe split one blocked peer across its two
+ * spellings (HB-795 addendum 79). Class+userpart is the
+ * identity both sides compare in.
  */
 const canonicalUserJid = (value) => {
     const parsed = (0, jid_js_1.parseJid)(value);
@@ -94,7 +101,7 @@ const canonicalUserJid = (value) => {
         return value;
     }
     const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
-    return `${user}@${parsed.server}`;
+    return `${user}@${(0, identity_js_1.foldedUserServer)(parsed.server)}`;
 };
 /**
  * HB-849 addendum 21: the single-user USync paths took the
@@ -1233,7 +1240,7 @@ class ContactsService {
             }
             for (const key of contactKeys) {
                 if (key !== 'fullName' && key !== 'firstName') {
-                    throw new errors_js_1.KernelError('service/invalid-request', `addOrEditContact contact received an unrecognised key: ${key}`, { key });
+                    throw new errors_js_1.KernelError('service/invalid-request', `addOrEditContact contact received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
                 }
             }
         }

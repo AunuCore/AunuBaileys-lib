@@ -53,6 +53,31 @@ const MAX_WS_HEADERS = 64;
 const MAX_WS_HEADER_NAME_LENGTH = 256;
 const MAX_WS_HEADER_VALUE_LENGTH = 8192;
 const MAX_WS_HEADERS_TOTAL_LENGTH = 32_768;
+/**
+ * HB-795 addendum 81: ceiling on each handler registry,
+ * mirroring the bus per-event cap. The registries are
+ * host-driven and dispose() returns them to zero, but
+ * invariant A bounds every collection during its life, not
+ * only at teardown: 5.000 handlers used to register without
+ * a refusal, and every inbound frame then paid 5.000
+ * handler invocations. Re-registering a handler already in
+ * the set is not a new registration and stays legal at the
+ * cap.
+ */
+const MAX_WS_HANDLERS_PER_REGISTRY = 256;
+/**
+ * HB-930 addendum 2: how long a socket must stay open
+ * before its open earns a fresh reconnect backoff. The
+ * attempt count used to reset on every open, so a peer
+ * that accepts then drops at once reconnected at the base
+ * delay forever and backoff escalation — this transport's
+ * only anti-hammering protection — never happened. A
+ * session that outlives this window was a lived session
+ * and resets as before; an open that drops inside it
+ * keeps its attempt, the transport-level form of the
+ * stability verdicts the layers above already apply.
+ */
+const RECONNECT_STABLE_MS = 1000;
 // HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
 // must survive a revoked Proxy — `Array.isArray` and `instanceof`
 // run the proxy's getPrototypeOf trap, which throws a raw
@@ -322,6 +347,8 @@ class WsTransport {
     frameBodyRemaining = 0;
     frameTrackerBroken = false;
     reconnectTimer;
+    /** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
+    reconnectStableTimer;
     dataHandlers = new Set();
     closeHandlers = new Set();
     errorHandlers = new Set();
@@ -330,6 +357,19 @@ class WsTransport {
     lastAttemptFailed = false;
     /** Whether the current socket's close has already been notified (HB-994: exactly once, force-close included). */
     closeNotified = false;
+    /**
+     * fix1321 (HB-813 addendum 6): the in-flight close of
+     * the socket it names. Concurrent close() calls used
+     * to each register a 'close' listener and a force
+     * timer on the same socket — twenty concurrent calls
+     * tripped MaxListenersExceededWarning and multiplied
+     * the timers, against the transport contract's
+     * idempotent close. Concurrent calls for one socket
+     * now share this promise; a close for a newer socket
+     * starts its own.
+     */
+    closeInFlight;
+    closeInFlightSocket;
     /**
      * HB-994 addendum 1: every socket whose close has been
      * notified, by identity. A failed attempt whose error
@@ -387,7 +427,7 @@ class WsTransport {
             }
             for (const key of keys) {
                 if (!known.has(key)) {
-                    throw new errors_js_1.TransportError('bad-options', `WsTransport options received an unrecognised key: ${key}`, { key });
+                    throw new errors_js_1.TransportError('bad-options', `WsTransport options received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
                 }
             }
         }
@@ -512,7 +552,7 @@ class WsTransport {
                 }
                 for (const key of keys) {
                     if (!known.has(key)) {
-                        throw new errors_js_1.TransportError('bad-options', `WsTransport reconnect options received an unrecognised key: ${key}`, { key });
+                        throw new errors_js_1.TransportError('bad-options', `WsTransport reconnect options received an unrecognised key: ${(0, safe_render_js_1.sliceWellFormed)(key, 512)}`, { key: (0, safe_render_js_1.sliceWellFormed)(key, 512) });
                     }
                 }
             }
@@ -685,7 +725,16 @@ class WsTransport {
                 this.resetFrameTracker();
                 this._state = 'open';
                 this.lastActivityMonoAt = performance.now();
-                this.reconnectTimer?.reset();
+                // HB-930 addendum 2: an open re-arms the
+                // reconnect timer but no longer resets its
+                // attempt count — the reset is earned only
+                // by outliving the stability window (see
+                // armReconnectStableTimer), so an
+                // accept-then-drop peer escalates its
+                // backoff instead of hammering at the base
+                // delay forever.
+                this.reconnectTimer?.rearm();
+                this.armReconnectStableTimer(socket);
                 this.startKeepAlive();
                 resolve();
             });
@@ -767,6 +816,7 @@ class WsTransport {
                     return;
                 }
                 this.stopKeepAlive();
+                this.clearReconnectStableTimer();
                 this.clearPartialFrameTimer();
                 const wasOpen = this._state === 'open';
                 const failedAttempt = this.lastAttemptFailed;
@@ -929,10 +979,32 @@ class WsTransport {
             }
         });
     }
-    async close() {
+    close() {
+        // fix1321: coalesce concurrent closes of one socket
+        // onto the in-flight close (see closeInFlight).
+        const socket = this.socket;
+        if (socket !== undefined && this.closeInFlightSocket === socket && this.closeInFlight !== undefined) {
+            return this.closeInFlight;
+        }
+        const run = this.performClose();
+        if (socket !== undefined) {
+            this.closeInFlight = run;
+            this.closeInFlightSocket = socket;
+            const clear = () => {
+                if (this.closeInFlight === run) {
+                    this.closeInFlight = undefined;
+                    this.closeInFlightSocket = undefined;
+                }
+            };
+            void run.then(clear, clear);
+        }
+        return run;
+    }
+    async performClose() {
         this.closeExpected = true;
         this.reconnectTimer?.stop();
         this.stopKeepAlive();
+        this.clearReconnectStableTimer();
         this.clearPartialFrameTimer();
         this.clearConnectTimer();
         const socket = this.socket;
@@ -1017,6 +1089,7 @@ class WsTransport {
         this.disposed = true;
         this.reconnectTimer?.stop();
         this.stopKeepAlive();
+        this.clearReconnectStableTimer();
         this.clearPartialFrameTimer();
         this.clearConnectTimer();
         if (this.socket) {
@@ -1041,6 +1114,7 @@ class WsTransport {
             // (HB-989), exactly like subscribing on a disposed bus.
             throw new errors_js_1.TransportError('disposed', 'cannot subscribe on a disposed transport');
         }
+        this.requireHandlerCapacity(this.dataHandlers, handler);
         this.dataHandlers.add(handler);
         return () => this.dataHandlers.delete(handler);
     }
@@ -1052,6 +1126,7 @@ class WsTransport {
             // (HB-989), exactly like subscribing on a disposed bus.
             throw new errors_js_1.TransportError('disposed', 'cannot subscribe on a disposed transport');
         }
+        this.requireHandlerCapacity(this.closeHandlers, handler);
         this.closeHandlers.add(handler);
         return () => this.closeHandlers.delete(handler);
     }
@@ -1063,8 +1138,15 @@ class WsTransport {
             // (HB-989), exactly like subscribing on a disposed bus.
             throw new errors_js_1.TransportError('disposed', 'cannot subscribe on a disposed transport');
         }
+        this.requireHandlerCapacity(this.errorHandlers, handler);
         this.errorHandlers.add(handler);
         return () => this.errorHandlers.delete(handler);
+    }
+    /** HB-795 addendum 81: a registry at its cap refuses a new handler structured; a repeat registration of a handler already present is not new and stays legal. */
+    requireHandlerCapacity(registry, handler) {
+        if (!registry.has(handler) && registry.size >= MAX_WS_HANDLERS_PER_REGISTRY) {
+            throw new errors_js_1.TransportError('handler-limit', 'WsTransport handler registry is at its cap');
+        }
     }
     /** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
     requireHandler(handler) {
@@ -1319,6 +1401,26 @@ class WsTransport {
         if (this.connectTimer !== undefined) {
             clearTimeout(this.connectTimer);
             this.connectTimer = undefined;
+        }
+    }
+    /** HB-930 addendum 2: arm the stability verdict for the socket that just opened — only a session still open when the window lapses earns the attempt reset. */
+    armReconnectStableTimer(socket) {
+        this.clearReconnectStableTimer();
+        if (!this.reconnectTimer) {
+            return;
+        }
+        this.reconnectStableTimer = setTimeout(() => {
+            this.reconnectStableTimer = undefined;
+            if (this.socket === socket && this._state === 'open' && !this.disposed) {
+                this.reconnectTimer?.reset();
+            }
+        }, RECONNECT_STABLE_MS);
+        this.reconnectStableTimer.unref?.();
+    }
+    clearReconnectStableTimer() {
+        if (this.reconnectStableTimer !== undefined) {
+            clearTimeout(this.reconnectStableTimer);
+            this.reconnectStableTimer = undefined;
         }
     }
     emitError(error) {

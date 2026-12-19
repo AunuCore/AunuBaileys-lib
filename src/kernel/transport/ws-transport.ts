@@ -64,6 +64,35 @@ const MAX_INBOUND_MESSAGE_BYTES = 16 * 1024 * 1024
 const FRAME_PROGRESS_MAX_FRAME_BYTES = 10 * 1024 * 1024
 
 /**
+ * HB-527 addendum 8: headers the frame-progress tracker
+ * parses per inbound message. The tracker mirrored the
+ * reassembler's frame cap but not its per-push frame
+ * bound, so a 16 MiB message tiled with 4-byte frames
+ * burned ~4M completion steps (each re-anchoring the
+ * stall deadline) in one synchronous scan before the
+ * reassembler's own bound could cut the stream. Past
+ * the bound the tracker stops judging the stream —
+ * the reassembler fails it fatally on its own verdict.
+ */
+const FRAME_PROGRESS_MAX_HEADERS_PER_MESSAGE = 1024
+
+/**
+ * HB-527 addendum 7: the partial-frame deadline takes
+ * the reassembler's semantics — an explicit 0
+ * disables it. The transport used to price 0 through
+ * positiveMsOr and arm the 30 s default, so a host
+ * disabling the deadline still lost stalled sessions
+ * to it.
+ */
+const sanitizePartialFrameTimeoutMs = (value: number | undefined): number => {
+	if (value === undefined || !Number.isFinite(value) || value < 0) {
+		return 30_000
+	}
+
+	return value > 0 ? Math.min(Math.max(1, Math.round(value)), MAX_TIMER_MS) : 0
+}
+
+/**
  * HB-982 addendum 131: largest queued outbound backlog tolerated
  * before a send refuses. A peer that stops reading used to grow
  * the socket's send buffer without bound — memory proportional
@@ -1352,7 +1381,14 @@ export class WsTransport implements Transport {
 	 * move the deadline.
 	 */
 	private armPartialFrameTimer(socket: WebSocket): void {
-		const timeoutMs = positiveMsOr(this.options.partialFrameTimeoutMs, 30_000)
+		// HB-527 addendum 7: 0 disables the deadline
+		// (see sanitizePartialFrameTimeoutMs) — no
+		// timer arms and no deadline stands.
+		const timeoutMs = sanitizePartialFrameTimeoutMs(this.options.partialFrameTimeoutMs)
+		if (timeoutMs === 0) {
+			return
+		}
+
 		this.partialFrameDeadlineAt = performance.now() + timeoutMs
 		if (this.partialFrameTimer === undefined) {
 			this.schedulePartialFrameTimer(socket, timeoutMs, timeoutMs)
@@ -1420,6 +1456,9 @@ export class WsTransport implements Transport {
 		}
 
 		let offset = 0
+		// HB-527 addendum 8: the per-message work bound
+		// (see FRAME_PROGRESS_MAX_HEADERS_PER_MESSAGE).
+		let headersParsed = 0
 		while (offset < length) {
 			if (this.frameBodyRemaining > 0) {
 				const take = Math.min(this.frameBodyRemaining, length - offset)
@@ -1444,6 +1483,12 @@ export class WsTransport implements Transport {
 			const size =
 				((this.frameHeaderBytes[0] as number) << 16) | ((this.frameHeaderBytes[1] as number) << 8) | (this.frameHeaderBytes[2] as number)
 			this.frameHeaderBytes = []
+			headersParsed += 1
+			if (headersParsed > FRAME_PROGRESS_MAX_HEADERS_PER_MESSAGE) {
+				this.frameTrackerBroken = true
+				return
+			}
+
 			if (size === 0) {
 				continue
 			}

@@ -25,6 +25,7 @@ import { constants } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { KernelError, safeErrorMessage } from '../kernel/errors.js';
+import { sliceWellFormed } from '../kernel/safe-render.js';
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
 import { adoptThenable } from '../kernel/thenable.js';
 const fail = (code, message, context) => {
@@ -497,7 +498,9 @@ class VersionStoreImpl {
         const optionKeys = hostRead(() => Object.keys(options));
         for (const optionKey of optionKeys) {
             if (optionKey !== 'file' && optionKey !== 'fetchLatest' && optionKey !== 'storage' && optionKey !== 'portTimeoutMs') {
-                fail('version-invalid-options', `createVersionStore options carry an unknown key "${optionKey}"`, { key: optionKey });
+                // HB-982 addendum 174: cap the refused
+                // key's echo in message and context alike.
+                fail('version-invalid-options', `createVersionStore options carry an unknown key "${sliceWellFormed(optionKey, 512)}"`, { key: sliceWellFormed(optionKey, 512) });
             }
         }
         const resolved = resolveStorage(options);

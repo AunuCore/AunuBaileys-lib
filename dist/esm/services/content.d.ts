@@ -44,6 +44,8 @@ export interface BuildOutgoingOptions {
     allowedMediaHosts?: readonly string[];
     /** Message association stamped into the message context (HB-1049 addendum 3): generate and relay carry the same association, so the pairing survives a rebuild. */
     association?: MessageAssociationInput;
+    /** Group status mark (HB-795 addenda 87/89): equivalent to the content-level `groupStatus` mark — the wrapper/flag encode and the `is_group_status` stanza meta follow it. */
+    groupStatus?: boolean;
 }
 /**
  * The ONE predicate for "building this kind stamps a messageSecret"
@@ -94,6 +96,8 @@ export interface BuildOutgoingResult {
 export declare const buildMemberLabelMetaNode: (content: ContentInput) => BinaryNode | undefined;
 /** The status-mention notice stanza meta (HB-1082): is_status_mention, or is_group_status_mention for a group target. */
 export declare const buildStatusMentionMetaNode: (group: boolean) => BinaryNode;
+/** The group-status stanza meta (HB-795 addendum 87): <meta is_group_status="true"/>, carried by wrapped posts and unwrapped add-ons alike. */
+export declare const buildGroupStatusMetaNode: () => BinaryNode;
 /**
  * The mentioned-users meta the status relay carries
  * (HB-1082): <meta><mentioned_users><to jid/>…</…></meta>
@@ -133,17 +137,18 @@ export declare const withMediaSpoiler: (content: ContentInput) => ContentInput;
 /** True when a media content value carries the spoiler mark (D-1506-A). */
 export declare const mediaSpoilerOf: (content: ContentInput) => boolean;
 /**
- * Mark a content value as a group status (D-2387-A): returns a NEW
- * content object whose input carries `groupStatus: true` — the
- * object-level form of the recorded `contextInfo.isGroupStatus`
- * flag stamped on the inner message of a group send. The flag's
- * byte encoding is PARTIAL (its context field number is recorded
- * nowhere), so a marked value that reaches the byte builder is
- * refused there by name rather than silently unmarked (see
- * spec/content-catalog.md D-2387-A).
+ * Mark a content value as a group status (D-2387-A, HB-795
+ * addenda 87/89): returns a NEW content object carrying
+ * `groupStatus: true` — inside the shape input, or at the
+ * content root beside the string (text) slot, whose root
+ * facets are the shape's contextual fields. The byte
+ * builder wraps post shapes in Message field 103 with
+ * ContextInfo field 66 on the inner message and leaves
+ * add-on shapes unwrapped; the stanza meta rides
+ * buildOutgoing (see spec/content-catalog.md D-2387-A).
  */
 export declare const withGroupStatus: (content: ContentInput) => ContentInput;
-/** True when a content value carries the group status mark (D-2387-A). */
+/** True when a content value carries the group status mark (D-2387-A), at any forward layer (HB-795 addendum 89). */
 export declare const groupStatusOf: (content: ContentInput) => boolean;
 export interface AddressAssertOptions {
     /** The peer's alternate address form, when the caller knows it. */

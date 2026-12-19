@@ -207,6 +207,13 @@ export type ServiceEventMap = {
     };
     'message-capping.update': {
         cap?: number;
+        usedQuota?: number;
+        status?: string;
+        capped?: boolean;
+        warned?: boolean;
+        unlimited?: boolean;
+        remaining?: number;
+        cycleTimestampMs?: number;
     };
     'reachout-timelock.update': {
         isActive: boolean;

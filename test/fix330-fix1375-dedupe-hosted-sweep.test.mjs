@@ -112,7 +112,9 @@ test('fix1375: favorites patch one chat once across spellings', async () => {
 	await chats.addToFavorites(['628222@s.whatsapp.net', '628222@hosted', '628333@hosted.lid', '628333@lid'])
 	assert.equal(port.queries.length, 1, 'one patch departs')
 	assert.deepEqual(events, [
-		{ chats: [{ id: '628222@s.whatsapp.net', favorite: true }, { id: '628333@hosted.lid', favorite: true }] }
+		// fix1506: the surviving spelling folds to the
+		// canonical lid form.
+		{ chats: [{ id: '628222@s.whatsapp.net', favorite: true }, { id: '628333@lid', favorite: true }] }
 	], 'each chat patches and emits once, first stated form')
 	chats.dispose()
 })

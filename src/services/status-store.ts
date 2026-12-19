@@ -8,7 +8,7 @@
 // messages through the extractor into the store. No wire shape is
 // involved; this is the local bookkeeping the donor names.
 
-import { classifyAddress } from '../identity/identity.js'
+import { classifyAddress, foldedUserServer } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
@@ -350,7 +350,16 @@ const canonicalStatusAuthor = (value: string): string | undefined => {
 	}
 
 	const user = parsed.user.replace(/^0+(?=\d)/, '')
-	return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@${parsed.server}` : undefined
+	// HB-795 addendum 103 (fix1480): the hosted spellings
+	// are one class with their plain twins, but keeping
+	// the server verbatim split one author's entries —
+	// a post saved hosted was invisible to the plain
+	// lookup, the same post in both spellings stored
+	// twice, and at maxEntries=1 the hosted re-save
+	// evicted the plain entry of the same live post.
+	// The canonical author folds hosted into its plain
+	// class, like canonicalTcUserAddressOf (fix1371).
+	return /^(?:0|[1-9][0-9]{0,31})$/.test(user) ? `${user}@${foldedUserServer(parsed.server)}` : undefined
 }
 
 /** HB-974 addendum 63: a content copy whose every value is undefined states no content — non-empty is judged by defined values, not key count. */
@@ -769,11 +778,31 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 				fail('status-invalid-entry', 'a status lookup author must be a non-empty identifier within the length cap')
 			}
 
+			// HB-795 addendum 110 (fix1519): a lookup naming
+			// a group, channel or other non-user address
+			// answered an empty list — canonicalStatusAuthor
+			// names no author there, so the filter matched
+			// nothing and the wrong-domain lookup read as
+			// "this author has no status". The save paths
+			// refuse the same domains as authors; the
+			// lookup refuses them too, structured, instead
+			// of answering empty silently. A user-class
+			// spelling that canonicalises to nothing (a
+			// non-digit userpart) still answers empty: it
+			// names a user slot no post can occupy.
+			const canonicalAuthor = author === undefined ? undefined : canonicalStatusAuthor(author)
+			if (author !== undefined && canonicalAuthor === undefined) {
+				const kind = classifyAddress(author)
+				if (kind === 'group' || kind === 'newsletter' || kind === 'broadcast' || kind === 'other') {
+					fail('status-invalid-entry', 'a status lookup author must be a user address')
+				}
+			}
+
 			const listed = [...entries.values()]
 				// HB-849 addendum 15: the lookup canonicalises
 				// like the save paths, so any spelling of the
 				// author finds the post.
-				.filter((entry) => author === undefined || entry.author === canonicalStatusAuthor(author))
+				.filter((entry) => author === undefined || entry.author === canonicalAuthor)
 				.sort((a, b) => b.timestamp - a.timestamp)
 			// HB-982 addendum 118: the listing carries the same
 			// aggregate byte budget fetchStatuses enforces
@@ -977,7 +1006,38 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 				}
 			}
 
-			return [...retained.values()].map((value) => value.entry)
+			// HB-631 addendum 29: the walk above runs host
+			// code (the iterator's next()) between saves —
+			// a generator that clears or replaces entries
+			// reentrantly left the retained copies naming
+			// posts the store no longer holds, or holding
+			// text a replacement already superseded. The
+			// result is reconciled against the store as it
+			// stands now: a retained key the store dropped
+			// leaves the result, a replaced key answers
+			// with the store's current entry (the newest
+			// content, addendum 102's rule), and the byte
+			// budget re-judges the reconciled copies.
+			const reconciled: { entry: StatusEntry; bytes: number }[] = []
+			let reconciledBytes = 0
+			for (const key of retained.keys()) {
+				const current = entries.get(key)
+				if (current === undefined) {
+					continue
+				}
+
+				const entry = { ...current, content: copyContentValue(current.content) as ContentInput }
+				const bytes = measureContentBytes(entry.content) + key.length + 64
+				reconciled.push({ entry, bytes })
+				reconciledBytes += bytes
+			}
+
+			while (reconciledBytes > MAX_STATUS_FETCH_RESULT_BYTES && reconciled.length > 1) {
+				const oldest = reconciled.shift() as { entry: StatusEntry; bytes: number }
+				reconciledBytes -= oldest.bytes
+			}
+
+			return reconciled.map((value) => value.entry)
 		},
 		get size(): number {
 			return entries.size

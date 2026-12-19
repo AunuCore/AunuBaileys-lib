@@ -340,7 +340,13 @@ test('HB-1035 add.26: keyless login fetches, requests the key once, and adopts a
 
 		// The keyless resync fetches and reports the missing
 		// key; the service sends exactly one request message
-		// to the primary naming it.
+		// to the primary naming it. HB-1035 addendum 59: the
+		// fetch rides the server's dirty mark, not login.
+		rig.sendNode({
+			tag: 'ib',
+			attrs: {},
+			content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: '222' } }]
+		})
 		await waitFor(() => syncIqs(rig).length >= 1, 'the keyless resync iq')
 		await waitFor(() => outboundMessages(rig).length >= 1, 'the key request message')
 		const requestNode = outboundMessages(rig)[0]
@@ -356,7 +362,11 @@ test('HB-1035 add.26: keyless login fetches, requests the key once, and adopts a
 
 		// A second resync trigger does not re-request the
 		// same id this session.
-		rig.sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline' }] })
+		rig.sendNode({
+			tag: 'ib',
+			attrs: {},
+			content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: '333' } }]
+		})
 		await waitFor(() => syncIqs(rig).length >= 2, 'the second resync iq')
 		await new Promise((resolve) => setTimeout(resolve, 50))
 		assert.equal(outboundMessages(rig).length, 1, 'one request per keyId per session')

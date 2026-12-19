@@ -1094,7 +1094,21 @@ export class InMemorySignalStore implements SignalStore {
 	async loadSession(address: string): Promise<string | undefined> {
 		// HB-1015 addendum 11: mirror the save-boundary key
 		// guard (reqEntryKey) on load/remove.
-		return this.sessions.get(reqEntryKey(address, 'a session address'))
+		const validAddress = reqEntryKey(address, 'a session address')
+		const serialized = this.sessions.get(validAddress)
+		if (serialized === undefined) {
+			return undefined
+		}
+
+		// HB-1046 addendum 8: refresh recency on every hit,
+		// like loadPeerIdentity — failed/duplicate decrypts
+		// and provider snapshot reads load a session without
+		// saving it, so a load-hot, save-cold peer kept its
+		// insertion position and was evicted first past the
+		// cap.
+		this.sessions.delete(validAddress)
+		this.sessions.set(validAddress, serialized)
+		return serialized
 	}
 
 	async removeSession(address: string): Promise<void> {
@@ -1200,8 +1214,11 @@ export class InMemorySignalStore implements SignalStore {
 		// established peer was accepted as first contact. Refresh
 		// recency on every hit (the same delete+set setBounded
 		// performs on save) so eviction tracks last use, not
-		// first contact. Sessions and sender-key states need no
-		// such refresh: their saves ride every operation.
+		// first contact. Sender-key states refresh on load
+		// too (HB-695 addendum 10), as do sessions since
+		// HB-1046 addendum 8 — loads without a following
+		// save are real paths, so insertion order alone
+		// evicted the most active peers first.
 		this.peerIdentities.delete(validIdentifier)
 		this.peerIdentities.set(validIdentifier, key)
 		return copy(key)
@@ -1251,7 +1268,10 @@ export class InMemorySignalStore implements SignalStore {
 		// HB-795 addendum 91: the expiry takes the epoch-ms
 		// domain — a fractional, negative or unsafe stamp
 		// would poison the load-time verdict below.
-		if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0)) {
+		// HB-974 addendum 82: the domain carries the tree's
+		// year-2100 ceiling — a stamp past it retained the
+		// secret effectively forever.
+		if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > 4_102_444_800_000)) {
 			throw new SignalError('invalid-record', 'message secret expiresAtMs must be a positive epoch-millisecond integer when present')
 		}
 
@@ -1303,6 +1323,16 @@ export class InMemorySignalStore implements SignalStore {
 				return [...this.senderKeyStates.keys()].filter((key) => key.startsWith('peer-previous:'))
 			case 'message-secret':
 				return [...this.messageSecrets.keys()]
+			default:
+				// HB-1015 addendum 44: an unrecognised
+				// type fell through the switch and
+				// answered undefined silently — the
+				// enumeration refuses it structured,
+				// like the adapter.
+				throw new SignalError(
+					'invalid-key-type',
+					'a signal store key type must be one of pre-key, signed-pre-key, session, peer-identity, sender-key, sender-key-previous, message-secret'
+				)
 		}
 	}
 

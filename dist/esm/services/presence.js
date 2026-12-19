@@ -5,11 +5,11 @@
 // 'composing'/'recording'/'paused' are per-chat chatstate stanzas that
 // require a target chat and carry the sender as `from`. 'recording' is
 // a composing chatstate with media="audio".
-import { classifyAddress } from '../identity/identity.js';
+import { classifyAddress, foldedUserServer } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
 import { TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js';
-import { intrinsicByteLength } from '../kernel/safe-render.js';
+import { intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable, settleThenable } from '../kernel/thenable.js';
 import { MAX_TC_TOKEN_BYTES, isTcTokenRegularUser, isTcTokenTimestampLive } from './chats.js';
 import { isCleanIdentifier } from './iq.js';
@@ -78,6 +78,12 @@ const validatePresenceTcTokenNode = (node) => {
  * suffix, leading zeros) — the verbatim id was emitted as a
  * ghost presence identity no canonical lookup could match. The
  * canonical spelling drops the device and the leading zeros.
+ * HB-752 addendum 6: it also folds the hosted class — the
+ * verbatim server emitted one peer announced hosted and
+ * then plain under two ids and two presences keys, so a
+ * host store held two slots for one peer. The emit key is
+ * the folded class spelling; outbound targets keep their
+ * stated form through canonicalPresenceTarget.
  */
 const canonicalSpelling = (value) => {
     const parsed = parseJid(value);
@@ -85,7 +91,7 @@ const canonicalSpelling = (value) => {
         return value;
     }
     const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
-    return `${user}@${parsed.server}`;
+    return `${user}@${foldedUserServer(parsed.server)}`;
 };
 /** The sender of a stanza: peer data, so a missing, empty or blank `from` is dropped, never trusted. */
 const peerIdOf = (from) => (isNonBlankId(from) ? canonicalSpelling(from) : undefined);
@@ -1085,7 +1091,7 @@ export class PresenceService {
         // wire; any other value (a JS caller's 'typing', 'online' or
         // a number) used to be forwarded verbatim as the child tag.
         if (type !== 'composing' && type !== 'recording' && type !== 'paused') {
-            throw new KernelError('service/invalid-request', `presence type "${safeStringify(type)}" is not a recorded presence or chatstate type`, {});
+            throw new KernelError('service/invalid-request', `presence type "${sliceWellFormed(safeStringify(type), 512)}" is not a recorded presence or chatstate type`, {});
         }
         // HB-867: the guard must refuse every jid that is not a
         // non-empty string, not just the falsy ones — a truthy

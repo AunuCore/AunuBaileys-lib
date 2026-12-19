@@ -1,11 +1,11 @@
 import type { GroupSenderKeyHolders, PreKeyRecord, SignedPreKeyRecord } from './provider.js';
-import { type SenderKeyState, type SessionPruneTombstone, type SignalStore, type StoredIdentityKeyPair } from './signal-store.js';
+import { type SenderKeyState, type SessionPruneTombstone, type SignalStore, type SignalStoreKeyType, type StoredIdentityKeyPair } from './signal-store.js';
 /**
  * Which collection an eviction came from. The event carries the kind
  * and the key only — never the evicted value, which is key material
  * (a session blob, a pre-key pair) and must not leak into a log.
  */
-export type SignalStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey';
+export type SignalStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey' | 'messageSecret';
 export interface SignalStoreEviction {
     kind: SignalStoreEvictionKind;
     key: string | number;
@@ -35,6 +35,7 @@ export declare class InMemorySignalStore implements SignalStore {
     private readonly retiredSenderKeyIds;
     private readonly groupSenderKeyHolders;
     private readonly sessionPruneTombstones;
+    private readonly messageSecrets;
     private readonly signedPreKeyIdentityStamps;
     constructor(options?: InMemorySignalStoreOptions);
     /**
@@ -74,6 +75,11 @@ export declare class InMemorySignalStore implements SignalStore {
     savePeerIdentity(identifier: string, identityKey: Uint8Array): Promise<void>;
     /** HB-975 addendum 60: enumerate the stored sender-key state keys for a migration emptiness proof. */
     senderKeyStateKeys(): Promise<string[]>;
+    private messageSecretKey;
+    saveMessageSecret(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void>;
+    loadMessageSecret(chatId: string, messageId: string): Promise<Uint8Array | undefined>;
+    removeMessageSecret(chatId: string, messageId: string): Promise<void>;
+    listIds(type: SignalStoreKeyType): Promise<string[]>;
     loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined>;
     saveSenderKeyState(stateKey: string, state: SenderKeyState): Promise<void>;
     loadRetiredSenderKeyIds(stateKey: string): Promise<number[] | undefined>;

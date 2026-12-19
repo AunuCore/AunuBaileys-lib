@@ -32,6 +32,8 @@ export declare class ChatsService implements DomainService {
      * raw after the patch had already landed.
      */
     private readonly busEmit;
+    /** HB-795 addendum 93: the pinned chat-secret purge hook, snapshotted like the emit slot. */
+    private readonly purgeChatSecretsHook;
     /**
      * HB-631 addendum 4: the disposed latch. dispose() was a
      * no-op — patches still departed and emits still published
@@ -58,7 +60,10 @@ export declare class ChatsService implements DomainService {
     private epochCurrent;
     /** Refuse a patch that would depart from a dead lifecycle epoch. */
     private assertEpoch;
-    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher);
+    constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined, patcher?: AppStatePatcher, hooks?: {
+        purgeChatSecrets?: (chatId: string) => Promise<void>;
+    });
+    private purgeChatSecrets;
     start(): void;
     dispose(): void;
     private apply;
@@ -126,6 +131,8 @@ export declare const TC_TOKEN_BUCKET_SECONDS = 604800;
 export declare const TC_TOKEN_MAX_FUTURE_SKEW_SECONDS = 604800;
 /** HB-1069 addendum 2: distinct peers with tc-token work in flight (locks and issuances). */
 export declare const MAX_TC_TOKEN_IN_FLIGHT_PEERS = 256;
+/** HB-1069 addendum 9 (fix1347): operations queued behind one peer's tc-token lock, the running head included. */
+export declare const MAX_TC_TOKEN_PEER_QUEUE_DEPTH = 32;
 /** HB-1069: longest token bytes stored or attached. */
 export declare const MAX_TC_TOKEN_BYTES = 8192;
 /** HB-1069: token nodes one issuance result examines. */
@@ -165,6 +172,8 @@ export interface TcTokenManagerDeps {
     resolveIssuanceJid?: (jid: string, issueToLid: boolean) => Promise<string | undefined> | string | undefined;
     /** Issue tokens to the LID form instead of the PN form (default false). */
     issueToLid?: boolean;
+    /** Bound for one store call (ms); a store that never settles refuses structured instead of wedging the lock chains (fix1309). */
+    storeTimeoutMs?: number;
 }
 /**
  * HB-1069: the regular-user gate — PN/LID/hosted user domains
@@ -198,12 +207,15 @@ export declare class TcTokenManager {
     private readonly resolveStorageJid;
     private readonly resolveIssuanceJid;
     private readonly issueToLid;
+    private readonly storeTimeoutMs;
     private readonly inFlight;
     private readonly peerLocks;
+    private readonly peerLockDepths;
     private indexLock;
     private withPeerLock;
     private withIndexLock;
     constructor(deps: TcTokenManagerDeps);
+    private boundedStore;
     private nowSeconds;
     private storageKey;
     private storageJidOf;
@@ -257,6 +269,7 @@ export declare class TcTokenManager {
      * Answers whether a token was issued and stored.
      */
     issueTcTokenIfNeeded(jid: string): Promise<boolean>;
+    private recordIssuanceAttempt;
     private issueTcToken;
 }
 //# sourceMappingURL=chats.d.ts.map

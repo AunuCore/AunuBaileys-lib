@@ -50,7 +50,11 @@ const rejectUnknownStickerKeys = (record, known, what) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            return invalid(`${what} received an unrecognised key: ${key}`, { key });
+            // HB-982 addendum 180: the unrecognised key
+            // echoes capped at 512 well-formed code
+            // units, in the message and the context.
+            const echoedKey = (0, safe_render_js_1.sliceWellFormed)(key, 512);
+            return invalid(`${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey });
         }
     }
 };

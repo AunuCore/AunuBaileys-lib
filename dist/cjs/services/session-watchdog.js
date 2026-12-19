@@ -30,6 +30,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SessionWatchdogService = exports.DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = exports.DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const thenable_js_1 = require("../kernel/thenable.js");
 exports.DEFAULT_SESSION_WATCHDOG_QUIET_AFTER_MS = 10 * 60 * 1000;
 exports.DEFAULT_SESSION_WATCHDOG_CHECK_INTERVAL_MS = 30 * 1000;
@@ -166,6 +167,20 @@ const sharedEpisodeFor = (bus, create) => {
             if (episode.rollbackFloor !== undefined && !isValidEpisodeStamp(episode.rollbackFloor)) {
                 episode.rollbackFloor = undefined;
             }
+            // HB-1004 addendum 341 (fix1340): an episode
+            // minted by an older build carries no offset
+            // bookkeeping — normalise it to none, and the
+            // first episode-clock read re-derives the
+            // offset from the high-water/floor pair.
+            if (typeof episode.episodeOffsetMs !== 'number' || !Number.isFinite(episode.episodeOffsetMs)) {
+                episode.episodeOffsetMs = 0;
+            }
+            if (episode.lastRawReading !== undefined && !isValidEpisodeStamp(episode.lastRawReading)) {
+                episode.lastRawReading = undefined;
+            }
+            if (episode.lastMonoReading !== undefined && (typeof episode.lastMonoReading !== 'number' || !Number.isFinite(episode.lastMonoReading))) {
+                episode.lastMonoReading = undefined;
+            }
             return episode;
         }
         const episode = create();
@@ -260,8 +275,10 @@ class SessionWatchdogService {
                 optionKey !== 'isConnected' &&
                 optionKey !== 'isHealthy' &&
                 optionKey !== 'now') {
-                throw new errors_js_1.KernelError('service/invalid-request', `SessionWatchdogService options carry an unknown key "${optionKey.slice(0, 64)}"`, {
-                    key: optionKey.slice(0, 64)
+                // HB-1018 addendum 122: the 64-unit cap drops a dangling
+                // surrogate half instead of manufacturing U+FFFD.
+                throw new errors_js_1.KernelError('service/invalid-request', `SessionWatchdogService options carry an unknown key "${(0, safe_render_js_1.sliceWellFormed)(optionKey, 64)}"`, {
+                    key: (0, safe_render_js_1.sliceWellFormed)(optionKey, 64)
                 });
             }
         }
@@ -342,7 +359,7 @@ class SessionWatchdogService {
         this.episodeBus = bus;
         this.shared = sharedEpisodeFor(bus, () => {
             const stamp = this.safeNow();
-            return { lastInboundAt: stamp, firedForEpisode: false, disconnectedObserved: false, owners: 0, clockHighWater: stamp, rollbackFloor: undefined };
+            return { lastInboundAt: stamp, firedForEpisode: false, disconnectedObserved: false, owners: 0, clockHighWater: stamp, rollbackFloor: undefined, episodeOffsetMs: 0, lastRawReading: undefined, lastMonoReading: undefined };
         });
         // HB-795 addendum 55: join the episode as a counted
         // owner (see SharedWatchdogEpisode.owners).
@@ -506,6 +523,11 @@ class SessionWatchdogService {
             this.shared.firedForEpisode = false;
             this.shared.clockHighWater = now;
             this.shared.rollbackFloor = undefined;
+            // fix1340: the restarted episode re-derives
+            // its offset from the reset pair above.
+            this.shared.episodeOffsetMs = 0;
+            this.shared.lastRawReading = undefined;
+            this.shared.lastMonoReading = undefined;
         }
         const quietForMs = now - this.shared.lastInboundAt;
         if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.shared.firedForEpisode) {
@@ -577,16 +599,71 @@ class SessionWatchdogService {
      */
     effectiveNow() {
         const raw = this.safeNow();
+        const mono = performance.now();
         const shared = this.shared;
-        if (raw >= shared.clockHighWater) {
-            shared.clockHighWater = raw;
-            shared.rollbackFloor = undefined;
-            return raw;
+        if (shared.lastRawReading === undefined || shared.lastMonoReading === undefined) {
+            // First read of this bookkeeping (construction,
+            // an older build's episode, an episode restart):
+            // derive the offset from the addendum-329 pair.
+            const derived = raw >= shared.clockHighWater ? raw : shared.clockHighWater + (raw - (shared.rollbackFloor ?? raw));
+            shared.episodeOffsetMs = derived - raw;
+            shared.lastRawReading = raw;
+            shared.lastMonoReading = mono;
+            if (raw >= shared.clockHighWater) {
+                shared.clockHighWater = raw;
+                shared.rollbackFloor = undefined;
+            }
+            else if (shared.rollbackFloor === undefined || raw < shared.rollbackFloor) {
+                shared.rollbackFloor = raw;
+            }
+            return derived;
         }
-        if (shared.rollbackFloor === undefined || raw < shared.rollbackFloor) {
-            shared.rollbackFloor = raw;
+        const rawDelta = raw - shared.lastRawReading;
+        const monoDelta = Math.max(0, mono - shared.lastMonoReading);
+        const episodeBefore = shared.lastRawReading + shared.episodeOffsetMs;
+        if (rawDelta < 0) {
+            // A rollback (or a deeper one): the episode
+            // clock stands still across the drop — the
+            // offset absorbs the whole depth.
+            shared.episodeOffsetMs = episodeBefore - raw;
+            if (shared.rollbackFloor === undefined || raw < shared.rollbackFloor) {
+                shared.rollbackFloor = raw;
+            }
         }
-        return shared.clockHighWater + (raw - shared.rollbackFloor);
+        else {
+            // fix1340 (HB-1004 addendum 341): a forward
+            // correction landing below the high-water
+            // mark was read as the rollback's whole
+            // elapsed span — raw 99.999 against a mark
+            // of 100.000 returned an episode time of
+            // 159.999 and reported a healthy session
+            // deaf. Elapsed time accrues through the
+            // check cadence; a single step that restores
+            // most of the remaining rollback gap while
+            // real (monotonic) time barely moved is a
+            // domain restoration, not accrual — it
+            // credits only the monotonic span, the
+            // addendum-329 promise kept at the landing
+            // below the mark too. A step restoring only
+            // part of the gap keeps its full credit:
+            // sustained rollback time still measures.
+            const remainingGap = shared.clockHighWater - shared.lastRawReading;
+            const isCorrection = shared.episodeOffsetMs > 0 &&
+                remainingGap > this.checkIntervalMs &&
+                rawDelta > monoDelta + this.checkIntervalMs &&
+                rawDelta * 2 >= remainingGap;
+            const credit = isCorrection ? Math.min(rawDelta, monoDelta) : rawDelta;
+            shared.episodeOffsetMs = episodeBefore + credit - raw;
+            if (raw >= shared.clockHighWater) {
+                shared.clockHighWater = raw;
+                if (shared.episodeOffsetMs <= 0) {
+                    shared.rollbackFloor = undefined;
+                }
+            }
+        }
+        shared.lastRawReading = raw;
+        shared.lastMonoReading = mono;
+        return raw + shared.episodeOffsetMs;
     }
     safeNow() {
         let value;

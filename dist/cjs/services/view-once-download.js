@@ -332,12 +332,16 @@ const rejectUnknownViewOnceKeys = (record, known, what, code) => {
     }
     for (const key of keys) {
         if (!known.has(key)) {
-            fail(code, `${what} received an unrecognised key: ${key}`, { key });
+            // HB-982 addendum 180: the unrecognised key
+            // echoes capped at 512 well-formed code
+            // units, in the message and the context.
+            const echoedKey = (0, safe_render_js_1.sliceWellFormed)(key, 512);
+            fail(code, `${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey });
         }
     }
 };
 const VIEW_ONCE_DOWNLOADER_OPTION_KEYS = new Set(['recentMessages', 'getMessage', 'portTimeoutMs']);
-const RECENT_STORE_OPTION_KEYS = new Set(['capacity', 'ttlMs', 'now']);
+const RECENT_STORE_OPTION_KEYS = new Set(['capacity', 'ttlMs', 'now', 'maxBytes']);
 /**
  * Downloads view-once media through an injected media port. One
  * instance, no module-level state.
@@ -1206,7 +1210,7 @@ class ViewOnceDownloader {
         // forwarded, so an invalid directPath cannot shadow a
         // valid url through the downloader's directPath priority.
         let hasUrl = (0, media_js_1.isValidMediaDownloadUrl)(urlInput);
-        const hasDirectPath = (0, media_js_1.isValidMediaDirectPath)(directPathInput);
+        const hasDirectPath = (0, media_js_1.isValidMediaDirectPathWithQuery)(directPathInput); // fix1416 (HB-878 addendum 31)
         // HB-878 addendum 17: the two locators name ONE blob —
         // a url whose pathname disagrees with the directPath
         // used to ride to the download port beside it, so a
@@ -1395,7 +1399,7 @@ const snapshotMediaCredentials = (mediaInput) => {
         hashUsable(fileSha256) &&
         hashUsable(fileEncSha256)) ||
         isPlaintextHashPair(fileSha256, fileEncSha256)) &&
-        ((0, media_js_1.isValidMediaDownloadUrl)(url) || (0, media_js_1.isValidMediaDirectPath)(directPath));
+        ((0, media_js_1.isValidMediaDownloadUrl)(url) || (0, media_js_1.isValidMediaDirectPathWithQuery)(directPath));
     return { mediaKey, fileSha256, fileEncSha256, url, directPath, caption, usable };
 };
 const hasUsableMediaCredentialsInContent = (content, envelopeMarked = false) => {
@@ -1523,7 +1527,7 @@ const isRefetchNonRegressive = (original, refetched) => {
             return {
                 key: (isBytes(snapshot.mediaKey) && trueByteLength(snapshot.mediaKey) === 32) ||
                     isPlaintextHashPair(snapshot.fileSha256, snapshot.fileEncSha256),
-                locator: (0, media_js_1.isValidMediaDownloadUrl)(snapshot.url) || (0, media_js_1.isValidMediaDirectPath)(snapshot.directPath)
+                locator: (0, media_js_1.isValidMediaDownloadUrl)(snapshot.url) || (0, media_js_1.isValidMediaDirectPathWithQuery)(snapshot.directPath)
             };
         }
         catch {
@@ -1689,6 +1693,58 @@ const DEFAULT_RECENT_TTL_MS = 24 * 60 * 60 * 1000;
 // (invariant A). 100.000 entries is far past the recorded
 // 3000 default; a year of TTL is past any recovery window.
 const MAX_RECENT_CAPACITY = 100_000;
+/** HB-982 addendum 181: default aggregate byte budget; the ceiling mirrors the send queue's retained-byte bound class. */
+const DEFAULT_RECENT_MAX_BYTES = 32 * 1024 * 1024;
+const MAX_RECENT_MAX_BYTES = 256 * 1024 * 1024;
+/**
+ * HB-982 addendum 181: retained-byte estimate of one stored
+ * copy — strings charge their length, byte fields their
+ * true length, every other node a fixed overhead (the send
+ * queue's charging, fix1298). Copies are plain bounded
+ * data, so the walk terminates; shared references charge
+ * once.
+ */
+const recentEntryBytesOf = (message) => {
+    let total = 0;
+    const seen = new Set();
+    const walk = (value) => {
+        if (typeof value === 'string') {
+            total += value.length + 16;
+            return;
+        }
+        if (value === null || typeof value !== 'object') {
+            total += 16;
+            return;
+        }
+        if (seen.has(value)) {
+            return;
+        }
+        seen.add(value);
+        total += 16;
+        if (isBytes(value)) {
+            const byteLength = trueByteLength(value);
+            total += byteLength > 0 ? byteLength : 0;
+            return;
+        }
+        try {
+            if (Array.isArray(value)) {
+                for (const item of value) {
+                    walk(item);
+                }
+            }
+            else {
+                for (const item of Object.values(value)) {
+                    walk(item);
+                }
+            }
+        }
+        catch {
+            // A copy that cannot be walked charges what was measured before the throw.
+        }
+    };
+    walk(message);
+    return total;
+};
 const MAX_RECENT_TTL_MS = 366 * 24 * 60 * 60 * 1000;
 /**
  * Recent-message LRU store (D-1709-A): the credential-recovery
@@ -1700,6 +1756,9 @@ const MAX_RECENT_TTL_MS = 366 * 24 * 60 * 60 * 1000;
  */
 class RecentMessageStore {
     entries = new Map();
+    /** HB-982 addendum 181: the running aggregate the byte budget judges. */
+    retainedBytesTotal = 0;
+    maxBytes;
     capacity;
     ttlMs;
     now;
@@ -1728,10 +1787,12 @@ class RecentMessageStore {
         let capacityInput;
         let ttlMsInput;
         let nowInput;
+        let maxBytesInput;
         try {
             capacityInput = options.capacity;
             ttlMsInput = options.ttlMs;
             nowInput = options.now;
+            maxBytesInput = options.maxBytes;
         }
         catch {
             fail('recent-store-invalid-options', 'RecentMessageStore options could not be read');
@@ -1752,7 +1813,16 @@ class RecentMessageStore {
         if (nowInput !== undefined && (typeof nowInput !== 'function' || !isLiveCallable(nowInput))) {
             fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied');
         }
+        // HB-982 addendum 181: the byte budget takes the
+        // capacity discipline — only an absent budget
+        // defaults, and a present one must sit inside the
+        // written ceiling.
+        const maxBytes = maxBytesInput ?? DEFAULT_RECENT_MAX_BYTES;
+        if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_RECENT_MAX_BYTES) {
+            fail('recent-store-invalid-options', `RecentMessageStore maxBytes must be a positive safe integer of at most ${MAX_RECENT_MAX_BYTES}`, { maxBytes });
+        }
         this.capacity = capacity;
+        this.maxBytes = maxBytes;
         this.ttlMs = ttlMs;
         this.now = nowInput ?? Date.now;
     }
@@ -1874,8 +1944,10 @@ class RecentMessageStore {
             fail('recent-store-disposed', 'this RecentMessageStore has been disposed');
         }
         const key = RecentMessageStore.keyOf(chatId, id);
-        this.entries.delete(key);
-        this.entries.set(key, { message: copy, storedAt });
+        this.dropEntry(key);
+        const entryBytes = recentEntryBytesOf(copy);
+        this.retainedBytesTotal += entryBytes;
+        this.entries.set(key, { message: copy, storedAt, bytes: entryBytes });
         // HB-676 addendum 119: the prune runs on the same
         // clock reading that stamped the entry — a second
         // reading that threw left the entry installed past
@@ -1910,7 +1982,7 @@ class RecentMessageStore {
         // retaining view-once credentials for decades.
         const ageMs = this.clockNow() - entry.storedAt;
         if (ageMs < 0 || ageMs > this.ttlMs) {
-            this.entries.delete(key);
+            this.dropEntry(key);
             return undefined;
         }
         this.entries.delete(key);
@@ -1924,6 +1996,15 @@ class RecentMessageStore {
     }
     clear() {
         this.entries.clear();
+        this.retainedBytesTotal = 0;
+    }
+    /** HB-982 addendum 181: drop one entry and release its byte charge. */
+    dropEntry(key) {
+        const entry = this.entries.get(key);
+        if (entry !== undefined) {
+            this.entries.delete(key);
+            this.retainedBytesTotal -= entry.bytes;
+        }
     }
     /**
      * HB-631 addendum 7: dispose empties AND latches —
@@ -1952,15 +2033,19 @@ class RecentMessageStore {
         for (const [key, entry] of this.entries) {
             const ageMs = now - entry.storedAt;
             if (ageMs < 0 || ageMs > this.ttlMs) {
-                this.entries.delete(key);
+                this.dropEntry(key);
             }
         }
-        while (this.entries.size > this.capacity) {
+        // HB-982 addendum 181: evict least-recently-used
+        // entries until both the capacity and the byte
+        // budget hold; the newest entry is always retained.
+        while (this.entries.size > this.capacity ||
+            (this.retainedBytesTotal > this.maxBytes && this.entries.size > 1)) {
             const oldest = this.entries.keys().next();
             if (oldest.done) {
                 break;
             }
-            this.entries.delete(oldest.value);
+            this.dropEntry(oldest.value);
         }
     }
     static keyOf(chatId, id) {

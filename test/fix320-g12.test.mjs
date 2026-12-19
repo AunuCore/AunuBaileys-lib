@@ -791,11 +791,14 @@ test('HB-795 add. 24: one keypair serving identity, noise and ephemeral roles is
 				identityKey: pair(0x11),
 				noiseKey: pair(0x21),
 				registrationId: 7,
+				// fix1533: the ephemeral rides with its code so the
+				// role-sharing refusal is the one that decides.
+				pairingCode: 'ABCD1234',
 				pairingEphemeralKeyPair: pair(0x11)
 			}),
 		hasCode('session/bad-credentials')
 	)
-	const ok = normalizeCredentials({ identityKey: pair(0x11), noiseKey: pair(0x21), registrationId: 7, pairingEphemeralKeyPair: pair(0x31) })
+	const ok = normalizeCredentials({ identityKey: pair(0x11), noiseKey: pair(0x21), registrationId: 7, pairingCode: 'ABCD1234', pairingEphemeralKeyPair: pair(0x31) })
 	assert.equal(ok.registrationId, 7)
 })
 

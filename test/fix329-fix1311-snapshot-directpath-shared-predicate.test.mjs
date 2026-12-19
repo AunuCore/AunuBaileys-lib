@@ -9,6 +9,14 @@
 // passes while a smuggling query still refuses), so an
 // unusable locator refuses here, before any download is
 // attempted.
+//
+// fix1508 (HB-1035 addendum 52): the shared predicate is now
+// the server-issued variant — an encoded '/' inside a query
+// VALUE is part of the base64 auth alphabet and no longer a
+// smuggling shape (it cannot move the fetch off the
+// allowlisted host or reshape the pathname), so the fixture
+// below judges the encoded-backslash shape instead, which
+// the shared predicate still refuses.
 
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
@@ -131,7 +139,7 @@ const runWithPath = async (directPath) => {
 }
 
 test('fix1311: locators the downloader refuses are judged unusable at the reference, with no download attempted', async () => {
-	for (const directPath of ['/v/../secret', '/v/%2e%2e/x', '/v//x', '/v/x?oh=a%2Fb', '/v/x\u0085y', '/v/./x', '/v\\..\\secret']) {
+	for (const directPath of ['/v/../secret', '/v/%2e%2e/x', '/v//x', '/v/x?oh=a%5cb', '/v/x\u0085y', '/v/./x', '/v\\..\\secret']) {
 		const { result, version, downloads } = await runWithPath(directPath)
 		assert.deepEqual(result.failed, ['regular_high'], directPath)
 		assert.equal(version, 0, directPath)

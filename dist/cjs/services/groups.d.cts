@@ -157,6 +157,15 @@ export interface GroupsServiceOptions {
      * Default 256; 0 disables the cache.
      */
     metadataCacheSize?: number;
+    /**
+     * HB-795 addendum 83: aggregate retained-byte budget of the
+     * metadata cache. The count bound alone retained up to
+     * ~9.2M chars at the default size (a full roster entry
+     * measures ~36k chars). Default 16 MiB; 0 disables the
+     * cache like a size of 0. The newest entry is always
+     * retained, so one entry past the budget still serves.
+     */
+    metadataCacheBytes?: number;
 }
 export declare class GroupsService implements DomainService {
     private readonly port;
@@ -164,6 +173,10 @@ export declare class GroupsService implements DomainService {
     readonly name = "groups";
     private readonly iq;
     private readonly metadataCache;
+    /** HB-795 addendum 83: per-entry retained-byte charge and the running aggregate the byte budget judges. */
+    private readonly metadataEntryBytes;
+    private metadataCacheBytesTotal;
+    private readonly metadataCacheBytes;
     private readonly metadataInFlight;
     /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
     private readonly metadataFetchTicket;
@@ -341,6 +354,17 @@ export declare class GroupsService implements DomainService {
     private pruneSeqTombstones;
     /** D-1703-C: drop one cached metadata entry, or the whole cache when no jid is given. */
     invalidateGroupMetadata(jid?: string): void;
+    /** HB-795 addendum 83: drop one cached entry and release its byte charge. */
+    private dropMetadataEntry;
+    /** HB-795 addendum 83: empty the cache and its byte accounting together. */
+    private clearMetadataCache;
+    /**
+     * HB-795 addendum 83: evict oldest entries until both the
+     * count cap and the byte budget hold. The newest entry is
+     * always retained — one entry past the budget still serves
+     * its next read, and the per-field caps bound it.
+     */
+    private evictMetadataOverflow;
     private cacheMetadata;
     /**
      * HB-912: merge one partial groups.update into the cached entry.

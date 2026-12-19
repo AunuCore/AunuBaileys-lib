@@ -144,7 +144,15 @@ test('feat: thumbnail rides the pack media key; its failure is non-fatal', async
 		{ name: 'P', publisher: 'Q', stickers: [{ bytes: vp8lWebP() }], cover: vp8lWebP() },
 		{
 			upload,
-			thumbnail: async () => ({ bytes: new Uint8Array([0xff, 0xd8, 0xff]), height: 252, width: 252 })
+			// fix1562 (HB-974 addendum 80): the thumbnail
+			// bytes carry a readable JPEG SOF header
+			// proving 252x252 — a bare SOI magic no
+			// longer stamps a dimension claim.
+			thumbnail: async () => ({
+				bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0xfc, 0x00, 0xfc, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9]),
+				height: 252,
+				width: 252
+			})
 		}
 	)
 	assert.equal(upload.calls.length, 2)

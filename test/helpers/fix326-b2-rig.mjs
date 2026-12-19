@@ -43,8 +43,24 @@ export const makeRig = () => {
 		certChain: buildChain(rootPair, serverIdentity),
 		connectCount: 0,
 		receivedPlain: [],
-		// Reply script for client stanzas; default silence.
-		script: () => undefined,
+		// Reply script for client stanzas. HB-1035 addendum
+		// 57: housekeeping establishment is sequential, so
+		// the rig answers iq queries generically (count,
+		// digest, plain results) instead of parking the
+		// chain behind a query timeout.
+		script: (node) => {
+			if (node.tag === 'iq' && node.attrs?.id) {
+				const child = Array.isArray(node.content) ? node.content[0] : undefined
+				if (node.attrs.xmlns === 'encrypt' && child?.tag === 'count') {
+					return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [{ tag: 'count', attrs: { value: '30' } }] }
+				}
+				if (node.attrs.xmlns === 'encrypt' && child?.tag === 'digest') {
+					return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [{ tag: 'digest', attrs: {}, content: new Uint8Array(32) }] }
+				}
+				return { tag: 'iq', attrs: { id: node.attrs.id, type: 'result', from: 's.whatsapp.net' }, content: [] }
+			}
+			return undefined
+		},
 		// Tracked-write scripting: milliseconds each sendTracked
 		// write waits before landing, or a gate promise.
 		trackedDelayMs: 0,
