@@ -27,7 +27,7 @@ import { createHash } from 'node:crypto'
 import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
-import { copyIntrinsicBytes } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { parseInteropJid } from './interop.js'
 import type { BuilderSender } from './message-builder.js'
@@ -67,7 +67,11 @@ const rejectUnknownSoundKeys = (record: Record<string, unknown>, known: Readonly
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			return invalid(`${what} received an unrecognised key: ${key}`, { key })
+			// HB-982 addendum 180: the unrecognised key
+			// echoes capped at 512 well-formed code
+			// units, in the message and the context.
+			const echoedKey = sliceWellFormed(key, 512)
+			return invalid(`${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey })
 		}
 	}
 }

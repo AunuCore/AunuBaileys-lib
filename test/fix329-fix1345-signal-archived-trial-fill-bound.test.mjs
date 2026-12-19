@@ -122,26 +122,42 @@ async function buildReceiver(sessionCount) {
 }
 
 test('HB-1050 add. 19: a forged high-counter msg does not amplify across archived sessions', async () => {
+	// fix1412 (HB-1090 addendum 1) memoises the open-only
+	// trial too, so a wall-clock ratio against a
+	// single-session control no longer measures archived
+	// amplification — the control answers repeats from the
+	// memo while a budget-skipped treatment cannot
+	// memoise. The invariant this test guards is the
+	// trial cost itself, so it is measured in MACs on
+	// first attempts (where no memo can answer) and the
+	// repeat attempts must stay within the same bound.
 	const forgedEph = libsignal.curve.generateKeyPair().pubKey
-	const medians = {}
-	for (const [label, count] of [['CONTROL', 1], ['TREATMENT', 41]]) {
-		const { receiver, S_ID, lastMsg, prevCounter } = await buildReceiver(count)
-		const forged = forgeMsg(lastMsg.body, forgedEph, 1999, prevCounter)
-		const times = []
-		const codes = []
-		for (let i = 0; i < 3; i += 1) {
-			const t0 = performance.now()
-			let code = 'ok'
-			try { await receiver.decryptFromPeer(S_ID, 'msg', forged) } catch (err) { code = codeOf(err) }
-			times.push(performance.now() - t0)
-			codes.push(code)
+	let macs = 0
+	const originalMac = libsignal.crypto.calculateMAC
+	libsignal.crypto.calculateMAC = (...args) => { macs += 1; return originalMac(...args) }
+	try {
+		const firstAttemptMacs = {}
+		for (const [label, count] of [['CONTROL', 1], ['TREATMENT', 41]]) {
+			const { receiver, S_ID, lastMsg, prevCounter } = await buildReceiver(count)
+			const forged = forgeMsg(lastMsg.body, forgedEph, 1999, prevCounter)
+			const codes = []
+			const attemptMacs = []
+			for (let i = 0; i < 3; i += 1) {
+				macs = 0
+				let code = 'ok'
+				try { await receiver.decryptFromPeer(S_ID, 'msg', forged) } catch (err) { code = codeOf(err) }
+				attemptMacs.push(macs)
+				codes.push(code)
+			}
+			firstAttemptMacs[label] = attemptMacs[0]
+			assert.deepEqual(codes, ['signal/invalid-ciphertext', 'signal/invalid-ciphertext', 'signal/invalid-ciphertext'], `${label} keeps the same verdict`)
+			assert.ok(attemptMacs[1] <= attemptMacs[0] && attemptMacs[2] <= attemptMacs[0], `${label} repeats stay within the first-attempt bound (${attemptMacs.join('/')})`)
 		}
-		times.sort((x, y) => x - y)
-		medians[label] = times[1]
-		assert.deepEqual(codes, ['signal/invalid-ciphertext', 'signal/invalid-ciphertext', 'signal/invalid-ciphertext'], `${label} keeps the same verdict`)
+		const ratio = firstAttemptMacs.TREATMENT / firstAttemptMacs.CONTROL
+		assert.ok(ratio < 3, `the archived-session count no longer multiplies the trial cost (MAC ratio ${ratio.toFixed(2)}, ${firstAttemptMacs.CONTROL} -> ${firstAttemptMacs.TREATMENT})`)
+	} finally {
+		libsignal.crypto.calculateMAC = originalMac
 	}
-	const ratio = medians.TREATMENT / medians.CONTROL
-	assert.ok(ratio < 3, `the archived-session count no longer multiplies the trial cost (ratio ${ratio.toFixed(2)})`)
 })
 
 test('HB-1050 add. 19: a genuine message from an archived era still decrypts', async () => {

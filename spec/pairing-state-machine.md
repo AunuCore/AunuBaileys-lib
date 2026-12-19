@@ -151,6 +151,32 @@ Angka berikut adalah ketetapan awal Fase 0 dan dapat disetel lewat konfigurasi d
 - Sesudah batas tercapai, keadaan `failed` bertahan sampai jendela bergeser atau pemanggil meminta reset eksplisit. Reset eksplisit selalu tersedia lewat API dan selalu tercatat.
 - Batas dihitung dari cap waktu persisten, sehingga restart proses tidak mengatur ulang hitungan — tetapi juga tidak memperpanjang hukuman melewati jendela yang ditetapkan. Tidak ada latch permanen, antarproses maupun dalam proses.
 
+## 10A. Penyegaran registrasi pendamping (companion-reg-refresh)
+
+Fakta wire tercatat (HB-721 addendum 11): server dapat memensiunkan rahasia ADV di balik tantangan visual yang sedang tampil dengan stanza `<notification type="companion_reg_refresh">` yang memuat child `companion_reg_refresh` atau `pair-device-rotate-qr`. Klien yang hanya meng-ack stanza itu terus menawarkan tantangan berbasis rahasia yang sudah dipensiunkan — perangkat utama memindai, pengikatan gagal, dan keberhasilan pairing tidak pernah tiba.
+
+Perilaku wajib:
+
+- Stanza tanpa salah satu child tersebut, dan stanza pada sesi yang sudah terdaftar, diabaikan.
+- Pada sesi yang belum terdaftar, klien memutar rahasia ADV (32 byte acak baru), menulisnya secara atomik ke creds tersimpan, dan mengumumkan perubahan creds sesudah tulis berhasil (Bagian 8/11).
+- Referensi tantangan yang sedang tampil di-render ulang di bawah rahasia baru tanpa mengonsumsi referensi berikutnya, tanpa membelanjakan batas penerbitan ulang Bagian 10, dan tanpa mengubah tenggat rotasi tantangan yang sedang berjalan. Payload tantangan membaca rahasia ADV saat render.
+- Kegagalan menulis rotasi mengakhiri upaya secara teramati (error terstruktur), bukan me-render tantangan di bawah rahasia yang tidak tersimpan.
+
+## 10B. Pairing coex/hosted — PARKIR (HB-795 addendum 96)
+
+Fakta donor tercatat (nama permukaan saja): QR pairing hosted membawa awalan `HOSTED_` dan proto CoexAuth; keputusan pairing hosted (`decideHostedPairing`) berujung pada salah satu dari transition / reject_duplicate / pair_hosted_account / pair_e2ee; tipe enkripsi ADV mempunyai nilai HOSTED; permukaan produk coex, persetujuan + riwayat graph, dan iq token SMB (`fb:thrift_iq` dengan nonce + access-token) ada sebagai permukaan bernama.
+
+Yang TIDAK tercatat, sehingga permukaan ini **PARKIR** — tidak ada kode pairing hosted yang ditulis, karena setiap bentuk di bawah ini akan menjadi karangan bila diisi dari nama saja:
+
+- Tata letak field proto CoexAuth (nomor field + semantik).
+- Nilai numerik `ADVEncryptionType.HOSTED`.
+- Format payload QR sesudah awalan `HOSTED_` (susunan + enkode).
+- Tata letak stanza iq token SMB (anak, atribut, urutan).
+- Bentuk graph persetujuan + riwayat coex.
+- Tabel keputusan masukan `decideHostedPairing` (masukan apa menghasilkan ujung yang mana).
+
+Yang sudah ada di pohon dan tetap berlaku: domain JID hosted (`hosted` / `hosted.lid`) terklasifikasi sebagai kelas PN/LID-nya, dan payload registrasi menyatakan `supportBizHostedMsg`. Begitu bentuk-bentuk di atas tercatat dari donor, permukaan ini dialokasikan mengikuti pola bagian 10A.
+
 ## 11. Kejadian yang diumumkan
 
 Mesin keadaan mengumumkan, minimal: perubahan keadaan pairing (keadaan lama, keadaan baru, pemicu), tantangan baru diterbitkan, tantangan kedaluwarsa, kode diterbitkan, pendaftaran diterima, pendaftaran ditolak (penyebab terklasifikasi), pemulihan dimulai dan selesai, batas percobaan tercapai, dan creds berubah (sesudah tulis disk berhasil). Payload kejadian tidak pernah memuat nilai kunci privat atau rahasia ADV.

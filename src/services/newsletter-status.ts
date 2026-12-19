@@ -34,7 +34,7 @@ import { classifyAddress } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
@@ -116,7 +116,9 @@ const MAX_STATUS_TIMESTAMP_SECONDS = 4_102_444_800
 const safeErrorMessage = (error: unknown): string => {
 	try {
 		const text = error instanceof Error ? error.message : String(error)
-		return typeof text === 'string' ? text.slice(0, 512) : 'unknown error'
+		// HB-1018 addendum 117: cap through the kernel renderer so a
+		// slice between surrogate halves drops whole, never U+FFFD.
+		return typeof text === 'string' ? sliceWellFormed(text, 512) : 'unknown error'
 	} catch {
 		return 'unknown error'
 	}
@@ -361,7 +363,7 @@ const rejectUnknownChannelStatusKeys = (record: Record<string, unknown>, known: 
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			fail('invalid-input', `${what} received an unrecognised key: ${key.slice(0, 512)}`)
+			fail('invalid-input', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`)
 		}
 	}
 }
@@ -1377,7 +1379,7 @@ export const parseNewsletterStatusAck = (node: unknown): NewsletterStatusAck => 
 	const applicationCode = applicationErrorNode !== undefined ? nonBlankAttr(attrOf(applicationErrorNode, 'code')) : undefined
 	const applicationTextRaw = applicationErrorNode !== undefined ? (attrOf(applicationErrorNode, 'text') ?? textOf(applicationErrorNode)) : undefined
 	const applicationText =
-		typeof applicationTextRaw === 'string' && applicationTextRaw.length > 0 ? applicationTextRaw.slice(0, 256) : undefined
+		typeof applicationTextRaw === 'string' && applicationTextRaw.length > 0 ? sliceWellFormed(applicationTextRaw, 256) : undefined
 	const info = stanzaErrorOf(ackNode)
 	if (info !== undefined || applicationErrorNode !== undefined) {
 		const text = info?.text ?? applicationText

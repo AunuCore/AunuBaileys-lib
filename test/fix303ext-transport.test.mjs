@@ -110,8 +110,11 @@ test('HB-527 add.1: without a callback the expiry surfaces as a structured throw
 			() => reassembler.push(frame(payload)),
 			(err) => err.name === 'SessionError' && err.code === 'session/frame-reassembly-timeout' && err.context?.fatal === true
 		)
-		// The error is delivered once; the following push starts clean.
-		const frames = reassembler.push(frame(payload))
+		// The error is delivered once. HB-527 addendum 6:
+		// the throwing push's bytes were absorbed, not
+		// discarded — the following push returns that
+		// frame without a re-push.
+		const frames = reassembler.push(new Uint8Array(0))
 		assert.equal(frames.length, 1)
 		assert.deepEqual(frames[0], payload)
 	} finally {

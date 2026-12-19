@@ -19,7 +19,7 @@
 // 3.1 values as recorded in the diff).
 
 import { KernelError, safeStringify } from '../kernel/errors.js'
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
 
 // HB-1004 addendum 217: the shape probe itself throws on a
 // revoked proxy — a value that cannot answer its own shape is
@@ -1277,8 +1277,12 @@ export const repacketizeOggOpusToCode3 = (input: Uint8Array, framesPerPacket = 3
 	// Guard against a non-terminating loop / invalid Opus frame count
 	// (recorded bound: the per-packet frame count is at most 48).
 	if (!Number.isInteger(framesPerPacket) || framesPerPacket < 1 || framesPerPacket > 48) {
-		fail('invalid-frames-per-packet', `framesPerPacket must be an integer between 1 and 48, got ${safeStringify(framesPerPacket)}`, {
-			framesPerPacket
+		// HB-982 addendum 180: the rejected value echoes
+		// capped — a 100k-char framesPerPacket rode
+		// whole into the message and the context.
+		const echoedFrames = sliceWellFormed(safeStringify(framesPerPacket), 512)
+		fail('invalid-frames-per-packet', `framesPerPacket must be an integer between 1 and 48, got ${echoedFrames}`, {
+			framesPerPacket: echoedFrames
 		})
 	}
 

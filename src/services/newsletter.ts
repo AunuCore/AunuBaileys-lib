@@ -9,10 +9,10 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
-import { classifyAddress } from '../identity/identity.js'
+import { classifyAddress, userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
-import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
@@ -64,7 +64,9 @@ const QUERY_IDS = {
 	unmute: '9864994326891137',
 	delete: '30062808666639665',
 	/** D-1698-C: the subscribed-list query id, recorded from the donor. */
-	subscribed: '6388546374527196'
+	subscribed: '6388546374527196',
+	/** HB-795 addendum 88: the reaction-senders query id, recorded from the donor. */
+	reactionSenders: '29575462448733991'
 } as const
 
 /**
@@ -96,7 +98,9 @@ const DATA_PATHS = {
 	/** Insights answers follow the recorded newsletter data-path naming family (D-0671-D1; see the catalog entry for its status). */
 	insights: 'xwa2_newsletter_insights',
 	/** D-1698-C: the subscribed-list data path, recorded from the donor. */
-	subscribed: 'xwa2_newsletter_subscribed'
+	subscribed: 'xwa2_newsletter_subscribed',
+	/** HB-795 addendum 88: the reaction-senders data path, recorded from the donor. */
+	reactionSenders: 'xwa2_newsletters_reaction_sender_list'
 } as const
 
 export interface NewsletterMetadata {
@@ -1200,7 +1204,13 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 			if (invite.jid !== undefined || invite.userId !== undefined || invite.state !== undefined) {
 				let pushed = false
 				if (invite.userId !== undefined) {
-					const inviteKey = `${invite.jid ?? ''}|${invite.userId}`
+					// HB-795 addendum 79: the invite key folds
+					// the userId's hosted class — one invite
+					// naming its user plain and hosted split
+					// into two records and the merge below
+					// never met. The first stated userId
+					// form stays on the record.
+					const inviteKey = `${invite.jid ?? ''}|${userIdentityKeyOf(invite.userId)}`
 					const existing = invitesByJidUser.get(inviteKey)
 					if (existing !== undefined) {
 						if (existing.jid === undefined && invite.jid !== undefined) {
@@ -1402,6 +1412,79 @@ export const buildNewsletterPostRevokeNode = (jid: string, id: string): BinaryNo
 		attrs: { to: channelJid, id: postId, edit: NEWSLETTER_POST_REVOKE_ATTR },
 		content: [{ tag: 'plaintext', attrs: {}, content: new Uint8Array(0) }]
 	}
+}
+
+/** HB-795 addendum 88: the reaction-senders list is capped like the other channel lists. */
+const MAX_REACTION_SENDERS = 1024
+
+/**
+ * Parse one reaction-senders Mex payload (HB-795 addendum
+ * 88). The recorded facts end at the query id, the data
+ * path, and the input shape — the response entry naming is
+ * not recorded, so this parse accepts only the shapes a
+ * sender list can honestly take and fails closed on
+ * anything else: a bare array of sender JIDs, or an object
+ * carrying the list under a sender-named key, whose entries
+ * are JID strings or records stating a string `jid`/`id`.
+ * An entry that states neither is a malformed payload, not
+ * a sender to guess at; duplicates keep first occurrence.
+ */
+export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
+	const invalid = (): KernelError =>
+		new KernelError('service/invalid-response', 'the reaction-senders payload carried no readable sender list', {})
+
+	let list: unknown = payload
+	if (list !== null && typeof list === 'object' && !Array.isArray(list)) {
+		const record = list as Record<string, unknown>
+		list = undefined
+		for (const key of ['senders', 'sender_list', 'reaction_senders', 'users', 'list']) {
+			let value: unknown
+			try {
+				value = record[key]
+			} catch {
+				throw invalid()
+			}
+
+			if (Array.isArray(value)) {
+				list = value
+				break
+			}
+		}
+	}
+
+	if (!Array.isArray(list)) {
+		throw invalid()
+	}
+
+	const senders: string[] = []
+	const seen = new Set<string>()
+	for (const entry of list) {
+		let sender: unknown
+		if (typeof entry === 'string') {
+			sender = entry
+		} else if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+			const record = entry as Record<string, unknown>
+			try {
+				sender = typeof record['jid'] === 'string' ? record['jid'] : record['id']
+			} catch {
+				throw invalid()
+			}
+		}
+
+		if (typeof sender !== 'string' || sender.length === 0 || sender.length > 256 || hasLoneSurrogate(sender)) {
+			throw invalid()
+		}
+
+		if (!seen.has(sender)) {
+			seen.add(sender)
+			senders.push(sender)
+			if (senders.length > MAX_REACTION_SENDERS) {
+				throw new KernelError('service/invalid-response', 'the reaction-senders payload exceeded the sender cap', {})
+			}
+		}
+	}
+
+	return senders
 }
 
 export class NewsletterService implements DomainService {
@@ -1855,7 +1938,7 @@ export class NewsletterService implements DomainService {
 		// otherwise report success for work that was never sent
 		// (HB-729 addendum 5).
 		if (!NEWSLETTER_BATCH_ACTIONS.includes(action)) {
-			throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${safeStringify(action)}"`, {})
+			throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${sliceWellFormed(safeStringify(action), 512)}"`, {})
 		}
 
 		// HB-1004 add. 30: snapshot the caller's array once, at the
@@ -1973,8 +2056,8 @@ export class NewsletterService implements DomainService {
 			if (options !== undefined) {
 				for (const key of Object.keys(options)) {
 					if (key !== 'delayMs' && key !== 'sleep') {
-						throw new KernelError('service/invalid-request', `newsletterBatchAction received an unknown option: "${safeStringify(key)}"`, {
-							key: safeStringify(key)
+						throw new KernelError('service/invalid-request', `newsletterBatchAction received an unknown option: "${sliceWellFormed(safeStringify(key), 512)}"`, {
+							key: sliceWellFormed(safeStringify(key), 512)
 						})
 					}
 				}
@@ -2024,7 +2107,7 @@ export class NewsletterService implements DomainService {
 					// Unreachable while the boundary check above stands;
 					// kept so a future dispatch path can never fall
 					// through to a fabricated success (HB-729 add. 5).
-					throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${safeStringify(action)}"`, {})
+					throw new KernelError('service/invalid-request', `newsletterBatchAction received an unsupported action: "${sliceWellFormed(safeStringify(action), 512)}"`, {})
 			}
 		}
 
@@ -2354,6 +2437,28 @@ export class NewsletterService implements DomainService {
 	}
 
 	/**
+	 * HB-795 addendum 88: list the senders who reacted to
+	 * one channel post — the recorded Mex query (id
+	 * 29575462448733991, path
+	 * xwa2_newsletters_reaction_sender_list) keyed by the
+	 * channel JID and the post's server id, the reaction
+	 * counterpart of the poll-voters listing.
+	 */
+	async newsletterReactionSenders(jid: string, serverId: string): Promise<string[]> {
+		this.assertLive()
+		const channelJid = canonicalNewsletterJid(jid, 'newsletterReactionSenders requires a channel JID')
+		reqNonBlankId(serverId, 'newsletterReactionSenders requires a non-empty string serverId', {
+			received: serverId === null ? 'null' : typeof serverId
+		})
+		const raw = await this.iq.queryMex<unknown>(
+			{ input: { id: channelJid, server_id: serverId } },
+			QUERY_IDS.reactionSenders,
+			DATA_PATHS.reactionSenders
+		)
+		return parseNewsletterReactionSenders(raw)
+	}
+
+	/**
 	 * HB-1083: edit one channel post — the edit="3"
 	 * stanza under the original post id, ack-tracked
 	 * like the reaction send (the server's error reply
@@ -2521,7 +2626,7 @@ export class NewsletterService implements DomainService {
 
 		for (const key of optionKeys) {
 			if (key !== 'count' && key !== 'after' && key !== 'since') {
-				throw new KernelError('service/invalid-request', `fetchUpdates options received an unrecognised key: ${key.slice(0, 512)}`, {})
+				throw new KernelError('service/invalid-request', `fetchUpdates options received an unrecognised key: ${sliceWellFormed(key, 512)}`, {})
 			}
 		}
 
@@ -2597,7 +2702,11 @@ export class NewsletterService implements DomainService {
 			send = undefined
 		}
 
-		if (typeof send !== 'function') {
+		// HB-1004 addendum 349: a revoked callable send passes
+		// typeof yet throws on every call — it reported a send
+		// failure where an absent port takes the no-transport
+		// verdict. Judge liveness, not typeof alone.
+		if (!isLiveFunction(send)) {
 			throw new KernelError('service/send-forward-no-transport', 'sendForwardChannel requires a send port', {})
 		}
 

@@ -212,9 +212,12 @@ test('HB-874 add. 2: non-decimal wire pre-key counts do not skip replenishment',
 	assert.equal(exp.status, 'uploaded')
 	assert.equal(exp.uploads, 1)
 	const c3 = await runCountCase('30')
-	assert.equal(c3.status, 'sufficient')
+	// HB-976 addendum 4: this rig restores a stored identity with no
+	// signed pre-key record, so the first bundle publishes the mint
+	// even at a sufficient server count.
+	assert.equal(c3.status, 'uploaded')
 	assert.equal(c3.serverCount, 30)
-	assert.equal(c3.uploads, 0)
+	assert.equal(c3.uploads, 1)
 	const c4 = await runCountCase('29')
 	assert.equal(c4.status, 'uploaded')
 	assert.equal(c4.serverCount, 29)

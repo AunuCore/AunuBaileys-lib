@@ -29,6 +29,7 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import { KernelError } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
@@ -396,8 +397,10 @@ export class SessionWatchdogService implements DomainService {
 				optionKey !== 'isHealthy' &&
 				optionKey !== 'now'
 			) {
-				throw new KernelError('service/invalid-request', `SessionWatchdogService options carry an unknown key "${optionKey.slice(0, 64)}"`, {
-					key: optionKey.slice(0, 64)
+				// HB-1018 addendum 122: the 64-unit cap drops a dangling
+				// surrogate half instead of manufacturing U+FFFD.
+				throw new KernelError('service/invalid-request', `SessionWatchdogService options carry an unknown key "${sliceWellFormed(optionKey, 64)}"`, {
+					key: sliceWellFormed(optionKey, 64)
 				})
 			}
 		}

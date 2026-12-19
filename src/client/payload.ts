@@ -45,7 +45,7 @@ import { createHash } from 'node:crypto'
 
 import { parseJid } from '../kernel/codec/jid.js'
 import { safeStringify, SessionError } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import type { Credentials } from '../kernel/session/creds.js'
 import { hasProvisionalPairingMarkers } from '../kernel/session/pairing-code.js'
 import { isLowOrderCurvePoint } from '../signal/signal-store.js'
@@ -243,7 +243,7 @@ const rejectUnknownPayloadKeys = (record: Record<string, unknown>, known: Readon
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			throw new SessionError('bad-client-payload-options', `${what} received an unrecognised key: ${key}`, { key })
+			throw new SessionError('bad-client-payload-options', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -444,7 +444,7 @@ export const snapshotClientPayloadOptions = (options: ClientPayloadOptions): Cli
 
 const requireVersionPart = (value: number, label: string): number => {
 	if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-		throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${safeStringify(value)}`)
+		throw new SessionError('bad-client-payload-options', `appVersion.${label} must be an integer in [0, 4294967295], got ${sliceWellFormed(safeStringify(value), 512)}`)
 	}
 
 	return value
@@ -479,7 +479,7 @@ const requireEnumCode = (value: number, label: string, domain: ReadonlySet<numbe
 	if (!Number.isInteger(value) || !domain.has(value)) {
 		throw new SessionError(
 			'bad-client-payload-options',
-			`${label} must be one of the recorded wire codes [${[...domain].join(', ')}], got ${safeStringify(value)}`
+			`${label} must be one of the recorded wire codes [${[...domain].join(', ')}], got ${sliceWellFormed(safeStringify(value), 512)}`
 		)
 	}
 
@@ -702,7 +702,7 @@ const numericDevice = (id: string): number | undefined => {
 /** Big-endian fixed-width encoding of a non-negative id, as carried in the registration fields. */
 const encodeBigEndian = (value: number, width: number, label: string): Uint8Array => {
 	if (!Number.isInteger(value) || value < 0 || value >= 2 ** (8 * width)) {
-		throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${safeStringify(value)}`)
+		throw new SessionError('bad-credentials', `${label} must be an integer in [0, ${2 ** (8 * width) - 1}], got ${sliceWellFormed(safeStringify(value), 512)}`)
 	}
 
 	const out = new Uint8Array(width)
@@ -1017,7 +1017,7 @@ export const composeClientPayload = (
 	// 2^32-1) that normalizeCredentials refuses, so hand-built
 	// creds paired against an id no re-normalisation accepts.
 	if (!Number.isSafeInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
-		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${safeStringify(registrationId)}`)
+		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${sliceWellFormed(safeStringify(registrationId), 512)}`)
 	}
 	const identityKeyRaw = hostRead(() => creds.identityKey)
 	const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !isArrayValue(identityKeyRaw) ? identityKeyRaw.publicKey : undefined))

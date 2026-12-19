@@ -17,6 +17,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, ran
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
@@ -1038,8 +1039,12 @@ export const computeMediaEncSha256 = (mediaKey: Uint8Array, mediaType: MediaType
 	}
 
 	if (typeof mediaType !== 'string' || !Object.prototype.hasOwnProperty.call(HKDF_INFO, mediaType)) {
-		throw new KernelError('service/invalid-request', `computeMediaEncSha256 has no recorded keys for media type "${safeStringify(mediaType)}"`, {
-			mediaType: safeStringify(mediaType)
+		// HB-982 addendum 180: the rejected type echoes
+		// capped — a 100k-char value rode whole into the
+		// message and the context.
+		const echoedType = sliceWellFormed(safeStringify(mediaType), 512)
+		throw new KernelError('service/invalid-request', `computeMediaEncSha256 has no recorded keys for media type "${echoedType}"`, {
+			mediaType: echoedType
 		})
 	}
 
@@ -1069,7 +1074,11 @@ const rejectUnknownMediaKeys = (record: Record<string, unknown>, known: Readonly
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key })
+			// HB-982 addendum 180: the unrecognised key
+			// echoes capped at 512 well-formed code
+			// units, in the message and the context.
+			const echoedKey = sliceWellFormed(key, 512)
+			throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey })
 		}
 	}
 }
@@ -2323,8 +2332,11 @@ export class MediaService implements DomainService {
 		const path =
 			typeof mediaType === 'string' && Object.prototype.hasOwnProperty.call(pathMap, mediaType) ? pathMap[mediaType] : undefined
 		if (!path) {
-			throw new KernelError('service/unsupported', `media type "${safeStringify(mediaType)}" has no recorded ${newsletter ? 'newsletter ' : ''}upload path`, {
-				mediaType: safeStringify(mediaType)
+			// HB-982 addendum 180: the rejected type
+			// echoes capped, as at the encSha surface.
+			const echoedType = sliceWellFormed(safeStringify(mediaType), 512)
+			throw new KernelError('service/unsupported', `media type "${echoedType}" has no recorded ${newsletter ? 'newsletter ' : ''}upload path`, {
+				mediaType: echoedType
 			})
 		}
 
@@ -2828,8 +2840,11 @@ export class MediaService implements DomainService {
 		// throw from the property-key coercion — the upload path
 		// has judged this way since addendum 115.
 		if (typeof request.mediaType !== 'string' || !Object.prototype.hasOwnProperty.call(HKDF_INFO, request.mediaType)) {
-			throw new KernelError('service/invalid-request', `downloadMedia has no recorded keys for media type "${safeStringify(request.mediaType)}"`, {
-				mediaType: safeStringify(request.mediaType)
+			// HB-982 addendum 180: the rejected type
+			// echoes capped, as at the encSha surface.
+			const echoedType = sliceWellFormed(safeStringify(request.mediaType), 512)
+			throw new KernelError('service/invalid-request', `downloadMedia has no recorded keys for media type "${echoedType}"`, {
+				mediaType: echoedType
 			})
 		}
 
@@ -3135,6 +3150,21 @@ export class MediaService implements DomainService {
 		// to a whole download from the next host; a
 		// single-segment body keeps the terminal verdict.
 		let resumedAssembly = false
+		// HB-877 addendum 21: a redirect that lands on a
+		// different pathname than the one requested serves
+		// bytes from a different locator — the blob identity
+		// is unproven exactly like a resumed assembly, so an
+		// integrity failure there is the serving host's
+		// misdirection and fails over instead of condemning
+		// the blob. A same-path redirect keeps the terminal
+		// verdict.
+		let redirectedPath = false
+		let requestedPathname: string | undefined
+		try {
+			requestedPathname = new URL(url).pathname
+		} catch {
+			requestedPathname = undefined
+		}
 
 		for (let attempt = 1; attempt <= MAX_DOWNLOAD_RESUME_ATTEMPTS; attempt += 1) {
 			// HB-698 addendum 34: no resume attempt leaves from
@@ -3156,6 +3186,17 @@ export class MediaService implements DomainService {
 				}
 
 				throw new KernelError('service/download-failed', 'media download fetch failed', {})
+			}
+
+			// HB-877 addendum 21: judge the serving pathname of
+			// this attempt against the requested one — the final
+			// URL snapshot fetchWithTimeout already pinned.
+			try {
+				if (new URL(timed.finalUrl ?? '').pathname !== requestedPathname) {
+					redirectedPath = true
+				}
+			} catch {
+				redirectedPath = true
 			}
 
 			// HB-1010: until the body read starts, every throw out of
@@ -3255,7 +3296,7 @@ export class MediaService implements DomainService {
 						// fails over instead of landing as the
 						// terminal blob verdict.
 						discardBody(response)
-						return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || knownTotal === undefined }
+						return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || redirectedPath || knownTotal === undefined }
 					}
 
 					// HB-1010: the error body is never read; the
@@ -3521,7 +3562,7 @@ export class MediaService implements DomainService {
 					// The held bytes are judged by the MAC/hash
 					// checks downstream exactly like a clean read.
 					if (knownTotal !== undefined && accumulated.length === knownTotal) {
-						return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly }
+						return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || redirectedPath }
 					}
 
 					if (attempt >= MAX_DOWNLOAD_RESUME_ATTEMPTS) {
@@ -3664,7 +3705,7 @@ export class MediaService implements DomainService {
 				// instead of condemning the blob.
 				const completenessProven =
 					completionTotal !== undefined || (wholeRange !== undefined && wholeRange.fabricatedTotal !== true)
-				return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || !completenessProven }
+				return { bytes: accumulated, untrustedTotal: untrustedTotal || resumedAssembly || redirectedPath || !completenessProven }
 			} catch (error) {
 				if (!bodyReadStarted) {
 					discardBody(timed.response)

@@ -50,6 +50,7 @@ import {
 	type SenderKeyState,
 	type SessionPruneTombstone,
 	type SignalStore,
+	type SignalStoreKeyType,
 	type StoredIdentityKeyPair
 } from '../signal/signal-store.js'
 
@@ -2142,7 +2143,7 @@ const decodeSenderKeyState = (text: string): SenderKeyState => {
 // ---- the generic adapter -------------------------------------------------------
 
 /** Which signal collection an adapter capacity eviction came from (mirrors the in-memory store's kinds). */
-export type AuthStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey'
+export type AuthStoreEvictionKind = 'preKey' | 'signedPreKey' | 'session' | 'peerIdentity' | 'senderKey' | 'messageSecret'
 
 export interface AuthStoreEviction {
 	kind: AuthStoreEvictionKind
@@ -2277,7 +2278,13 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	} catch {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore store methods could not be read')
 	}
-	if (typeof get !== 'function' || typeof set !== 'function' || typeof del !== 'function' || typeof list !== 'function') {
+	// HB-1004 addendum 344: typeof alone answers 'function' for a
+	// revoked callable Proxy, yet every call on it throws — a
+	// revoked drain settled the write chain before the inner
+	// landing (clearAll then resurrected records) and a revoked
+	// listForTrim silently disabled the cap trim. The liveness
+	// probe refuses a dead callable like a non-function.
+	if (typeof get !== 'function' || !isLiveFunction(get) || typeof set !== 'function' || !isLiveFunction(set) || typeof del !== 'function' || !isLiveFunction(del) || typeof list !== 'function' || !isLiveFunction(list)) {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs an AuthKeyValueStore with get/set/delete/list methods')
 	}
 
@@ -2288,13 +2295,13 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	// HB-725 addendum 9: a present-but-non-function
 	// listForTrim is a config mistake, not a request for
 	// the list() fallback (the dispose rule below).
-	if (listForTrim !== undefined && typeof listForTrim !== 'function') {
+	if (listForTrim !== undefined && !isLiveFunction(listForTrim)) {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs listForTrim to be a function when present', {
 			received: typeof listForTrim
 		})
 	}
 
-	if (dispose !== undefined && typeof dispose !== 'function') {
+	if (dispose !== undefined && !isLiveFunction(dispose)) {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs dispose to be a function when present', {
 			received: typeof dispose
 		})
@@ -2307,7 +2314,7 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	// optional, like dispose/listForTrim above; a throwing
 	// getter already took the invalid-auth-store verdict in
 	// the guarded read.
-	if (drainSlot !== undefined && typeof drainSlot !== 'function') {
+	if (drainSlot !== undefined && !isLiveFunction(drainSlot)) {
 		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs drainBackendWrites to be a function when present', {
 			received: typeof drainSlot
 		})
@@ -2335,7 +2342,7 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	// in flight.
 	const writeTracker = shared.writeTracker
 	let storeDrain: (() => Promise<void>) | undefined
-	if (typeof drainSlot === 'function') {
+	if (isLiveFunction(drainSlot)) {
 		storeDrain = () => adoptThenable((drainSlot as () => unknown).call(store)).then(() => undefined)
 	}
 
@@ -2829,6 +2836,9 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	const MAX_ADAPTER_SESSIONS = 2_000
 	const MAX_ADAPTER_SENDER_KEY_STATES = 1_000
 	const MAX_ADAPTER_PEER_IDENTITIES = 10_000
+	// HB-795 addendum 93: retained message secrets mirror the
+	// in-memory store's 10.000-entry budget.
+	const MAX_ADAPTER_MESSAGE_SECRETS = 10_000
 	// HB-788: the retired sender-key id collection is bounded by the
 	// same 1,000-state-key budget the in-memory store applies to its
 	// retiredSenderKeyIds map (MAX_SENDER_KEY_STATES there) — the cap
@@ -4243,6 +4253,106 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 
 			return stateKeys
 		},
+		// HB-795 addendum 93: the stored message-secret slot.
+		// The record key is `message-secret:<chatId>:<messageId>`
+		// — neither id may carry the ':' separator, so the
+		// composite id splits back unambiguously for the
+		// chat-clear purge. The value is the canonical base64
+		// of the 32-byte secret, decoded under the same
+		// canonical discipline as every other slot.
+		async saveMessageSecret(chatId: string, messageId: string, secret: Uint8Array): Promise<void> {
+			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
+			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
+			if (validChatId.includes(':') || validMessageId.includes(':')) {
+				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
+			}
+			const encoded = encodeB64(reqKeyBytes(secret, 'message secret', 32))
+			const inner = `message-secret:${validChatId}:${validMessageId}`
+			await serializeCollection('message-secret:', async (rescueOrigin) => {
+				await setWithCeilingTrimRetry(inner, encoded, () => enforceCap('message-secret:', MAX_ADAPTER_MESSAGE_SECRETS, false, 'messageSecret', key(inner), encoded, rescueOrigin))
+				await enforceCap('message-secret:', MAX_ADAPTER_MESSAGE_SECRETS, false, 'messageSecret', key(inner), encoded, rescueOrigin)
+			})
+		},
+		async loadMessageSecret(chatId: string, messageId: string): Promise<Uint8Array | undefined> {
+			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
+			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
+			if (validChatId.includes(':') || validMessageId.includes(':')) {
+				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
+			}
+			const text = await get(`message-secret:${validChatId}:${validMessageId}`)
+			if (text === undefined) {
+				return undefined
+			}
+			const bytes = decodeB64(text, 'message secret')
+			if (bytes.length !== 32) {
+				fail('corrupt-record', 'a stored message secret is not 32 bytes')
+			}
+			return new Uint8Array(bytes)
+		},
+		async removeMessageSecret(chatId: string, messageId: string): Promise<void> {
+			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
+			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
+			if (validChatId.includes(':') || validMessageId.includes(':')) {
+				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
+			}
+			await serializeCollection('message-secret:', async () => {
+				await del(`message-secret:${validChatId}:${validMessageId}`)
+			})
+		},
+		// HB-795 addendum 93: ids-only enumeration per key
+		// type over the same suffix discipline as the
+		// dedicated enumerations above. 'sender-key' answers
+		// current slots only; the `peer-previous:` fallback
+		// prefix is its own type.
+		async listIds(type: SignalStoreKeyType): Promise<string[]> {
+			const enumerateSuffixes = async (innerPrefix: string, what: string): Promise<string[]> => {
+				const keys = await listInnerForEnumeration(innerPrefix)
+				const suffixes: string[] = []
+				for (const fullKey of keys) {
+					try {
+						suffixes.push(reqAdapterEntryId(fullKey.slice(key(innerPrefix).length), what, innerPrefix))
+					} catch {
+						// A foreign suffix outside the entry-id
+						// domain names no record this store holds.
+					}
+				}
+				return suffixes
+			}
+			switch (type) {
+				case 'pre-key': {
+					const keys = await listInnerForEnumeration('pre-key:')
+					const ids: string[] = []
+					for (const fullKey of keys) {
+						const id = canonicalPreKeyIdSuffix(fullKey.slice(key('pre-key:').length))
+						if (id !== undefined) ids.push(String(id))
+					}
+					return ids
+				}
+				case 'signed-pre-key': {
+					const keys = await listInnerForEnumeration('signed-pre-key:')
+					const ids: string[] = []
+					for (const fullKey of keys) {
+						const id = canonicalPreKeyIdSuffix(fullKey.slice(key('signed-pre-key:').length))
+						if (id !== undefined) ids.push(String(id))
+					}
+					return ids
+				}
+				case 'session':
+					return enumerateSuffixes('session:', 'a session address')
+				case 'peer-identity':
+					return enumerateSuffixes('peer-identity:', 'a peer identifier')
+				case 'sender-key':
+					return (await enumerateSuffixes('sender-key:', 'a sender-key state key')).filter(
+						(stateKey) => !stateKey.startsWith('peer-previous:')
+					)
+				case 'sender-key-previous':
+					return (await enumerateSuffixes('sender-key:', 'a sender-key state key')).filter((stateKey) =>
+						stateKey.startsWith('peer-previous:')
+					)
+				case 'message-secret':
+					return enumerateSuffixes('message-secret:', 'a message-secret id')
+			}
+		},
 		async loadSenderKeyState(stateKey: string): Promise<SenderKeyState | undefined> {
 			const validStateKey = reqAdapterEntryId(stateKey, 'a sender-key state key', 'sender-key:')
 			const text = await get(`sender-key:${validStateKey}`)
@@ -4853,7 +4963,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				signedPreKey: evictionCountsByKind.get('signedPreKey') ?? 0,
 				session: evictionCountsByKind.get('session') ?? 0,
 				peerIdentity: evictionCountsByKind.get('peerIdentity') ?? 0,
-				senderKey: evictionCountsByKind.get('senderKey') ?? 0
+				senderKey: evictionCountsByKind.get('senderKey') ?? 0,
+				messageSecret: evictionCountsByKind.get('messageSecret') ?? 0
 			}
 		},
 		async clearAll(): Promise<void> {
@@ -6301,35 +6412,76 @@ export interface NodeSqliteDatabase {
  * the store's `?` placeholders positionally.
  */
 export const makeNodeSqliteClient = (database: NodeSqliteDatabase): SqlAuthClient => {
-	if (
-		!database ||
-		typeof database !== 'object' ||
-		typeof (database as NodeSqliteDatabase).prepare !== 'function'
-	) {
+	// HB-1004 addendum 351: read prepare exactly once under
+	// guard and judge liveness — a throwing prepare getter
+	// (or a revoked handle) escaped raw past the typeof gate,
+	// and a revoked prepare constructed fine only to throw
+	// raw at first use. The sibling constructors' discipline
+	// (addenda 18/131/153) applies here too.
+	let prepareMethod: unknown
+	try {
+		prepareMethod = database && typeof database === 'object' && !Array.isArray(database) ? database.prepare : undefined
+	} catch {
+		throw new ConfigError('invalid-sql-client', 'makeNodeSqliteClient database methods could not be read')
+	}
+
+	if (typeof prepareMethod !== 'function' || !isLiveFunction(prepareMethod)) {
 		throw new ConfigError('invalid-sql-client', 'makeNodeSqliteClient needs a node:sqlite DatabaseSync handle')
 	}
 
+	const pinnedPrepare = prepareMethod as NodeSqliteDatabase['prepare']
 	const prepare = (sql: string) => {
-		const statement = database.prepare(sql)
-		if (!statement || typeof statement.run !== 'function' || typeof statement.all !== 'function') {
+		const statement: unknown = pinnedPrepare.call(database, sql)
+		let run: unknown
+		let all: unknown
+		try {
+			run = statement && typeof statement === 'object' ? (statement as { run?: unknown }).run : undefined
+			all = statement && typeof statement === 'object' ? (statement as { all?: unknown }).all : undefined
+		} catch {
 			throw new ConfigError('invalid-sql-client', 'the node:sqlite handle returned an unusable statement')
 		}
 
-		return statement
+		if (typeof run !== 'function' || !isLiveFunction(run) || typeof all !== 'function' || !isLiveFunction(all)) {
+			throw new ConfigError('invalid-sql-client', 'the node:sqlite handle returned an unusable statement')
+		}
+
+		return {
+			run: (...params: unknown[]) => (run as (...args: unknown[]) => unknown).call(statement, ...params),
+			all: (...params: unknown[]) => (all as (...args: unknown[]) => unknown).call(statement, ...params)
+		}
 	}
 	return {
 		execute: async (sql: string, params: readonly unknown[]): Promise<void> => {
 			prepare(sql).run(...params)
 		},
 		query: async (sql: string, params: readonly unknown[]): Promise<ReadonlyArray<{ k: string; v: string }>> => {
-			const rows = prepare(sql).all(...params)
-			if (!Array.isArray(rows)) {
+			const rows: unknown = prepare(sql).all(...params)
+			// HB-1004 addendum 351: the rows shape probe and the
+			// per-row reads are guarded — a revoked rows proxy
+			// or a throwing row getter escaped raw.
+			let isRows = false
+			try {
+				isRows = Array.isArray(rows)
+			} catch {
+				isRows = false
+			}
+
+			if (!isRows) {
 				throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned no row array')
 			}
 
-			return rows.map((row) => {
-				const record = row as { k?: unknown; v?: unknown }
-				return { k: typeof record.k === 'string' ? record.k : '', v: typeof record.v === 'string' ? record.v : '' }
+			return (rows as unknown[]).map((row) => {
+				let k: unknown
+				let v: unknown
+				try {
+					const record = row as { k?: unknown; v?: unknown } | null
+					k = record?.k
+					v = record?.v
+				} catch {
+					throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned an unreadable row')
+				}
+
+				return { k: typeof k === 'string' ? k : '', v: typeof v === 'string' ? v : '' }
 			})
 		}
 	}

@@ -16,6 +16,7 @@ import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 
 // HB-1004 addendum 231: `Array.isArray` runs a revoked
@@ -471,7 +472,9 @@ const sanitizeErrorText = (value: string | undefined): string | undefined => {
 		return undefined
 	}
 
-	const cleaned = value.replace(ERROR_TEXT_FORBIDDEN, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_LENGTH).trim()
+	// HB-1018 addendum 119: cap through the kernel renderer so a
+	// slice between surrogate halves drops whole, never U+FFFD.
+	const cleaned = sliceWellFormed(value.replace(ERROR_TEXT_FORBIDDEN, ' ').replace(/\s+/g, ' ').trim(), MAX_ERROR_TEXT_LENGTH).trim()
 	return cleaned.length > 0 ? cleaned : undefined
 }
 

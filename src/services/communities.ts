@@ -14,11 +14,11 @@ import { randomBytes } from 'node:crypto'
 
 import type { TypedBus } from '../bus/bus.js'
 import type { ParticipatingSync, SessionPort } from '../client/client.js'
-import { classifyAddress } from '../identity/identity.js'
+import { classifyAddress, userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseParticipantOutcomes, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
@@ -519,7 +519,7 @@ const rejectUnknownKeys = (record: Record<string, unknown>, known: ReadonlySet<s
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${key}`, { key })
+			throw new KernelError('service/invalid-request', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -621,7 +621,12 @@ const assertParticipants = (participants: string[], what: string): string[] => {
 			// domain binding — a non-user address refuses
 			// here, before any stanza is sent.
 			const participantId = canonicalOutboundUser(participant, `${what} participants`)
-			if (seenParticipants.has(participantId)) {
+			// HB-795 addendum 78 (mirrors groups): the
+			// request dedupe folds the hosted class —
+			// one participant listed plain and hosted
+			// departed twice. The first stated form
+			// departs.
+			if (seenParticipants.has(userIdentityKeyOf(participantId))) {
 				continue
 			}
 
@@ -633,7 +638,7 @@ const assertParticipants = (participants: string[], what: string): string[] => {
 				)
 			}
 
-			seenParticipants.add(participantId)
+			seenParticipants.add(userIdentityKeyOf(participantId))
 			participantList.push(participantId)
 		}
 	} catch (error) {
@@ -920,6 +925,9 @@ const parseCommunityNodeWithTruncation = (
 	// carries keys one slot, later forms merge their fields),
 	// and unique participants past the storage cap still
 	// count toward the size fallback.
+	// HB-795 addendum 77 (mirrors groups): both maps key
+	// on the folded class+userpart identity key, never
+	// the verbatim stated spelling.
 	const seenIdentities = new Map<string, GroupParticipant | undefined>()
 	// HB-795 addendum 71 (mirrors groups): the PN/LID claims
 	// each roster slot stands on, keyed by every identity
@@ -1128,25 +1136,32 @@ const parseCommunityNodeWithTruncation = (
 				// evidence of one person.
 				const entryPn = idIsLid ? phoneNumber?.split('@')[0] : idUser
 				const entryLid = idIsLid ? idUser : lid?.split('@')[0]
+				// HB-795 addendum 77 (mirrors groups): the
+				// dedupe keys fold the hosted class — one
+				// person stated plain and hosted is one
+				// roster slot, the first stated form its
+				// id, the hosted copy a cross-form match
+				// that completes it.
 				let matched = false
-				let matchedIdentity: string | undefined
+				let matchedKey: string | undefined
 				let existing: GroupParticipant | undefined
 				for (const identity of identities) {
-					if (seenIdentities.has(identity)) {
+					const identityKey = userIdentityKeyOf(identity)
+					if (seenIdentities.has(identityKey)) {
 						matched = true
-						matchedIdentity = identity
-						existing = seenIdentities.get(identity)
+						matchedKey = identityKey
+						existing = seenIdentities.get(identityKey)
 						break
 					}
 				}
 
 				let standAlone = false
 				if (matched) {
-					const claims = slotClaims.get(matchedIdentity as string)
+					const claims = slotClaims.get(matchedKey as string)
 					const pnConflict = claims?.pn !== undefined && entryPn !== undefined && claims.pn !== entryPn
 					const lidConflict = claims?.lid !== undefined && entryLid !== undefined && claims.lid !== entryLid
 					if (pnConflict || lidConflict) {
-						if (matchedIdentity === participantId) {
+						if (matchedKey === userIdentityKeyOf(participantId)) {
 							// Same person, contradictory
 							// pairing field: omit the field
 							// of the conflicting class and
@@ -1166,11 +1181,11 @@ const parseCommunityNodeWithTruncation = (
 							// omitted, the matched slot is
 							// left untouched.
 							standAlone = true
-							if (matchedIdentity === lid) {
+							if (lid !== undefined && matchedKey === userIdentityKeyOf(lid)) {
 								lid = undefined
 							}
 
-							if (matchedIdentity === phoneNumber) {
+							if (phoneNumber !== undefined && matchedKey === userIdentityKeyOf(phoneNumber)) {
 								phoneNumber = undefined
 							}
 						}
@@ -1208,7 +1223,7 @@ const parseCommunityNodeWithTruncation = (
 					const keptIdentities = [participantId, phoneNumber, lid].filter(
 						(identity): identity is string => identity !== undefined
 					)
-					const claims = slotClaims.get(matchedIdentity as string) ?? {}
+					const claims = slotClaims.get(matchedKey as string) ?? {}
 					if (claims.pn === undefined && phoneNumber !== undefined) {
 						claims.pn = phoneNumber.split('@')[0] as string
 					}
@@ -1226,8 +1241,9 @@ const parseCommunityNodeWithTruncation = (
 					}
 
 					for (const identity of keptIdentities) {
-						seenIdentities.set(identity, existing)
-						slotClaims.set(identity, claims)
+						const identityKey = userIdentityKeyOf(identity)
+						seenIdentities.set(identityKey, existing)
+						slotClaims.set(identityKey, claims)
 					}
 				} else {
 					seenParticipantCount += 1
@@ -1261,8 +1277,9 @@ const parseCommunityNodeWithTruncation = (
 						...(idIsLid ? { lid: idUser } : lid !== undefined ? { lid: lid.split('@')[0] as string } : {})
 					}
 					for (const identity of keptIdentities) {
-						seenIdentities.set(identity, stored)
-						slotClaims.set(identity, claims)
+						const identityKey = userIdentityKeyOf(identity)
+						seenIdentities.set(identityKey, stored)
+						slotClaims.set(identityKey, claims)
 					}
 				}
 			}
@@ -1544,6 +1561,12 @@ const completeCommunityMetadataFrom = (target: CommunityMetadata, source: Commun
 	fill('addressingMode')
 	if (target.participants.length === 0 && source.participants.length > 0) {
 		target.participants = source.participants.map((participant) => ({ ...participant }))
+		// HB-795 addendum 84 (mirrors groups): the
+		// completed roster raises the size floor with
+		// it — the sparse copy's size stayed below the
+		// roster it now carries, publishing the
+		// impossible size < participants.length.
+		target.size = Math.max(target.size, source.size, target.participants.length)
 		return target.participants.length
 	}
 
@@ -1735,6 +1758,27 @@ export class CommunitiesService implements DomainService {
 	 * 54, mirrored).
 	 */
 	private readonly seenCommunityIds = new Set<string>()
+	/**
+	 * HB-795 addendum 92: the per-id write sequence the
+	 * bulk guard consults (the group bulk pass's add. 2/33
+	 * discipline, mirrored). Mutators and single reads
+	 * move it; a bulk query snapshots it at send, and a
+	 * record whose sequence moved since is older than
+	 * the write that moved it. Pruned sequences record
+	 * a prune mark so a snapshot spanning the prune
+	 * stales that key alone; only a prune-mark overflow
+	 * moves the sequence epoch (the group addendum 47
+	 * shape). The fresh copies are the latest full
+	 * records this service itself published — a stale
+	 * bulk record is replaced by its fresh copy in the
+	 * return, or by absence when none is held.
+	 */
+	private readonly communityWriteSeq = new Map<string, number>()
+	private readonly communityWritePrunedSeq = new Map<string, number>()
+	private readonly communityFreshRecords = new Map<string, CommunityMetadata>()
+	private communityWriteSeqCounter = 0
+	private communityWritePruneCounter = 0
+	private communityWriteSeqEpoch = 0
 	/** HB-1035 addendum 36: unsubscribe handle for the core participating-sync subscription. */
 	private unsubscribeParticipatingSync: (() => void) | undefined
 	/** HB-1035 addendum 36: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
@@ -1891,6 +1935,34 @@ export class CommunitiesService implements DomainService {
 		this.seenCommunityIds.add(id)
 	}
 
+	/** HB-795 addendum 92: move one id's write sequence — a write landed for it after any bulk snapshot taken before this move. */
+	private bumpCommunityWriteSeq(id: string): void {
+		this.communityWriteSeqCounter += 1
+		this.communityWriteSeq.set(id, this.communityWriteSeqCounter)
+		while (this.communityWriteSeq.size > MAX_SEEN_COMMUNITY_IDS) {
+			const oldest = this.communityWriteSeq.keys().next().value as string
+			this.communityWriteSeq.delete(oldest)
+			this.communityWritePruneCounter += 1
+			this.communityWritePrunedSeq.set(oldest, this.communityWritePruneCounter)
+		}
+
+		while (this.communityWritePrunedSeq.size > MAX_SEEN_COMMUNITY_IDS) {
+			const oldest = this.communityWritePrunedSeq.keys().next().value as string
+			this.communityWritePrunedSeq.delete(oldest)
+			this.communityWriteSeqEpoch += 1
+		}
+	}
+
+	/** HB-795 addendum 92: keep the fresh full copy a stale bulk record is replaced by, under the seen cap. */
+	private storeFreshCommunityRecord(metadata: CommunityMetadata): void {
+		this.communityFreshRecords.delete(metadata.id)
+		this.communityFreshRecords.set(metadata.id, copyCommunityMetadata(metadata))
+		while (this.communityFreshRecords.size > MAX_SEEN_COMMUNITY_IDS) {
+			const oldest = this.communityFreshRecords.keys().next().value as string
+			this.communityFreshRecords.delete(oldest)
+		}
+	}
+
 	/**
 	 * HB-1004 addendum 204: forward one event through the
 	 * bound snapshot, isolated — a host emit that throws
@@ -1972,6 +2044,45 @@ export class CommunitiesService implements DomainService {
 	 * refetches the roster.
 	 */
 	private emitCommunityUpdate(update: Record<string, unknown>, epochAtSend: number): void {
+		// HB-795 addendum 92: a landed mutator write moves
+		// the id's write sequence before it publishes, so
+		// a bulk result sent before the write reads as
+		// stale beside it; the partial fields also land
+		// on the held fresh copy, so a stale bulk record
+		// is replaced by a copy carrying this write.
+		const id = update['id']
+		if (typeof id === 'string') {
+			this.bumpCommunityWriteSeq(id)
+			const fresh = this.communityFreshRecords.get(id)
+			if (fresh !== undefined) {
+				if (typeof update['subject'] === 'string') {
+					fresh.subject = update['subject']
+				}
+
+				if (update['description'] === null) {
+					delete fresh.description
+				} else if (typeof update['description'] === 'string') {
+					fresh.description = update['description']
+				}
+
+				if (typeof update['descriptionId'] === 'string') {
+					fresh.descriptionId = update['descriptionId']
+				}
+
+				if (typeof update['ephemeralDuration'] === 'number') {
+					fresh.ephemeralDuration = update['ephemeralDuration']
+				}
+
+				if (update['memberAddMode'] === 'admin' || update['memberAddMode'] === 'all_member') {
+					fresh.memberAddMode = update['memberAddMode']
+				}
+
+				if (typeof update['joinApprovalMode'] === 'boolean') {
+					fresh.joinApprovalMode = update['joinApprovalMode']
+				}
+			}
+		}
+
 		this.emitEvent('groups.update', { groups: [update] }, epochAtSend)
 	}
 
@@ -1989,6 +2100,12 @@ export class CommunitiesService implements DomainService {
 	 * the original failure.
 	 */
 	private emitCacheInvalidation(id: string, epochAtSend: number): void {
+		// HB-795 addendum 92: an invalidation announces a
+		// write that may have landed (a mutator failure, a
+		// roster change, a fresh read) — it moves the
+		// write sequence like the write itself, so a bulk
+		// snapshot from before it cannot publish over it.
+		this.bumpCommunityWriteSeq(id)
 		this.emitEvent('group-participants.update', { id }, epochAtSend)
 	}
 
@@ -2014,6 +2131,16 @@ export class CommunitiesService implements DomainService {
 		// 58: the binding now selects among the community
 		// children instead of letting the first one decide.
 		const metadata = parseCommunityResponse(result, normalizeId(jid))
+
+		// HB-795 addendum 92: a single read is a write
+		// beside any bulk in flight — it stores the fresh
+		// copy a stale bulk record is replaced by and
+		// moves the write sequence (the invalidation
+		// below moves it again, harmlessly).
+		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			this.storeFreshCommunityRecord(metadata)
+			this.bumpCommunityWriteSeq(metadata.id)
+		}
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
@@ -2103,6 +2230,9 @@ export class CommunitiesService implements DomainService {
 			)
 		}
 
+		// HB-795 addendum 92: the create is a write beside
+		// any bulk in flight.
+		this.bumpCommunityWriteSeq(metadata.id)
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
 		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
@@ -2145,6 +2275,9 @@ export class CommunitiesService implements DomainService {
 			)
 		}
 
+		// HB-795 addendum 92: the create is a write beside
+		// any bulk in flight.
+		this.bumpCommunityWriteSeq(metadata.id)
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
 		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
@@ -2420,6 +2553,11 @@ export class CommunitiesService implements DomainService {
 		)
 		// HB-865 add. 3: the left community's cached metadata must
 		// not keep being served as if still a member.
+		// HB-795 addendum 92: the leave is a write beside
+		// any bulk in flight — its record must not publish
+		// over the departure, and no fresh copy survives it.
+		this.bumpCommunityWriteSeq(communityId)
+		this.communityFreshRecords.delete(communityId)
 		this.emitEvent('group-participants.update', { id: communityId, action: 'remove' }, epochAtSend)
 	}
 
@@ -2450,7 +2588,12 @@ export class CommunitiesService implements DomainService {
 		// no candidate parses at all. A response with no
 		// container keeps the invalid-response refusal.
 		let records: Record<string, string>[] = []
-		const seenRecordKeys = new Set<string>()
+		// HB-795 addendum 85 (mirrors groups): the
+		// cross-container merge completes per attribute
+		// under the folded hosted-class key — a sparse
+		// record in the first container no longer
+		// swallows the rich copy in the second.
+		const seenRecords = new Map<string, Record<string, string>>()
 		let sawRequests = false
 		let sawCleanParse = false
 		let firstError: unknown
@@ -2482,19 +2625,28 @@ export class CommunitiesService implements DomainService {
 				// a partial first container used to shadow
 				// the records behind it. The cross-
 				// container dedupe mirrors the parser's
-				// own (HB-795 addendum 26): by jid when
-				// stated, else by the whole record; first
-				// copy wins.
+				// own: by folded jid key when stated, else
+				// by the whole record; first stated per
+				// attribute wins (addendum 85).
 				for (const record of parseApprovalRequestRecords(node, examinedBudget, 'communities/invalid-response')) {
+					const recordKey = record['jid'] !== undefined ? `jid:${userIdentityKeyOf(record['jid'])}` : JSON.stringify(record)
+					const existingRecord = seenRecords.get(recordKey)
+					if (existingRecord !== undefined) {
+						for (const [name, value] of Object.entries(record)) {
+							if (existingRecord[name] === undefined) {
+								existingRecord[name] = value
+							}
+						}
+
+						continue
+					}
+
 					if (records.length >= MAX_APPROVAL_REQUESTS) {
 						break
 					}
 
-					const recordKey = record['jid'] !== undefined ? `jid:${record['jid']}` : JSON.stringify(record)
-					if (!seenRecordKeys.has(recordKey)) {
-						seenRecordKeys.add(recordKey)
-						records.push(record)
-					}
+					seenRecords.set(recordKey, record)
+					records.push(record)
 				}
 
 				sawCleanParse = true
@@ -2634,6 +2786,11 @@ export class CommunitiesService implements DomainService {
 		// the group request update).
 		const applied = outcomes.filter((entry) => entry.status === '200')
 		if (action === 'approve' && applied.length > 0) {
+			// HB-795 addendum 92: the roster write moves
+			// the sequence and retires the fresh copy
+			// whose roster it changed.
+			this.bumpCommunityWriteSeq(id)
+			this.communityFreshRecords.delete(id)
 			this.emitEvent(
 				'group-participants.update',
 				{
@@ -2734,6 +2891,11 @@ export class CommunitiesService implements DomainService {
 		// dropped instead of serving the pre-write participants.
 		const applied = outcomes.filter((entry) => entry.status === '200')
 		if (applied.length > 0) {
+			// HB-795 addendum 92: the roster write moves
+			// the sequence and retires the fresh copy
+			// whose roster it changed.
+			this.bumpCommunityWriteSeq(id)
+			this.communityFreshRecords.delete(id)
 			this.emitEvent(
 				'group-participants.update',
 				{
@@ -3189,6 +3351,17 @@ export class CommunitiesService implements DomainService {
 	async communityFetchAllParticipating(): Promise<Record<string, CommunityMetadata>> {
 		this.assertLive()
 		const epochAtSend = this.lifecycleEpoch
+		// HB-795 addendum 92: snapshot the write sequences
+		// as the bulk query is sent (the group bulk pass's
+		// add. 2/33 discipline) — a mutator or single read
+		// landing while the answer is in flight moves its
+		// id's sequence, and the apply below can then tell
+		// its record is the older one.
+		const snapshots = {
+			seqAtSend: new Map(this.communityWriteSeq),
+			prunedAtSend: new Map(this.communityWritePrunedSeq),
+			seqEpochAtSend: this.communityWriteSeqEpoch
+		}
 		const result = await this.communityServerQuery('get', [
 			{
 				tag: 'participating',
@@ -3199,7 +3372,7 @@ export class CommunitiesService implements DomainService {
 				]
 			}
 		])
-		return this.applyCommunityParticipatingResult(result, epochAtSend)
+		return this.applyCommunityParticipatingResult(result, epochAtSend, snapshots)
 	}
 
 	/**
@@ -3209,7 +3382,18 @@ export class CommunitiesService implements DomainService {
 	 * communities dirty-mark answer fetched (subscribed
 	 * through SessionPort.onParticipatingSync).
 	 */
-	private applyCommunityParticipatingResult(result: BinaryNode, epochAtSend: number): Record<string, CommunityMetadata> {
+	private applyCommunityParticipatingResult(
+		result: BinaryNode,
+		epochAtSend: number,
+		snapshots?: { seqAtSend: Map<string, number>; prunedAtSend: Map<string, number>; seqEpochAtSend: number }
+	): Record<string, CommunityMetadata> {
+		// HB-795 addendum 92: a core result snapshots at
+		// ingest (the group discipline) — only the
+		// explicit fetch pins its snapshot to the send.
+		const seqAtSend = snapshots?.seqAtSend ?? new Map(this.communityWriteSeq)
+		const prunedAtSend = snapshots?.prunedAtSend ?? new Map(this.communityWritePrunedSeq)
+		const seqEpochAtSend = snapshots?.seqEpochAtSend ?? this.communityWriteSeqEpoch
+		const staleIds = new Set<string>()
 		// HB-609 addendum 61: the first <communities>
 		// container used to decide the verdict — an empty
 		// first container shadowed the participating list
@@ -3326,7 +3510,11 @@ export class CommunitiesService implements DomainService {
 					// (mirrors the group bulk pass).
 					if (seenIds.has(metadata.id)) {
 						const existing = data[metadata.id]
-						if (existing !== undefined) {
+						// HB-795 addendum 92: a stale first
+						// copy completes nothing — its record
+						// was already replaced by the fresher
+						// answer (mirrors groups).
+						if (existing !== undefined && !staleIds.has(metadata.id)) {
 							const addedParticipants = completeCommunityMetadataFrom(existing, metadata)
 							participantBudget -= addedParticipants
 							// fix1325: a duplicate copy that
@@ -3339,6 +3527,10 @@ export class CommunitiesService implements DomainService {
 								truncatedIds.add(metadata.id)
 							} else {
 								truncatedIds.delete(metadata.id)
+								// HB-795 addendum 92: the
+								// completed record is the
+								// fresh copy now.
+								this.storeFreshCommunityRecord(existing)
 							}
 						}
 
@@ -3351,9 +3543,45 @@ export class CommunitiesService implements DomainService {
 						truncatedIds.add(metadata.id)
 					}
 
-					participantBudget -= metadata.participants.length
 					communitiesParsed += 1
+					// HB-795 addendum 92: the bulk record is
+					// only as new as the query that produced
+					// it. When a mutator or single read moved
+					// this id's write sequence after the bulk
+					// query was sent, the record is older
+					// than the write already published: it
+					// leaves the emit, and the return
+					// carries the fresh copy that write
+					// stored — or no record when none is
+					// held — instead of regressing the host
+					// store to the pre-write snapshot.
+					if (
+						this.communityWriteSeqEpoch !== seqEpochAtSend ||
+						this.communityWriteSeq.get(metadata.id) !== seqAtSend.get(metadata.id) ||
+						this.communityWritePrunedSeq.get(metadata.id) !== prunedAtSend.get(metadata.id)
+					) {
+						staleIds.add(metadata.id)
+						const fresh = this.communityFreshRecords.get(metadata.id)
+						if (fresh !== undefined) {
+							data[metadata.id] = copyCommunityMetadata(fresh)
+						}
+
+						continue
+					}
+
+					participantBudget -= metadata.participants.length
 					data[metadata.id] = metadata
+					// HB-795 addendum 92: the applied bulk
+					// record is itself the freshest write —
+					// store its copy (a truncated roster is
+					// never the fresh copy) and move the
+					// sequence, so an older bulk still in
+					// flight reads as stale beside it.
+					if (!rosterTruncated) {
+						this.storeFreshCommunityRecord(metadata)
+					}
+
+					this.bumpCommunityWriteSeq(metadata.id)
 				} catch {
 					// One malformed community node must not kill the whole fetch.
 					continue
@@ -3390,9 +3618,12 @@ export class CommunitiesService implements DomainService {
 		// from the emit (they stay in the return value);
 		// the cache invalidation below still names them,
 		// so the next single read refetches them whole.
+		// HB-795 addendum 92: stale records are withheld
+		// too — the write that superseded them already
+		// published its own update.
 		this.emitEvent(
 			'groups.update',
-			{ groups: Object.values(data).filter((meta) => !truncatedIds.has(meta.id)).map(copyCommunityMetadata) },
+			{ groups: Object.values(data).filter((meta) => !truncatedIds.has(meta.id) && !staleIds.has(meta.id)).map(copyCommunityMetadata) },
 			epochAtSend
 		)
 		// HB-865 addendum 5: the full records above never
@@ -3426,6 +3657,10 @@ export class CommunitiesService implements DomainService {
 				}
 
 				this.seenCommunityIds.delete(seenId)
+				// HB-795 addendum 92: the departure is a
+				// write beside any older bulk in flight.
+				this.bumpCommunityWriteSeq(seenId)
+				this.communityFreshRecords.delete(seenId)
 				// fix1350 (HB-795 addendum 75): the absence
 				// eviction named only a cache invalidation,
 				// so a bus-following host could not tell

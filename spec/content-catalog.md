@@ -1512,9 +1512,21 @@ Vektor (kunci uji 0x00..0x1f, IV uji 0x00..0x0b, plaintext tetap
 | Aturan generate | Sama dengan envelope; kunci dibuat acak bila pemanggil tidak memasoknya, dan kunci yang dipasok divalidasi 32 byte. Kunci TIDAK pernah tertanam di dalam envelope |
 | Syarat relay | Tidak berlaku; distribusi kunci ke penerima adalah urusan pemanggil di luar modul ini |
 | Syarat kutipan dan sebutan | Mengikuti konten |
-| Peringatan render | Inilah seluruh semantik "bersyarat" yang dapat dibuktikan dari fakta tercatat; mekanisme wire pengungkapan server = DEFERRED |
+| Peringatan render | Semantik lokal ini berdiri di samping bentuk terjadwal-server tercatat (HB-795 addendum 97, entri berikut); slot dispatch stanza-nya tetap DEFERRED |
 | Aturan pengalamatan | Sama dengan envelope |
 | Status vektor | Terverifikasi oleh uji round-trip conditional-reveal di `test/phase2-scheduled.test.mjs` (memakai vektor envelope yang sama) |
+
+### Conditional reveal terjadwal-server (HB-795 addendum 97)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | server-scheduled conditional reveal |
+| Kunci konten publik | (bukan kunci konten) — fungsi `sealScheduledMessage`, `openScheduledMessage`, `buildServerScheduledMessage`, `parseServerScheduledMessage`, konstanta `SCHEDULED_SECRET_ENC_TYPE` = 3 di `src/services/scheduled.ts` |
+| Bentuk proto | Bentuk tercatat donor: proto pesan di-seal AES-256-GCM di bawah kunci reveal sekali-pakai yang dipegang server; hasil seal dibawa sebagai `secretEncryptedMessage` tipe SCHEDULED_MESSAGE (`secretEncType` 3, tata letak D-1475-A: targetMessageKey 1, encPayload 2, encIv 3, secretEncType 4, remoteKeyId 5) dengan encIv + encPayload terpisah dan revealKeyId sebagai remoteKeyId; opsi dispatch tercatat `scheduleAt` / `revealKeyId` |
+| Aturan generate | Hanya konten conversation/extendedText/image/video; target hosted/newsletter/broadcast/bot, konten edit, dan konten view-once ditolak terstruktur sebelum seal; jendela chat tercatat (600 dtk .. 14 hari) berlaku; kunci reveal tidak pernah tertanam di pesan |
+| Syarat relay | Slot stanza yang membawa `scheduleAt` ke server TIDAK tercatat — konstruksi sisi kirim + parse dialokasikan sesuai bukti tercatat, dispatch tetap urusan pemanggil; permukaan receive terjadwal tetap terparkir sejak 3.0.28 |
+| Peringatan render | `parseServerScheduledMessage` hanya membuka tipe 3; add-on edit tipe 2 tidak terbuka lewat permukaan ini |
+| Status vektor | Terverifikasi oleh `fix330-fix1462-scheduled-message-conditional-reveal` |
 
 ### Pembatalan jadwal (unschedule) + node meta + NACK 419
 
@@ -2708,9 +2720,11 @@ run-1487 (bagian D-1488) hanya mencatat:
   berisi `<query>` dengan satu elemen bernama protokol dan `<list>`
   berisi elemen `<user jid="…">`; jawaban membawa `<usync><list>`
   berisi `<user>` per pengguna; satu query memuat maks 256 pengguna.
-  Elemen protokol untuk username mengikuti pola penamaan yang sama
-  (`<status/>`, `<contact/>` → `<username/>`) — ini penurunan pola
-  tercatat, BUKAN tangkapan wire username yang terverifikasi.
+  Elemen protokol untuk username adalah elemen contact tercatat
+  (HB-795 addendum 94): `<contact type="lid"/>` pada query dan
+  `<contact username=… pin=…>` pada jawaban — menggantikan
+  penurunan pola `<username/>` yang dipakai sebelum fakta itu
+  tercatat.
 
 Karena itu:
 
@@ -2729,11 +2743,12 @@ Karena itu:
   (validasi masukan audio + validasi hasil mesin). Segala bentuk
   wire/protokol voice recognition = **DEFERRED** total.
 - D-1488-C: query username dibangun mengikuti pola USync tercatat
-  (PARTIAL — elemen `<username/>` adalah penurunan pola, lihat di
-  atas). Validasi format nama pengguna di sini adalah penjaga
-  struktural LOKAL (aturan persis server tidak tercatat = DEFERRED).
-  Menetapkan/mengklaim username (set/claim) = **DEFERRED** — tidak
-  ada bentuk stanza set yang tercatat.
+  dengan elemen protokol contact tercatat (HB-795 addendum 94).
+  Validasi format menerapkan aturan tercatat donor (4–30, awalan
+  huruf, pin 4 digit) sebagai penjaga LOKAL. Operasi Mex username
+  mempunyai id tercatat di balik transport fail-closed;
+  menetapkan/mengklaim username (set/claim) = **DEFERRED** pada
+  bentuk variabelnya — id tercatat, bentuk variabel tidak.
 
 Vektor emas di fragmen ini adalah hex nyata dari encoder codec pohon
 sendiri atas masukan uji tetap, dihitung SEBELUM modul ditulis, dan
@@ -2919,18 +2934,18 @@ Vektor (hex = encodeNode codec pohon atas node yang dibangun `buildCallLinkNode`
 
 ## D-1488-C — Username surface
 
-### Query username USync (PARTIAL — pola tercatat, elemen diturunkan)
+### Query username USync (protokol contact tercatat, HB-795 addendum 94)
 
 | Kolom | Isi |
 |---|---|
-| Nama bentuk | usync username query (pattern-derived) |
+| Nama bentuk | usync username query (contact protocol) |
 | Kunci konten publik | (bukan kunci konten) — fungsi `buildUsernameQueryNode`, kelas `UsernameService` di `src/services/username.ts` |
-| Bentuk proto | Persis pola USync tercatat contacts.ts: `<iq to="s.whatsapp.net" type="get" xmlns="usync">` → `<usync context="interactive" mode="query" sid last="true" index="0">` → `<query><username/></query>` + `<list><user jid="…"/>…</list>`. Atribut `id` iq diisi facade sesi seperti pola pohon. Elemen `<username/>` adalah penurunan pola penamaan protokol (`<status/>`, `<contact/>`), BUKAN tangkapan wire terverifikasi — karena itu entri ini PARTIAL |
+| Bentuk proto | Pola USync tercatat contacts.ts: `<iq to="s.whatsapp.net" type="get" xmlns="usync">` → `<usync context="interactive" mode="query" sid last="true" index="0">` → `<query><contact type="lid"/></query>` + `<list><user jid="…"/>…</list>` (elemen protokol contact tercatat HB-795 addendum 94, menggantikan penurunan pola `<username/>`). Atribut `id` iq diisi facade sesi seperti pola pohon |
 | Aturan generate | jid wajib string tidak kosong; maks 256 pengguna per query (batas tercatat pola USync pohon), daftar lebih besar di-batch seperti `onWhatsApp`; sid dari generator suntikan (bawaan acak 8 byte hex, sama seperti pola contacts.ts) |
 | Syarat relay | Pengiriman lewat `SessionPort.query` pohon (node yang dibangun builder dikirim apa adanya); jawaban wajib iq sah (`requireIqResult`) dan membawa `<usync><list>` — selain itu `service/invalid-response` |
-| Peringatan render | Parse jawaban mengikuti pola tercatat: per `<user>` di `<list>`, username dibaca dari teks anak `<username>`; pengguna tanpa anak itu menghasilkan `username: null` (tidak dikarang), pengguna yang tidak dijawab sama sekali tidak ditambah diam-diam |
+| Peringatan render | Parse jawaban: per `<user>` di `<list>`, username + pin dibaca dari atribut anak `<contact username=… pin=…>`; bentuk teks `<username>` lama tetap fallback; pin tak berbentuk 4 digit dibuang; pengguna tanpa nama menghasilkan `username: null` (tidak dikarang) |
 | Aturan pengalamatan | Per jid pengguna di `<list>` |
-| Status vektor | Terverifikasi (pola) — vektor `usync-username-query` |
+| Status vektor | Terverifikasi — vektor `usync-username-query`; tes `fix330-fix1458-username-mex-ids-contact-protocol` |
 
 Vektor (sid tetap '0123456789abcdef', satu pengguna tetap
 628111@s.whatsapp.net; hex = encodeNode codec pohon atas node iq
@@ -2939,30 +2954,40 @@ sebelum facade mengisi atribut `id`):
 ```json
 {
   "name": "usync-username-query",
-  "shape": "usync username query (pattern-derived)",
-  "bytes": "00f80819110304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103",
-  "notes": "Membuktikan node query yang dibangun buildUsernameQueryNode untuk masukan ini identik byte-demi-byte dengan pola USync tercatat pohon."
+  "shape": "usync username query (contact protocol)",
+  "bytes": "00f8081911fa000304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f803250476f80271f801f8030e0cfaff0362811103",
+  "notes": "Membuktikan node query yang dibangun buildUsernameQueryNode untuk masukan ini identik byte-demi-byte dengan pola USync tercatat pohon, elemen protokol <contact type=\"lid\"/>."
 }
 ```
 
-### Validasi format nama pengguna (penjaga struktural LOKAL)
+### Operasi Mex username (id tercatat, semantik bertipe DEFERRED)
 
 | Kolom | Isi |
 |---|---|
-| Nama bentuk | username format validation (local) |
-| Kunci konten publik | (bukan kunci konten) — fungsi `validateUsernameFormat`, konstanta `USERNAME_MAX_LENGTH` di `src/services/username.ts` |
-| Bentuk proto | Tidak ada |
-| Aturan generate | Penjaga LOKAL: wajib string; sesudah trim wajib tidak kosong; panjang ≤ 64 (`USERNAME_MAX_LENGTH`); hanya karakter `[a-zA-Z0-9._-]`; tanpa spasi, tanpa `@`, tanpa karakter kontrol. Pelanggaran = `username/invalid-format` dengan konteks alasan. Aturan persis server (panjang minimum, karakter khusus, huruf besar/kecil, ketersediaan) TIDAK tercatat = DEFERRED; penjaga ini tidak mengklaim menerimanya |
-| Status vektor | Terverifikasi oleh uji validasi di `test/phase2-voip.test.mjs` (tanpa vektor byte) |
+| Nama bentuk | username mex operations |
+| Kunci konten publik | (bukan kunci konten) — `USERNAME_MEX_QUERY_IDS`, method `queryUsernameMex` pada `UsernameService` |
+| Bentuk proto | Query id tercatat (tangkapan terakhir HB-795 addendum 94): check `26122779627399568`, set `25757341163897635`, get `25347099718279209`, pinSet `9749436995157074`, checkMulti `27134626522840290`, getRecommendations `26077456248616956`. Id berotasi antar-tangkapan — set tercatat sebelumnya: check `26124072630599520`, set `27108705368767936`, get `32618050064506056`, pinSet `25529696019976770` (checkMulti/getRecommendations sama). Data path hanya tercatat sebagai keluarga `xwa2_username_*`; bentuk variabel + field respons per operasi TIDAK tercatat |
+| Aturan generate | `queryUsernameMex` mengirim id tercatat dengan variabel pemanggil apa adanya dan mengembalikan payload tunggal di bawah awalan `xwa2_username_`; nol/beberapa payload keluarga, error GraphQL, atau body tak terbaca = penolakan terstruktur (fail-closed), tidak ada semantik yang ditebak |
+| Status vektor | Terverifikasi oleh `fix330-fix1458-username-mex-ids-contact-protocol` |
 
-### Menetapkan username (DEFERRED)
+### Validasi format nama pengguna (aturan tercatat sebagai penjaga LOKAL)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | username format validation (recorded rules, local guard) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `validateUsernameFormat` / `validateUsernamePin`, konstanta `USERNAME_MIN_LENGTH` / `USERNAME_MAX_LENGTH` di `src/services/username.ts` |
+| Bentuk proto | Tidak ada |
+| Aturan generate | Aturan tercatat donor (HB-795 addendum 94): sesudah trim panjang 4–30; diawali huruf; sesudahnya hanya `[a-zA-Z0-9._]` (tanpa tanda hubung); pin tepat 4 digit. Pelanggaran = `username/invalid-format` dengan konteks alasan. Ketersediaan + perlakuan huruf besar/kecil adalah vonis server lewat operasi Mex tercatat |
+| Status vektor | Terverifikasi oleh uji validasi di `test/phase2-voip.test.mjs` + `fix330-fix1458-username-mex-ids-contact-protocol` |
+
+### Menetapkan username (DEFERRED — bentuk variabel tak tercatat)
 
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | username set/claim (deferred) |
 | Kunci konten publik | (bukan kunci konten) — method `setUsername` pada `UsernameService` melempar `username/deferred-wire-shape` |
-| Bentuk proto | TIDAK ADA — bentuk stanza set/claim username tidak tercatat di pohon; tidak ada stanza yang dikarang |
-| Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` |
+| Bentuk proto | Query id set tercatat (`25757341163897635`) tetapi bentuk variabel + responsnya tidak — tidak ada klaim yang dikarang; `queryUsernameMex` menyediakan transport tercatat bagi pemanggil yang memegang bentuknya |
+| Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` + `fix330-fix1458-username-mex-ids-contact-protocol` |
 
 <!-- end fragment p2-voip -->
 
@@ -3392,6 +3417,89 @@ sebagai klaim — delta itu tetap PROTO-WALL (lihat laporan batch).
   `service/invalid-response`, tidak pernah 0 fabrikasi
   (disiplin HB-888 induk tetap).
 
+### HB-795 addendum 88 — Newsletter: daftar pengirim reaksi (Mex)
+
+- Query Mex tercatat: id `29575462448733991`, path
+  `xwa2_newsletters_reaction_sender_list`, input
+  `{ input: { id: <channel JID>, server_id: <server id pos> } }`
+  (`NewsletterService.newsletterReactionSenders`) — pasangan
+  reaksi dari daftar pemilih poll.
+- Penamaan entri respons TIDAK tercatat; parser
+  (`parseNewsletterReactionSenders`) fail-closed: hanya array
+  JID string atau objek berkunci daftar pengirim dengan entri
+  string / record ber-`jid`/`id` string yang diterima, dedupe
+  kemunculan pertama, cap 1024; bentuk lain →
+  `service/invalid-response`, tidak pernah ditebak.
+- Tes: `fix330-fix1421-newsletter-reaction-senders-mex`.
+
+### HB-795 addendum 95 — Message capping: fetch info kuota chat baru (Mex)
+
+- Query Mex tercatat: id `27910975521856601`, path
+  `xwa2_message_capping_info`, input
+  `{ type: 'INDIVIDUAL_NEW_CHAT_THREAD' }`
+  (`MessageCappingService.fetchNewChatMessageCap`).
+- Payload tercatat: `total_quota` / `used_quota` /
+  `capping_status` (`NONE` | `CAPPED` | `FIRST_WARNING` |
+  `SECOND_WARNING`) + timestamp siklus. Derivasi:
+  `capped` = status CAPPED; `warned` = FIRST/SECOND_WARNING;
+  `unlimited` = tanpa total_quota; `remaining` =
+  max(total-used, 0) hanya dari dua kuota tercatat. Nama
+  field timestamp siklus tidak tercatat — dibaca hanya di
+  bawah `cycle_timestamp`/`timestamp`, nilai tak terbaca
+  dibuang, bukan ditebak. Kuota/status tercatat-tapi-rusak
+  → `service/invalid-response`.
+- Hasil fetch emit `message-capping.update` (event yang
+  sama dengan push notifikasi).
+- Tes: `fix330-fix1459-message-capping-info-query`.
+
+### HB-795 addendum 91 — Retensi message-secret (capture, expiry, forget, candidate lookup)
+
+- Setiap pesan bercap yang ter-commit (kirim, terima,
+  history-sync — semuanya lewat seam commit yang sama)
+  menahan secret-nya di store sinyal
+  (`rememberMessageSecret` atas slot `saveMessageSecret`
+  HB-795 addendum 93), best-effort: kegagalan retensi
+  tidak pernah menggagalkan commit.
+- Expiry: secret permukaan status (chat
+  `status@broadcast` / group-status) hidup 24 jam dari
+  timestamp pesan; secret pesan disappearing mengikuti
+  expiration pesannya bila record menyatakannya — record
+  lapisan ini hanya membawa vonis wrapper, jadi tidak ada
+  expiry yang dikarang untuknya. Store menegakkan expiry:
+  load sesudah expiry menjawab kosong dan membuang record.
+- Revoke terikat melupakan secret target
+  (`forgetMessageSecret`, semua bentuk alamat chat-nya).
+- Lookup add-on edit berjalan atas bentuk alamat kandidat
+  (ejaan LID/PN chat + chat kunci target) dan kedua
+  perspektif pengirim, lalu menyelesaikan secret dari
+  store retensi bila record tidak membawanya; ikatan
+  penulis tetap yang memutuskan.
+- Tes: `fix330-fix1437-message-secret-retention`.
+
+### HB-795 addendum 90 — Group history: seleksi pengirim + otorisasi retry (permukaan lokal)
+
+- Fakta tercatat donor: seleksi maks 100 pesan / 30 hari,
+  hanya tipe shareable, lewati pesan error + disappearing
+  kedaluwarsa, dedupe `id:participant:fromMe`; maks 1 pin
+  non-media di luar jendela; daftar add-option poll;
+  kompresi zlib RFC 1950; group-status + view-once tidak
+  pernah ikut. Bundle retry hanya untuk penerima bundle
+  atau perangkat sendiri (id PN/LID sendiri + alternatif
+  terhubungnya), ditolak sebelum kerja sesi apa pun.
+- Alokasi lokal (`src/services/group-history.ts`):
+  `selectGroupHistoryMessages`,
+  `selectOutOfWindowPinnedMessages`,
+  `buildPollAddOptionLists`, `compressGroupHistory` /
+  `decompressGroupHistory`, `authorizeGroupHistoryRetry`
+  (predikat murni atas bentuk alamat terlipat + alternatif
+  LID/PN pemanggil).
+- Wire bundle = **DEFERRED**: nomor field proto bundle,
+  bentuk stanza reporting node, dan derivasi reporting
+  token TIDAK tercatat — `buildGroupHistoryBundle`
+  menolak `group-history/deferred-wire-shape` menyebut
+  ketiganya, tidak ada byte bundle yang dikarang.
+- Tes: `fix330-fix1436-group-history-sender-retry-auth`.
+
 ### HB-1088 — Permukaan newsletter/proto donor belum dialokasikan
 
 Inventaris hutang pencatatan (sumber donor run-2971; status
@@ -3670,25 +3778,36 @@ Vektor:
 }
 ```
 
-## D-2387-A — Flag `contextInfo.isGroupStatus` (status di dalam grup)
+## D-2387-A — Group status (status di dalam grup): field 66 + wrapper 103 + meta stanza
 
 | Kolom | Isi |
 |---|---|
-| Nama bentuk | group status flag (local) |
-| Kunci publik | (bukan kunci konten) — flag `groupStatus` pada masukan berkonten (`Contextual`, `src/services/message-proto.ts`), helper `withGroupStatus` / `groupStatusOf` (`src/services/content.ts`) |
-| Bentuk tercatat | Pada kiriman ke grup, konten dalam di-generate rekursif lalu flag `contextInfo.isGroupStatus = true` dicap pada pesan dalam (bukan wrapper proto, bukan stanza khusus) — "post status/story langsung di dalam grup". NOMOR field contextInfo untuk `isGroupStatus` TIDAK tercatat di mana pun — enkode byte = **PARTIAL / wire-unrecorded**; `buildMessageProto` atas konten ber-flag menolak `content/group-status-wire-unrecorded` (preseden D-1506-A `isSpoiler`) |
-| Aturan generate | `groupStatus` bila hadir wajib boolean — selain itu penolakan terstruktur `content/invalid-group-status` di batas konteks |
-| Syarat relay | Mengikuti konten pembawanya |
-| Status vektor | Terverifikasi (lokal) — vektor `group-status-flag` |
+| Nama bentuk | group status post / add-on |
+| Kunci publik | (bukan kunci konten) — flag `groupStatus` pada masukan berkonten (`Contextual` + faset akar teks, `src/services/message-proto.ts`), opsi `groupStatus` pada `buildMessageProto`/`buildOutgoing`, helper `withGroupStatus` / `groupStatusOf` / `buildGroupStatusMetaNode` (`src/services/content.ts`), `ParsedMessage.groupStatus`, `StoredMessage.groupStatus` |
+| Bentuk tercatat | HB-795 addenda 87/89: **ContextInfo field 66** `isGroupStatus` dicap pada pesan dalam; bentuk *post* dibungkus **Message field 103** (`groupStatusMessage`, pesan dalam di field 1); bentuk *add-on/protocol* (reaction, pollVote, secretEncryptedMessage, pin, senderKeyDistribution, delete, disappearingSetting, limitSharing, memberLabel, statusMention, chatTheme, appStateSyncKeyRequest, sharePhoneNumber — dinilai menembus lapisan forward) TIDAK dibungkus; stanza membawa `<meta is_group_status="true"/>` untuk keduanya (digabung ke meta pendamping bentuk bila ada); messageContextInfo (Message field 35) berada DI LUAR wrapper; conversation polos menjadi extendedText di dalam wrapper; receipt balasan memakai kelas `type="status"`; kiriman ber-flag ke target non-grup ditolak `messages/invalid-input` |
+| Aturan generate | `groupStatus` bila hadir wajib boolean — selain itu penolakan terstruktur `content/invalid-group-status` di batas konteks / `content/invalid-options` pada opsi builder; wrapper tanpa pesan dalam field 1 ditolak `content/invalid-group-status` saat parse |
+| Syarat relay | Byte-identik: parse membuka wrapper 103 dan menandai konten + hasil parse; relay membangun ulang wrapper/flag/meta dari tanda itu (meta stanza untuk add-on tanpa jejak proto) |
+| Status vektor | Terverifikasi — vektor `group-status-post` + `group-status-addon` di bawah; tes `fix330-fix1420-group-status-wire` + `fix330-fix1435-group-status-addon-receipt` |
 
 Vektor:
 
 ```json
 {
-  "name": "group-status-flag",
-  "shape": "group status flag (local)",
+  "name": "group-status-post",
+  "shape": "group status post (wrapped)",
   "content": { "extendedText": { "text": "halo grup", "groupStatus": true } },
-  "notes": "Bentuk objek lokal: withGroupStatus menandai konten; groupStatusOf membacanya kembali; byte builder menolak dengan content/group-status-wire-unrecorded karena nomor field tidak tercatat."
+  "hex": "ba06150a1332110a0968616c6f20677275708a0103900401",
+  "notes": "Field 103 membungkus pesan dalam (field 1); extendedText field 6 dengan contextInfo field 17 memuat field 66 = 01. Teks polos {text:'halo', groupStatus:true} menjadi extendedText di dalam wrapper: ba06100a0e320c0a0468616c6f8a0103900401."
+}
+```
+
+```json
+{
+  "name": "group-status-addon",
+  "shape": "group status add-on (unwrapped)",
+  "content": { "reaction": { "key": { "chat": "120363000000000000@g.us", "id": "GS1", "fromMe": false, "participant": "628222@s.whatsapp.net" }, "text": "ok", "groupStatus": true } },
+  "hex": "f2023d0a370a1731323033363330303030303030303030303040672e757310001a03475331221536323832323240732e77686174736170702e6e657412026f6b",
+  "notes": "Reaction (Message field 46) tanpa wrapper 103 dan tanpa field 66; tanda group-status hanya pada meta stanza is_group_status dan record lokal."
 }
 ```
 

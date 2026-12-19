@@ -137,7 +137,7 @@ const startPhoneRig = async (clientOptions = {}) => {
 	})
 	service.start()
 	const phone = new EngineSignalProvider()
-	await phone.processPeerBundle('628111.1', await bundleFor(client.session.signal))
+	await phone.processPeerBundle('628111.1', await bundleFor(client.session.signal, 1001))
 	return { rig, client, service, phone }
 }
 

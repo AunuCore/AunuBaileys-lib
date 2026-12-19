@@ -376,10 +376,15 @@ test('HB-520 add.1: an iq error reply to a rotation upload reports failed with i
 	client.events.on('prekeys.upload', (payload) => events.push(payload))
 	try {
 		await client.connect()
-		await waitFor(() => events.some((payload) => payload.status === 'sufficient'))
+		// HB-976 addendum 4: the restored identity has no signed
+		// pre-key record, so the first bundle publishes the mint and
+		// that upload is refused first.
+		await waitFor(() => events.length >= 1)
+		assert.deepEqual(events[0], { status: 'failed', code: 'iq/error' })
 		await client.rotateSignedPreKey()
 		const rotation = events[events.length - 1]
 		assert.deepEqual(rotation, { status: 'failed', code: 'iq/error' })
+		assert.equal(rig.uploads.length, 2)
 	} finally {
 		await client.end()
 	}
@@ -395,8 +400,10 @@ test('HB-705: rotating while closed reports failed and the next replenishment pu
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
-		await waitFor(() => events.some((payload) => payload.status === 'sufficient'))
-		assert.equal(rig.uploads.length, 0)
+		// HB-976 addendum 4: the first bundle publishes the absent-SPK
+		// mint at connect, so one upload precedes the rotation.
+		await waitFor(() => events.some((payload) => payload.status === 'uploaded'))
+		assert.equal(rig.uploads.length, 1)
 		const before = await client.session.signal.ownPreKeyBundle({ oneTimeCount: 0 })
 
 		holder.transport.drop()
@@ -405,12 +412,12 @@ test('HB-705: rotating while closed reports failed and the next replenishment pu
 		const after = await client.session.signal.ownPreKeyBundle({ oneTimeCount: 0 })
 		assert.equal(after.signedPreKey.keyId, before.signedPreKey.keyId + 1, 'the rotation committed locally')
 		assert.deepEqual(events[events.length - 1], { status: 'failed', code: 'session/not-open' })
-		assert.equal(rig.uploads.length, 0, 'nothing can upload while the transport is down')
+		assert.equal(rig.uploads.length, 1, 'nothing can upload while the transport is down')
 
 		events.length = 0
 		await client.connect()
 		await waitFor(() => events.some((payload) => payload.status === 'uploaded'))
-		assert.equal(rig.uploads.length, 1, 'the unpublished rotation must be uploaded on reconnect, not swallowed by sufficient')
+		assert.equal(rig.uploads.length, 2, 'the unpublished rotation must be uploaded on reconnect, not swallowed by sufficient')
 	} finally {
 		await client.end()
 	}
@@ -426,19 +433,22 @@ test('HB-705 faset 1: a rotation whose upload throws is marked unpublished and r
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
-		await waitFor(() => events.some((payload) => payload.status === 'sufficient'))
-		assert.equal(rig.uploads.length, 0)
+		// HB-976 addendum 4: the absent-SPK mint publishes at connect
+		// and is refused first; the rotation is the second attempt.
+		await waitFor(() => events.length >= 1)
+		assert.deepEqual(events[0], { status: 'failed', code: 'iq/error' })
+		assert.equal(rig.uploads.length, 1)
 
 		await client.rotateSignedPreKey()
 		assert.deepEqual(events[events.length - 1], { status: 'failed', code: 'iq/error' })
-		assert.equal(rig.uploads.length, 1, 'the rotation upload was attempted and refused')
+		assert.equal(rig.uploads.length, 2, 'the rotation upload was attempted and refused')
 
 		events.length = 0
 		holder.transport.drop()
 		await flush()
 		await client.connect()
-		await waitFor(() => rig.uploads.length >= 2)
-		assert.equal(rig.uploads.length, 2, 'the unpublished rotation must be retried on reconnect, not swallowed by sufficient')
+		await waitFor(() => rig.uploads.length >= 3)
+		assert.equal(rig.uploads.length, 3, 'the unpublished rotation must be retried on reconnect, not swallowed by sufficient')
 	} finally {
 		await client.end()
 	}

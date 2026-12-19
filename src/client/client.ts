@@ -19,9 +19,11 @@ import { TypedBus } from '../bus/bus.js'
 import { IdentityMap, classifyAddress } from '../identity/identity.js'
 import { decodeNode, encodeNode, parseJid, parseServerAddress, type BinaryNode } from '../kernel/codec/index.js'
 import { CodecError, ConfigError, KernelError, safeStringify, SessionError, TransportError } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed, toWellFormedText } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import {
+	MAX_APP_STATE_COLLECTIONS,
+	MAX_APP_STATE_INDEX_ENTRIES,
 	MAX_APP_STATE_SYNC_KEYS,
 	MAX_EPOCH_SECONDS,
 	MemoryCredsStore,
@@ -178,7 +180,11 @@ const MAX_CLIENT_URL_LENGTH = 8192
 const safeErrorMessage = (error: unknown): string => {
 	try {
 		const text = isErrorValue(error) ? error.message : String(error)
-		return typeof text === 'string' ? text.slice(0, 512) : 'unknown error'
+		// HB-1018 addendum 115: cap like the kernel renderer —
+		// a raw slice landing between the halves of a surrogate
+		// pair echoed a manufactured U+FFFD artifact, and a lone
+		// surrogate the source already carried rode verbatim.
+		return typeof text === 'string' ? sliceWellFormed(toWellFormedText(text), 512) : 'unknown error'
 	} catch {
 		return 'unknown error'
 	}
@@ -878,7 +884,7 @@ const rejectUnknownClientKeys = (record: Record<string, unknown>, known: Readonl
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			throw new ConfigError('bad-client-options', `${what} received an unrecognised key: ${key}`, { key })
+			throw new ConfigError('bad-client-options', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -1473,15 +1479,22 @@ const hasTransportShape = (value: unknown): value is Transport => {
 	// transport lookalike whose `connect` getter throws used to
 	// escape raw past buildTransport's structured verdict. An
 	// unreadable shape is simply not a transport.
+	// HB-1004 addendum 345: `typeof` alone answers 'function'
+	// for a revoked callable Proxy, yet every call on it
+	// throws — the verdict accepted a dead transport as live
+	// and the attempt failed later as connect-failed instead
+	// of invalid-transport. Each member takes the liveness
+	// probe beside the typeof verdict, exactly as the
+	// handler verdicts in this tree do.
 	try {
 		return (
-		typeof candidate.connect === 'function' &&
-		typeof candidate.send === 'function' &&
-		typeof candidate.close === 'function' &&
-		typeof candidate.dispose === 'function' &&
-		typeof candidate.onData === 'function' &&
-		typeof candidate.onClose === 'function' &&
-		typeof candidate.onError === 'function'
+			isLiveFunction(candidate.connect) &&
+			isLiveFunction(candidate.send) &&
+			isLiveFunction(candidate.close) &&
+			isLiveFunction(candidate.dispose) &&
+			isLiveFunction(candidate.onData) &&
+			isLiveFunction(candidate.onClose) &&
+			isLiveFunction(candidate.onError)
 		)
 	} catch {
 		return false
@@ -1835,8 +1848,19 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 			return value
 		}
 
+		// HB-1004 addendum 352: the copy walked every collection
+		// and every index entry before normalization judged the
+		// caps — 3000 collections cost 3000 version reads and a
+		// 20.000-entry index 20.000 value reads inside
+		// createClient. Cap each walk at cap+1 (the addendum
+		// 319 pattern): one entry past the cap already carries
+		// the load path's refusal, so the copy stays bounded
+		// and the refusal still fires.
 		const entries: Array<[string, unknown]> = []
 		for (const name of hostRead(() => Object.keys(value))) {
+			if (entries.length > MAX_APP_STATE_COLLECTIONS) {
+				break
+			}
 			const entry = hostRead(() => (value as Record<string, unknown>)[name])
 			if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
 				entries.push([name, entry])
@@ -1851,6 +1875,10 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 			if (indexValueMap && typeof indexValueMap === 'object' && !isArrayValue(indexValueMap)) {
 				const mapEntries: Array<[string, unknown]> = []
 				for (const key of hostRead(() => Object.keys(indexValueMap))) {
+					if (mapEntries.length > MAX_APP_STATE_INDEX_ENTRIES) {
+						break
+					}
+
 					mapEntries.push([key, hostRead(() => (indexValueMap as Record<string, unknown>)[key])])
 				}
 
@@ -2088,6 +2116,9 @@ class ClientFacade implements Client, SessionPort {
 	 * keeps it, like the queue.
 	 */
 	private qrEmittedRefs = new Set<string>()
+	/** HB-721 addendum 11: the ref currently on display and its expiry — a companion-reg-refresh re-renders this ref with the rotated ADV secret instead of consuming the next ref, and the rotation timer keeps the original deadline. Cleared with the chain. */
+	private activeQrRef: string | undefined
+	private activeQrExpiresAt: number | undefined
 	/** HB-1026: QR rotation timer; owned here, stopped on close/end/registered. */
 	private qrTimer: ReturnType<typeof setTimeout> | undefined
 	/** HB-1026: true while a QR chain is cycling, so a duplicate pair-device appends refs instead of starting a second chain. */
@@ -2601,7 +2632,7 @@ class ClientFacade implements Client, SessionPort {
 			fetchLatestVersionOption !== undefined ? { fetchLatest: fetchLatestVersionOption } : {}
 		)
 		if (pairingModeOption !== undefined && pairingModeOption !== 'scan' && pairingModeOption !== 'code') {
-			throw new ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${safeStringify(pairingModeOption)}`)
+			throw new ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${sliceWellFormed(safeStringify(pairingModeOption), 512)}`)
 		}
 
 		this.pairingMode = pairingModeOption ?? 'scan'
@@ -2716,6 +2747,39 @@ class ClientFacade implements Client, SessionPort {
 						this.events.emit('creds', { creds: publicCredsView(this.currentCreds) })
 					}
 				},
+				// HB-1028 addendum 2: the real issuance path
+				// counts against the machine's reissue budget
+				// — it never dispatched challenge-reissued,
+				// so the spec Bagian 10 cap (initial + 3)
+				// bound only supplyChallenge and a
+				// request→cancel loop issued codes and
+				// companion-hello queries without bound.
+				// The dispatch runs at the manager's
+				// issuance gate, before the query leaves;
+				// a spent budget refuses structured there.
+				onCodeIssuing: () => {
+					// Charge the code channel's reissue budget
+					// kind-explicitly, without a transition: a
+					// pairingState listener may already have
+					// switched the machine back to the scan
+					// channel during this request (HB-609
+					// addendum 120), and the in-flight issuance
+					// still belongs to the code channel — its
+					// failure charges the attempt budget from
+					// whichever channel the machine sits in. A
+					// spent budget throws here, before any
+					// companion-hello query leaves.
+					this.machine.chargeChallengeReissue('code')
+				},
+				onCodeIssuanceRefused: () => {
+					// The server definitively refused the
+					// issuance: nothing was emitted, so the
+					// gate's charge refunds and repeated
+					// refusals charge the attempt budget
+					// (HB-609 addendum 120) instead of wedging
+					// the attempt on a spent reissue budget.
+					this.machine.refundChallengeReissue('code')
+				},
 				// Registered means the machine reached `registered`, or
 				// loaded credentials already carry an acknowledged `me`.
 				// A `me` carrying provisional pairing-code markers is a
@@ -2736,6 +2800,7 @@ class ClientFacade implements Client, SessionPort {
 		// feed it; every other stanza passes through untouched.
 		this.onNode('notification', (node) => {
 			this.pairingCodeManager.handleLinkCodeNotification(node)
+			this.handleCompanionRegRefresh(node)
 			// HB-904: the server reports a low pre-key count mid-connection
 			// on this same route. NotificationsService is never constructed
 			// in-tree, so its onPreKeyCountLow callback has no consumer —
@@ -3708,7 +3773,7 @@ class ClientFacade implements Client, SessionPort {
 
 			for (const key of optionKeys) {
 				if (key !== 'settleBoundMs') {
-					throw new SessionError('bad-node-handler', `onNode options received an unrecognised key: ${key}`, { key })
+					throw new SessionError('bad-node-handler', `onNode options received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 				}
 			}
 
@@ -4324,7 +4389,7 @@ class ClientFacade implements Client, SessionPort {
 
 	switchPairingChannel(mode: 'scan' | 'code'): void {
 		if (mode !== 'scan' && mode !== 'code') {
-			throw new SessionError('bad-pairing-channel', `a pairing channel must be 'scan' or 'code', got ${safeStringify(mode)}`)
+			throw new SessionError('bad-pairing-channel', `a pairing channel must be 'scan' or 'code', got ${sliceWellFormed(safeStringify(mode), 512)}`)
 		}
 
 		const state = this.machine.state
@@ -5625,20 +5690,7 @@ class ClientFacade implements Client, SessionPort {
 
 		this.qrRefs.shift()
 
-		const platformId = this.payloadOptions.devicePropsPlatformType
-		const value =
-			PAIRING_QR_PREFIX +
-			[
-				ref,
-				Buffer.from(creds.noiseKey.publicKey).toString('base64'),
-				Buffer.from(creds.identityKey.publicKey).toString('base64'),
-				Buffer.from(creds.advSecretKey).toString('base64'),
-				String(
-					typeof platformId === 'number' && Number.isInteger(platformId) && platformId >= 0
-						? platformId
-						: DEFAULT_COMPANION_PLATFORM_ID
-				)
-			].join(',')
+		const value = this.qrPayloadValue(ref, creds)
 		// HB-795 addendum 28: record the emission BEFORE the
 		// emit runs host listeners — a listener re-entering
 		// with a duplicate pair-device during the emit must
@@ -5650,6 +5702,7 @@ class ClientFacade implements Client, SessionPort {
 		}
 
 		const lifetimeMs = this.qrTimeoutMs ?? (first ? DEFAULT_QR_FIRST_TIMEOUT_MS : DEFAULT_QR_TIMEOUT_MS)
+		const expiresAt = Date.now() + lifetimeMs
 		// HB-1028: the pairing machine caps QR reissues per attempt
 		// (6) well below this queue's bound (QR_REF_LIMIT 32), so a
 		// long ref chain — or a budget spent before the chain
@@ -5658,9 +5711,15 @@ class ClientFacade implements Client, SessionPort {
 		// (or was swallowed on the iq route, wedging the chain
 		// with qrChainActive stuck true). End the chain the same
 		// observable way ref exhaustion does: structured 408.
+		// HB-721 addendum 11: record the displayed ref
+		// before the emit, like the emitted set above — a
+		// companion-reg-refresh landing during the emit
+		// must already see this ref as the active one.
+		this.activeQrRef = ref
+		this.activeQrExpiresAt = expiresAt
 		try {
 			this.transition('challenge-reissued')
-			this.events.emit('qr', { value, expiresAt: Date.now() + lifetimeMs })
+			this.events.emit('qr', { value, expiresAt })
 		} catch {
 			// HB-1033 addendum 1: a throw surfacing from a
 			// re-entrant listener belongs to the chain that
@@ -5694,6 +5753,25 @@ class ClientFacade implements Client, SessionPort {
 		this.qrTimer.unref?.()
 	}
 
+	/** The QR payload for one ref under the current creds — the ADV secret is read at render time, so a rotation re-renders the same ref with the new secret (HB-721 addendum 11). */
+	private qrPayloadValue(ref: string, creds: Credentials): string {
+		const platformId = this.payloadOptions.devicePropsPlatformType
+		return (
+			PAIRING_QR_PREFIX +
+			[
+				ref,
+				Buffer.from(creds.noiseKey.publicKey).toString('base64'),
+				Buffer.from(creds.identityKey.publicKey).toString('base64'),
+				Buffer.from(creds.advSecretKey as Uint8Array).toString('base64'),
+				String(
+					typeof platformId === 'number' && Number.isInteger(platformId) && platformId >= 0
+						? platformId
+						: DEFAULT_COMPANION_PLATFORM_ID
+				)
+			].join(',')
+		)
+	}
+
 	private stopQrChain(): void {
 		if (this.qrTimer !== undefined) {
 			clearTimeout(this.qrTimer)
@@ -5702,6 +5780,8 @@ class ClientFacade implements Client, SessionPort {
 
 		this.qrChainActive = false
 		this.qrChainGeneration += 1
+		this.activeQrRef = undefined
+		this.activeQrExpiresAt = undefined
 		this.qrRefs = []
 		// HB-795 addendum 28: the emitted set belongs to the
 		// attempt that just ended — a new attempt starts
@@ -5719,6 +5799,95 @@ class ClientFacade implements Client, SessionPort {
 
 		this.qrChainActive = false
 		this.qrChainGeneration += 1
+		// No QR is on display on the code channel — a
+		// refresh re-render must not resurrect the paused
+		// ref (HB-721 addendum 11).
+		this.activeQrRef = undefined
+		this.activeQrExpiresAt = undefined
+	}
+
+	/**
+	 * HB-721 addendum 11: the server retires the ADV secret
+	 * behind the displayed QR with a companion-reg-refresh
+	 * notification. A client that only acks keeps offering
+	 * a QR built on the retired secret — the phone scans,
+	 * the link fails, and pair-success never arrives. On
+	 * the recorded shape (a companion_reg_refresh or
+	 * pair-device-rotate-qr child) and an unregistered
+	 * session, rotate the secret, persist it through the
+	 * session-creds path (which announces the creds
+	 * event), and re-render the ref on display under the
+	 * new secret — no ref is consumed, no reissue budget
+	 * spent, and the rotation timer keeps its deadline.
+	 * A registered session and every other shape are
+	 * ignored: the refresh speaks only to a pairing still
+	 * in flight.
+	 */
+	private handleCompanionRegRefresh(node: BinaryNode): void {
+		if (this.ended || attrOf(node, 'type') !== 'companion_reg_refresh') {
+			return
+		}
+
+		const content = node.content
+		if (!Array.isArray(content)) {
+			return
+		}
+
+		const carriesRefresh = content.some(
+			(child) =>
+				child !== null &&
+				typeof child === 'object' &&
+				(child.tag === 'companion_reg_refresh' || child.tag === 'pair-device-rotate-qr')
+		)
+		if (!carriesRefresh) {
+			return
+		}
+
+		const creds = this.currentCreds
+		if (
+			!creds ||
+			this.machine.state === 'registered' ||
+			(creds.me !== undefined && !hasProvisionalPairingMarkers(creds))
+		) {
+			return
+		}
+
+		// The rotation persists before anything renders
+		// under it (the HB-1050 mint discipline): a QR
+		// carrying an unpersisted secret can never
+		// validate after a restart, so a failed save ends
+		// the attempt observably instead of re-rendering.
+		void this.updateSessionCreds({ advSecretKey: randomBytes(32) }).then(
+			() => {
+				this.rerenderActiveQr()
+			},
+			() => {
+				if (this.ended) {
+					return
+				}
+
+				this.stopQrChain()
+				this.closeForServer(500, 'qr-adv-unpersisted')
+			}
+		)
+	}
+
+	/** Re-render the ref on display under the current creds (HB-721 addendum 11): same ref, same expiry, no budget spent — the challenge did not change, only its secret did. */
+	private rerenderActiveQr(): void {
+		if (this.ended || this.machine.state !== 'awaiting-scan' || !this.qrChainActive) {
+			return
+		}
+
+		const ref = this.activeQrRef
+		const creds = this.currentCreds
+		if (ref === undefined || !creds?.advSecretKey) {
+			return
+		}
+
+		this.events.emit('qr', {
+			value: this.qrPayloadValue(ref, creds),
+			...(this.activeQrExpiresAt !== undefined ? { expiresAt: this.activeQrExpiresAt } : {})
+		})
 	}
 
 	/**

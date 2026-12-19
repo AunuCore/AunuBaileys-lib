@@ -24,7 +24,7 @@
 //   view-once, it is the media that is missing.
 
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
-import { copyIntrinsicBytes, hasLoneSurrogate } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { isValidMediaDirectPathWithQuery, isValidMediaDownloadUrl, type DownloadRequest, type MediaType } from './media.js'
 import type { StoredMessage } from './messages.js'
@@ -415,13 +415,17 @@ const rejectUnknownViewOnceKeys = (record: Record<string, unknown>, known: Reado
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			fail(code, `${what} received an unrecognised key: ${key}`, { key })
+			// HB-982 addendum 180: the unrecognised key
+			// echoes capped at 512 well-formed code
+			// units, in the message and the context.
+			const echoedKey = sliceWellFormed(key, 512)
+			fail(code, `${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey })
 		}
 	}
 }
 
 const VIEW_ONCE_DOWNLOADER_OPTION_KEYS: ReadonlySet<string> = new Set(['recentMessages', 'getMessage', 'portTimeoutMs'])
-const RECENT_STORE_OPTION_KEYS: ReadonlySet<string> = new Set(['capacity', 'ttlMs', 'now'])
+const RECENT_STORE_OPTION_KEYS: ReadonlySet<string> = new Set(['capacity', 'ttlMs', 'now', 'maxBytes'])
 
 /**
  * Downloads view-once media through an injected media port. One
@@ -1900,6 +1904,15 @@ export interface RecentMessageStoreOptions {
 	/** How long a remembered message stays recoverable, in ms. Defaults to 24 hours (D-1709-A). */
 	ttlMs?: number
 	now?: () => number
+	/**
+	 * HB-982 addendum 181: aggregate retained-byte budget.
+	 * The capacity bound alone retained 50 copies of 1M
+	 * chars — per-entry copies are bounded, the aggregate
+	 * was not. Defaults to 32 MiB; the newest entry is
+	 * always retained, so one entry past the budget (the
+	 * copy bound caps it at 16 MiB) still recovers.
+	 */
+	maxBytes?: number
 }
 
 const DEFAULT_RECENT_CAPACITY = 3000
@@ -1910,6 +1923,62 @@ const DEFAULT_RECENT_TTL_MS = 24 * 60 * 60 * 1000
 // (invariant A). 100.000 entries is far past the recorded
 // 3000 default; a year of TTL is past any recovery window.
 const MAX_RECENT_CAPACITY = 100_000
+/** HB-982 addendum 181: default aggregate byte budget; the ceiling mirrors the send queue's retained-byte bound class. */
+const DEFAULT_RECENT_MAX_BYTES = 32 * 1024 * 1024
+const MAX_RECENT_MAX_BYTES = 256 * 1024 * 1024
+
+/**
+ * HB-982 addendum 181: retained-byte estimate of one stored
+ * copy — strings charge their length, byte fields their
+ * true length, every other node a fixed overhead (the send
+ * queue's charging, fix1298). Copies are plain bounded
+ * data, so the walk terminates; shared references charge
+ * once.
+ */
+const recentEntryBytesOf = (message: StoredMessage): number => {
+	let total = 0
+	const seen = new Set<object>()
+	const walk = (value: unknown): void => {
+		if (typeof value === 'string') {
+			total += value.length + 16
+			return
+		}
+
+		if (value === null || typeof value !== 'object') {
+			total += 16
+			return
+		}
+
+		if (seen.has(value)) {
+			return
+		}
+
+		seen.add(value)
+		total += 16
+		if (isBytes(value)) {
+			const byteLength = trueByteLength(value)
+			total += byteLength > 0 ? byteLength : 0
+			return
+		}
+
+		try {
+			if (Array.isArray(value)) {
+				for (const item of value) {
+					walk(item)
+				}
+			} else {
+				for (const item of Object.values(value)) {
+					walk(item)
+				}
+			}
+		} catch {
+			// A copy that cannot be walked charges what was measured before the throw.
+		}
+	}
+
+	walk(message)
+	return total
+}
 const MAX_RECENT_TTL_MS = 366 * 24 * 60 * 60 * 1000
 
 /**
@@ -1921,7 +1990,10 @@ const MAX_RECENT_TTL_MS = 366 * 24 * 60 * 60 * 1000
  * module-level state.
  */
 export class RecentMessageStore {
-	private readonly entries = new Map<string, { message: StoredMessage; storedAt: number }>()
+	private readonly entries = new Map<string, { message: StoredMessage; storedAt: number; bytes: number }>()
+	/** HB-982 addendum 181: the running aggregate the byte budget judges. */
+	private retainedBytesTotal = 0
+	private readonly maxBytes: number
 	private readonly capacity: number
 	private readonly ttlMs: number
 	private readonly now: () => number
@@ -1953,10 +2025,12 @@ export class RecentMessageStore {
 		let capacityInput: number | undefined
 		let ttlMsInput: number | undefined
 		let nowInput: RecentMessageStoreOptions['now']
+		let maxBytesInput: number | undefined
 		try {
 			capacityInput = options.capacity
 			ttlMsInput = options.ttlMs
 			nowInput = options.now
+			maxBytesInput = options.maxBytes
 		} catch {
 			fail('recent-store-invalid-options', 'RecentMessageStore options could not be read')
 		}
@@ -1979,7 +2053,17 @@ export class RecentMessageStore {
 			fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied')
 		}
 
+		// HB-982 addendum 181: the byte budget takes the
+		// capacity discipline — only an absent budget
+		// defaults, and a present one must sit inside the
+		// written ceiling.
+		const maxBytes = maxBytesInput ?? DEFAULT_RECENT_MAX_BYTES
+		if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_RECENT_MAX_BYTES) {
+			fail('recent-store-invalid-options', `RecentMessageStore maxBytes must be a positive safe integer of at most ${MAX_RECENT_MAX_BYTES}`, { maxBytes })
+		}
+
 		this.capacity = capacity
+		this.maxBytes = maxBytes
 		this.ttlMs = ttlMs
 		this.now = nowInput ?? Date.now
 	}
@@ -2107,8 +2191,10 @@ export class RecentMessageStore {
 			fail('recent-store-disposed', 'this RecentMessageStore has been disposed')
 		}
 		const key = RecentMessageStore.keyOf(chatId as string, id as string)
-		this.entries.delete(key)
-		this.entries.set(key, { message: copy, storedAt })
+		this.dropEntry(key)
+		const entryBytes = recentEntryBytesOf(copy)
+		this.retainedBytesTotal += entryBytes
+		this.entries.set(key, { message: copy, storedAt, bytes: entryBytes })
 		// HB-676 addendum 119: the prune runs on the same
 		// clock reading that stamped the entry — a second
 		// reading that threw left the entry installed past
@@ -2147,7 +2233,7 @@ export class RecentMessageStore {
 		// retaining view-once credentials for decades.
 		const ageMs = this.clockNow() - entry.storedAt
 		if (ageMs < 0 || ageMs > this.ttlMs) {
-			this.entries.delete(key)
+			this.dropEntry(key)
 			return undefined
 		}
 
@@ -2164,6 +2250,16 @@ export class RecentMessageStore {
 
 	clear(): void {
 		this.entries.clear()
+		this.retainedBytesTotal = 0
+	}
+
+	/** HB-982 addendum 181: drop one entry and release its byte charge. */
+	private dropEntry(key: string): void {
+		const entry = this.entries.get(key)
+		if (entry !== undefined) {
+			this.entries.delete(key)
+			this.retainedBytesTotal -= entry.bytes
+		}
 	}
 
 	/**
@@ -2196,17 +2292,23 @@ export class RecentMessageStore {
 		for (const [key, entry] of this.entries) {
 			const ageMs = now - entry.storedAt
 			if (ageMs < 0 || ageMs > this.ttlMs) {
-				this.entries.delete(key)
+				this.dropEntry(key)
 			}
 		}
 
-		while (this.entries.size > this.capacity) {
+		// HB-982 addendum 181: evict least-recently-used
+		// entries until both the capacity and the byte
+		// budget hold; the newest entry is always retained.
+		while (
+			this.entries.size > this.capacity ||
+			(this.retainedBytesTotal > this.maxBytes && this.entries.size > 1)
+		) {
 			const oldest = this.entries.keys().next()
 			if (oldest.done) {
 				break
 			}
 
-			this.entries.delete(oldest.value)
+			this.dropEntry(oldest.value)
 		}
 	}
 

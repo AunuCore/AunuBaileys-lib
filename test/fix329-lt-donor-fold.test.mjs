@@ -356,7 +356,7 @@ test('HB-1035 add.14 facet 3: a landed key share fires the resync; the snapshot 
 		const phone = new EngineSignalProvider()
 		const clientIdentity = await client.session.signal.identityKeyPair()
 		const signed = await client.session.signal.generateSignedPreKey(1)
-		const preKeys = await client.session.signal.generatePreKeys(1, 1)
+		const preKeys = await client.session.signal.generatePreKeys(1001, 1) // HB-976 add.4: the first bundle now publishes the absent-SPK mint at connect, issuing pre-keys 1..N; the rig bundle starts above the issued range.
 		await phone.processPeerBundle('628111.1', {
 			registrationId: await client.session.signal.registrationId(),
 			identityKey: clientIdentity.publicKey,

@@ -8,6 +8,7 @@
 // the moving parts the XX pattern defines, nothing more.
 
 import { safeStringify, SessionError } from '../errors.js'
+import { sliceWellFormed } from '../safe-render.js'
 import { settleThenable } from '../thenable.js'
 import {
 	aesGcmDecrypt,
@@ -173,7 +174,11 @@ const rejectUnknownNoiseKeys = (record: object, known: ReadonlySet<string>, code
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			throw new SessionError(code, `${what} received an unrecognised key: ${safeStringify(key)}`, { key: key.slice(0, 64) })
+			// HB-982 addendum 176: the message echo is capped at 512
+			// well-formed units like every sibling refusal; HB-1018
+			// addendum 122: the 64-unit context cap drops a dangling
+			// surrogate half instead of manufacturing U+FFFD.
+			throw new SessionError(code, `${what} received an unrecognised key: ${sliceWellFormed(safeStringify(key), 512)}`, { key: sliceWellFormed(key, 64) })
 		}
 	}
 }
@@ -384,6 +389,8 @@ export class FrameReassembler {
 	private readonly onPartialFrameTimeout: ((error: SessionError) => void) | undefined
 	private partialTimer: ReturnType<typeof setTimeout> | undefined
 	private expiredError: SessionError | undefined
+	/** HB-527 addendum 6: frames completed by the push that surfaced a parked expiry — that push throws, so its frames wait here for the next push instead of vanishing with the throw. Bounded by MAX_FRAMES_PER_PUSH like one push's output. */
+	private parkedFrames: Uint8Array[] = []
 	private disposed = false
 	/** HB-1023 addendum 1: consecutive zero-length headers dropped since the last complete frame. */
 	private zeroHeaders = 0
@@ -422,11 +429,40 @@ export class FrameReassembler {
 		// here, once, as the same structured error the callback would
 		// have received; the buffer was already dropped at expiry, so
 		// the pushes after this one start from a clean stream.
+		// HB-527 addendum 6: this push's chunk is absorbed and
+		// processed BEFORE the parked error surfaces — throwing
+		// first discarded the very bytes that arrived on the
+		// clean stream, desyncing every later frame. Frames
+		// this chunk completes wait in parkedFrames for the
+		// next push, which returns them ahead of its own.
 		if (this.expiredError) {
 			const error = this.expiredError
 			this.expiredError = undefined
+			const frames = this.pushChunk(chunk)
+			if (this.parkedFrames.length + frames.length > MAX_FRAMES_PER_PUSH) {
+				const awaiting = this.parkedFrames.length + frames.length
+				this.clearBuffer()
+				throw new SessionError('bad-frame', `incoming stream completed more than ${MAX_FRAMES_PER_PUSH} frames awaiting delivery`, {
+					fatal: true,
+					frames: awaiting
+				})
+			}
+
+			this.parkedFrames.push(...frames)
 			throw error
 		}
+
+		const frames = this.pushChunk(chunk)
+		if (this.parkedFrames.length === 0) {
+			return frames
+		}
+
+		const parked = this.parkedFrames
+		this.parkedFrames = []
+		return [...parked, ...frames]
+	}
+
+	private pushChunk(chunk: Uint8Array): Uint8Array[] {
 		// A non-byte chunk from a JS host must fail structured: reading
 		// `.length` off null throws a raw TypeError, and a string would be
 		// silently treated as zero bytes and drop wire data.
@@ -552,6 +588,7 @@ export class FrameReassembler {
 		this.scratchLength = 0
 		this.buffered = 0
 		this.zeroHeaders = 0
+		this.parkedFrames = []
 	}
 
 	/**
@@ -605,7 +642,12 @@ export class FrameReassembler {
 			return
 		}
 
+		// HB-527 addendum 6: frames parked by an earlier
+		// expiry push completed before this partial frame
+		// began — dropping the partial must not drop them.
+		const parked = this.parkedFrames
 		this.clearBuffer()
+		this.parkedFrames = parked
 		const error = new SessionError(
 			'frame-reassembly-timeout',
 			`incoming frame was still incomplete after ${this.partialTimeoutMs}ms; the partial frame was dropped`,

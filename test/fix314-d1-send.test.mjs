@@ -340,7 +340,7 @@ test('HB-993: an automatic scheduled id skips a manually registered id in the sa
 
 // ---- HB-1002 -------------------------------------------------------------------
 
-test('HB-1002: legacy conversion keeps groupStatus / spoiler so the encoder refuses them by name on the default send path', async () => {
+test('HB-1002: legacy conversion keeps groupStatus / spoiler so the send path refuses them by name (group status to a user target is inapplicable since HB-975 add. 87 recorded its wire)', async () => {
 	const buttons = { buttons: { contentText: 'pilih', buttons: [{ buttonId: 'b1', displayText: 'Ya' }], groupStatus: true } }
 	assert.equal(convertLegacyInteractive(buttons).interactive.groupStatus, true)
 	const list = {
@@ -349,12 +349,12 @@ test('HB-1002: legacy conversion keeps groupStatus / spoiler so the encoder refu
 	assert.equal(convertLegacyInteractive(list).interactive.spoiler, true)
 
 	const { port, service } = makeService()
-	await assert.rejects(() => service.send(B_JID, buttons), hasCode('content/group-status-wire-unrecorded'))
+	await assert.rejects(() => service.send(B_JID, buttons), hasCode('messages/invalid-input'))
 	await assert.rejects(
 		() => service.send(B_JID, { buttons: { ...buttons.buttons, groupStatus: undefined, spoiler: true } }),
 		hasCode('content/spoiler-wire-unrecorded')
 	)
-	await assert.rejects(() => service.send(B_JID, { list: { ...list.list, spoiler: undefined, groupStatus: true } }), hasCode('content/group-status-wire-unrecorded'))
+	await assert.rejects(() => service.send(B_JID, { list: { ...list.list, spoiler: undefined, groupStatus: true } }), hasCode('messages/invalid-input'))
 	assert.equal(port.messages().length, 0, 'no converted frame left')
 	service.dispose()
 })

@@ -19,6 +19,19 @@
 // and the 419 NACK. Sending a scheduled stanza to the server stays
 // DEFERRED until its wire shape is recorded.
 //
+// HB-795 addendum 97 (recorded donor form): the SERVER-scheduled
+// conditional reveal seals the message proto with AES-256-GCM under
+// a one-time server-held reveal key and carries the sealed bytes as
+// a secretEncryptedMessage of type SCHEDULED_MESSAGE (secretEncType
+// 3, the recorded D-1475-A layout: encIv and encPayload as separate
+// fields, revealKeyId as remoteKeyId), dispatched with scheduleAt /
+// revealKeyId options. Only conversation/extendedText/image/video
+// content schedules this way; hosted, newsletter, broadcast and bot
+// targets, edits and view-once content are refused. The send-side
+// construction and the parse below allocate exactly that recorded
+// form; the stanza slot that carries scheduleAt to the server is
+// still unrecorded, so dispatch stays with the caller.
+//
 // All state lives in class instances (no module singleton). Every
 // malformed input is rejected at the boundary with a structured
 // KernelError whose code starts with 'scheduled/'. Nothing is
@@ -102,6 +115,22 @@ const isKernelErrorValue = (error: unknown): error is KernelError => {
 		return error instanceof KernelError
 	} catch {
 		return false
+	}
+}
+
+// HB-1004 addendum 347: one host field read under guard — a
+// throwing getter on a schedule input field escaped raw past
+// the structured invalid-input verdict every other malformed
+// field takes.
+const hostRead = <T>(read: () => T, what: string): T => {
+	try {
+		return read()
+	} catch (error) {
+		if (isKernelErrorValue(error)) {
+			throw error
+		}
+
+		return fail('invalid-input', `${what} could not be read (an accessor threw)`)
 	}
 }
 
@@ -564,12 +593,12 @@ export const encodeScheduledMessage = (input: ScheduleMessageInput, revealKey: u
 	// HB-795 addendum 35: the envelope (and its encoded
 	// bytes) carries the canonical chat spelling, so the
 	// firing host never receives a ghost-spelled target.
-	const chatId = canonicalScheduledChatId(reqIdString(record['chatId'], 'scheduled chatId'))
-	const sendAtSeconds = reqSafeInt(record['sendAtSeconds'], 'scheduled sendAtSeconds')
-	const nowSeconds = reqSafeInt(record['nowSeconds'], 'scheduled nowSeconds')
-	const rawContent = record['content']
-	const rawId = record['id']
-	const rawIv = record['iv']
+	const chatId = canonicalScheduledChatId(reqIdString(hostRead(() => record['chatId'], 'schedule input'), 'scheduled chatId'))
+	const sendAtSeconds = reqSafeInt(hostRead(() => record['sendAtSeconds'], 'schedule input'), 'scheduled sendAtSeconds')
+	const nowSeconds = reqSafeInt(hostRead(() => record['nowSeconds'], 'schedule input'), 'scheduled nowSeconds')
+	const rawContent = hostRead(() => record['content'], 'schedule input')
+	const rawId = hostRead(() => record['id'], 'schedule input')
+	const rawIv = hostRead(() => record['iv'], 'schedule input')
 	validateScheduleWindow(chatId, sendAtSeconds, nowSeconds)
 	const content = snapshotPlainValue(rawContent) as ContentInput
 	enforceMediaCap(content)
@@ -690,6 +719,297 @@ export const buildConditionalRevealMessage = (input: ScheduleMessageInput, revea
 	const key = revealKey !== undefined ? requireRevealKey(revealKey) : generateRevealKey()
 	const envelope = encodeScheduledMessage(input, key)
 	return { envelope, revealKey: new Uint8Array(key) }
+}
+
+// ---- server-scheduled conditional reveal (HB-795 addendum 97) ---------------------------------
+
+/** secretEncType of the scheduled-message conditional reveal (recorded, D-1475-A). */
+export const SCHEDULED_SECRET_ENC_TYPE = 3
+
+/** Content kinds the recorded server-scheduled form accepts. */
+export const SERVER_SCHEDULED_CONTENT_KINDS: readonly string[] = ['text', 'extendedText', 'image', 'video']
+
+export interface SealedScheduledMessage {
+	/** The 12-byte GCM IV, carried separately from the payload (recorded layout). */
+	encIv: Uint8Array
+	/** Ciphertext || GCM tag over the message proto bytes. */
+	encPayload: Uint8Array
+}
+
+export interface ServerScheduledInput {
+	chatId: string
+	/** The id the scheduled message will carry; named in the reveal's target key. */
+	messageId: string
+	content: ContentInput
+	/** Absolute dispatch time, unix seconds (the recorded scheduleAt option). */
+	scheduleAtSeconds: number
+	/** The caller's current time, unix seconds — the window is validated against it. */
+	nowSeconds: number
+	/** The one-time reveal key the server will hold; minted fresh when absent. */
+	revealKey?: Uint8Array
+	/** The reveal key's id (the recorded revealKeyId option), carried as remoteKeyId. */
+	revealKeyId: string
+	/** Fixed IV for the seal, for golden vectors and tests. */
+	iv?: Uint8Array
+}
+
+export interface ServerScheduledMessage {
+	/** The secretEncryptedMessage content to send (secretEncType 3). */
+	content: ContentInput
+	scheduleAtSeconds: number
+	revealKeyId: string
+	/** The reveal key: hand it to the server side, never embed it in the message. */
+	revealKey: Uint8Array
+}
+
+export interface OpenedServerScheduledMessage {
+	content: ContentInput
+	revealKeyId?: string
+	targetMessageKey: { chat: string; id: string; fromMe: boolean; participant?: string }
+}
+
+/**
+ * The recorded server-scheduled content gate (HB-795
+ * addendum 97): only conversation/extendedText/image/video
+ * schedule; edits and view-once content are refused by
+ * name before any sealing, because the server reveals the
+ * sealed proto verbatim and neither shape survives that
+ * reveal honestly.
+ */
+const assertServerSchedulableContent = (content: ContentInput): void => {
+	let kind = ''
+	try {
+		kind = contentKindOf(content)
+	} catch {
+		fail('invalid-input', 'server-scheduled content must be a readable content value')
+	}
+
+	if (!SERVER_SCHEDULED_CONTENT_KINDS.includes(kind as string)) {
+		fail('unsupported-content', `server-scheduled messages carry only text, extendedText, image or video content, got "${kind}"`, { kind })
+	}
+
+	const inner = (content as Record<string, unknown>)[kind as string]
+	if (isRecord(inner)) {
+		let viewOnce: unknown
+		try {
+			viewOnce = inner['viewOnce']
+		} catch {
+			fail('invalid-input', 'server-scheduled content could not be read (an accessor threw)')
+		}
+
+		if (viewOnce === true) {
+			fail('unsupported-content', 'view-once content cannot be server-scheduled', { kind })
+		}
+	}
+}
+
+/**
+ * The recorded server-scheduled target gate (HB-795
+ * addendum 97): hosted, newsletter, broadcast and bot
+ * targets are refused — the server-held reveal dispatches
+ * to chats and groups only. The local surface's newsletter
+ * window (D-1481-B) is a separate recorded form and is
+ * not widened by this gate.
+ */
+const assertServerSchedulableTarget = (chatId: string): void => {
+	const parsed = parseJid(chatId)
+	if (parsed !== undefined && (parsed.server === 'hosted' || parsed.server === 'hosted.lid')) {
+		fail('invalid-target', 'server-scheduled messages refuse hosted targets', { chatId })
+	}
+
+	const kind = classifyAddress(chatId)
+	if (kind === 'newsletter' || kind === 'broadcast' || kind === 'other') {
+		fail('invalid-target', `server-scheduled messages need a chat or group target, got address kind "${kind}"`, { chatId })
+	}
+
+	scheduledTargetKindOf(chatId)
+}
+
+/**
+ * Seal one schedulable content value under a reveal key
+ * (HB-795 addendum 97): AES-256-GCM over the tree message
+ * proto bytes, with the IV and the ciphertext||tag as
+ * separate fields — the recorded secretEncryptedMessage
+ * layout, unlike the local envelope's IV-prepended form.
+ */
+export const sealScheduledMessage = (content: ContentInput, revealKey: unknown, options: EncryptWithRevealKeyOptions = {}): SealedScheduledMessage => {
+	if (options === null || typeof options !== 'object') {
+		fail('invalid-input', 'sealScheduledMessage options must be an object when supplied')
+	}
+
+	const key = requireRevealKey(revealKey)
+	const snapshot = snapshotPlainValue(content) as ContentInput
+	assertServerSchedulableContent(snapshot)
+	const protoBytes = buildMessageProto(snapshot)
+	const suppliedIv: unknown = options.iv
+	let iv: Uint8Array
+	if (suppliedIv !== undefined) {
+		if (!isBytes(suppliedIv) || intrinsicByteLength(suppliedIv) !== GCM_IV_LENGTH) {
+			fail('reveal-iv-invalid', `a supplied reveal IV must be exactly ${GCM_IV_LENGTH} bytes`, {
+				length: isBytes(suppliedIv) ? intrinsicByteLength(suppliedIv) : -1
+			})
+		}
+
+		iv = copyIntrinsicBytes(suppliedIv as Uint8Array)
+	} else {
+		iv = new Uint8Array(randomBytes(GCM_IV_LENGTH))
+	}
+
+	const cipher = createCipheriv('aes-256-gcm', Buffer.from(new Uint8Array(key)), Buffer.from(iv))
+	const body = Buffer.concat([cipher.update(Buffer.from(new Uint8Array(protoBytes))), cipher.final()])
+	const tag = cipher.getAuthTag()
+	const encPayload = new Uint8Array(body.length + tag.length)
+	encPayload.set(new Uint8Array(body), 0)
+	encPayload.set(new Uint8Array(tag), body.length)
+	return { encIv: iv, encPayload }
+}
+
+/**
+ * Open one sealed scheduled payload with its reveal key
+ * (HB-795 addendum 97). A wrong key or tampered bytes
+ * fail the GCM authentication as one structured error;
+ * the opened proto decodes through the tree parser.
+ */
+export const openScheduledMessage = (sealed: unknown, revealKey: unknown): ContentInput => {
+	const key = requireRevealKey(revealKey)
+	if (!isRecord(sealed)) {
+		fail('invalid-input', 'a sealed scheduled message must be an object carrying encIv and encPayload')
+	}
+
+	const encIv = hostRead(() => (sealed as Record<string, unknown>)['encIv'], 'sealed scheduled message')
+	const encPayload = hostRead(() => (sealed as Record<string, unknown>)['encPayload'], 'sealed scheduled message')
+	if (!isBytes(encIv) || intrinsicByteLength(encIv) !== GCM_IV_LENGTH) {
+		fail('reveal-iv-invalid', `a sealed scheduled message carries a ${GCM_IV_LENGTH}-byte encIv`)
+	}
+
+	if (!isBytes(encPayload) || intrinsicByteLength(encPayload) <= GCM_TAG_LENGTH) {
+		fail('reveal-decrypt-failed', 'a sealed scheduled payload must carry a ciphertext and a GCM tag')
+	}
+
+	const payloadBytes = copyIntrinsicBytes(encPayload as Uint8Array)
+	const tag = payloadBytes.subarray(payloadBytes.length - GCM_TAG_LENGTH)
+	const body = payloadBytes.subarray(0, payloadBytes.length - GCM_TAG_LENGTH)
+	let protoBytes: Uint8Array
+	try {
+		const decipher = createDecipheriv('aes-256-gcm', Buffer.from(key), Buffer.from(copyIntrinsicBytes(encIv as Uint8Array)))
+		decipher.setAuthTag(Buffer.from(tag))
+		protoBytes = new Uint8Array(Buffer.concat([decipher.update(Buffer.from(body)), decipher.final()]))
+	} catch {
+		return fail('reveal-decrypt-failed', 'sealed scheduled payload authentication failed (wrong key or tampered bytes)')
+	}
+
+	try {
+		return parseMessageProto(protoBytes).content
+	} catch (err) {
+		return fail('invalid-envelope', 'the opened scheduled payload did not decode as a message', {
+			cause: isKernelErrorValue(err) ? (safeErrorCode(err) ?? 'unknown') : 'unknown'
+		})
+	}
+}
+
+/**
+ * Build one server-scheduled conditional-reveal message
+ * (HB-795 addendum 97): the content seals under the
+ * one-time reveal key and leaves as a
+ * secretEncryptedMessage of type SCHEDULED_MESSAGE
+ * naming the scheduled message's own key and the reveal
+ * key id. Window, target and content gates run before
+ * any sealing. The dispatch stanza slot for scheduleAt
+ * is unrecorded — the caller carries scheduleAtSeconds /
+ * revealKeyId to the server side it owns.
+ */
+export const buildServerScheduledMessage = (input: ServerScheduledInput): ServerScheduledMessage => {
+	const record = reqRecord(input, 'server-scheduled input')
+	// The target gate judges the caller's spelling: the
+	// canonical fold maps hosted onto its plain twin, and
+	// the recorded refusal names the hosted form itself.
+	const rawChatId = reqIdString(hostRead(() => record['chatId'], 'server-scheduled input'), 'server-scheduled chatId')
+	assertServerSchedulableTarget(rawChatId)
+	const chatId = canonicalScheduledChatId(rawChatId)
+	const messageId = reqIdString(hostRead(() => record['messageId'], 'server-scheduled input'), 'server-scheduled messageId')
+	const scheduleAtSeconds = reqSafeInt(hostRead(() => record['scheduleAtSeconds'], 'server-scheduled input'), 'server-scheduled scheduleAtSeconds')
+	const nowSeconds = reqSafeInt(hostRead(() => record['nowSeconds'], 'server-scheduled input'), 'server-scheduled nowSeconds')
+	const revealKeyId = reqIdString(hostRead(() => record['revealKeyId'], 'server-scheduled input'), 'server-scheduled revealKeyId')
+	const rawContent = hostRead(() => record['content'], 'server-scheduled input')
+	const rawKey = hostRead(() => record['revealKey'], 'server-scheduled input')
+	const rawIv = hostRead(() => record['iv'], 'server-scheduled input')
+	validateScheduleWindow(chatId, scheduleAtSeconds, nowSeconds)
+	const key = rawKey !== undefined ? requireRevealKey(rawKey) : generateRevealKey()
+	const sealed = sealScheduledMessage(rawContent as ContentInput, key, {
+		...(rawIv !== undefined ? { iv: rawIv as Uint8Array } : {})
+	})
+	return {
+		content: {
+			secretEncryptedMessage: {
+				targetMessageKey: { chat: chatId, id: messageId, fromMe: true },
+				encPayload: sealed.encPayload,
+				encIv: sealed.encIv,
+				secretEncType: SCHEDULED_SECRET_ENC_TYPE,
+				remoteKeyId: revealKeyId
+			}
+		},
+		scheduleAtSeconds,
+		revealKeyId,
+		revealKey: new Uint8Array(key)
+	}
+}
+
+/**
+ * Parse one received server-scheduled conditional reveal
+ * (HB-795 addendum 97): the content must be a
+ * secretEncryptedMessage of type SCHEDULED_MESSAGE
+ * carrying its encIv/encPayload; the reveal key opens it
+ * to the scheduled content. Any other shape refuses
+ * structurally — a type-2 edit add-on is not a scheduled
+ * reveal and must not open through this surface.
+ */
+export const parseServerScheduledMessage = (content: unknown, revealKey: unknown): OpenedServerScheduledMessage => {
+	if (!isRecord(content)) {
+		fail('invalid-input', 'a server-scheduled reveal must be a content object')
+	}
+
+	const wrapped = hostRead(() => (content as Record<string, unknown>)['secretEncryptedMessage'], 'server-scheduled reveal')
+	if (!isRecord(wrapped)) {
+		fail('invalid-input', 'a server-scheduled reveal carries a secretEncryptedMessage')
+	}
+
+	const node = wrapped as Record<string, unknown>
+	const secretEncType = hostRead(() => node['secretEncType'], 'server-scheduled reveal')
+	if (secretEncType !== SCHEDULED_SECRET_ENC_TYPE) {
+		fail('unsupported-content', 'a server-scheduled reveal states secretEncType 3 (SCHEDULED_MESSAGE)', {
+			secretEncType: typeof secretEncType === 'number' ? secretEncType : -1
+		})
+	}
+
+	const keyRecord = hostRead(() => node['targetMessageKey'], 'server-scheduled reveal')
+	if (!isRecord(keyRecord)) {
+		fail('invalid-input', 'a server-scheduled reveal names its target message key')
+	}
+
+	const key = keyRecord as Record<string, unknown>
+	const chat = hostRead(() => key['chat'], 'server-scheduled reveal')
+	const id = hostRead(() => key['id'], 'server-scheduled reveal')
+	const fromMe = hostRead(() => key['fromMe'], 'server-scheduled reveal')
+	const participant = hostRead(() => key['participant'], 'server-scheduled reveal')
+	if (typeof chat !== 'string' || chat.length === 0 || typeof id !== 'string' || id.length === 0 || typeof fromMe !== 'boolean') {
+		fail('invalid-input', 'a server-scheduled reveal target key states chat, id and fromMe')
+	}
+
+	const remoteKeyId = hostRead(() => node['remoteKeyId'], 'server-scheduled reveal')
+	const opened = openScheduledMessage(
+		{ encIv: hostRead(() => node['encIv'], 'server-scheduled reveal'), encPayload: hostRead(() => node['encPayload'], 'server-scheduled reveal') },
+		revealKey
+	)
+	return {
+		content: opened,
+		...(typeof remoteKeyId === 'string' && remoteKeyId.length > 0 ? { revealKeyId: remoteKeyId } : {}),
+		targetMessageKey: {
+			chat: chat as string,
+			id: id as string,
+			fromMe: fromMe as boolean,
+			...(typeof participant === 'string' && participant.length > 0 ? { participant } : {})
+		}
+	}
 }
 
 // ---- meta node + unschedule descriptor (local shapes) ---------------------------------------

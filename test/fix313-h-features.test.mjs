@@ -127,8 +127,10 @@ test('D-2387-A: withGroupStatus marks content at the object level without mutati
 	assert.equal(groupStatusOf(original), false)
 })
 
-test('D-2387-A: the byte builder refuses a group-status-marked value by name (field number unrecorded)', () => {
-	assert.throws(() => buildMessageProto({ extendedText: { text: 'halo grup', groupStatus: true } }), hasCode('content/group-status-wire-unrecorded'))
+test('D-2387-A: the byte builder encodes a group-status-marked value (field 66/103 recorded, HB-795 addendum 87)', () => {
+	// The PARTIAL refusal this test once pinned is closed:
+	// the recorded wire encodes instead of refusing.
+	assert.ok(buildMessageProto({ extendedText: { text: 'halo grup', groupStatus: true } }).length > 0)
 	assert.throws(() => buildMessageProto({ extendedText: { text: 'halo grup', groupStatus: 'yes' } }), hasCode('content/invalid-group-status'))
 	// Unmarked content still builds normally.
 	assert.ok(buildMessageProto({ extendedText: { text: 'halo grup' } }).length > 0)

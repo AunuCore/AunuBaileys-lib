@@ -64,8 +64,11 @@ test('item 25: inbound presence from hosted peers emits', () => {
 	port.emitNode('presence', node('presence', { from: '628222@hosted' }))
 	port.emitNode('presence', node('presence', { from: '628333@hosted.lid', type: 'unavailable', last: '1700000000' }))
 	assert.equal(events.length, 2)
-	assert.equal(events[0].id, '628222@hosted')
-	assert.equal(events[1].id, '628333@hosted.lid')
+	// HB-752 addendum 6 (fix1374) supersedes the emit
+	// spelling: hosted peers still emit, under the folded
+	// plain class id, so one peer keys one host slot.
+	assert.equal(events[0].id, '628222@s.whatsapp.net')
+	assert.equal(events[1].id, '628333@lid')
 	presence.dispose()
 })
 
@@ -74,7 +77,7 @@ test('item 25: a group chatstate naming a hosted participant emits', () => {
 	port.emitNode('chatstate', node('chatstate', { from: '120363000000000002@g.us', participant: '628222@hosted.lid' }, [node('composing')]))
 	assert.equal(events.length, 1)
 	assert.equal(events[0].id, '120363000000000002@g.us')
-	assert.ok(events[0].presences['628222@hosted.lid'])
+	assert.ok(events[0].presences['628222@lid'])
 	presence.dispose()
 })
 

@@ -127,7 +127,7 @@ const startPhoneRig = async (serviceOptions = {}) => {
 	})
 	service.start()
 	const phone = new EngineSignalProvider()
-	await phone.processPeerBundle('628111.1', await bundleFor(client.session.signal))
+	await phone.processPeerBundle('628111.1', await bundleFor(client.session.signal, 1001))
 	return { rig, client, service, phone }
 }
 
@@ -218,7 +218,7 @@ test('HB-1035 add.14 facet 1: a peer-sent history chunk draws the delivery recei
 	const { rig, client, service } = await startPhoneRig()
 	try {
 		const peer = new EngineSignalProvider()
-		await peer.processPeerBundle('628111.1', await bundleFor(client.session.signal, 7))
+		await peer.processPeerBundle('628111.1', await bundleFor(client.session.signal, 1007))
 		await pushEncrypted(rig, peer, '628111.1', PEER_JID, 'HIST-4', historyProtoBytes())
 		await waitFor(() => histSyncFor(rig, 'HIST-4') !== undefined, 'hist_sync receipt at the rig')
 		const receipts = receiptsFor(rig, 'HIST-4')
@@ -238,7 +238,7 @@ test('HB-1035 add.14 facet 1: an ordinary text message draws no hist_sync receip
 	const { rig, client, service, phone } = await startPhoneRig()
 	try {
 		const peer = new EngineSignalProvider()
-		await peer.processPeerBundle('628111.1', await bundleFor(client.session.signal, 9))
+		await peer.processPeerBundle('628111.1', await bundleFor(client.session.signal, 1009))
 		await pushEncrypted(rig, peer, '628111.1', PEER_JID, 'TEXT-1', buildOutgoing({ text: 'halo' }).protoBytes)
 		await waitFor(() => receiptsFor(rig, 'TEXT-1').length === 1, 'delivery receipt at the rig')
 		await new Promise((resolve) => setTimeout(resolve, 300))

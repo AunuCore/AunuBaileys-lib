@@ -16,12 +16,12 @@
 
 import type { TypedBus } from '../bus/bus.js'
 import type { SessionPort } from '../client/client.js'
-import { classifyAddress } from '../identity/identity.js'
+import { classifyAddress, foldedUserServer, userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { MEMBER_TAG_APPDATA_VALUE } from '../kernel/codec/tokens.js'
 import { KernelError } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
 import { APP_STATE_COLLECTIONS } from './appstate.js'
 import type { ServiceEventMap } from './events-config.js'
@@ -410,8 +410,14 @@ const participantIdentitiesOf = (entry: BinaryNode): string[] | undefined => {
 	const lid = lidCandidate !== undefined && primaryIsLid && lidCandidate.split('@')[0] !== primaryUser ? undefined : lidCandidate
 	const jidForm = canonicalUserAddressOf(attrOf(entry, 'jid'), ['user-pn', 'user-lid'])
 	const identities: string[] = []
+	// HB-795 addendum 77: the identity forms dedupe by
+	// the folded class+userpart key — the primary's
+	// hosted twin stated as its own form is the same
+	// identity, and the first stated form stays first.
+	const seenIdentityKeys = new Set<string>()
 	for (const identity of [primary, phoneNumber, lid, jidForm]) {
-		if (identity !== undefined && !identities.includes(identity)) {
+		if (identity !== undefined && !seenIdentityKeys.has(userIdentityKeyOf(identity))) {
+			seenIdentityKeys.add(userIdentityKeyOf(identity))
 			identities.push(identity)
 		}
 	}
@@ -667,7 +673,7 @@ export class NotificationsService implements DomainService {
 
 		for (const key of optionKeys) {
 			if (key !== 'onAppStateDirty' && key !== 'onDevicesUpdate' && key !== 'onPreKeyCountLow' && key !== 'onDisappearingMode') {
-				throw new KernelError('service/invalid-request', `NotificationsService options received an unrecognised key: ${key}`, { key })
+				throw new KernelError('service/invalid-request', `NotificationsService options received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 			}
 		}
 
@@ -1132,9 +1138,13 @@ export class NotificationsService implements DomainService {
 						continue
 					}
 					const identities = participantIdentitiesOf(entry)
-					if (identities !== undefined && !identities.some((identity) => lastParticipantAction.get(identity) === childTag)) {
+					// HB-795 addendum 77: the dedupe keys fold
+					// the hosted class — the same person
+					// stated plain and hosted in one stanza
+					// emits once, under the first stated form.
+					if (identities !== undefined && !identities.some((identity) => lastParticipantAction.get(userIdentityKeyOf(identity)) === childTag)) {
 						for (const identity of identities) {
-							lastParticipantAction.set(identity, childTag)
+							lastParticipantAction.set(userIdentityKeyOf(identity), childTag)
 						}
 
 						participants.push(identities[0] as string)
@@ -1167,9 +1177,9 @@ export class NotificationsService implements DomainService {
 						continue
 					}
 					const identities = participantIdentitiesOf(entry)
-					if (identities !== undefined && !identities.some((identity) => lastParticipantAction.get(identity) === 'modify')) {
+					if (identities !== undefined && !identities.some((identity) => lastParticipantAction.get(userIdentityKeyOf(identity)) === 'modify')) {
 						for (const identity of identities) {
-							lastParticipantAction.set(identity, 'modify')
+							lastParticipantAction.set(userIdentityKeyOf(identity), 'modify')
 						}
 
 						participants.push(identities[0] as string)
@@ -2255,8 +2265,16 @@ export class NotificationsService implements DomainService {
 		// same-userpart device on a foreign domain (a
 		// newsletter's, a group's) ride in — the device's
 		// server must be the sender's server too.
+		// HB-657 addendum 11: verbatim server equality was
+		// one step too strict — a hosted account mixes a
+		// plain primary device with hosted companions, and
+		// each spelling's sender discarded the other
+		// spelling's devices. The binding is class
+		// equality (classifyAddress) plus the userpart: a
+		// foreign domain still refuses, a same-class twin
+		// binds.
 		const senderUser = canonicalUserPart(from)
-		const senderServer = parseJid(from)?.server
+		const senderClass = classifyAddress(from)
 		// HB-849 addendum 9: the callback user rode
 		// verbatim — a device-suffixed sender keyed the
 		// host's device cache under a ghost identity.
@@ -2330,16 +2348,25 @@ export class NotificationsService implements DomainService {
 					parsedDevice === undefined || deviceIndex > 0xffff
 						? undefined
 						: `${canonicalUserPart(jid as string)}${deviceIndex > 0 ? `:${deviceIndex}` : ''}@${parsedDevice.server}`
+				// HB-657 addendum 11: the stated device form
+				// is what the callback carries; only the
+				// dedupe key folds the hosted class, so one
+				// device stated in both spellings lists once.
+				const deviceDedupeKey =
+					parsedDevice === undefined || deviceIndex > 0xffff
+						? undefined
+						: `${canonicalUserPart(jid as string)}${deviceIndex > 0 ? `:${deviceIndex}` : ''}@${foldedUserServer(parsedDevice.server)}`
 				if (
 					isNonBlankId(jid) &&
 					senderUser !== undefined &&
 					parsedDevice !== undefined &&
-					parsedDevice.server === senderServer &&
+					classifyAddress(jid) === senderClass &&
 					canonicalUserPart(jid) === senderUser &&
 					deviceKey !== undefined &&
-					!seenDevices.has(deviceKey)
+					deviceDedupeKey !== undefined &&
+					!seenDevices.has(deviceDedupeKey)
 				) {
-					seenDevices.add(deviceKey)
+					seenDevices.add(deviceDedupeKey)
 					devices.push(deviceKey)
 				}
 			}

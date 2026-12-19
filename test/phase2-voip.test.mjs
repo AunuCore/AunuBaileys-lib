@@ -395,7 +395,11 @@ test('voice: malformed engine output and engine failures are structured', async 
 // ---- D-1488-C: username format guard ------------------------------------------------------------------
 
 test('username: local format guard accepts structural names and rejects the rest structurally', () => {
-	assert.deepEqual(validateUsernameFormat('aunu.core_1-x'), { username: 'aunu.core_1-x', ruleset: 'local' })
+	assert.deepEqual(validateUsernameFormat('aunu.core_1'), { username: 'aunu.core_1', ruleset: 'local' })
+	// HB-795 addendum 94: the recorded alphabet has no hyphen and needs 4+ chars with a leading letter.
+	assert.throws(() => validateUsernameFormat('aunu.core_1-x'), isCode('username/invalid-format'))
+	assert.throws(() => validateUsernameFormat('abc'), isCode('username/invalid-format'))
+	assert.throws(() => validateUsernameFormat('1abc'), isCode('username/invalid-format'))
 	assert.deepEqual(validateUsernameFormat('  padded.name  '), { username: 'padded.name', ruleset: 'local' })
 	assert.throws(() => validateUsernameFormat(''), isCode('username/invalid-format'))
 	assert.throws(() => validateUsernameFormat('has space'), isCode('username/invalid-format'))
@@ -414,7 +418,7 @@ test('username: local format guard accepts structural names and rejects the rest
 // bare-token reading — the donor encoder addresses the server
 // with the JID-pair form (fix320-server-jid, fix325).
 const USYNC_USERNAME_GOLDEN =
-	'00f8081911fa000304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103'
+	'00f8081911fa000304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f803250476f80271f801f8030e0cfaff0362811103'
 
 test('username: query node golden vector matches the recorded usync pattern bytes', () => {
 	const built = buildUsernameQueryNode([PEER], { sid: '0123456789abcdef' })
@@ -434,7 +438,7 @@ const usernameReply = (entries) =>
 				'list',
 				{},
 				entries.map(([jid, username]) =>
-					node('user', { jid }, username === undefined ? [] : [node('username', {}, username)])
+					node('user', { jid }, username === undefined ? [] : [node('contact', { username })])
 				)
 			)
 		])
@@ -456,7 +460,9 @@ test('username: service queries over the recorded usync shape and parses per-use
 	// The wire node rides the recorded usync shape with the injected sid.
 	assert.equal(port.queries[0].attrs.xmlns, 'usync')
 	assert.equal(port.queries[0].content[0].attrs.sid, '0123456789abcdef')
-	assert.equal(port.queries[0].content[0].content[0].content[0].tag, 'username')
+	// HB-795 addendum 94: the recorded protocol element is <contact type="lid"/>.
+	assert.equal(port.queries[0].content[0].content[0].content[0].tag, 'contact')
+	assert.equal(port.queries[0].content[0].content[0].content[0].attrs.type, 'lid')
 
 	const single = await service.queryUsername(PEER)
 	assert.deepEqual(single, { jid: PEER, username: 'aunu.core' })

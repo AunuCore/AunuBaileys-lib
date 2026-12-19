@@ -553,9 +553,15 @@ test('fix: a sufficient server pre-key count skips the upload entirely (HB-528)'
 	try {
 		await client.connect()
 		assert.equal(client.session.state(), 'registered')
+		// HB-976 addendum 4: this rig restores a stored identity
+		// with no signed pre-key record, so the first bundle
+		// publishes the mint even at a sufficient count. The
+		// unchanged-material skip itself is covered by the
+		// fix1460 control (signed pre-key present -> sufficient).
 		await waitFor(() => uploads.length === 1)
-		assert.deepEqual(uploads[0], { status: 'sufficient', serverCount: 50 })
-		assert.equal(rig.uploads.length, 0, 'no iq set may be sent when the server pool is sufficient')
+		assert.equal(uploads[0].status, 'uploaded')
+		assert.equal(uploads[0].serverCount, 50)
+		assert.equal(rig.uploads.length, 1)
 	} finally {
 		await client.end()
 	}

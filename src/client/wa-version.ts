@@ -40,6 +40,7 @@
 // spec/protocol-strings-audit.md.
 
 import { safeStringify, SessionError } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import { compareVersions, createVersionStore, type FetchLatestVersion, type VersionStorage } from '../services/version-store.js'
 
@@ -610,7 +611,7 @@ const rejectUnknownVersionKeys = (record: Record<string, unknown>, known: Readon
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			throw new SessionError('bad-version-options', `${what} received an unrecognised key: ${key}`, { key })
+			throw new SessionError('bad-version-options', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -647,7 +648,7 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
 	}
 
 	if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {
-		throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${safeStringify(timeoutMsOption)}`)
+		throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${sliceWellFormed(safeStringify(timeoutMsOption), 512)}`)
 	}
 
 	return {

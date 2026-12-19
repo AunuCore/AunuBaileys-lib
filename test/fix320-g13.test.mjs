@@ -163,7 +163,6 @@ test('HB-974 add. 4: a photo-reaction descriptor the encoder refuses on context 
 	const patches = [
 		['spoiler true', { spoiler: true }],
 		['empty mention', { mentions: [''] }],
-		['groupStatus true', { groupStatus: true }],
 		['forwardedNewsletter present', { forwardedNewsletter: { newsletterJid: CHANNEL, newsletterName: 'Kanal' } }],
 		['malformed quoted', { quoted: { id: '', chat: PEER, sender: PEER } }]
 	]
@@ -194,6 +193,26 @@ test('HB-974 add. 4: a photo-reaction descriptor the encoder refuses on context 
 		)
 		assert.equal(uploads, 2, `${name}: the retry uploads again instead of reusing a poisoned entry`)
 		reactions.dispose()
+	}
+
+	// HB-975 addendum 87 recorded the group-status wire, so a
+	// groupStatus descriptor is no longer encoder-refused: it
+	// encodes, sends and caches like any valid descriptor (the
+	// send layer still refuses it for non-group targets).
+	{
+		let gsUploads = 0
+		const gsReactions = new PhotoReactions({
+			upload: async (bytes) => {
+				gsUploads += 1
+				return { ...goodDescriptor(bytes), groupStatus: true }
+			},
+			send: async (_chat, content) => {
+				buildMessageProto(content)
+			}
+		})
+		assert.equal(await gsReactions.sendStickerReaction({ chat: PEER, id: 'M1' }, minimalWebp()), 1)
+		assert.equal(gsUploads, 1)
+		gsReactions.dispose()
 	}
 
 	// Control: a descriptor with a valid mention encodes, sends and caches once.

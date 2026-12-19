@@ -35,6 +35,7 @@
 
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { snapshotPlainValue } from './content.js'
 import { parseInteropJid } from './interop.js'
@@ -83,7 +84,9 @@ const isKernelErrorValue = (error: unknown): error is KernelError => {
 const safeErrorMessage = (error: unknown): string => {
 	try {
 		const text = error instanceof Error ? error.message : String(error)
-		return typeof text === 'string' ? text.slice(0, 512) : 'unknown error'
+		// HB-1018 addendum 121: cap through the kernel renderer so a
+		// slice between surrogate halves drops whole, never U+FFFD.
+		return typeof text === 'string' ? sliceWellFormed(text, 512) : 'unknown error'
 	} catch {
 		return 'unknown error'
 	}
@@ -337,7 +340,7 @@ const sanitizeGap = (value: unknown, what: string): number => {
 	}
 
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-		fail('send-queue-invalid-options', `${what} must be a non-negative safe integer`, { [what]: safeStringify(value) })
+		fail('send-queue-invalid-options', `${what} must be a non-negative safe integer`, { [what]: sliceWellFormed(safeStringify(value), 512) })
 	}
 
 	return Math.min(MAX_TIMER_MS, value as number)
@@ -349,7 +352,7 @@ const sanitizePerMinute = (value: unknown): number | undefined => {
 	}
 
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_PER_MINUTE_LIMIT) {
-		fail('send-queue-invalid-options', `maxPerMinute must be an integer in 1..${MAX_PER_MINUTE_LIMIT}`, { maxPerMinute: safeStringify(value) })
+		fail('send-queue-invalid-options', `maxPerMinute must be an integer in 1..${MAX_PER_MINUTE_LIMIT}`, { maxPerMinute: sliceWellFormed(safeStringify(value), 512) })
 	}
 
 	return value as number
@@ -367,7 +370,7 @@ const sanitizePortTimeout = (value: unknown): number | undefined => {
 	}
 
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-		fail('send-queue-invalid-options', 'portTimeoutMs must be a positive safe integer', { portTimeoutMs: safeStringify(value) })
+		fail('send-queue-invalid-options', 'portTimeoutMs must be a positive safe integer', { portTimeoutMs: sliceWellFormed(safeStringify(value), 512) })
 	}
 
 	return Math.min(MAX_TIMER_MS, value as number)
@@ -383,7 +386,7 @@ const sanitizeQueueSize = (value: unknown): number => {
 
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_SIZE_LIMIT) {
 		fail('send-queue-invalid-options', `maxQueueSize must be an integer in 1..${MAX_QUEUE_SIZE_LIMIT}`, {
-			maxQueueSize: safeStringify(value)
+			maxQueueSize: sliceWellFormed(safeStringify(value), 512)
 		})
 	}
 
@@ -406,7 +409,7 @@ const sanitizeQueueBytes = (value: unknown): number => {
 
 	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_BYTES_LIMIT) {
 		fail('send-queue-invalid-options', `maxQueueBytes must be an integer in 1..${MAX_QUEUE_BYTES_LIMIT}`, {
-			maxQueueBytes: safeStringify(value)
+			maxQueueBytes: sliceWellFormed(safeStringify(value), 512)
 		})
 	}
 

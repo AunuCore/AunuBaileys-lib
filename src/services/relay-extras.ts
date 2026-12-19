@@ -16,7 +16,7 @@
 import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
-import { hasLoneSurrogate, safeErrorCode } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, safeErrorCode, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { buildOutgoing, snapshotPlainValue } from './content.js'
 import { parseInteropJid } from './interop.js'
@@ -44,6 +44,25 @@ const contentFail = (code: string, message: string, context?: Record<string, unk
 const isArrayValue = (value: unknown): value is unknown[] => {
 	try {
 		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// HB-1004 addendum 346: typeof alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws — a dead
+// port accepted on typeof reported a misleading port failure
+// where an absent port takes the structured no-port verdict.
+// A function that cannot answer its own prototype is not
+// callable in any usable sense.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
 	} catch {
 		return false
 	}
@@ -321,7 +340,7 @@ const pinSend = <S extends { send: (...args: never[]) => Promise<unknown> }>(sen
 
 	try {
 		const send = (sender as S).send
-		return typeof send === 'function' ? send : undefined
+		return isLiveFunction(send) ? send : undefined
 	} catch {
 		return undefined
 	}
@@ -346,7 +365,10 @@ const actualByteLength = (value: Uint8Array): number =>
 const safeErrorMessage = (error: unknown): string => {
 	try {
 		const text = error instanceof Error ? error.message : String(error)
-		return typeof text === 'string' ? text.slice(0, 512) : 'unknown error'
+		// HB-1018 addendum 116: a raw slice landing between surrogate
+		// halves manufactured a U+FFFD artifact in the echoed cause;
+		// the kernel renderer drops the dangling half instead.
+		return typeof text === 'string' ? sliceWellFormed(text, 512) : 'unknown error'
 	} catch {
 		return 'unknown error'
 	}
@@ -830,7 +852,7 @@ const pinPortMethod = (sender: unknown, method: string): ((...args: never[]) => 
 
 	try {
 		const fn = (sender as Record<string, unknown>)[method]
-		return typeof fn === 'function' ? (fn as (...args: never[]) => Promise<unknown>) : undefined
+		return isLiveFunction(fn) ? (fn as (...args: never[]) => Promise<unknown>) : undefined
 	} catch {
 		return undefined
 	}
@@ -1240,7 +1262,12 @@ export class AudioNormalizer {
 	async normalizeAudio(audioInput: unknown, paramsInput?: AudioNormalizeParams): Promise<AudioNormalizeResult> {
 		const audio = reqAudioBytes(audioInput)
 		const params = validateAudioNormalizeParams(paramsInput)
-		if (this.processor === undefined) {
+		// HB-1004 addendum 346: a revoked callable processor
+		// is no processor — typeof alone let it through to a
+		// processor-failed verdict where an absent processor
+		// takes no-processor. A present non-function keeps
+		// the guarded-call processor-failed verdict.
+		if (this.processor === undefined || (typeof this.processor === 'function' && !isLiveFunction(this.processor))) {
 			return serviceFail(
 				'audio-normalize-no-processor',
 				'no audio normalisation processor is configured: the recorded surface is loudness normalisation, but no processing engine is recorded in this tree, so a processor port must be injected'
@@ -1475,7 +1502,7 @@ export class KeepInChat {
 							)
 					)
 				: undefined
-		if (typeof setKept !== 'function') {
+		if (typeof setKept !== 'function' || !isLiveFunction(setKept)) {
 			return serviceFail(
 				'keep-in-chat-no-port',
 				'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected'

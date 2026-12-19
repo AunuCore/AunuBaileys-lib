@@ -190,6 +190,19 @@ const MAX_STUB_PARAMETERS_SCANNED = 64
 /** HB-982 addendum 57: raw stub entries examined per node — the scanned cap counts string parameters actually tested, so non-string entries ahead of a real stub no longer spend it; this separate budget keeps the scan bounded. */
 const MAX_STUB_PARAMETERS_EXAMINED = 8192
 
+// HB-1004 addendum 343: `Array.isArray` runs a revoked
+// proxy's getPrototypeOf trap and throws — the memo probes
+// below sat outside the stub walk's guard, so the raw throw
+// degraded the whole inspection to message-absent. A value
+// that cannot answer its own shape is not an array here.
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
 /** The unavailable-stub reason a node declares through its stub parameters, when it declares one. fix1273 (HB-982 addendum 167): a descent probe passes its shared budget so the entries this scan examines are charged to it — uncharged, the per-node stub cap multiplied by the descent node cap into tens of millions of iterations inside one inspection. */
 const stubReason = (node: RecordLike, budget?: DescentBudget): MediaDownloadUnavailableReason | undefined => {
 	// HB-1004 addendum 182: the stub read is guarded per field —
@@ -200,7 +213,7 @@ const stubReason = (node: RecordLike, budget?: DescentBudget): MediaDownloadUnav
 	// fix1273: one inspection scans a shared stub array
 	// once — the memo is keyed on the array itself, so
 	// nodes sharing it share the verdict.
-	if (budget !== undefined && Array.isArray(raw) && budget.stubMemo.has(raw)) {
+	if (budget !== undefined && isArrayValue(raw) && budget.stubMemo.has(raw)) {
 		return budget.stubMemo.get(raw)
 	}
 
@@ -258,7 +271,7 @@ const stubReason = (node: RecordLike, budget?: DescentBudget): MediaDownloadUnav
 		}
 	}
 
-	if (budget !== undefined && Array.isArray(raw)) {
+	if (budget !== undefined && isArrayValue(raw)) {
 		budget.stubMemo.set(raw, reason)
 	}
 
@@ -1180,11 +1193,81 @@ const mp4BoxAt = (bytes: Uint8Array, offset: number, limit: number): Mp4Box | un
 	return { type, start: offset + headerLength, end: offset + size }
 }
 
-/** Duration in seconds from an mvhd payload, when it carries a usable timescale. */
-const mp4MvhdDurationSeconds = (bytes: Uint8Array, box: Mp4Box): number | undefined => {
+/** The 2×2 linear part of an ISO-BMFF transformation matrix, signed 16.16 fixed point. */
+interface Mp4Matrix {
+	a: number
+	b: number
+	c: number
+	d: number
+}
+
+const readI32BE = (bytes: Uint8Array, offset: number): number => readU32BE(bytes, offset) | 0
+
+/**
+ * The a/b/c/d entries of the 36-byte matrix at `offset`
+ * (HB-1073 addendum 25). Undefined when the box ends
+ * before the matrix does — a truncated matrix claims
+ * nothing about display orientation.
+ */
+const mp4MatrixAt = (bytes: Uint8Array, offset: number, box: Mp4Box): Mp4Matrix | undefined => {
+	if (offset + 36 > box.end) {
+		return undefined
+	}
+
+	return {
+		a: readI32BE(bytes, offset),
+		b: readI32BE(bytes, offset + 4),
+		c: readI32BE(bytes, offset + 12),
+		d: readI32BE(bytes, offset + 16)
+	}
+}
+
+const MP4_IDENTITY_MATRIX: Mp4Matrix = { a: 65536, b: 0, c: 0, d: 65536 }
+
+/**
+ * Whether movie∘track is an exact axis quarter-turn
+ * (HB-1073 addendum 25): the composition transposes the
+ * display dimensions exactly when its linear part is
+ * (a, d) = (0, 0) with |b| = |c| = 1. The product is
+ * judged in 32.32 fixed point with exact integer
+ * arithmetic, so a near-quarter-turn (a scaled or skewed
+ * matrix) claims no transpose. Any other composition —
+ * identity, 180 degrees, a non-axis matrix — leaves the
+ * coded dimensions standing.
+ */
+const mp4CompositionTransposes = (movie: Mp4Matrix, track: Mp4Matrix): boolean => {
+	const ma = BigInt(movie.a)
+	const mb = BigInt(movie.b)
+	const mc = BigInt(movie.c)
+	const md = BigInt(movie.d)
+	const ta = BigInt(track.a)
+	const tb = BigInt(track.b)
+	const tc = BigInt(track.c)
+	const td = BigInt(track.d)
+	const unit = 4294967296n
+	const a = ma * ta + mb * tc
+	const b = ma * tb + mb * td
+	const c = mc * ta + md * tc
+	const d = mc * tb + md * td
+	return a === 0n && d === 0n && (b === unit || b === -unit) && (c === unit || c === -unit)
+}
+
+/**
+ * What an mvhd payload proves: its timescale, its
+ * duration in seconds when the duration field proves
+ * one (a fragmented file lawfully carries 0 here,
+ * HB-1073 addendum 24), and its movie matrix when the
+ * payload reaches it. Undefined when the payload's
+ * version or length names no readable mvhd.
+ */
+const mp4MvhdFacts = (
+	bytes: Uint8Array,
+	box: Mp4Box
+): { timescale: number; durationSeconds?: number; matrix?: Mp4Matrix } | undefined => {
 	const version = bytes[box.start] ?? 0
 	let timescale: number
 	let duration: bigint
+	let matrixOffset: number
 	if (version === 1) {
 		if (box.start + 32 > box.end) {
 			return undefined
@@ -1192,6 +1275,7 @@ const mp4MvhdDurationSeconds = (bytes: Uint8Array, box: Mp4Box): number | undefi
 
 		timescale = readU32BE(bytes, box.start + 20)
 		duration = readU64BE(bytes, box.start + 24)
+		matrixOffset = box.start + 48
 	} else if (version === 0) {
 		if (box.start + 20 > box.end) {
 			return undefined
@@ -1199,16 +1283,55 @@ const mp4MvhdDurationSeconds = (bytes: Uint8Array, box: Mp4Box): number | undefi
 
 		timescale = readU32BE(bytes, box.start + 12)
 		duration = BigInt(readU32BE(bytes, box.start + 16))
+		matrixOffset = box.start + 36
 	} else {
 		return undefined
 	}
 
-	if (timescale <= 0 || duration <= 0n) {
+	if (timescale <= 0) {
 		return undefined
 	}
 
+	const matrix = mp4MatrixAt(bytes, matrixOffset, box)
+	if (duration <= 0n) {
+		return { timescale, ...(matrix !== undefined ? { matrix } : {}) }
+	}
+
 	const seconds = Number(duration) / timescale
-	return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+	return {
+		timescale,
+		...(Number.isFinite(seconds) && seconds > 0 ? { durationSeconds: seconds } : {}),
+		...(matrix !== undefined ? { matrix } : {})
+	}
+}
+
+/**
+ * The fragment duration an mehd payload proves, in mvhd
+ * timescale units (HB-1073 addendum 24): version 0
+ * carries a 32-bit field, version 1 a 64-bit one.
+ * Undefined when the payload is too short, names an
+ * unread version, or proves no positive duration.
+ */
+const mp4MehdFragmentDuration = (bytes: Uint8Array, box: Mp4Box): bigint | undefined => {
+	const version = bytes[box.start] ?? 0
+	let duration: bigint
+	if (version === 1) {
+		if (box.start + 12 > box.end) {
+			return undefined
+		}
+
+		duration = readU64BE(bytes, box.start + 4)
+	} else if (version === 0) {
+		if (box.start + 8 > box.end) {
+			return undefined
+		}
+
+		duration = BigInt(readU32BE(bytes, box.start + 4))
+	} else {
+		return undefined
+	}
+
+	return duration > 0n ? duration : undefined
 }
 
 /**
@@ -1224,22 +1347,28 @@ const mp4MvhdDurationSeconds = (bytes: Uint8Array, box: Mp4Box): number | undefi
  * (past the payload's end on a standard box), so a
  * standard MP4 never yielded dimensions at all.
  */
-const mp4TkhdDimensions = (bytes: Uint8Array, box: Mp4Box): { width: number; height: number } | undefined => {
+const mp4TkhdDimensions = (
+	bytes: Uint8Array,
+	box: Mp4Box
+): { width: number; height: number; matrix: Mp4Matrix } | undefined => {
 	const payloadLength = box.end - box.start
 	const version = bytes[box.start] ?? 0
 	let widthOffset: number
+	let matrixOffset: number
 	if (version === 0) {
 		if (payloadLength < 84) {
 			return undefined
 		}
 
 		widthOffset = box.start + 76
+		matrixOffset = box.start + 40
 	} else if (version === 1) {
 		if (payloadLength < 96) {
 			return undefined
 		}
 
 		widthOffset = box.start + 88
+		matrixOffset = box.start + 52
 	} else {
 		return undefined
 	}
@@ -1258,7 +1387,18 @@ const mp4TkhdDimensions = (bytes: Uint8Array, box: Mp4Box): { width: number; hei
 
 	const width = readU32BE(bytes, widthOffset) >>> 16
 	const height = readU32BE(bytes, widthOffset + 4) >>> 16
-	return width > 0 && height > 0 ? { width, height } : undefined
+	if (width <= 0 || height <= 0) {
+		return undefined
+	}
+
+	// HB-1073 addendum 25: the track matrix rides with the
+	// coded dimensions — the display dimensions are the
+	// movie∘track composition's verdict, judged where the
+	// movie matrix is known. The judged payload length
+	// already reaches the matrix, so it is always readable
+	// here; the identity fallback only names that fact.
+	const matrix = mp4MatrixAt(bytes, matrixOffset, box) ?? MP4_IDENTITY_MATRIX
+	return { width, height, matrix }
 }
 
 /**
@@ -1312,9 +1452,12 @@ const mp4TrackHandler = (bytes: Uint8Array, mdia: Mp4Box, budget: { examined: nu
 
 /**
  * MP4 (ISO-BMFF) metadata from the moov box: duration
- * from mvhd, dimensions from the video track's tkhd
- * (the first track with dimensions when no hdlr names
- * one). Undefined when the bytes carry no usable moov.
+ * from mvhd (the mvex/mehd fragment duration when no
+ * mvhd proves one, HB-1073 addendum 24), display
+ * dimensions from the video track's tkhd under the
+ * movie∘track matrix composition (addendum 25; the
+ * first track with dimensions when no hdlr names one).
+ * Undefined when the bytes carry no usable moov.
  */
 const computeMp4Metadata = (bytes: Uint8Array): { durationSeconds?: number; width?: number; height?: number } | undefined => {
 	const budget = { examined: 0 }
@@ -1344,8 +1487,11 @@ const computeMp4Metadata = (bytes: Uint8Array): { durationSeconds?: number; widt
 	}
 
 	let durationSeconds: number | undefined
-	let fallbackDimensions: { width: number; height: number } | undefined
-	let videoDimensions: { width: number; height: number } | undefined
+	let mvhdTimescale: number | undefined
+	let fragmentDuration: bigint | undefined
+	let movieMatrix: Mp4Matrix | undefined
+	let fallbackDimensions: { width: number; height: number; matrix: Mp4Matrix } | undefined
+	let videoDimensions: { width: number; height: number; matrix: Mp4Matrix } | undefined
 	offset = moov.start
 	while (offset + 8 <= moov.end) {
 		budget.examined += 1
@@ -1373,12 +1519,41 @@ const computeMp4Metadata = (bytes: Uint8Array): { durationSeconds?: number; widt
 			// later mvhd this walk cannot read (a version
 			// outside {0, 1}) must not erase the duration
 			// an earlier readable mvhd already proved.
-			const foundDuration = mp4MvhdDurationSeconds(bytes, box)
-			if (foundDuration !== undefined && durationSeconds === undefined) {
-				durationSeconds = foundDuration
+			const facts = mp4MvhdFacts(bytes, box)
+			if (facts !== undefined) {
+				mvhdTimescale ??= facts.timescale
+				movieMatrix ??= facts.matrix
+				if (facts.durationSeconds !== undefined && durationSeconds === undefined) {
+					durationSeconds = facts.durationSeconds
+				}
+			}
+		} else if (box.type === 'mvex') {
+			// HB-1073 addendum 24: the mehd walk shares the
+			// moov box budget, and a malformed box inside
+			// the mvex stops this walk without erasing
+			// what the moov already proved (addendum 6).
+			// First complete wins: the first mehd proving
+			// a positive fragment duration stands.
+			let mvexOffset = box.start
+			while (mvexOffset + 8 <= box.end) {
+				budget.examined += 1
+				if (budget.examined > MAX_MP4_BOXES_EXAMINED) {
+					break
+				}
+
+				const child = mp4BoxAt(bytes, mvexOffset, box.end)
+				if (child === undefined) {
+					break
+				}
+
+				if (child.type === 'mehd' && fragmentDuration === undefined) {
+					fragmentDuration = mp4MehdFragmentDuration(bytes, child)
+				}
+
+				mvexOffset = child.end
 			}
 		} else if (box.type === 'trak') {
-			let dimensions: { width: number; height: number } | undefined
+			let dimensions: { width: number; height: number; matrix: Mp4Matrix } | undefined
 			// HB-1073 addendum 19: the handler judgement
 			// starts undecided, not 'absent' — a walk
 			// the budget or a malformed box breaks
@@ -1460,14 +1635,41 @@ const computeMp4Metadata = (bytes: Uint8Array): { durationSeconds?: number; widt
 		offset = box.end
 	}
 
+	// HB-1073 addendum 24: mehd answers only when no mvhd
+	// proved a duration — a fragmented file's mvhd
+	// duration 0 used to swallow the total its mehd
+	// proves. The fragment duration is denominated in
+	// the mvhd timescale, so without a readable mvhd
+	// timescale it converts to nothing; the result takes
+	// the same stampable domain every mvhd duration
+	// takes at the exported surface.
+	if (durationSeconds === undefined && fragmentDuration !== undefined && mvhdTimescale !== undefined) {
+		const seconds = Number(fragmentDuration) / mvhdTimescale
+		if (Number.isFinite(seconds) && seconds > 0) {
+			durationSeconds = seconds
+		}
+	}
+
 	const dimensions = videoDimensions ?? fallbackDimensions
 	if (durationSeconds === undefined && dimensions === undefined) {
 		return undefined
 	}
 
+	// HB-1073 addendum 25: the stamped dimensions are the
+	// display dimensions — under an exact axis
+	// quarter-turn of movie∘track the coded width/height
+	// transpose. An unreadable movie matrix claims
+	// nothing (identity), so the track verdict stands on
+	// its own.
+	const transposed =
+		dimensions !== undefined && mp4CompositionTransposes(movieMatrix ?? MP4_IDENTITY_MATRIX, dimensions.matrix)
 	return {
 		...(durationSeconds !== undefined ? { durationSeconds } : {}),
-		...(dimensions !== undefined ? { width: dimensions.width, height: dimensions.height } : {})
+		...(dimensions !== undefined
+			? transposed
+				? { width: dimensions.height, height: dimensions.width }
+				: { width: dimensions.width, height: dimensions.height }
+			: {})
 	}
 }
 

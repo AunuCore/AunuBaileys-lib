@@ -5,7 +5,8 @@
 // computation: MP4 mvhd, MP3/AMR/Ogg frame walks, 64 MiB
 // input cap, stampable domain [1, 4294967295]) when the
 // caller supplies no explicit seconds. An explicit host
-// seconds always wins; bytes that compute nothing stamp
+// seconds is judged against the computation (fix1442,
+// HB-1073 addendum 22); bytes that compute nothing stamp
 // no seconds, exactly as before this slice.
 
 import assert from 'node:assert/strict'
@@ -132,11 +133,19 @@ test('item 101 wiring: an audio without explicit seconds stamps the MP3-computed
 	assert.equal(parsed.content.audio.seconds, 3, '100 MP3 frames (2.61s) stamp as 3 whole seconds')
 })
 
-test('item 101 wiring: an explicit host seconds always wins over the computation', () => {
-	const video = parseMessageProto(buildMessageProto(videoContent({ seconds: 7, mediaBytes: mp4Video(1000, 90500) })))
-	assert.equal(video.content.video.seconds, 7, 'the host claim stamps, not the computed 91')
+test('item 101 wiring: an explicit host seconds is judged against the computation (fix1442)', () => {
+	// HB-1073 addendum 22 superseded the addendum-8
+	// "explicit seconds wins" reading: a claim the
+	// held bytes refute refuses, and 0 is no claim.
+	assert.throws(
+		() => buildMessageProto(videoContent({ seconds: 7, mediaBytes: mp4Video(1000, 90500) })),
+		(error) => error?.code === 'content/invalid-number',
+		'the host claim 7 contradicts the computed 91'
+	)
+	const confirmed = parseMessageProto(buildMessageProto(videoContent({ seconds: 91, mediaBytes: mp4Video(1000, 90500) })))
+	assert.equal(confirmed.content.video.seconds, 91, 'the computed value itself confirms')
 	const audio = parseMessageProto(buildMessageProto(audioContent({ seconds: 0, mediaBytes: mp3(100) })))
-	assert.equal(audio.content.audio.seconds, 0, 'an explicit 0 is an explicit claim and wins')
+	assert.equal(audio.content.audio.seconds, 3, 'an explicit 0 takes the computed stamp')
 })
 
 test('item 101 wiring: bytes that compute nothing stamp no seconds (old behaviour)', () => {

@@ -9,7 +9,7 @@
 import WebSocket from 'ws'
 
 import { safeErrorMessage, safeStringify, TransportError } from '../errors.js'
-import { hasLoneSurrogate } from '../safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../safe-render.js'
 import { settleThenable } from '../thenable.js'
 import {
 	backoffDelay,
@@ -80,6 +80,33 @@ const MAX_WS_HEADERS = 64
 const MAX_WS_HEADER_NAME_LENGTH = 256
 const MAX_WS_HEADER_VALUE_LENGTH = 8192
 const MAX_WS_HEADERS_TOTAL_LENGTH = 32_768
+
+/**
+ * HB-795 addendum 81: ceiling on each handler registry,
+ * mirroring the bus per-event cap. The registries are
+ * host-driven and dispose() returns them to zero, but
+ * invariant A bounds every collection during its life, not
+ * only at teardown: 5.000 handlers used to register without
+ * a refusal, and every inbound frame then paid 5.000
+ * handler invocations. Re-registering a handler already in
+ * the set is not a new registration and stays legal at the
+ * cap.
+ */
+const MAX_WS_HANDLERS_PER_REGISTRY = 256
+
+/**
+ * HB-930 addendum 2: how long a socket must stay open
+ * before its open earns a fresh reconnect backoff. The
+ * attempt count used to reset on every open, so a peer
+ * that accepts then drops at once reconnected at the base
+ * delay forever and backoff escalation — this transport's
+ * only anti-hammering protection — never happened. A
+ * session that outlives this window was a lived session
+ * and resets as before; an open that drops inside it
+ * keeps its attempt, the transport-level form of the
+ * stability verdicts the layers above already apply.
+ */
+const RECONNECT_STABLE_MS = 1000
 
 // HB-1004 addenda 247-250 (batch 3.0.24): shape and error probes
 // must survive a revoked Proxy — `Array.isArray` and `instanceof`
@@ -369,6 +396,8 @@ export class WsTransport implements Transport {
 	private frameBodyRemaining = 0
 	private frameTrackerBroken = false
 	private readonly reconnectTimer: ReconnectTimer | undefined
+	/** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
+	private reconnectStableTimer: ReturnType<typeof setTimeout> | undefined
 	private readonly dataHandlers = new Set<Handler<Uint8Array>>()
 	private readonly closeHandlers = new Set<Handler<TransportCloseInfo>>()
 	private readonly errorHandlers = new Set<Handler<Error>>()
@@ -450,7 +479,7 @@ export class WsTransport implements Transport {
 
 			for (const key of keys) {
 				if (!known.has(key)) {
-					throw new TransportError('bad-options', `WsTransport options received an unrecognised key: ${key}`, { key })
+					throw new TransportError('bad-options', `WsTransport options received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 				}
 			}
 		}
@@ -580,7 +609,7 @@ export class WsTransport implements Transport {
 
 				for (const key of keys) {
 					if (!known.has(key)) {
-						throw new TransportError('bad-options', `WsTransport reconnect options received an unrecognised key: ${key}`, { key })
+						throw new TransportError('bad-options', `WsTransport reconnect options received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 					}
 				}
 			}
@@ -766,7 +795,16 @@ export class WsTransport implements Transport {
 				this.resetFrameTracker()
 				this._state = 'open'
 				this.lastActivityMonoAt = performance.now()
-				this.reconnectTimer?.reset()
+				// HB-930 addendum 2: an open re-arms the
+				// reconnect timer but no longer resets its
+				// attempt count — the reset is earned only
+				// by outliving the stability window (see
+				// armReconnectStableTimer), so an
+				// accept-then-drop peer escalates its
+				// backoff instead of hammering at the base
+				// delay forever.
+				this.reconnectTimer?.rearm()
+				this.armReconnectStableTimer(socket)
 				this.startKeepAlive()
 				resolve()
 			})
@@ -855,6 +893,7 @@ export class WsTransport implements Transport {
 				}
 
 				this.stopKeepAlive()
+				this.clearReconnectStableTimer()
 				this.clearPartialFrameTimer()
 				const wasOpen = this._state === 'open'
 				const failedAttempt = this.lastAttemptFailed
@@ -1058,6 +1097,7 @@ export class WsTransport implements Transport {
 		this.closeExpected = true
 		this.reconnectTimer?.stop()
 		this.stopKeepAlive()
+		this.clearReconnectStableTimer()
 		this.clearPartialFrameTimer()
 		this.clearConnectTimer()
 		const socket = this.socket
@@ -1149,6 +1189,7 @@ export class WsTransport implements Transport {
 		this.disposed = true
 		this.reconnectTimer?.stop()
 		this.stopKeepAlive()
+		this.clearReconnectStableTimer()
 		this.clearPartialFrameTimer()
 		this.clearConnectTimer()
 		if (this.socket) {
@@ -1176,6 +1217,7 @@ export class WsTransport implements Transport {
 			throw new TransportError('disposed', 'cannot subscribe on a disposed transport')
 		}
 
+		this.requireHandlerCapacity(this.dataHandlers, handler)
 		this.dataHandlers.add(handler)
 		return () => this.dataHandlers.delete(handler)
 	}
@@ -1189,6 +1231,7 @@ export class WsTransport implements Transport {
 			throw new TransportError('disposed', 'cannot subscribe on a disposed transport')
 		}
 
+		this.requireHandlerCapacity(this.closeHandlers, handler)
 		this.closeHandlers.add(handler)
 		return () => this.closeHandlers.delete(handler)
 	}
@@ -1202,8 +1245,16 @@ export class WsTransport implements Transport {
 			throw new TransportError('disposed', 'cannot subscribe on a disposed transport')
 		}
 
+		this.requireHandlerCapacity(this.errorHandlers, handler)
 		this.errorHandlers.add(handler)
 		return () => this.errorHandlers.delete(handler)
+	}
+
+	/** HB-795 addendum 81: a registry at its cap refuses a new handler structured; a repeat registration of a handler already present is not new and stays legal. */
+	private requireHandlerCapacity<T>(registry: Set<Handler<T>>, handler: Handler<T>): void {
+		if (!registry.has(handler) && registry.size >= MAX_WS_HANDLERS_PER_REGISTRY) {
+			throw new TransportError('handler-limit', 'WsTransport handler registry is at its cap')
+		}
 	}
 
 	/** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
@@ -1494,6 +1545,29 @@ export class WsTransport implements Transport {
 		if (this.connectTimer !== undefined) {
 			clearTimeout(this.connectTimer)
 			this.connectTimer = undefined
+		}
+	}
+
+	/** HB-930 addendum 2: arm the stability verdict for the socket that just opened — only a session still open when the window lapses earns the attempt reset. */
+	private armReconnectStableTimer(socket: WebSocket): void {
+		this.clearReconnectStableTimer()
+		if (!this.reconnectTimer) {
+			return
+		}
+
+		this.reconnectStableTimer = setTimeout(() => {
+			this.reconnectStableTimer = undefined
+			if (this.socket === socket && this._state === 'open' && !this.disposed) {
+				this.reconnectTimer?.reset()
+			}
+		}, RECONNECT_STABLE_MS)
+		this.reconnectStableTimer.unref?.()
+	}
+
+	private clearReconnectStableTimer(): void {
+		if (this.reconnectStableTimer !== undefined) {
+			clearTimeout(this.reconnectStableTimer)
+			this.reconnectStableTimer = undefined
 		}
 	}
 

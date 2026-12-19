@@ -14,7 +14,7 @@
 // invented field and never dropped silently.
 
 import { KernelError } from '../kernel/errors.js'
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
 import { buildMessageProto, type ContentInput, type ExtendedTextInput } from './message-proto.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
@@ -95,7 +95,11 @@ const rejectUnknownPreviewKeys = (record: Record<string, unknown>): void => {
 
 	for (const key of keys) {
 		if (!SOCIAL_PREVIEW_KEYS.has(key)) {
-			fail('social-preview-invalid-input', `social preview input received an unrecognised key: ${key}`, { key })
+			// HB-982 addendum 180: the unrecognised key
+			// echoes capped at 512 well-formed code
+			// units, in the message and the context.
+			const echoedKey = sliceWellFormed(key, 512)
+			fail('social-preview-invalid-input', `social preview input received an unrecognised key: ${echoedKey}`, { key: echoedKey })
 		}
 	}
 }

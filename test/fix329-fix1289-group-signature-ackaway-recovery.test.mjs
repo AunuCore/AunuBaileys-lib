@@ -95,9 +95,14 @@ test('fix1289: signature ack-away sends a recovery receipt and records a dead le
 	})
 	const h = makeSvc(signal)
 	try {
+		// HB-609 addendum 139 (fix1447): the ack-away now
+		// spends the per-message decline budget, so the
+		// series redelivers ONE message — distinct ids
+		// each keep their own budget (covered by the
+		// fix1447 regression test).
 		const acks = []
 		for (let i = 1; i <= 5; i += 1) {
-			acks.push(await h.inject(groupStanza(`F1289-${i}`, [enc('skmsg', new Uint8Array([9]))])))
+			acks.push(await h.inject(groupStanza('F1289-1', [enc('skmsg', new Uint8Array([9]))])))
 		}
 		assert.deepEqual(
 			acks.map((a) => (a === ACK_DECLINED ? 'DECLINED' : 'ACKED')),
@@ -141,11 +146,13 @@ test('fix1289: a repeated ack-away for one message records one dead letter', asy
 	})
 	const h = makeSvc(signal)
 	try {
-		// drive the sender count to the threshold with distinct ids, then redeliver one ack-away id
+		// HB-609 addendum 139 (fix1447): drive ONE
+		// message to its budget exhaustion, then
+		// redeliver it past the ack-away.
 		for (let i = 1; i <= 3; i += 1) {
-			await h.inject(groupStanza(`F1289R-${i}`, [enc('skmsg', new Uint8Array([9]))]))
+			await h.inject(groupStanza('F1289R-1', [enc('skmsg', new Uint8Array([9]))]))
 		}
-		await h.inject(groupStanza('F1289R-3', [enc('skmsg', new Uint8Array([9]))]))
+		await h.inject(groupStanza('F1289R-1', [enc('skmsg', new Uint8Array([9]))]))
 		const dead = h.svc.deadLetters().filter((e) => e.errorCode === 'messages/group-signature-exhausted')
 		assert.equal(dead.length, 1, `expected exactly one dead letter across the repeated ack-away, saw ${dead.length}`)
 	} finally {

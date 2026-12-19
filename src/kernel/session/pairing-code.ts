@@ -940,6 +940,28 @@ export interface PairingCodeCredsHost {
 	isRegistered(): boolean
 	/** HB-1050 addendum 2: called after a rollback's restored set has been persisted, so the host can announce the set that now stands. */
 	onCredsRestored?: (creds: Credentials) => void
+	/**
+	 * HB-1028 addendum 2: called once per request that is
+	 * about to put its companion-hello query on the wire,
+	 * after the provisional set is staged. The host counts
+	 * the issuance against its per-attempt reissue budget
+	 * here and refuses structured when the budget is spent
+	 * — the refusal rolls the provisional set back and no
+	 * query leaves. Local refusals before this point
+	 * (cooldown, pending, registered) never reach it and
+	 * spend nothing.
+	 */
+	onCodeIssuing?: () => void
+	/**
+	 * Called when an issuance that passed the onCodeIssuing gate
+	 * is definitively refused by the server (a classified error
+	 * reply, thrown or returned, or an answer with no usable
+	 * pairing reference): nothing was emitted, so the host
+	 * refunds the budget charge the gate made. Transport throws
+	 * (server state unknown), host cancellation, and intervening
+	 * registration do not call it — an emission may have landed.
+	 */
+	onCodeIssuanceRefused?: () => void
 }
 
 export interface PairingCodeManagerOptions {
@@ -1054,7 +1076,7 @@ export class PairingCodeManager {
 
 			for (const key of keys) {
 				if (!known.has(key)) {
-					throw new SessionError('bad-pairing-code-options', `PairingCodeManager options received an unrecognised key: ${key}`, { key })
+					throw new SessionError('bad-pairing-code-options', `PairingCodeManager options received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 				}
 			}
 		}
@@ -1095,6 +1117,18 @@ export class PairingCodeManager {
 		const hostSaveCreds = hostRead(() => (host && typeof host === 'object' ? host.saveCreds : undefined), 'bad-pairing-code-options', optFail)
 		const hostIsRegistered = hostRead(() => (host && typeof host === 'object' ? host.isRegistered : undefined), 'bad-pairing-code-options', optFail)
 		const hostOnCredsRestored = hostRead(() => (host && typeof host === 'object' ? host.onCredsRestored : undefined), 'bad-pairing-code-options', optFail)
+		const hostOnCodeIssuing = hostRead(() => (host && typeof host === 'object' ? host.onCodeIssuing : undefined), 'bad-pairing-code-options', optFail)
+		const hostOnCodeIssuanceRefused = hostRead(() => (host && typeof host === 'object' ? host.onCodeIssuanceRefused : undefined), 'bad-pairing-code-options', optFail)
+		// HB-1028 addendum 2: a present-but-non-function
+		// issuance gate would silently disable the host's
+		// reissue budget — the same silent-drop addendum
+		// 327 refuses for onCredsRestored. Only an absent
+		// hook defaults to none.
+		if (hostOnCodeIssuing !== undefined && !isLiveFunction(hostOnCodeIssuing)) {
+			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuing must be a function when supplied', {
+				received: hostOnCodeIssuing === null ? 'null' : typeof hostOnCodeIssuing
+			})
+		}
 		// HB-1004 addendum 327: a present-but-non-function
 		// onCredsRestored used to be silently dropped by the
 		// isLiveFunction snapshot below while every sibling
@@ -1135,7 +1169,9 @@ export class PairingCodeManager {
 			setCreds: (creds) => hostSetCreds.call(host, creds),
 			saveCreds: (creds) => hostSaveCreds.call(host, creds),
 			isRegistered: () => hostIsRegistered.call(host),
-			...(isLiveFunction(hostOnCredsRestored) ? { onCredsRestored: (creds: Credentials) => (hostOnCredsRestored as (creds: Credentials) => void).call(host, creds) } : {})
+			...(isLiveFunction(hostOnCredsRestored) ? { onCredsRestored: (creds: Credentials) => (hostOnCredsRestored as (creds: Credentials) => void).call(host, creds) } : {}),
+			...(isLiveFunction(hostOnCodeIssuing) ? { onCodeIssuing: () => (hostOnCodeIssuing as () => void).call(host) } : {}),
+			...(isLiveFunction(hostOnCodeIssuanceRefused) ? { onCodeIssuanceRefused: () => (hostOnCodeIssuanceRefused as () => void).call(host) } : {})
 		}
 		this.timeoutMs = sanitizePairingCodeTimeoutMs(timeoutMsOption)
 		this.saveTimeoutMs =
@@ -1199,6 +1235,24 @@ export class PairingCodeManager {
 
 	private hostSetCreds(creds: Credentials | undefined): void {
 		this.callHostSync(() => this.host.setCreds(creds), 'setCreds')
+	}
+
+	/** HB-1028 addendum 2: run the host's issuance gate — a structured refusal (the reissue budget spent) passes through with its identity; any other host throw takes the boundary verdict. */
+	private hostOnCodeIssuing(): void {
+		if (this.host.onCodeIssuing !== undefined) {
+			this.callHostSync(() => this.host.onCodeIssuing?.(), 'onCodeIssuing')
+		}
+	}
+
+	/** Refund the gate's budget charge after a definitive server refusal. A host throw here must not replace the refusal being surfaced, so it is contained. */
+	private hostOnCodeIssuanceRefused(): void {
+		if (this.host.onCodeIssuanceRefused !== undefined) {
+			try {
+				this.callHostSync(() => this.host.onCodeIssuanceRefused?.(), 'onCodeIssuanceRefused')
+			} catch {
+				// The refusal error is already on its way to the caller.
+			}
+		}
 	}
 
 	/**
@@ -1515,6 +1569,19 @@ export class PairingCodeManager {
 			throw error
 		}
 
+		// HB-1028 addendum 2: the issuance gate runs after
+		// staging and before the query — a spent reissue
+		// budget refuses here, the provisional set rolls
+		// back like every other pre-pending failure, and
+		// no companion-hello leaves for a code the attempt
+		// may not issue.
+		try {
+			this.hostOnCodeIssuing()
+		} catch (error) {
+			await this.rollbackUnlessRegistered(snapshot, code)
+			throw error
+		}
+
 		let response: BinaryNode
 		try {
 			// HB-676 addendum 61: adopt the port result so a
@@ -1529,6 +1596,7 @@ export class PairingCodeManager {
 			const classified = classifyNodeError(err)
 			if (classified) {
 				this.noteRateLimit(classified)
+				this.hostOnCodeIssuanceRefused()
 				throw classified
 			}
 
@@ -1569,14 +1637,17 @@ export class PairingCodeManager {
 		if (classified) {
 			// Rate-limited or otherwise refused: provisional credentials
 			// are rolled back and the error surfaces as-is — this layer
-			// never auto-retries a pairing-code request.
+			// never auto-retries a pairing-code request. The refusal
+			// emitted nothing, so the gate's budget charge refunds.
 			this.noteRateLimit(classified)
+			this.hostOnCodeIssuanceRefused()
 			await this.rollbackUnlessRegistered(snapshot, code)
 			throw classified
 		}
 
 		const ref = extractPairingReference(response)
 		if (!ref) {
+			this.hostOnCodeIssuanceRefused()
 			await this.rollbackUnlessRegistered(snapshot, code)
 			throw new SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference')
 		}

@@ -32,9 +32,11 @@ run-1487 (bagian D-1488) hanya mencatat:
   berisi `<query>` dengan satu elemen bernama protokol dan `<list>`
   berisi elemen `<user jid="…">`; jawaban membawa `<usync><list>`
   berisi `<user>` per pengguna; satu query memuat maks 256 pengguna.
-  Elemen protokol untuk username mengikuti pola penamaan yang sama
-  (`<status/>`, `<contact/>` → `<username/>`) — ini penurunan pola
-  tercatat, BUKAN tangkapan wire username yang terverifikasi.
+  Elemen protokol untuk username adalah elemen contact tercatat
+  (HB-795 addendum 94): `<contact type="lid"/>` pada query dan
+  `<contact username=… pin=…>` pada jawaban — menggantikan
+  penurunan pola `<username/>` yang dipakai sebelum fakta itu
+  tercatat.
 
 Karena itu:
 
@@ -53,11 +55,12 @@ Karena itu:
   (validasi masukan audio + validasi hasil mesin). Segala bentuk
   wire/protokol voice recognition = **DEFERRED** total.
 - D-1488-C: query username dibangun mengikuti pola USync tercatat
-  (PARTIAL — elemen `<username/>` adalah penurunan pola, lihat di
-  atas). Validasi format nama pengguna di sini adalah penjaga
-  struktural LOKAL (aturan persis server tidak tercatat = DEFERRED).
-  Menetapkan/mengklaim username (set/claim) = **DEFERRED** — tidak
-  ada bentuk stanza set yang tercatat.
+  dengan elemen protokol contact tercatat (HB-795 addendum 94).
+  Validasi format menerapkan aturan tercatat donor (4–30, awalan
+  huruf, pin 4 digit) sebagai penjaga LOKAL. Operasi Mex username
+  mempunyai id tercatat di balik transport fail-closed;
+  menetapkan/mengklaim username (set/claim) = **DEFERRED** pada
+  bentuk variabelnya — id tercatat, bentuk variabel tidak.
 
 Vektor emas di fragmen ini adalah hex nyata dari encoder codec pohon
 sendiri atas masukan uji tetap, dihitung SEBELUM modul ditulis, dan
@@ -166,18 +169,18 @@ membawa anak `<video/>`):
 
 ## D-1488-C — Username surface
 
-### Query username USync (PARTIAL — pola tercatat, elemen diturunkan)
+### Query username USync (protokol contact tercatat, HB-795 addendum 94)
 
 | Kolom | Isi |
 |---|---|
-| Nama bentuk | usync username query (pattern-derived) |
+| Nama bentuk | usync username query (contact protocol) |
 | Kunci konten publik | (bukan kunci konten) — fungsi `buildUsernameQueryNode`, kelas `UsernameService` di `src/services/username.ts` |
-| Bentuk proto | Persis pola USync tercatat contacts.ts: `<iq to="s.whatsapp.net" type="get" xmlns="usync">` → `<usync context="interactive" mode="query" sid last="true" index="0">` → `<query><username/></query>` + `<list><user jid="…"/>…</list>`. Atribut `id` iq diisi facade sesi seperti pola pohon. Elemen `<username/>` adalah penurunan pola penamaan protokol (`<status/>`, `<contact/>`), BUKAN tangkapan wire terverifikasi — karena itu entri ini PARTIAL |
+| Bentuk proto | Pola USync tercatat contacts.ts: `<iq to="s.whatsapp.net" type="get" xmlns="usync">` → `<usync context="interactive" mode="query" sid last="true" index="0">` → `<query><contact type="lid"/></query>` + `<list><user jid="…"/>…</list>` (elemen protokol contact tercatat HB-795 addendum 94, menggantikan penurunan pola `<username/>`). Atribut `id` iq diisi facade sesi seperti pola pohon |
 | Aturan generate | jid wajib string tidak kosong; maks 256 pengguna per query (batas tercatat pola USync pohon), daftar lebih besar di-batch seperti `onWhatsApp`; sid dari generator suntikan (bawaan acak 8 byte hex, sama seperti pola contacts.ts) |
 | Syarat relay | Pengiriman lewat `SessionPort.query` pohon (node yang dibangun builder dikirim apa adanya); jawaban wajib iq sah (`requireIqResult`) dan membawa `<usync><list>` — selain itu `service/invalid-response` |
-| Peringatan render | Parse jawaban mengikuti pola tercatat: per `<user>` di `<list>`, username dibaca dari teks anak `<username>`; pengguna tanpa anak itu menghasilkan `username: null` (tidak dikarang), pengguna yang tidak dijawab sama sekali tidak ditambah diam-diam |
+| Peringatan render | Parse jawaban: per `<user>` di `<list>`, username + pin dibaca dari atribut anak `<contact username=… pin=…>`; bentuk teks `<username>` lama tetap fallback; pin tak berbentuk 4 digit dibuang; pengguna tanpa nama menghasilkan `username: null` (tidak dikarang) |
 | Aturan pengalamatan | Per jid pengguna di `<list>` |
-| Status vektor | Terverifikasi (pola) — vektor `usync-username-query` |
+| Status vektor | Terverifikasi — vektor `usync-username-query`; tes `fix330-fix1458-username-mex-ids-contact-protocol` |
 
 Vektor (sid tetap '0123456789abcdef', satu pengguna tetap
 628111@s.whatsapp.net; hex = encodeNode codec pohon atas node iq
@@ -186,27 +189,37 @@ sebelum facade mengisi atribut `id`):
 ```json
 {
   "name": "usync-username-query",
-  "shape": "usync username query (pattern-derived)",
-  "bytes": "00f80819110304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f801fc08757365726e616d65f80271f801f8030e0cfaff0362811103",
-  "notes": "Membuktikan node query yang dibangun buildUsernameQueryNode untuk masukan ini identik byte-demi-byte dengan pola USync tercatat pohon."
+  "shape": "usync username query (contact protocol)",
+  "bytes": "00f8081911fa000304291679f801f80c797de56a6dfc03736964fc1030313233343536373839616263646566619b8f2df802f8026df801f803250476f80271f801f8030e0cfaff0362811103",
+  "notes": "Membuktikan node query yang dibangun buildUsernameQueryNode untuk masukan ini identik byte-demi-byte dengan pola USync tercatat pohon, elemen protokol <contact type=\"lid\"/>."
 }
 ```
 
-### Validasi format nama pengguna (penjaga struktural LOKAL)
+### Operasi Mex username (id tercatat, semantik bertipe DEFERRED)
 
 | Kolom | Isi |
 |---|---|
-| Nama bentuk | username format validation (local) |
-| Kunci konten publik | (bukan kunci konten) — fungsi `validateUsernameFormat`, konstanta `USERNAME_MAX_LENGTH` di `src/services/username.ts` |
-| Bentuk proto | Tidak ada |
-| Aturan generate | Penjaga LOKAL: wajib string; sesudah trim wajib tidak kosong; panjang ≤ 64 (`USERNAME_MAX_LENGTH`); hanya karakter `[a-zA-Z0-9._-]`; tanpa spasi, tanpa `@`, tanpa karakter kontrol. Pelanggaran = `username/invalid-format` dengan konteks alasan. Aturan persis server (panjang minimum, karakter khusus, huruf besar/kecil, ketersediaan) TIDAK tercatat = DEFERRED; penjaga ini tidak mengklaim menerimanya |
-| Status vektor | Terverifikasi oleh uji validasi di `test/phase2-voip.test.mjs` (tanpa vektor byte) |
+| Nama bentuk | username mex operations |
+| Kunci konten publik | (bukan kunci konten) — `USERNAME_MEX_QUERY_IDS`, method `queryUsernameMex` pada `UsernameService` |
+| Bentuk proto | Query id tercatat (tangkapan terakhir HB-795 addendum 94): check `26122779627399568`, set `25757341163897635`, get `25347099718279209`, pinSet `9749436995157074`, checkMulti `27134626522840290`, getRecommendations `26077456248616956`. Id berotasi antar-tangkapan — set tercatat sebelumnya: check `26124072630599520`, set `27108705368767936`, get `32618050064506056`, pinSet `25529696019976770` (checkMulti/getRecommendations sama). Data path hanya tercatat sebagai keluarga `xwa2_username_*`; bentuk variabel + field respons per operasi TIDAK tercatat |
+| Aturan generate | `queryUsernameMex` mengirim id tercatat dengan variabel pemanggil apa adanya dan mengembalikan payload tunggal di bawah awalan `xwa2_username_`; nol/beberapa payload keluarga, error GraphQL, atau body tak terbaca = penolakan terstruktur (fail-closed), tidak ada semantik yang ditebak |
+| Status vektor | Terverifikasi oleh `fix330-fix1458-username-mex-ids-contact-protocol` |
 
-### Menetapkan username (DEFERRED)
+### Validasi format nama pengguna (aturan tercatat sebagai penjaga LOKAL)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | username format validation (recorded rules, local guard) |
+| Kunci konten publik | (bukan kunci konten) — fungsi `validateUsernameFormat` / `validateUsernamePin`, konstanta `USERNAME_MIN_LENGTH` / `USERNAME_MAX_LENGTH` di `src/services/username.ts` |
+| Bentuk proto | Tidak ada |
+| Aturan generate | Aturan tercatat donor (HB-795 addendum 94): sesudah trim panjang 4–30; diawali huruf; sesudahnya hanya `[a-zA-Z0-9._]` (tanpa tanda hubung); pin tepat 4 digit. Pelanggaran = `username/invalid-format` dengan konteks alasan. Ketersediaan + perlakuan huruf besar/kecil adalah vonis server lewat operasi Mex tercatat |
+| Status vektor | Terverifikasi oleh uji validasi di `test/phase2-voip.test.mjs` + `fix330-fix1458-username-mex-ids-contact-protocol` |
+
+### Menetapkan username (DEFERRED — bentuk variabel tak tercatat)
 
 | Kolom | Isi |
 |---|---|
 | Nama bentuk | username set/claim (deferred) |
 | Kunci konten publik | (bukan kunci konten) — method `setUsername` pada `UsernameService` melempar `username/deferred-wire-shape` |
-| Bentuk proto | TIDAK ADA — bentuk stanza set/claim username tidak tercatat di pohon; tidak ada stanza yang dikarang |
-| Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` |
+| Bentuk proto | Query id set tercatat (`25757341163897635`) tetapi bentuk variabel + responsnya tidak — tidak ada klaim yang dikarang; `queryUsernameMex` menyediakan transport tercatat bagi pemanggil yang memegang bentuknya |
+| Status vektor | Terverifikasi oleh uji deferred di `test/phase2-voip.test.mjs` + `fix330-fix1458-username-mex-ids-contact-protocol` |

@@ -117,9 +117,21 @@ Vektor (kunci uji 0x00..0x1f, IV uji 0x00..0x0b, plaintext tetap
 | Aturan generate | Sama dengan envelope; kunci dibuat acak bila pemanggil tidak memasoknya, dan kunci yang dipasok divalidasi 32 byte. Kunci TIDAK pernah tertanam di dalam envelope |
 | Syarat relay | Tidak berlaku; distribusi kunci ke penerima adalah urusan pemanggil di luar modul ini |
 | Syarat kutipan dan sebutan | Mengikuti konten |
-| Peringatan render | Inilah seluruh semantik "bersyarat" yang dapat dibuktikan dari fakta tercatat; mekanisme wire pengungkapan server = DEFERRED |
+| Peringatan render | Semantik lokal ini berdiri di samping bentuk terjadwal-server tercatat (HB-795 addendum 97, entri berikut); slot dispatch stanza-nya tetap DEFERRED |
 | Aturan pengalamatan | Sama dengan envelope |
 | Status vektor | Terverifikasi oleh uji round-trip conditional-reveal di `test/phase2-scheduled.test.mjs` (memakai vektor envelope yang sama) |
+
+### Conditional reveal terjadwal-server (HB-795 addendum 97)
+
+| Kolom | Isi |
+|---|---|
+| Nama bentuk | server-scheduled conditional reveal |
+| Kunci konten publik | (bukan kunci konten) — fungsi `sealScheduledMessage`, `openScheduledMessage`, `buildServerScheduledMessage`, `parseServerScheduledMessage`, konstanta `SCHEDULED_SECRET_ENC_TYPE` = 3 di `src/services/scheduled.ts` |
+| Bentuk proto | Bentuk tercatat donor: proto pesan di-seal AES-256-GCM di bawah kunci reveal sekali-pakai yang dipegang server; hasil seal dibawa sebagai `secretEncryptedMessage` tipe SCHEDULED_MESSAGE (`secretEncType` 3, tata letak D-1475-A: targetMessageKey 1, encPayload 2, encIv 3, secretEncType 4, remoteKeyId 5) dengan encIv + encPayload terpisah dan revealKeyId sebagai remoteKeyId; opsi dispatch tercatat `scheduleAt` / `revealKeyId` |
+| Aturan generate | Hanya konten conversation/extendedText/image/video; target hosted/newsletter/broadcast/bot, konten edit, dan konten view-once ditolak terstruktur sebelum seal; jendela chat tercatat (600 dtk .. 14 hari) berlaku; kunci reveal tidak pernah tertanam di pesan |
+| Syarat relay | Slot stanza yang membawa `scheduleAt` ke server TIDAK tercatat — konstruksi sisi kirim + parse dialokasikan sesuai bukti tercatat, dispatch tetap urusan pemanggil; permukaan receive terjadwal tetap terparkir sejak 3.0.28 |
+| Peringatan render | `parseServerScheduledMessage` hanya membuka tipe 3; add-on edit tipe 2 tidak terbuka lewat permukaan ini |
+| Status vektor | Terverifikasi oleh `fix330-fix1462-scheduled-message-conditional-reveal` |
 
 ### Pembatalan jadwal (unschedule) + node meta + NACK 419
 

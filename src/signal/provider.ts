@@ -157,6 +157,22 @@ export interface SignalProvider {
 	 * malformed record and never mutates state.
 	 */
 	peerSessionInfo(peerId: string): Promise<{ registrationId: number; baseKey: string } | undefined>
+	/**
+	 * Stored message-secret retention (HB-795 addendum 93):
+	 * remember the 32-byte secret a stamped message carried,
+	 * read it back for edit/revoke handling, and purge every
+	 * secret of a chat the host cleared or deleted — without
+	 * the purge the records outlive the chat on disk. All
+	 * three are optional surface: a provider without a
+	 * secret-retaining store omits them, and the purge then
+	 * has nothing to remove.
+	 */
+	rememberMessageSecret?(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void>
+	loadMessageSecret?(chatId: string, messageId: string): Promise<Uint8Array | undefined>
+	/** Forget one retained secret (HB-795 addendum 91): a revoked message's secret dies with it. A provider retaining nothing resolves as a no-op. */
+	forgetMessageSecret?(chatId: string, messageId: string): Promise<void>
+	/** Remove every retained secret of one chat; answers how many records were removed. */
+	purgeMessageSecretsForChat?(chatId: string): Promise<number>
 	encryptForPeer(peerId: string, plaintext: Uint8Array): Promise<{ kind: CiphertextKind; body: Uint8Array }>
 	decryptFromPeer(peerId: string, kind: CiphertextKind, body: Uint8Array): Promise<Uint8Array>
 	/**

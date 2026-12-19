@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
-import { hasLoneSurrogate } from '../kernel/safe-render.js'
+import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { parseInteropJid } from './interop.js'
 import { computeMediaMetadata } from './media-inspect.js'
 import { webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
@@ -425,6 +425,9 @@ const MAX_UINT32 = 0xff_ff_ff_ff
 // is not a time any conformant peer can read back.
 const MAX_WIRE_TIMESTAMP_MS = 4_102_444_800_000
 
+/** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
+const MAX_EPOCH_SECONDS = 4_102_444_800
+
 const optTimestampMs = (value: unknown, what: string): number | undefined => {
 	const result = optCount(value, what)
 	if (result !== undefined && result > MAX_WIRE_TIMESTAMP_MS) {
@@ -504,9 +507,9 @@ const MAX_WAVEFORM_BYTES = 1024
 const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024
 
 /**
- * The seconds a media builder stamps (HB-1073): an explicit
- * caller seconds always wins; without one, the duration
- * computed from the caller's media bytes stamps when the
+ * The seconds a media builder stamps (HB-1073): without
+ * an explicit caller seconds, the duration computed
+ * from the caller's media bytes stamps when the
  * computation proves one — its 64 MiB input cap and the
  * stampable whole-second domain [1, 4294967295] are the
  * computation's own, so bytes past the cap or outside the
@@ -514,22 +517,41 @@ const MAX_MEDIA_FILE_LENGTH = 1024 * 1024 * 1024
  * A mediaBytes that is not a byte array at all is a caller
  * shape error and refuses structured, like every other
  * byte field at this boundary.
+ *
+ * HB-1073 addendum 22: an explicit seconds is judged
+ * against the computed duration like every sibling
+ * computed fact (dimensions, canvas, hashes) — a claim
+ * the held bytes refute refuses structured instead of
+ * stamping a duration the proto's own bytes deny, and
+ * an explicit 0 is no duration claim at all (the
+ * stampable domain starts at 1), so it takes the
+ * computed stamp like an absent claim. Bytes proving
+ * no duration leave the caller's claim standing.
  */
 const mediaSecondsOf = (explicitSeconds: unknown, mediaBytes: unknown, what: string): number | undefined => {
 	const explicit = optUint32(explicitSeconds, what)
-	if (explicit !== undefined) {
-		return explicit
-	}
-
 	if (mediaBytes === undefined) {
-		return undefined
+		return explicit === 0 ? undefined : explicit
 	}
 
 	if (!isBytesValue(mediaBytes)) {
 		fail('invalid-bytes', `${what} mediaBytes must be a Uint8Array when present`, { what })
 	}
 
-	return computeMediaMetadata(mediaBytes).seconds
+	const computed = computeMediaMetadata(mediaBytes).seconds
+	if (computed === undefined) {
+		return explicit === 0 ? undefined : explicit
+	}
+
+	if (explicit === undefined || explicit === 0) {
+		return computed
+	}
+
+	if (explicit !== computed) {
+		fail('invalid-number', `${what} contradicts the duration computed from mediaBytes`, { what })
+	}
+
+	return explicit
 }
 
 /**
@@ -622,6 +644,47 @@ const stickerFactsOf = (
 	}
 
 	return { width: width ?? canvas.width, height: height ?? canvas.height, isAnimated: isAnimated ?? computedAnimated }
+}
+
+/**
+ * The dimensions an image builder stamps (HB-1073
+ * addendum 23): the sticker canvas judgement without
+ * the animation fact — the image builder discarded
+ * the mediaBytes snapshot, so a WebP image stamped
+ * caller dimensions its own bytes refuted (or none
+ * while the bytes proved the canvas) and receivers
+ * rendered a wrongly-sized placeholder until the
+ * download. Absent dimensions stamp the proven
+ * canvas; a stated dimension the canvas refutes
+ * refuses structured. Bytes proving no canvas (a
+ * JPEG or PNG payload, whose dimensions this tree
+ * does not compute) leave caller claims standing.
+ */
+const imageDimensionsOf = (
+	explicitWidth: unknown,
+	explicitHeight: unknown,
+	mediaBytes: Uint8Array | undefined
+): { width: number | undefined; height: number | undefined } => {
+	const width = optDimension(explicitWidth, 'image.width')
+	const height = optDimension(explicitHeight, 'image.height')
+	if (mediaBytes === undefined) {
+		return { width, height }
+	}
+
+	const canvas = webpCanvasSize(mediaBytes)
+	if (canvas === undefined) {
+		return { width, height }
+	}
+
+	if (width !== undefined && width !== canvas.width) {
+		fail('invalid-number', 'image.width contradicts the canvas width computed from mediaBytes', { what: 'image.width' })
+	}
+
+	if (height !== undefined && height !== canvas.height) {
+		fail('invalid-number', 'image.height contradicts the canvas height computed from mediaBytes', { what: 'image.height' })
+	}
+
+	return { width: width ?? canvas.width, height: height ?? canvas.height }
 }
 
 /**
@@ -931,13 +994,15 @@ interface Contextual {
 	 */
 	pairedMediaType?: number
 	/**
-	 * Group status mark (D-2387-A, recorded fact): on the wire this
-	 * travels as the context flag `isGroupStatus` on the inner
-	 * message of a group send — a status/story posted directly
-	 * inside a group. The context field number for that flag is
-	 * recorded nowhere, so the byte encoder refuses the facet by
-	 * name instead of inventing a number (see buildContextInfo);
-	 * the object-level surface lives in content.ts.
+	 * Group status mark (D-2387-A, HB-795 addenda 87/89): a
+	 * status/story posted directly inside a group. On the wire
+	 * a post content travels inside the group-status wrapper
+	 * (Message field 103) with this flag stamped on the inner
+	 * message's context (ContextInfo field 66) and an
+	 * `is_group_status` stanza meta; add-on/protocol shapes
+	 * travel unwrapped under the meta alone (see
+	 * GROUP_STATUS_ADDON_KINDS). The object-level surface
+	 * lives in content.ts.
 	 */
 	groupStatus?: boolean
 }
@@ -1063,6 +1128,8 @@ export interface PollVoteInput {
 	encPayload: Uint8Array
 	encIv: Uint8Array
 	senderTimestampMs?: number
+	/** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 /**
@@ -1083,6 +1150,8 @@ export interface SecretEncryptedMessageInput {
 	encIv?: Uint8Array
 	secretEncType?: number
 	remoteKeyId?: string
+	/** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 export interface PollResultInput extends Contextual {
@@ -1101,6 +1170,8 @@ export interface ScheduledCallCreationInput {
 	scheduledTimestampMs: number
 	callType?: 'voice' | 'video'
 	title?: string
+	/** Group status mark (HB-795 addendum 87): this shape names no context field, so the wrapper and the stanza meta carry the mark. */
+	groupStatus?: boolean
 }
 
 /**
@@ -1111,6 +1182,8 @@ export interface ScheduledCallCreationInput {
 export interface ScheduledCallEditInput {
 	key: MessageKeyInput
 	editType?: 'cancel'
+	/** Group status mark (HB-795 addendum 87): this shape names no context field, so the wrapper and the stanza meta carry the mark. */
+	groupStatus?: boolean
 }
 
 export interface AlbumInput extends Contextual {
@@ -1143,6 +1216,8 @@ export interface ReactionInput {
 	key: MessageKeyInput
 	text: string
 	senderTimestampMs?: number
+	/** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 export interface ButtonReplyInput extends Contextual {
@@ -1168,6 +1243,8 @@ export interface PinInput {
 	key: MessageKeyInput
 	type: 'pin' | 'unpin'
 	senderTimestampMs?: number
+	/** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 export interface ProductInput extends Contextual {
@@ -1399,10 +1476,14 @@ export interface RichTagCardInput {
 export interface ForwardInput {
 	content: ContentInput
 	score?: number
+	/** Group status mark (HB-795 addendum 89): judged on the forwarded shape — an add-on inside stays unwrapped. */
+	groupStatus?: boolean
 }
 
 export interface DeleteInput {
 	key: MessageKeyInput
+	/** Group status mark (HB-795 addendum 89): a protocol shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 /**
@@ -1475,12 +1556,16 @@ export interface AppStateSyncKeyRequestInput {
 export interface DisappearingSettingInput {
 	expirationSeconds: number
 	settingTimestamp?: number
+	/** Group status mark (HB-795 addendum 89): a protocol shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 export interface LimitSharingInput {
 	sharingLimited: boolean
 	trigger?: number
 	initiatedByMe?: boolean
+	/** Group status mark (HB-795 addendum 89): a protocol shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 /**
@@ -1790,6 +1875,8 @@ export type ContentInput =
 export interface SenderKeyDistributionInput {
 	groupId: string
 	distribution: Uint8Array
+	/** Group status mark (HB-795 addendum 89): an add-on shape, so it travels unwrapped under the stanza meta. */
+	groupStatus?: boolean
 }
 
 const CONTENT_KEYS: ReadonlySet<string> = new Set([
@@ -1906,7 +1993,9 @@ const pinContentForEncode = (content: ContentInput, kind: string): ContentInput 
 		// recorded root facets beside the shape key.
 		for (const key of Object.keys(record)) {
 			if (key !== kind && !ROOT_FACET_KEYS.has(key)) {
-				fail('invalid-content', `content received an unrecognised key: ${key}`, { key })
+				// HB-982 addendum 175: cap the refused-key echo at 512
+				// well-formed units, the messages-service discipline.
+				fail('invalid-content', `content received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 			}
 		}
 
@@ -2076,7 +2165,7 @@ const rejectUnknownShapeKeys = (record: Record<string, unknown>, known: Readonly
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			fail('invalid-content', `${what} received an unrecognised key: ${key}`, { what, key })
+			fail('invalid-content', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { what, key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -2108,7 +2197,7 @@ const rejectUnknownThemeKeys = (record: Record<string, unknown>, known: Readonly
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			fail('invalid-chat-theme', `${what} received an unrecognised key: ${key}`, { what, key })
+			fail('invalid-chat-theme', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { what, key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -2450,6 +2539,36 @@ const fUint32 = (fields: ProtoField[], field: number): number | undefined => {
 	return value !== undefined && value <= MAX_UINT32 ? value : undefined
 }
 
+/**
+ * An epoch-millisecond timestamp off the wire (HB-1022
+ * addendum 6): the parse twin of optTimestampMs — the
+ * 2100 wire ceiling the encoder enforces binds here
+ * too, so a past-ceiling value reads as absent instead
+ * of committing a record the relay refuses.
+ */
+const fTimestampMs = (fields: ProtoField[], field: number): number | undefined => {
+	const value = fNum(fields, field)
+	return value !== undefined && value <= MAX_WIRE_TIMESTAMP_MS ? value : undefined
+}
+
+/** An epoch-seconds timestamp off the wire (HB-1022 addendum 6): the parse twin of optEpochSeconds. */
+const fEpochSeconds = (fields: ProtoField[], field: number): number | undefined => {
+	const value = fNum(fields, field)
+	return value !== undefined && value <= MAX_EPOCH_SECONDS ? value : undefined
+}
+
+/**
+ * A stamped media duration off the wire (HB-1073
+ * addendum 22): the stampable domain starts at 1, so
+ * a wire 0 is no duration claim and reads as absent,
+ * matching the builder — otherwise a peer's 0 would
+ * commit a duration the relay then drops.
+ */
+const fSeconds = (fields: ProtoField[], field: number): number | undefined => {
+	const value = fNum(fields, field)
+	return value !== undefined && value >= 1 && value <= MAX_UINT32 ? value : undefined
+}
+
 const fBool = (fields: ProtoField[], field: number): boolean | undefined => {
 	const value = fNum(fields, field)
 	return value === undefined ? undefined : value !== 0
@@ -2658,7 +2777,7 @@ const rejectUnknownAttributionKeys = (record: Record<string, unknown>, known: Re
 
 	for (const key of keys) {
 		if (!known.has(key)) {
-			fail('invalid-status-attribution', `${what} received an unrecognised key: ${key}`, { what, key })
+			fail('invalid-status-attribution', `${what} received an unrecognised key: ${sliceWellFormed(key, 512)}`, { what, key: sliceWellFormed(key, 512) })
 		}
 	}
 }
@@ -2751,12 +2870,122 @@ const parseFeatureEligibilities = (bytes: Uint8Array): FeatureEligibilitiesInput
 	return canBeReshared !== undefined ? { canBeReshared } : {}
 }
 
+/**
+ * Group status wire facts (HB-795 addenda 87/89, spec
+ * content-catalog.md D-2387-A): ContextInfo field 66 carries
+ * the `isGroupStatus` flag on the inner message, Message
+ * field 103 carries the group-status wrapper (the
+ * future-proof shape: field 1 holds the wrapped message),
+ * and the stanza carries an `is_group_status` meta. The
+ * message context info (Message field 35) stays OUTSIDE the
+ * wrapper. Add-on/protocol shapes are never wrapped — the
+ * recorded unwrapped set below travels plain under the
+ * meta alone, judged on the effective shape through any
+ * forward layers. The recorded set names wire shapes this
+ * layer carries as: reaction, pollVote (poll update),
+ * secretEncryptedMessage (the encrypted add-on carrier),
+ * pin, senderKeyDistribution, and every protocol-message
+ * shape (delete, disappearingSetting, limitSharing,
+ * memberLabel, statusMention, chatTheme,
+ * appStateSyncKeyRequest, sharePhoneNumber). Recorded
+ * add-on names with no content kind in this layer
+ * (comment/keep-in-chat shapes) have nothing to wrap here.
+ */
+export const GROUP_STATUS_WRAPPER_FIELD = 103
+export const GROUP_STATUS_CONTEXT_FIELD = 66
+
+const GROUP_STATUS_ADDON_KINDS: ReadonlySet<string> = new Set([
+	'reaction',
+	'pollVote',
+	'secretEncryptedMessage',
+	'pin',
+	'senderKeyDistribution',
+	'delete',
+	'disappearingSetting',
+	'limitSharing',
+	'memberLabel',
+	'statusMention',
+	'chatTheme',
+	'appStateSyncKeyRequest',
+	'sharePhoneNumber'
+])
+
+/**
+ * The group status mark on one content value, validated:
+ * the inner shape's `groupStatus` facet, or the root facet
+ * beside the string (text) slot. A present non-boolean
+ * refuses like the context boundary always has.
+ */
+const groupStatusMarkOf = (content: ContentInput, kind: string): boolean => {
+	const record = content as Record<string, unknown>
+	let mark: unknown
+	try {
+		const slot = record[kind]
+		mark =
+			typeof slot === 'string'
+				? record['groupStatus']
+				: slot !== null && typeof slot === 'object'
+					? (slot as Record<string, unknown>)['groupStatus']
+					: undefined
+	} catch {
+		return fail('invalid-group-status', 'the group status mark could not be read (an accessor threw)')
+	}
+
+	if (mark === undefined) {
+		return false
+	}
+
+	if (typeof mark !== 'boolean') {
+		return fail('invalid-group-status', 'groupStatus must be a boolean when present')
+	}
+
+	return mark
+}
+
+/**
+ * The effective shape and group status mark through any
+ * forward layers (HB-795 addendum 89): the add-on verdict
+ * and the wrapper decision judge the innermost shape, and
+ * a mark at any layer marks the whole value.
+ */
+const groupStatusShapeOf = (content: ContentInput): { kind: string; marked: boolean } => {
+	let current = content
+	let marked = false
+	for (let depth = 0; depth <= 32; depth += 1) {
+		const kind = contentKindOf(current)
+		if (groupStatusMarkOf(current, kind)) {
+			marked = true
+		}
+
+		if (kind !== 'forward') {
+			return { kind, marked }
+		}
+
+		const inner = (current as Record<string, unknown>)['forward']
+		if (inner === null || typeof inner !== 'object') {
+			return { kind, marked }
+		}
+
+		current = (inner as Record<string, unknown>)['content'] as ContentInput
+		if (current === null || typeof current !== 'object') {
+			return { kind: 'forward', marked }
+		}
+	}
+
+	return { kind: contentKindOf(current), marked }
+}
+
+/** True when the effective shape is a group-status add-on shape that travels unwrapped (HB-795 addendum 89). */
+export const isGroupStatusAddonKind = (kind: string): boolean => GROUP_STATUS_ADDON_KINDS.has(kind)
+
 const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefined => {
 	// Two recorded context facets carry field NAMES but no recorded
 	// field NUMBER anywhere in the tree's sources. Encoding either
 	// would mean inventing wire bytes, and dropping either silently
 	// would hide a caller-requested facet — so both refuse by name
 	// until a number is recorded (catalog entries D-1501-A / D-1506-A).
+	// The group status flag is no longer one of them: its field
+	// number (66) is recorded (HB-795 addendum 87) and encodes below.
 	if (patch.forwardedNewsletter !== undefined) {
 		fail(
 			'forwarded-newsletter-wire-unrecorded',
@@ -2768,9 +2997,6 @@ const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefine
 		fail('spoiler-wire-unrecorded', 'the context field number for the media spoiler flag is not recorded; refusing to invent it')
 	}
 
-	if (patch.isGroupStatus === true) {
-		fail('group-status-wire-unrecorded', 'the context field number for the group status flag is not recorded; refusing to invent it')
-	}
 
 	const writer = new ProtoWriter()
 	let any = false
@@ -2833,6 +3059,11 @@ const buildContextInfo = (patch: ContextPatch, depth = 0): Uint8Array | undefine
 
 	if (patch.pairedMediaType !== undefined) {
 		writer.varintField(59, patch.pairedMediaType)
+		any = true
+	}
+
+	if (patch.isGroupStatus === true) {
+		writer.boolField(GROUP_STATUS_CONTEXT_FIELD, true)
 		any = true
 	}
 
@@ -3066,6 +3297,14 @@ const parseContextInfo = (bytes: Uint8Array | undefined, depth = 0): ContextPatc
 		patch.pairedMediaType = pairedMediaType
 	}
 
+	// HB-795 addendum 87: ContextInfo field 66 is the group
+	// status flag. Only a stated true surfaces, like the
+	// forwarded flag above — a false or absent field is no
+	// mark, never a fabricated one.
+	if (fBool(fields, GROUP_STATUS_CONTEXT_FIELD) === true) {
+		patch.isGroupStatus = true
+	}
+
 	const attributions: StatusAttributionInput[] = []
 	for (const entryBytes of fAllBytes(fields, 65)) {
 		if (attributions.length >= MAX_STATUS_ATTRIBUTIONS) {
@@ -3092,6 +3331,10 @@ const parseContextInfo = (bytes: Uint8Array | undefined, depth = 0): ContextPatc
 }
 
 const applyContext = <T extends Contextual>(target: T, patch: ContextPatch): T => {
+	if (patch.isGroupStatus === true) {
+		target.groupStatus = true
+	}
+
 	if (patch.mentions !== undefined) {
 		target.mentions = patch.mentions
 	}
@@ -3601,32 +3844,64 @@ const parseBotMetadata = (
 
 	const capabilityBytes = fBytes(fields, 13)
 	if (capabilityBytes !== undefined) {
+		// HB-1022 addendum 3: a capability is an enum-range
+		// integer (0..0x7fffffff, the encoder's domain) —
+		// a wire value outside it reads as absent, the
+		// fNum discipline, instead of committing a cap no
+		// relay can re-encode. Packed values decode with
+		// BigInt under the kernel's 10-byte varint cap:
+		// 32-bit shift arithmetic wrapped a 2^35 value
+		// into a plausible 8 and turned 2^32-1 into -1.
+		// HB-982 addendum 182: the committed list takes
+		// the encoder's cap — decoding stops at the cap
+		// instead of materialising one entry per packed
+		// byte up to the whole-proto bound.
 		const caps: number[] = []
+		const pushCap = (value: bigint): void => {
+			if (value >= 0n && value <= 0x7fff_ffffn && caps.length < MAX_RICH_TAG_CARD_CAPS) {
+				caps.push(Number(value))
+			}
+		}
+
 		for (const entry of readProtoFields(capabilityBytes)) {
+			if (caps.length >= MAX_RICH_TAG_CARD_CAPS) {
+				break
+			}
+
 			if (entry.field !== 1) {
 				continue
 			}
 
 			if (entry.varint !== undefined) {
-				caps.push(Number(entry.varint))
+				pushCap(entry.varint)
 			} else if (entry.bytes !== undefined) {
 				// Packed varints: decode the byte stream value by value.
 				let offset = 0
-				while (offset < entry.bytes.length) {
-					let value = 0
-					let shift = 0
-					while (offset < entry.bytes.length) {
+				while (offset < entry.bytes.length && caps.length < MAX_RICH_TAG_CARD_CAPS) {
+					let value = 0n
+					let shift = 0n
+					let terminated = false
+					for (let read = 0; read < 10 && offset < entry.bytes.length; read++) {
 						const byte = entry.bytes[offset] as number
 						offset += 1
-						value |= (byte & 0x7f) << shift
+						value |= BigInt(byte & 0x7f) << shift
 						if ((byte & 0x80) === 0) {
+							terminated = true
 							break
 						}
 
-						shift += 7
+						shift += 7n
 					}
 
-					caps.push(value)
+					if (!terminated) {
+						// A truncated or overlong packed
+						// varint names no capability —
+						// the remainder reads as absent
+						// rather than a partial value.
+						break
+					}
+
+					pushCap(value)
 				}
 			}
 		}
@@ -3730,6 +4005,23 @@ const parseMessageKey = (bytes: Uint8Array): MessageKeyInput => {
 
 	return key
 }
+
+/**
+ * Whether a parsed key clears the encoder's own bar
+ * (HB-609 addendum 138, fix1429): buildMessageKey
+ * refuses an empty chat or id, a chat outside the
+ * digit chat addresses, and a participant that is
+ * not a digit author address (the empty participant
+ * parseMessageKey answers for a malformed one
+ * included). A key-bearing shape whose key falls
+ * short is a ghost the parse must refuse, not a
+ * record the relay later rejects.
+ */
+const isCompleteMessageKey = (key: MessageKeyInput): boolean =>
+	key.chat.length > 0 &&
+	key.id.length > 0 &&
+	isDigitChatAddress(key.chat) &&
+	(key.participant === undefined || isDigitAuthorAddress(key.participant))
 
 // ---- message association + uncounted associated lists (HB-1049 addenda 1-2) ----
 
@@ -4444,9 +4736,6 @@ const MEDIA_MIMETYPE_DEFAULTS: Readonly<Record<MediaCoreKind, string>> = {
 // rides whole. One plain file name: no separator, no
 // control, at most 255 characters.
 const MAX_MEDIA_FILE_NAME_LENGTH = 255
-/** Epoch-seconds domain ceiling (2100), the tree's shared timestamp bound. */
-const MAX_EPOCH_SECONDS = 4_102_444_800
-
 /** Optional epoch-seconds field (HB-982 addendum 141): the seconds-domain twin of optTimestampMs. */
 const optEpochSeconds = (value: unknown, what: string): number | undefined => {
 	const result = optCount(value, what)
@@ -4847,6 +5136,17 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 	// readers below receive — read it here once and fold it
 	// into the patch every context-carrying shape encodes, so
 	// the publish path actually puts fields 65/49 on the wire.
+	// HB-795 addenda 87/89: the group status mark rides the
+	// context patch — every context-carrying shape stamps
+	// field 66 on its inner context, and a plain text under
+	// the patch takes the extended-text form, the recorded
+	// conversation conversion inside the wrapper. Add-on
+	// shapes carry no context slot and stay plain; the
+	// wrapper decision itself lives in buildMessageProto.
+	if (groupStatusMarkOf(content, kind)) {
+		forwardPatch = { ...forwardPatch, isGroupStatus: true }
+	}
+
 	const rootAttributionRaw = (content as Record<string, unknown>)['channelStatusAttribution']
 	if (rootAttributionRaw !== undefined) {
 		if (ATTRIBUTIONLESS_KINDS.has(kind)) {
@@ -4965,13 +5265,15 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const input = (content as { image: ImageInput }).image
 			reqRecord(input, 'image')
 			const inner = new ProtoWriter()
-			writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, allowedMediaHosts, 'image')
-			const height = optDimension(input.height, 'image.height')
+			const mediaBytesSnapshot = writeMediaCore(inner, input, { url: 1, mimetype: 2, caption: 3, fileSha256: 4, fileLength: 5, mediaKey: 8, fileEncSha256: 9, directPath: 11, mediaKeyTimestamp: 12, jpegThumbnail: 16 }, allowedMediaHosts, 'image')
+			// HB-1073 addendum 23: absent dimensions stamp
+			// the proven WebP canvas; stated dimensions
+			// the bytes refute refuse (imageDimensionsOf).
+			const { width, height } = imageDimensionsOf(input.width, input.height, mediaBytesSnapshot)
 			if (height !== undefined) {
 				inner.varintField(6, height)
 			}
 
-			const width = optDimension(input.width, 'image.width')
 			if (width !== undefined) {
 				inner.varintField(7, width)
 			}
@@ -5861,7 +6163,16 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			}
 
 			const score = optCount(record['score'], 'forward.score')
-			const patch: ContextPatch = { isForwarded: true, ...(score !== undefined ? { forwardingScore: score } : {}) }
+			// HB-795 addendum 89: the group status mark crosses
+			// the forward layer in the patch — the inner shape
+			// stamps field 66 exactly as an unforwarded post
+			// does, and the wrapper verdict judges the inner
+			// shape through this layer.
+			const patch: ContextPatch = {
+				isForwarded: true,
+				...(score !== undefined ? { forwardingScore: score } : {}),
+				...(forwardPatch?.isGroupStatus === true ? { isGroupStatus: true } : {})
+			}
 			return encodeShape(record['content'] as ContentInput, patch, depth + 1, allowedMediaHosts)
 		}
 		case 'delete': {
@@ -7221,13 +7532,15 @@ const encodePreviewShape = (content: ContentInput, forwardPatch: ContextPatch | 
 			const input = (content as { image: ImageInput }).image
 			reqRecord(input, 'image')
 			const inner = new ProtoWriter()
-			writeMediaPreviewCore(inner, input, { mimetype: 2, caption: 3, fileLength: 5, jpegThumbnail: 16 }, 'image')
-			const height = optDimension(input.height, 'image.height')
+			const mediaBytesSnapshot = writeMediaPreviewCore(inner, input, { mimetype: 2, caption: 3, fileLength: 5, jpegThumbnail: 16 }, 'image')
+			// HB-1073 addendum 23: the preview builder
+			// takes the same canvas judgement as the
+			// full builder (imageDimensionsOf).
+			const { width, height } = imageDimensionsOf(input.width, input.height, mediaBytesSnapshot)
 			if (height !== undefined) {
 				inner.varintField(6, height)
 			}
 
-			const width = optDimension(input.width, 'image.width')
 			if (width !== undefined) {
 				inner.varintField(7, width)
 			}
@@ -7634,6 +7947,15 @@ export interface MessageBuildOptions {
 	 * numbers recorded in spec/content-catalog.md.
 	 */
 	association?: MessageAssociationInput
+	/**
+	 * Group status mark (HB-795 addenda 87/89): the message
+	 * is a status post inside a group — post shapes travel
+	 * in the field-103 wrapper with ContextInfo field 66 on
+	 * the inner message, add-on shapes travel unwrapped.
+	 * Equivalent to the content-level `groupStatus` mark;
+	 * the relay path threads the parsed mark through here.
+	 */
+	groupStatus?: boolean
 }
 
 const VIEW_ONCE_FIELD: Record<ViewOnceVersion, number> = { v1: 37, v2: 55, v2ext: 59 }
@@ -7730,6 +8052,10 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 		})
 	}
 
+	if (options.groupStatus !== undefined && typeof options.groupStatus !== 'boolean') {
+		fail('invalid-options', 'buildMessageProto groupStatus must be a boolean when supplied', { what: 'groupStatus' })
+	}
+
 	checkDepth(depth)
 	// HB-1004 addendum 300: pin the content top level once
 	// at this public boundary — the association validation,
@@ -7767,7 +8093,34 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 		allowedMediaHosts = hosts
 	}
 
+	// HB-795 addenda 87/89: resolve the group status mark
+	// once — the option or the content-level mark at any
+	// forward layer. An option-only mark is stamped onto a
+	// shallow copy of the pinned content so the encoder's
+	// context patch stamps field 66 exactly as a
+	// content-marked value does; the caller's record is
+	// never mutated.
+	const groupStatusShape = groupStatusShapeOf(content)
+	const groupStatus = options.groupStatus === true || groupStatusShape.marked
+	if (options.groupStatus === true && !groupStatusShape.marked) {
+		const kind = contentKindOf(content)
+		const record = content as Record<string, unknown>
+		const slot = record[kind]
+		content = (
+			typeof slot === 'string'
+				? { [kind]: slot, groupStatus: true }
+				: { [kind]: { ...(slot as Record<string, unknown>), groupStatus: true } }
+		) as ContentInput
+	}
+
 	let bytes = encodeShape(content, undefined, depth, allowedMediaHosts)
+	if (groupStatus && !GROUP_STATUS_ADDON_KINDS.has(groupStatusShape.kind)) {
+		// The wrapper carries the inner message alone: the
+		// message context info appended below stays outside
+		// it (HB-795 addendum 89).
+		const wrapped = new ProtoWriter().bytesField(1, bytes).finish()
+		bytes = new ProtoWriter().bytesField(GROUP_STATUS_WRAPPER_FIELD, wrapped).finish()
+	}
 	// HB-982 addendum 142: the built proto's total size is
 	// capped at this boundary with the content verdict —
 	// per-dimension collection caps and per-string caps
@@ -7884,6 +8237,8 @@ export interface ParsedMessage {
 	forwardingScore?: number
 	/** The message arrived inside the ephemeral (disappearing-message) wrapper, schema field 40 (HB-697). */
 	ephemeral?: boolean
+	/** The message is a group status post (HB-795 addenda 87/89): recovered from the field-103 wrapper or the ContextInfo field-66 flag; the stanza-meta-only add-on form is the receive layer's verdict. */
+	groupStatus?: boolean
 	/** The message association the messageContextInfo carried (field 10, HB-1049 addendum 3), when well-formed. */
 	association?: MessageAssociationRecord
 }
@@ -7974,13 +8329,38 @@ const parseInteractive = (bytes: Uint8Array, depth = 0): InteractiveInput | unde
 	if (carouselBytes !== undefined) {
 		const carousel = readProtoFields(carouselBytes)
 		const cardEntries = fAllBytes(carousel, 1)
-		checkCollectionCap(cardEntries.length, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards')
+		// HB-953 addendum 10: the parse mirrors the
+		// encoder's card dedupe — cards key on the
+		// hash of their encoded bytes, the first
+		// copy wins, and the cap counts unique
+		// cards. The key is rebuilt from the parsed
+		// card exactly as the relay re-encodes it; a
+		// card the re-encode refuses (a nested
+		// carousel) keys on its wire bytes instead,
+		// so byte-identical copies still dedupe
+		// without the parse gaining a new refusal.
+		const seenCards = new Set<string>()
 		const cards: InteractiveInput[] = []
 		for (const card of cardEntries) {
 			const parsedCard = parseInteractive(card, depth + 1)
-			if (parsedCard !== undefined) {
-				cards.push(parsedCard)
+			if (parsedCard === undefined) {
+				continue
 			}
+
+			let cardKey: string
+			try {
+				cardKey = `enc:${sha256BytesHex(encodeInteractive(parsedCard, undefined, false, depth + 1))}`
+			} catch {
+				cardKey = `raw:${sha256BytesHex(card)}`
+			}
+
+			if (seenCards.has(cardKey)) {
+				continue
+			}
+
+			seenCards.add(cardKey)
+			checkCollectionCap(cards.length + 1, MAX_CAROUSEL_CARDS, 'invalid-interactive', 'interactive.cards')
+			cards.push(parsedCard)
 		}
 
 		if (cards.length > 0) {
@@ -8017,6 +8397,10 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	// extended-text branch always put them.
 	const applyCtx = (target: Contextual, patch: ContextPatch): void => {
 		applyContext(target, patch)
+		if (patch.isGroupStatus === true) {
+			result.groupStatus = true
+		}
+
 		if (patch.isForwarded === true) {
 			result.forwarded = true
 		}
@@ -8247,7 +8631,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		const parsed: AudioInput = {
 			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, 'audio')
 		}
-		const seconds = fUint32(inner, 5)
+		const seconds = fSeconds(inner, 5)
 		if (seconds !== undefined) {
 			parsed.seconds = seconds
 		}
@@ -8282,7 +8666,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 		const parsed: VideoInput = {
 			...readMediaCore(inner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 6, caption: 7, fileEncSha256: 11, directPath: 13, mediaKeyTimestamp: 14, jpegThumbnail: 16 }, 'video')
 		}
-		const seconds = fUint32(inner, 5)
+		const seconds = fSeconds(inner, 5)
 		if (seconds !== undefined) {
 			parsed.seconds = seconds
 		}
@@ -8589,13 +8973,29 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (contactsArray !== undefined) {
 		const inner = readProtoFields(contactsArray)
 		const contactEntries = fAllBytes(inner, 2)
-		checkCollectionCap(contactEntries.length, MAX_CONTACTS, 'invalid-contacts', 'contacts.list')
-		const parsed: ContactsInput = {
-			list: contactEntries.map((cardBytes) => {
-				const card = readProtoFields(cardBytes)
-				return { displayName: fString(card, 1) ?? '', vcard: fString(card, 16) ?? '' }
-			})
+		// HB-953 addendum 10: the parse mirrors the
+		// encoder's card dedupe — a card is its
+		// (displayName, vcard) pair, the first copy
+		// wins, and the cap counts unique cards
+		// instead of refusing a list the encoder
+		// builds from the same copies.
+		const seenCards = new Set<string>()
+		const list: ContactsInput['list'] = []
+		for (const cardBytes of contactEntries) {
+			const card = readProtoFields(cardBytes)
+			const displayName = fString(card, 1) ?? ''
+			const vcard = fString(card, 16) ?? ''
+			const cardKey = JSON.stringify([displayName, vcard])
+			if (seenCards.has(cardKey)) {
+				continue
+			}
+
+			seenCards.add(cardKey)
+			checkCollectionCap(list.length + 1, MAX_CONTACTS, 'invalid-contacts', 'contacts.list')
+			list.push({ displayName, vcard })
 		}
+
+		const parsed: ContactsInput = { list }
 		const displayName = fString(inner, 1)
 		if (displayName !== undefined) {
 			parsed.displayName = displayName
@@ -8688,7 +9088,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			const audioParsed: AudioInput = {
 				...readMediaCore(audioInner, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, 'audio')
 			}
-			const seconds = fUint32(audioInner, 5)
+			const seconds = fSeconds(audioInner, 5)
 			if (seconds !== undefined) {
 				audioParsed.seconds = seconds
 			}
@@ -8768,7 +9168,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			groupJid: fString(inner, 1) ?? '',
 			inviteCode: fString(inner, 2) ?? ''
 		}
-		const inviteExpiration = fNum(inner, 3)
+		const inviteExpiration = fEpochSeconds(inner, 3)
 		if (inviteExpiration !== undefined) {
 			parsed.inviteExpiration = inviteExpiration
 		}
@@ -9095,7 +9495,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
 			text: fString(inner, 2) ?? ''
 		}
-		const senderTimestampMs = fNum(inner, 4)
+		const senderTimestampMs = fTimestampMs(inner, 4)
 		if (senderTimestampMs !== undefined) {
 			parsed.senderTimestampMs = senderTimestampMs
 		}
@@ -9131,6 +9531,15 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			fail('invalid-poll-options', 'every parsed poll option must be a non-blank string')
 		}
 
+		// HB-953 addendum 10: the encoder refuses a
+		// repeated option name (its vote hash would
+		// collide with itself) — the parse refuses it
+		// beside the blank-name refusal instead of
+		// committing a poll no relay can rebuild.
+		if (new Set(pollOptions).size !== pollOptions.length) {
+			fail('invalid-poll-options', 'parsed pollCreation.options must not repeat an option name')
+		}
+
 		const parsed: PollCreationInput = { name: pollName, options: pollOptions }
 		const encKey = fBytes(inner, 1)
 		if (encKey !== undefined) {
@@ -9147,8 +9556,14 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.encKey = encKey
 		}
 
+		// HB-1022 addendum 4: selectableCount names how
+		// many of the options may be chosen, so its
+		// domain is 1..options.length — a wire value
+		// outside it reads as absent, the addendum 2
+		// degradation, instead of committing a poll
+		// the relay refuses.
 		const selectableCount = fNum(inner, 4)
-		if (selectableCount !== undefined) {
+		if (selectableCount !== undefined && selectableCount >= 1 && selectableCount <= pollOptions.length) {
 			parsed.selectableCount = selectableCount
 		}
 
@@ -9168,7 +9583,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			encPayload: fBytes(vote, 1) ?? new Uint8Array(0),
 			encIv: fBytes(vote, 2) ?? new Uint8Array(0)
 		}
-		const senderTimestampMs = fNum(inner, 4)
+		const senderTimestampMs = fTimestampMs(inner, 4)
 		if (senderTimestampMs !== undefined) {
 			parsed.senderTimestampMs = senderTimestampMs
 		}
@@ -9186,8 +9601,13 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const scheduledCreation = present(61)
 	if (scheduledCreation !== undefined) {
 		const inner = readProtoFields(scheduledCreation)
+		// HB-1022 addendum 6: the required timestamp
+		// takes the wire ceiling like the encoder's
+		// reqTimestampMs — past it the field degrades
+		// to 0, the absent reading, never a committed
+		// value the relay refuses.
 		const parsed: ScheduledCallCreationInput = {
-			scheduledTimestampMs: fNum(inner, 1) ?? 0
+			scheduledTimestampMs: fTimestampMs(inner, 1) ?? 0
 		}
 		const callType = fNum(inner, 2)
 		if (callType === 1) {
@@ -9209,8 +9629,18 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (scheduledEdit !== undefined) {
 		const inner = readProtoFields(scheduledEdit)
 		const keyBytes = fBytes(inner, 1)
+		// HB-609 addendum 138 (fix1429): an edit without a
+		// complete target key is a ghost shape — it used
+		// to commit naming the empty key, a record the
+		// encoder refuses to relay. Refuse it here,
+		// like the type 25 arm above.
+		const editKey = keyBytes === undefined ? undefined : parseMessageKey(keyBytes)
+		if (editKey === undefined || !isCompleteMessageKey(editKey)) {
+			fail('unknown-shape', 'scheduled call edit message carried no complete target key')
+		}
+
 		const parsed: ScheduledCallEditInput = {
-			key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' }
+			key: editKey as MessageKeyInput
 		}
 		if (fNum(inner, 2) === 1) {
 			parsed.editType = 'cancel'
@@ -9224,11 +9654,21 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (pin !== undefined) {
 		const inner = readProtoFields(pin)
 		const keyBytes = fBytes(inner, 1)
+		// HB-609 addendum 138 (fix1429): a pin without a
+		// complete target key is a ghost shape — it used
+		// to commit naming the empty key, a record the
+		// encoder refuses to relay. Refuse it here,
+		// like the type 25 arm above.
+		const pinKey = keyBytes === undefined ? undefined : parseMessageKey(keyBytes)
+		if (pinKey === undefined || !isCompleteMessageKey(pinKey)) {
+			fail('unknown-shape', 'pin message carried no complete target key')
+		}
+
 		const parsed: PinInput = {
-			key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
+			key: pinKey as MessageKeyInput,
 			type: fNum(inner, 2) === 2 ? 'unpin' : 'pin'
 		}
-		const senderTimestampMs = fNum(inner, 3)
+		const senderTimestampMs = fTimestampMs(inner, 3)
 		if (senderTimestampMs !== undefined) {
 			parsed.senderTimestampMs = senderTimestampMs
 		}
@@ -9240,16 +9680,20 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const event = present(75)
 	if (event !== undefined) {
 		const inner = readProtoFields(event)
+		// HB-1022 addendum 6: the required start takes
+		// the wire ceiling like the encoder's
+		// reqTimestampMs — past it the field degrades
+		// to 0, the absent reading.
 		const parsed: EventInput = {
 			name: fString(inner, 3) ?? '',
-			startTime: fNum(inner, 7) ?? 0
+			startTime: fTimestampMs(inner, 7) ?? 0
 		}
 		const description = fString(inner, 4)
 		if (description !== undefined) {
 			parsed.description = description
 		}
 
-		const endTime = fNum(inner, 8)
+		const endTime = fTimestampMs(inner, 8)
 		// HB-974 addendum 9: an end before its start is not
 		// an event window — on the parse side it is omitted,
 		// never committed as a fact the encoder would refuse
@@ -9355,6 +9799,15 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.expectedVideoCount = videoCount
 		}
 
+		// HB-609 addendum 138 (fix1429): an album header
+		// with neither expected count is a ghost shape —
+		// it used to commit as an empty album record the
+		// encoder refuses to relay ('invalid-album').
+		// Refuse it here, like the type 25 arm above.
+		if (imageCount === undefined && videoCount === undefined) {
+			fail('unknown-shape', 'album message carried no expected counts')
+		}
+
 		applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth))
 		result.content = { album: parsed }
 		return result
@@ -9364,40 +9817,89 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (stickerPack !== undefined) {
 		const inner = readProtoFields(stickerPack)
 		const stickerEntries = fAllBytes(inner, 4)
-		checkCollectionCap(stickerEntries.length, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers')
+		// HB-953 addendum 9: the parse mirrors the
+		// encoder's dedupe in the encoder's order —
+		// emojis dedupe first-wins before their caps
+		// (a repeated emoji is one emoji, not cap
+		// spent 65 times), then stickers dedupe by
+		// the encoder's key before the sticker cap.
+		// Counting raw entries refused packs the
+		// encoder builds and committed duplicates
+		// the relay silently rewrote.
 		let parsedEmojiTotal = 0
+		const parsedStickers: StickerPackInput['stickers'] = []
+		const seenStickers = new Set<string>()
+		for (const stickerBytes of stickerEntries) {
+			const stickerFields = readProtoFields(stickerBytes)
+			const entry: StickerPackInput['stickers'][number] = {}
+			const fileName = fString(stickerFields, 1)
+			if (fileName !== undefined) {
+				// HB-1018 addendum 110: the parse side of
+				// the plain-name domain — a traversal or
+				// control-bearing wire name normalises
+				// like a document's, so the surfaced pack
+				// is storable and relayable.
+				entry.fileName = parseMediaFileName(fileName)
+			}
+
+			if (fBool(stickerFields, 2) === true) {
+				entry.isAnimated = true
+			}
+
+			const seenEmojis = new Set<string>()
+			const emojis: string[] = []
+			for (const emojiBytes of fAllBytes(stickerFields, 3)) {
+				const emoji = new TextDecoder().decode(emojiBytes)
+				if (seenEmojis.has(emoji)) {
+					continue
+				}
+
+				seenEmojis.add(emoji)
+				emojis.push(emoji)
+			}
+
+			checkCollectionCap(emojis.length, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis')
+			parsedEmojiTotal += emojis.length
+			checkCollectionCap(parsedEmojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total')
+			if (emojis.length > 0) {
+				entry.emojis = emojis
+			}
+
+			// The encoder's sticker key: the file name
+			// when one is stated, else the hash of the
+			// sticker's encoded bytes — rebuilt here
+			// from the parsed entry exactly as the
+			// relay re-encodes it.
+			let stickerKey: string
+			if (entry.fileName !== undefined) {
+				stickerKey = `name:${entry.fileName}`
+			} else {
+				const stickerWriter = new ProtoWriter()
+				if (entry.isAnimated === true) {
+					stickerWriter.boolField(2, true)
+				}
+
+				for (const emoji of emojis) {
+					stickerWriter.stringField(3, emoji)
+				}
+
+				stickerKey = `bytes:${sha256BytesHex(stickerWriter.finish())}`
+			}
+
+			if (seenStickers.has(stickerKey)) {
+				continue
+			}
+
+			seenStickers.add(stickerKey)
+			checkCollectionCap(parsedStickers.length + 1, MAX_STICKER_PACK_STICKERS, 'invalid-sticker-pack', 'stickerPack.stickers')
+			parsedStickers.push(entry)
+		}
+
 		const parsed: StickerPackInput = {
 			stickerPackId: fString(inner, 1) ?? '',
 			name: fString(inner, 2) ?? '',
 			publisher: fString(inner, 3) ?? '',
-			stickers: stickerEntries.map((stickerBytes) => {
-				const stickerFields = readProtoFields(stickerBytes)
-				const entry: StickerPackInput['stickers'][number] = {}
-				const fileName = fString(stickerFields, 1)
-				if (fileName !== undefined) {
-					// HB-1018 addendum 110: the parse side of
-					// the plain-name domain — a traversal or
-					// control-bearing wire name normalises
-					// like a document's, so the surfaced pack
-					// is storable and relayable.
-					entry.fileName = parseMediaFileName(fileName)
-				}
-
-				if (fBool(stickerFields, 2) === true) {
-					entry.isAnimated = true
-				}
-
-				const emojiEntries = fAllBytes(stickerFields, 3)
-				checkCollectionCap(emojiEntries.length, MAX_STICKER_EMOJIS, 'invalid-sticker-pack', 'stickerPack.stickers[].emojis')
-				parsedEmojiTotal += emojiEntries.length
-				checkCollectionCap(parsedEmojiTotal, MAX_STICKER_EMOJIS_TOTAL, 'invalid-sticker-pack', 'stickerPack emojis total')
-				const emojis = emojiEntries.map((emoji) => new TextDecoder().decode(emoji))
-				if (emojis.length > 0) {
-					entry.emojis = emojis
-				}
-
-				return entry
-			})
+			stickers: parsedStickers
 		}
 		// HB-974 addendum 64 / HB-982 addendum 152 /
 		// HB-1018 addendum 110: the parse normalises the
@@ -9504,18 +10006,34 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (pollResult !== undefined) {
 		const inner = readProtoFields(pollResult)
 		const voteEntries = fAllBytes(inner, 2)
-		if (voteEntries.length > MAX_POLL_RESULT_VOTES) {
-			fail('invalid-poll-result', `a parsed pollResult carries at most ${MAX_POLL_RESULT_VOTES} votes, got ${voteEntries.length}`, {
-				count: voteEntries.length
-			})
+		// HB-953 addendum 10: the parse mirrors the
+		// encoder's vote dedupe — the first row for
+		// an option name wins and a duplicate spends
+		// no cap, instead of the raw count refusing
+		// a result the encoder builds or the relay
+		// silently dropping the later count.
+		const seenVoteOptions = new Set<string>()
+		const votes: PollResultInput['votes'] = []
+		for (const voteBytes of voteEntries) {
+			const vote = readProtoFields(voteBytes)
+			const optionName = fString(vote, 1) ?? ''
+			if (seenVoteOptions.has(optionName)) {
+				continue
+			}
+
+			seenVoteOptions.add(optionName)
+			if (votes.length + 1 > MAX_POLL_RESULT_VOTES) {
+				fail('invalid-poll-result', `a parsed pollResult carries at most ${MAX_POLL_RESULT_VOTES} votes, got ${votes.length + 1}`, {
+					count: votes.length + 1
+				})
+			}
+
+			votes.push({ optionName, count: fNum(vote, 2) ?? 0 })
 		}
 
 		const parsed: PollResultInput = {
 			name: fString(inner, 1) ?? '',
-			votes: voteEntries.map((voteBytes) => {
-				const vote = readProtoFields(voteBytes)
-				return { optionName: fString(vote, 1) ?? '', count: fNum(vote, 2) ?? 0 }
-			})
+			votes
 		}
 		applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth))
 		result.content = { pollResult: parsed }
@@ -9814,7 +10332,13 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	const statusLinkPreview = present(130)
 	if (statusLinkPreview !== undefined) {
 		const inner = readProtoFields(statusLinkPreview)
-		result.content = { statusLinkPreview: { style: fNum(inner, 1) ?? 0 } }
+		// HB-1022 addendum 5: style is a recorded enum
+		// (0..3) the encoder requires — a wire value
+		// outside it reads as the absent default 0
+		// instead of committing a preview no relay can
+		// rebuild.
+		const style = fNum(inner, 1)
+		result.content = { statusLinkPreview: { style: style !== undefined && style <= 3 ? style : 0 } }
 		return result
 	}
 
@@ -9851,7 +10375,7 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.caption = caption
 		}
 
-		const inviteExpiration = fNum(inner, 5)
+		const inviteExpiration = fEpochSeconds(inner, 5)
 		if (inviteExpiration !== undefined) {
 			parsed.inviteExpiration = inviteExpiration
 		}
@@ -9875,8 +10399,12 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.originalMessageKey = parseMessageKey(originalKeyBytes)
 		}
 
+		// HB-1022 addendum 5: type is a recorded enum
+		// (0..4) — a wire value outside it reads as
+		// absent instead of committing a notification
+		// the relay refuses.
 		const type = fNum(inner, 3)
-		if (type !== undefined) {
+		if (type !== undefined && type <= 4) {
 			parsed.type = type
 		}
 
@@ -9888,8 +10416,12 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 	if (statusQuoted !== undefined) {
 		const inner = readProtoFields(statusQuoted)
 		const parsed: StatusQuotedInput = {}
+		// HB-1022 addendum 5: the only recorded type
+		// value is 1 — any other wire value (0
+		// included) reads as absent instead of
+		// committing a quote the relay refuses.
 		const type = fNum(inner, 1)
-		if (type !== undefined) {
+		if (type === 1) {
 			parsed.type = type
 		}
 
@@ -9926,8 +10458,12 @@ const parseCore = (fields: ProtoField[], depth = 0): ParsedMessage => {
 			parsed.stickerKey = stickerKey
 		}
 
+		// HB-1022 addendum 5: type is a recorded enum
+		// (0..1) — a wire value outside it reads as
+		// absent instead of committing an interaction
+		// the relay refuses.
 		const type = fNum(inner, 3)
-		if (type !== undefined) {
+		if (type !== undefined && type <= 1) {
 			parsed.type = type
 		}
 
@@ -10065,7 +10601,55 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 		}
 	}
 
+	// Group status wrapper (HB-795 addenda 87/89): field 103
+	// carries the inner post message at its field 1. Unwrap
+	// it like the wrappers above and surface the mark; the
+	// message context info (field 35) sits OUTSIDE the
+	// wrapper, so the outer fields' context is applied to
+	// the unwrapped parse below. The content value itself
+	// takes the mark too, so a relay rebuilds the wrapper
+	// from the content alone (invariant D).
+	const groupStatusWrapped = fBytes(fields, GROUP_STATUS_WRAPPER_FIELD)
+	if (groupStatusWrapped !== undefined) {
+		const inner = fBytes(readProtoFields(groupStatusWrapped), 1)
+		if (inner === undefined) {
+			fail('invalid-group-status', 'group status wrapper carries no inner message')
+		}
+
+		const parsed = parseMessageProto(inner as Uint8Array, depth + 1)
+		parsed.groupStatus = true
+		try {
+			const kind = contentKindOf(parsed.content)
+			const record = parsed.content as Record<string, unknown>
+			const slot = record[kind]
+			if (slot !== null && typeof slot === 'object') {
+				;(slot as Record<string, unknown>)['groupStatus'] = true
+			} else if (typeof slot === 'string') {
+				record['groupStatus'] = true
+			}
+		} catch {
+			// The mark stands on the parse result; a content
+			// value that cannot take it still relays through
+			// the parsed mark the relay path threads.
+		}
+
+		applyMessageContextInfo(parsed, fields)
+		return parsed
+	}
+
 	const parsed = parseCore(fields, depth)
+	applyMessageContextInfo(parsed, fields)
+	return parsed
+}
+
+/**
+ * Apply the outer message context info (Message field 35:
+ * the messageSecret stamp, the association, the bot
+ * metadata label) to a parsed message. Shared by the plain
+ * parse and the group-status unwrap, whose wrapper keeps
+ * this context outside itself (HB-795 addendum 89).
+ */
+const applyMessageContextInfo = (parsed: ParsedMessage, fields: ProtoField[]): void => {
 	const contextInfoBytes = fBytes(fields, 35)
 	if (contextInfoBytes !== undefined) {
 		const contextInfo = readProtoFields(contextInfoBytes)
@@ -10120,6 +10704,4 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 			}
 		}
 	}
-
-	return parsed
 }

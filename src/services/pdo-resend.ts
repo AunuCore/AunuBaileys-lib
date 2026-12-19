@@ -100,6 +100,21 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// HB-1004 addendum 348: typeof alone answers 'function' for a
+// revoked callable Proxy, yet every call on it throws.
+const isLiveFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		Object.getPrototypeOf(value)
+		return true
+	} catch {
+		return false
+	}
+}
+
 // HB-953 addendum 2: candidate keys name stored messages —
 // a remote chat must be a known digit chat domain and a
 // participant (or own identity) a digit user address, the
@@ -378,6 +393,16 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		throw new KernelError('pdo-resend/invalid-input', 'targetFromMe must be a boolean when present', {})
 	}
 
+	// HB-1004 addendum 348: a present-but-unusable resolveAltJid
+	// slot (a number, a revoked callable) used to degrade
+	// silently to "no alternate known", indistinguishable from
+	// an absent resolver — the enumeration minted fewer keys
+	// than the host configured. Only an absent slot is
+	// optional; a failing live resolver still degrades below.
+	if (resolveAltJid !== undefined && resolveAltJid !== null && !isLiveFunction(resolveAltJid)) {
+		throw new KernelError('pdo-resend/invalid-input', 'resolveAltJid must be a function when present', {})
+	}
+
 	// HB-982 addendum 13: the own-identity list is capped on its
 	// pinned length before any element is read — spreading and
 	// scanning a caller-sized list whole let one enumeration
@@ -458,7 +483,7 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 			return fits === isDigitUserAddress ? normalizeParticipantJid(supplied) : canonicalPdoJid(supplied)
 		}
 
-		if (typeof resolveAltJid !== 'function') {
+		if (!isLiveFunction(resolveAltJid)) {
 			return undefined
 		}
 

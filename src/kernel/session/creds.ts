@@ -272,7 +272,7 @@ const MAX_APP_STATE_KEY_ID_BYTES = 1024
 const APP_STATE_KEY_DATA_BYTES = 32
 const MAX_APP_STATE_FINGERPRINT_BYTES = 1024
 export const MAX_APP_STATE_COLLECTIONS = 16
-const MAX_APP_STATE_INDEX_ENTRIES = 16_384
+export const MAX_APP_STATE_INDEX_ENTRIES = 16_384
 // HB-1035 addendum 31: the per-collection caps carry no
 // aggregate budget — 16 collections at the 16.384-entry
 // cap encode to roughly 9.3 MB of JSON per six full

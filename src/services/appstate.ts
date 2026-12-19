@@ -39,7 +39,7 @@ import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { hkdfSha256 } from '../kernel/session/crypto.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
@@ -2376,9 +2376,17 @@ export class AppStatePatcher implements DomainService {
 		// itself carries this patch's exact value MAC. The
 		// SET-only, MAC-exact check used to report a false
 		// divergence for both reflected shapes.
+		// HB-631 addendum 26: the REMOVE arm takes the same
+		// superseded judgement as SET — a live version past
+		// the accepted one already folds this REMOVE and
+		// whatever re-SET the index after it, so the index
+		// standing there is the later write, not a fork.
+		// Only the accepted version itself must show the
+		// index absent; a fork at that version (index
+		// present) still diverges.
 		const landedValueMac = live?.indexValueMap.get(fold.indexKey)
 		if (live !== undefined && live.version >= nextState.version) {
-			if (fold.operation === 'REMOVE' && landedValueMac === undefined) {
+			if (fold.operation === 'REMOVE' && (live.version > nextState.version || landedValueMac === undefined)) {
 				return
 			}
 
@@ -2512,7 +2520,7 @@ export const validateBroadcastListRecord = (input: unknown): BroadcastListRecord
 
 	for (const recordKey of recordKeys) {
 		if (recordKey !== 'id' && recordKey !== 'name' && recordKey !== 'participants') {
-			return broadcastListFail(`a broadcast-list record carries an unknown key "${recordKey.slice(0, 512)}"`)
+			return broadcastListFail(`a broadcast-list record carries an unknown key "${sliceWellFormed(recordKey, 512)}"`)
 		}
 	}
 
@@ -2802,7 +2810,7 @@ const encodeLabelScheduleWindow = (value: unknown, index: number): Uint8Array =>
 
 	for (const key of keys) {
 		if (key !== 'days' && key !== 'startMinutes' && key !== 'endMinutes') {
-			return labelScheduleFail(`label schedule windows[${index}] carries an unknown key "${key.slice(0, 512)}"`)
+			return labelScheduleFail(`label schedule windows[${index}] carries an unknown key "${sliceWellFormed(key, 512)}"`)
 		}
 	}
 
@@ -2853,7 +2861,7 @@ export const encodeLabelScheduleAction = (input: unknown): Uint8Array => {
 
 	for (const key of keys) {
 		if (!LABEL_SCHEDULE_ACTION_KEYS.has(key)) {
-			return labelScheduleFail(`a label schedule action carries an unknown key "${key.slice(0, 512)}"`)
+			return labelScheduleFail(`a label schedule action carries an unknown key "${sliceWellFormed(key, 512)}"`)
 		}
 	}
 

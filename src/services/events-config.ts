@@ -174,7 +174,7 @@ export type ServiceEventMap = {
 	'newsletter-participants.update': { jid: string; action?: string; user?: string; author?: string; new_role?: string }
 	'newsletter-settings.update': { jid: string; settings?: Record<string, unknown> }
 	'newsletter.status': { jid: string; status?: string }
-	'message-capping.update': { cap?: number }
+	'message-capping.update': { cap?: number; usedQuota?: number; status?: string; capped?: boolean; warned?: boolean; unlimited?: boolean; remaining?: number; cycleTimestampMs?: number }
 	'reachout-timelock.update': { isActive: boolean; timeEnforcementEndsMs?: number; enforcementType: string }
 	// HB-1062: business broadcast-list app-state changes.
 	'broadcast-lists.upsert': { lists: unknown[] }

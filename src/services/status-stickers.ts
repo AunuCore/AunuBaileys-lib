@@ -23,6 +23,7 @@
 import { classifyAddress } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { parseInteropJid } from './interop.js'
 import { isDigitUserAddress, type MessageKeyInput } from './message-proto.js'
 
@@ -269,7 +270,12 @@ const parseAllowlistHost = (raw: unknown): string => {
 	// — the media layer's parseMediaHost already refuses past
 	// it, but this allowlist parse accepted a 313-char entry.
 	if (typeof raw !== 'string' || raw.length === 0 || raw.length > 253) {
-		fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', { host: safeStringify(raw) })
+		// HB-982 addendum 180: the rejected host echoes
+		// capped — a 100k-char entry rode whole into
+		// the context.
+		fail('music-invalid-allowlist', 'allowlist entries must be plain hostnames', {
+			host: sliceWellFormed(safeStringify(raw), 512)
+		})
 	}
 
 	let parsed: URL
@@ -399,7 +405,9 @@ export const parseMusicUrlHost = (rawUrl: unknown): string => {
 	try {
 		parsed = new URL(rawUrl as string)
 	} catch {
-		return fail('music-invalid-url', 'a music url must be a valid URL', { url: rawUrl as string })
+		// HB-982 addendum 180: the rejected url echoes
+		// capped, as the allowlist host above.
+		return fail('music-invalid-url', 'a music url must be a valid URL', { url: sliceWellFormed(rawUrl as string, 512) })
 	}
 
 	if (parsed.protocol !== 'https:') {
@@ -479,7 +487,13 @@ export const isMusicHostAllowed = (rawUrl: unknown, allowedHosts?: readonly stri
 const requireMusicHostAllowed = (rawUrl: unknown, kind: StickerConstructorKind, allowedHosts?: readonly string[]): void => {
 	const hostname = parseMusicUrlHost(rawUrl)
 	if (allowedHosts !== undefined && !isMusicHostAllowed(rawUrl, allowedHosts)) {
-		fail('music-host-not-allowed', `music host "${hostname}" is outside the caller-supplied allowlist`, { constructor: kind, host: hostname })
+		// HB-982 addendum 180: the refused host echoes
+		// capped in the message and the context.
+		const echoedHost = sliceWellFormed(hostname, 512)
+		fail('music-host-not-allowed', `music host "${echoedHost}" is outside the caller-supplied allowlist`, {
+			constructor: kind,
+			host: echoedHost
+		})
 	}
 }
 
@@ -558,7 +572,15 @@ const rejectUnknownMusicOptionKeys = (options: MusicMessageOptions, kind: Sticke
 
 	for (const key of keys) {
 		if (key !== 'allowedHosts') {
-			fail('sticker-invalid-input', `music options received an unrecognised key: ${key.slice(0, 512)}`, { constructor: kind, what: 'options' })
+			// HB-1018 addendum 118: the capped echo
+			// truncates well-formed — a raw slice
+			// landing between a surrogate pair's halves
+			// manufactured a lone surrogate the error
+			// boundary rendered as U+FFFD.
+			fail('sticker-invalid-input', `music options received an unrecognised key: ${sliceWellFormed(key, 512)}`, {
+				constructor: kind,
+				what: 'options'
+			})
 		}
 	}
 }

@@ -72,8 +72,12 @@ test('HB-527 add. 4 control: without reset the parked expiry still surfaces once
 		(err) => isStructured(err) && err.code === 'session/frame-reassembly-timeout'
 	)
 	const frames = reassembler.push(Uint8Array.of(0, 0, 3, 9, 8, 7))
-	assert.equal(frames.length, 1)
+	// HB-527 addendum 5 (fix1432): the chunk that surfaced the
+	// parked expiry is retained, so this push delivers its frame
+	// plus the new chunk's frame.
+	assert.equal(frames.length, 2)
 	assert.deepEqual([...frames[0]], [9, 8, 7])
+	assert.deepEqual([...frames[1]], [9, 8, 7])
 	reassembler.dispose()
 })
 

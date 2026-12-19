@@ -604,7 +604,48 @@ export interface SignalStore {
 	 */
 	loadSessionPruneTombstones?(address: string): Promise<SessionPruneTombstone[] | undefined>
 	saveSessionPruneTombstones?(address: string, tombstones: SessionPruneTombstone[]): Promise<void>
+	/**
+	 * Optional stored message-secret slot (HB-795 addendum 93):
+	 * the 32-byte secret a stamped message carried, retained per
+	 * (chat, message) so later edit/revoke handling can prove
+	 * authorship. A store that omits the slot retains nothing;
+	 * the provider's remember surface then refuses structured
+	 * instead of pretending retention. HB-795 addendum 91: a
+	 * save may carry the secret's expiry (epoch ms — status
+	 * secrets live 24h, disappearing ones follow their
+	 * message's expiration); the store owns enforcement, so a
+	 * load past the expiry answers undefined and drops the
+	 * record instead of handing back a secret whose message
+	 * is gone.
+	 */
+	saveMessageSecret?(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void>
+	loadMessageSecret?(chatId: string, messageId: string): Promise<Uint8Array | undefined>
+	removeMessageSecret?(chatId: string, messageId: string): Promise<void>
+	/**
+	 * Optional ids-only enumeration per key type (HB-795
+	 * addendum 93): the ids of every stored record of one type,
+	 * without loading record bodies — the contract mass
+	 * operations (a cleared chat's secret purge, migration
+	 * emptiness proofs) build on. Numeric id types answer
+	 * canonical decimal strings; 'message-secret' answers
+	 * `<chatId>:<messageId>`; 'sender-key' answers CURRENT
+	 * sender-key state keys only and 'sender-key-previous'
+	 * the retained fallback slots — the two prefixes are
+	 * disambiguated so a current-slot enumeration never
+	 * sweeps fallback chains into a mass operation.
+	 */
+	listIds?(type: SignalStoreKeyType): Promise<string[]>
 }
+
+/** Key types the ids-only enumeration (HB-795 addendum 93) names. */
+export type SignalStoreKeyType =
+	| 'pre-key'
+	| 'signed-pre-key'
+	| 'session'
+	| 'peer-identity'
+	| 'sender-key'
+	| 'sender-key-previous'
+	| 'message-secret'
 
 /**
  * Save-boundary consistency guard for sender-key states (HB-625
