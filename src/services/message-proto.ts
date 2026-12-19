@@ -334,6 +334,18 @@ const isBytesValue = (value: unknown): value is Uint8Array => {
 	}
 }
 
+// HB-1004 addendum 371 (fix1583): instanceof runs
+// getPrototypeOf on the caught value, which throws afresh on
+// a revoked proxy inside the catch that exists to produce
+// the structured verdict.
+const isKernelErrorValue = (error: unknown): error is KernelError => {
+	try {
+		return error instanceof KernelError
+	} catch {
+		return false
+	}
+}
+
 const reqBytes = (value: unknown, what: string, exactLength?: number): Uint8Array => {
 	// HB-1004 addendum 159: -1 (unmeasurable) refuses here
 	// too — a bare === 0 check would wave a Proxy-wrapped
@@ -2024,7 +2036,7 @@ const pinContentForEncode = (content: ContentInput, kind: string): ContentInput 
 	} catch (err) {
 		// The facet refusal above is already structured;
 		// only a raw accessor throw takes the generic verdict.
-		if (err instanceof KernelError) {
+		if (isKernelErrorValue(err)) {
 			throw err
 		}
 
@@ -3411,7 +3423,11 @@ const validateUnifiedResponse = (value: unknown, what: string): AiRichUnifiedRes
 
 	const gzipData = record['gzipData']
 	if (gzipData !== undefined) {
-		if (!(gzipData instanceof Uint8Array) || trueByteLength(gzipData) === 0 || trueByteLength(gzipData) > MAX_UNIFIED_RESPONSE_GZIP_BYTES) {
+		// HB-1004 addendum 372 (fix1584): the bytes probe is
+		// the guarded isBytesValue — a revoked proxy made
+		// the bare instanceof throw raw instead of taking
+		// this invalid-rich verdict.
+		if (!isBytesValue(gzipData) || trueByteLength(gzipData) === 0 || trueByteLength(gzipData) > MAX_UNIFIED_RESPONSE_GZIP_BYTES) {
 			fail('invalid-rich', `${what}.gzipData must be non-empty bytes within the unified-response cap`, { what })
 		}
 
@@ -7088,6 +7104,26 @@ const encodeInteractive = (input: InteractiveInput, forwardPatch?: ContextPatch,
 	if (headerTitleRaw !== undefined && (typeof headerTitleRaw !== 'string' || hasLoneSurrogate(headerTitleRaw))) {
 		fail('invalid-interactive', 'interactive.headerTitle must be a string when present')
 	}
+
+	// HB-982 addendum 192 (fix1585): the pinned reads above
+	// judged type and well-formedness only, skipping the
+	// per-string cap their reqString/optString siblings
+	// enforce — a 300000-character bodyText encoded whole
+	// while an extendedText of the same size refused. Both
+	// fields take the same cap and verdict.
+	if (typeof bodyTextRaw === 'string' && bodyTextRaw.length > MAX_CONTENT_STRING_LENGTH) {
+		fail('invalid-string', `interactive.bodyText must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+			what: 'interactive.bodyText',
+			length: bodyTextRaw.length
+		})
+	}
+
+	if (typeof headerTitleRaw === 'string' && headerTitleRaw.length > MAX_CONTENT_STRING_LENGTH) {
+		fail('invalid-string', `interactive.headerTitle must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+			what: 'interactive.headerTitle',
+			length: headerTitleRaw.length
+		})
+	}
 	const hasBody = typeof bodyTextRaw === 'string' && bodyTextRaw.length > 0
 	const hasHeader = typeof headerTitleRaw === 'string' && headerTitleRaw.length > 0
 	const hasButtons = isArrayValue(buttonsRaw) && buttonsRaw.length > 0
@@ -8075,19 +8111,46 @@ export const buildMessageProto = (content: ContentInput, options: MessageBuildOp
 
 	// HB-878 addendum 10: snapshot the caller's extra media
 	// hosts once — hostname-shaped strings only, capped.
+	// HB-1004 addendum 370 (fix1582): the cap is judged
+	// during a guarded walk, not from .length — a
+	// length-lying iterator walked past the cap without
+	// bound, and a throwing iterator or element getter
+	// escaped raw instead of taking the invalid-options
+	// verdict.
 	let allowedMediaHosts: ReadonlySet<string> | undefined
-	if (options.allowedMediaHosts !== undefined) {
-		if (!isArrayValue(options.allowedMediaHosts) || options.allowedMediaHosts.length > 64) {
+	let rawAllowedMediaHosts: unknown
+	try {
+		rawAllowedMediaHosts = options.allowedMediaHosts
+	} catch {
+		fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {})
+	}
+
+	if (rawAllowedMediaHosts !== undefined) {
+		if (!isArrayValue(rawAllowedMediaHosts)) {
 			fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {})
 		}
 
 		const hosts = new Set<string>()
-		for (const host of options.allowedMediaHosts) {
-			if (typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host) || host.length > 253) {
-				fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {})
+		let examinedHosts = 0
+		try {
+			for (const host of rawAllowedMediaHosts as unknown[]) {
+				examinedHosts += 1
+				if (examinedHosts > 64) {
+					fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {})
+				}
+
+				if (typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host) || host.length > 253) {
+					fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {})
+				}
+
+				hosts.add((host as string).toLowerCase())
+			}
+		} catch (err) {
+			if (isKernelErrorValue(err)) {
+				throw err
 			}
 
-			hosts.add(host.toLowerCase())
+			fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {})
 		}
 
 		allowedMediaHosts = hosts

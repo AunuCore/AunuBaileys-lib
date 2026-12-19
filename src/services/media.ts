@@ -2361,6 +2361,26 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/media-too-large', `media upload exceeded the limit of ${this.maxUploadBytes} bytes`, { limit: this.maxUploadBytes })
 		}
 
+		// HB-1004 addendum 373 (fix1587): snapshot the bytes
+		// at the boundary, before any options getter runs —
+		// the caps above judged the caller's live view, and
+		// a getter resizing a resizable buffer between the
+		// judgement and the encryption uploaded an empty
+		// body as success or a body past the cap. The
+		// encryption and both hashes below read this copy,
+		// whose length must be the judged one.
+		const judgedByteLength = trueByteLength(bytes)
+		let uploadBytes: Uint8Array
+		try {
+			uploadBytes = new Uint8Array(bytes)
+		} catch {
+			throw new KernelError('service/invalid-request', 'uploadMedia bytes could not be read', {})
+		}
+
+		if (trueByteLength(uploadBytes) !== judgedByteLength) {
+			throw new KernelError('service/invalid-request', 'uploadMedia bytes changed while they were read', {})
+		}
+
 		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {})
 		}
@@ -2417,8 +2437,8 @@ export class MediaService implements DomainService {
 
 		const mediaKey = resolveUploadMediaKey(suppliedMediaKey)
 		const keys = deriveMediaKeys(mediaKey, mediaType)
-		const encBytes = encryptMedia(bytes, keys)
-		const fileSha256 = new Uint8Array(createHash('sha256').update(bytes).digest())
+		const encBytes = encryptMedia(uploadBytes, keys)
+		const fileSha256 = new Uint8Array(createHash('sha256').update(uploadBytes).digest())
 		const fileEncSha256 = new Uint8Array(createHash('sha256').update(encBytes).digest())
 		const fileEncSha256B64 = encodeForUpload(fileEncSha256)
 

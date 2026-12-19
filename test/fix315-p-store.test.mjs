@@ -32,6 +32,7 @@ const pub33 = () => {
 // identity != noise, so the base fixtures are genuine pairs.
 const genuineIdentity = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const genuineNoise = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
+const genuineEphemeral = await new EngineSignalProvider(new InMemorySignalStore()).identityKeyPair()
 const pair = () => ({ publicKey: genuineIdentity.publicKey.slice(1), privateKey: genuineIdentity.privateKey })
 const noisePair = () => ({ publicKey: genuineNoise.publicKey.slice(1), privateKey: genuineNoise.privateKey })
 const rawPair = () => ({ public: genuineIdentity.publicKey.slice(1), private: genuineIdentity.privateKey })
@@ -167,12 +168,19 @@ test('HB-1018 add. 4: whitespace me.id/pairingCode refuse at normalize and snaps
 	for (const extra of [{ me: { id: ' ' } }, { pairingCode: ' \t' }]) {
 		assert.throws(() => snapshotCredentials({ ...baseCreds(), ...extra }), hasCode('session/bad-credentials'))
 	}
+	// Batch 3.0.32 integration (HB-974 addendum 85): a `me`
+	// beside a pairingCode is the provisional placeholder
+	// (HB-611), not registered residue, so the healthy
+	// control carries the complete staged set — code with
+	// its ephemeral — instead of a code alone, which the
+	// coherence boundary now refuses.
 	const ok = normalizeCredentials({
 		identityKey: rawPair(),
 		noiseKey: rawNoisePair(),
 		registrationId: 1,
 		me: { id: '6281212@s.whatsapp.net' },
-		pairingCode: 'ABCD1234'
+		pairingCode: 'ABCD1234',
+		pairingEphemeralKeyPair: { public: genuineEphemeral.publicKey.slice(1), private: genuineEphemeral.privateKey }
 	})
 	assert.equal(ok.me.id, '6281212@s.whatsapp.net')
 	assert.equal(ok.pairingCode, 'ABCD1234')

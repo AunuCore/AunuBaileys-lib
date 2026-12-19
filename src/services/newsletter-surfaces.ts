@@ -83,10 +83,15 @@ export const assertNewsletterSurfaceAllocated = (name: string): never => {
 	const entry = typeof name === 'string' && Object.hasOwn(UNALLOCATED_NEWSLETTER_SURFACES, name)
 		? (UNALLOCATED_NEWSLETTER_SURFACES[name] as UnallocatedNewsletterSurface)
 		: undefined
+	// HB-1004 addendum 381 (fix1631): a bare String(name) ran
+	// ToPrimitive on a non-string name — a revoked proxy or
+	// a throwing Symbol.toPrimitive replaced this verdict
+	// with a raw throw. Only a string name renders; anything
+	// else takes the fixed placeholder.
 	throw new KernelError(
 		'service/not-allocated',
 		entry === undefined
-			? `newsletter surface "${String(name)}" is not an allocated surface`
+			? `newsletter surface "${typeof name === 'string' ? name : 'unknown'}" is not an allocated surface`
 			: `newsletter surface "${name}" is deferred: ${entry.recordingOwed}`,
 		{ surface: typeof name === 'string' ? name : 'unknown', status: entry?.status ?? 'unknown' }
 	)

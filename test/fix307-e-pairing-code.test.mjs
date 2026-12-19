@@ -206,12 +206,17 @@ test('HB-840: PairingCodeManager rejects a missing or method-less port/host at c
 
 // ---- HB-547 add. 1 ----------------------------------------------------------
 
+// HB-721 addendum 12: the expiry timer arms with the time
+// remaining in the ref window (the provisional save already
+// spent part of it), so the armed value sits just under the
+// sanitized timeout rather than exactly on it. The clamp
+// verdicts below judge the arm against that window.
 test('HB-547 add. 1: a huge timeoutMs is clamped into the recorded range, not overflowed to ~1 ms', async () => {
 	const harness = makeHarness({ timeoutMs: 3e9 })
 	await harness.manager.requestPairingCode('6281234567890')
 	const timer = harness.pendingTimer()
 	assert.ok(timer, 'a pending timer must be armed')
-	assert.equal(timer.ms, MAX_PAIRING_CODE_TIMEOUT_MS, '3e9 must clamp to the 180 s ceiling')
+	assert.ok(timer.ms <= MAX_PAIRING_CODE_TIMEOUT_MS && timer.ms > MAX_PAIRING_CODE_TIMEOUT_MS - 1000, `3e9 must clamp to the 180 s ceiling, armed ${timer.ms}`)
 })
 
 test('HB-547 add. 1: NaN/Infinity timeoutMs degrade to the default, and a huge saveTimeoutMs clamps to the Node ceiling', async () => {
@@ -220,7 +225,7 @@ test('HB-547 add. 1: NaN/Infinity timeoutMs degrade to the default, and a huge s
 		await harness.manager.requestPairingCode('6281234567890')
 		const timer = harness.pendingTimer()
 		assert.ok(timer, 'a pending timer must be armed')
-		assert.equal(timer.ms, 120_000, 'a non-finite timeout must degrade to the 120 s default')
+		assert.ok(timer.ms <= 120_000 && timer.ms > 119_000, `a non-finite timeout must degrade to the 120 s default, armed ${timer.ms}`)
 	}
 
 	// The save race timer is armed while the provisional save runs:
@@ -236,7 +241,8 @@ test('HB-547 add. 1: NaN/Infinity timeoutMs degrade to the default, and a huge s
 test('HB-547 add. 1 control: an in-range timeoutMs passes through unchanged', async () => {
 	const harness = makeHarness({ timeoutMs: 60_000 })
 	await harness.manager.requestPairingCode('6281234567890')
-	assert.equal(harness.pendingTimer().ms, 60_000)
+	const ms = harness.pendingTimer().ms
+	assert.ok(ms <= 60_000 && ms > 59_000, `an in-range timeout arms its window (minus the save's share), armed ${ms}`)
 })
 
 // ---- HB-819 -----------------------------------------------------------------

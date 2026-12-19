@@ -15,6 +15,7 @@
 // then rename), as the CredsStore contract requires.
 
 import { createHash, randomBytes } from 'node:crypto'
+import { constants } from 'node:fs'
 import { chmod, link, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
@@ -4406,7 +4407,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			if (validChatId.includes(':') || validMessageId.includes(':')) {
 				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
 			}
-			const text = await get(`message-secret:${validChatId}:${validMessageId}`)
+			const inner = `message-secret:${validChatId}:${validMessageId}`
+			const text = await get(inner)
 			if (text === undefined) {
 				return undefined
 			}
@@ -4415,27 +4417,54 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// dropped and answered undefined, never handed
 			// back past the surface it protects. A malformed
 			// prefix is corruption, like any other slot.
-			let encodedSecret = text
-			const separator = text.indexOf('.')
-			if (separator !== -1) {
-				const stampText = text.slice(0, separator)
-				encodedSecret = text.slice(separator + 1)
-				const expiresAtMs = /^(0|[1-9][0-9]*)$/.test(stampText) ? Number(stampText) : Number.NaN
-				if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS) {
-					fail('corrupt-record', 'a stored message secret carries an expiry outside the epoch-ms domain')
+			const judgeSecretText = (value: string): { expired: boolean; bytes?: Uint8Array } => {
+				let encodedSecret = value
+				const separator = value.indexOf('.')
+				if (separator !== -1) {
+					const stampText = value.slice(0, separator)
+					encodedSecret = value.slice(separator + 1)
+					const expiresAtMs = /^(0|[1-9][0-9]*)$/.test(stampText) ? Number(stampText) : Number.NaN
+					if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS) {
+						fail('corrupt-record', 'a stored message secret carries an expiry outside the epoch-ms domain')
+					}
+					if (Date.now() >= expiresAtMs) {
+						return { expired: true }
+					}
 				}
-				if (Date.now() >= expiresAtMs) {
-					await serializeCollection('message-secret:', async () => {
-						await del(`message-secret:${validChatId}:${validMessageId}`)
-					})
+				const bytes = decodeB64(encodedSecret, 'message secret')
+				if (bytes.length !== 32) {
+					fail('corrupt-record', 'a stored message secret is not 32 bytes')
+				}
+				return { expired: false, bytes: new Uint8Array(bytes) }
+			}
+			const verdict = judgeSecretText(text)
+			if (!verdict.expired) {
+				return verdict.bytes
+			}
+			// HB-795 addendum 119: the expiry verdict above
+			// was read OUTSIDE the collection chain, so a
+			// fresh save for this id landing between that
+			// read and the queued delete was deleted by the
+			// stale record's verdict — the save resolved
+			// stored, the next load answered undefined, and
+			// the edit/revoke evidence was silently lost.
+			// The delete task re-reads the current record
+			// inside the chain (the pairing-window /
+			// high-water discipline) and drops it only
+			// while it is still expired; a fresh record is
+			// kept and its bytes are the answer.
+			return serializeCollection('message-secret:', async () => {
+				const current = await get(inner)
+				if (current === undefined) {
 					return undefined
 				}
-			}
-			const bytes = decodeB64(encodedSecret, 'message secret')
-			if (bytes.length !== 32) {
-				fail('corrupt-record', 'a stored message secret is not 32 bytes')
-			}
-			return new Uint8Array(bytes)
+				const currentVerdict = judgeSecretText(current)
+				if (!currentVerdict.expired) {
+					return currentVerdict.bytes
+				}
+				await del(inner)
+				return undefined
+			})
 		},
 		async removeMessageSecret(chatId: string, messageId: string): Promise<void> {
 			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
@@ -5448,6 +5477,50 @@ const isPidAlive = (pid: number): boolean => {
 }
 
 /**
+ * HB-982 addendum 198: one bounded token-file read —
+ * open non-blocking, prove a regular file from the
+ * handle, pull at most cap+1 bytes. A bare readFile on
+ * a FIFO planted at the lock path blocked forever
+ * (the acquire deadline sits after the pid read and
+ * was never reached), and a giant regular lock file
+ * was pulled whole on every retry pass. An unreadable,
+ * non-regular or over-cap token answers undefined,
+ * exactly like a token that cannot be read.
+ */
+const MAX_LOCK_TOKEN_BYTES = 256
+const readBoundedTokenFile = async (path: string): Promise<string | undefined> => {
+	let handle: Awaited<ReturnType<typeof open>> | undefined
+	try {
+		handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+		const info = await handle.stat()
+		if (!info.isFile() || info.size > MAX_LOCK_TOKEN_BYTES) {
+			return undefined
+		}
+
+		const buffer = Buffer.alloc(MAX_LOCK_TOKEN_BYTES + 1)
+		let offset = 0
+		while (offset <= MAX_LOCK_TOKEN_BYTES) {
+			const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+			if (bytesRead === 0) {
+				break
+			}
+
+			offset += bytesRead
+		}
+
+		if (offset > MAX_LOCK_TOKEN_BYTES) {
+			return undefined
+		}
+
+		return buffer.toString('utf8', 0, offset)
+	} catch {
+		return undefined
+	} finally {
+		await handle?.close().catch(() => undefined)
+	}
+}
+
+/**
  * HB-755 addendum 7: the pid named by a lock file's
  * ownership token (`<pid>:<instance>:<random>`), or
  * undefined when the token cannot be read or does not
@@ -5455,7 +5528,7 @@ const isPidAlive = (pid: number): boolean => {
  * live holder; a readable one is judged by isPidAlive.
  */
 const readLockHolderPid = async (lockPath: string): Promise<number | undefined> => {
-	const token = await readFile(lockPath, 'utf8').catch(() => undefined)
+	const token = await readBoundedTokenFile(lockPath)
 	if (token === undefined) {
 		return undefined
 	}
@@ -5615,6 +5688,73 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			return { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
 		} catch (error) {
 			return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
+		}
+	}
+
+	/**
+	 * HB-982 addendum 199: the auth file read is bounded
+	 * like every sibling file read — open non-blocking,
+	 * prove a regular file from the handle, pull at most
+	 * the text cap + 1 byte through it. A bare readFile
+	 * blocked forever on a FIFO at the auth path (stat
+	 * size 0 passed the pre-check, the load deadline
+	 * sits between reads and was never reached, and
+	 * dispose could not free the blocked read), and a
+	 * file grown past the cap after the stat pre-check
+	 * was pulled whole before the post-read byte check
+	 * could refuse it. The stamp is taken from the same
+	 * handle, so it describes the inode actually read.
+	 * Filesystem errors (ENOENT above all) propagate
+	 * with their errno for the caller's miss handling; a
+	 * directory keeps the transient backend-failed
+	 * verdict its EISDIR always took, other non-regular
+	 * nodes and an over-cap pull are corrupt-file.
+	 */
+	private async readAuthFileBounded(): Promise<{ text: string; stamp: FileStamp }> {
+		const handle = await open(this.path, constants.O_RDONLY | constants.O_NONBLOCK)
+		try {
+			const info = await handle.stat()
+			if (!info.isFile()) {
+				if (info.isDirectory()) {
+					fail('backend-failed', `the single-file auth store could not be read: the path is a directory`, { path: this.path })
+				}
+
+				fail('corrupt-file', 'the single-file auth store is not a regular file', { path: this.path })
+			}
+
+			if (info.size > MAX_FILE_TEXT_LENGTH) {
+				fail('corrupt-file', 'the single-file auth store exceeds the file size cap', {
+					path: this.path,
+					length: info.size
+				})
+			}
+
+			const chunks: Buffer[] = []
+			let total = 0
+			for (;;) {
+				const chunk = Buffer.alloc(64 * 1024)
+				const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
+				if (bytesRead === 0) {
+					break
+				}
+
+				total += bytesRead
+				if (total > MAX_FILE_TEXT_LENGTH) {
+					fail('corrupt-file', 'the single-file auth store exceeds the file size cap', {
+						path: this.path,
+						length: total
+					})
+				}
+
+				chunks.push(chunk.subarray(0, bytesRead))
+			}
+
+			return {
+				text: Buffer.concat(chunks).toString('utf8'),
+				stamp: { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+			}
+		} finally {
+			await handle.close().catch(() => undefined)
 		}
 	}
 
@@ -5814,9 +5954,22 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				}
 
 				let text = ''
+				let readStamp: FileStamp | undefined
 				try {
-					text = await readFile(this.path, 'utf8')
+					// HB-982 addendum 199: bounded handle
+					// read (see readAuthFileBounded) — the
+					// stamp it returns describes the inode
+					// actually read and takes the before
+					// side of the freshness comparison
+					// below.
+					const read = await this.readAuthFileBounded()
+					text = read.text
+					readStamp = read.stamp
 				} catch (error) {
+					if (isKernelError(error)) {
+						throw error
+					}
+
 					if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 						const afterMiss = await this.statStamp()
 						if (afterMiss === undefined) {
@@ -5961,7 +6114,14 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				}
 
 				const after = await this.statStamp()
-				if (before !== undefined && after !== undefined && stampsDiffer(before, after)) {
+				// HB-982 addendum 199: the before side is
+				// the read handle's own stamp when the
+				// bounded read produced one — it names
+				// the inode the bytes came from, where
+				// the path stat above could name a file
+				// swapped in between stat and open.
+				const beforeStamp = readStamp ?? before
+				if (beforeStamp !== undefined && after !== undefined && stampsDiffer(beforeStamp, after)) {
 					await retryLoad()
 					continue
 				}
@@ -6091,7 +6251,12 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					}
 
 					const moved = await stat(releasePath).catch(() => undefined)
-					const movedToken = await readFile(releasePath, 'utf8').catch(() => undefined)
+					// HB-982 addendum 198: the release-token
+					// verification reads under the same bound
+					// as the holder read — a swapped-in FIFO
+					// or giant file at the release path must
+					// not hang or flood the release.
+					const movedToken = await readBoundedTokenFile(releasePath)
 					if (moved !== undefined && moved.dev === held.dev && moved.ino === held.ino && movedToken === token) {
 						await unlink(releasePath).catch(() => undefined)
 						return
@@ -7649,7 +7814,14 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		// whole cursor walk — each step spends only what
 		// remains of it.
 		const walkDeadlineMs = performance.now() + this.backendTimeoutMs
-		if (typeof next === 'function') {
+		// HB-1004 addendum 389: the cursor's `next` slot
+		// selects the walk strategy, so it is judged by
+		// liveness — a revoked callable answering
+		// 'function' used to take the cursor path, fail
+		// the whole enumeration backend-failed on its
+		// first call, and never reach the healthy
+		// toArray fallback on the same cursor.
+		if (isLiveFunction(next)) {
 			try {
 				for (;;) {
 					const doc: unknown = await callBackend(
@@ -7818,7 +7990,10 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		// HB-1043 addendum 52: one absolute deadline for the
 		// whole cursor walk (see list()).
 		const walkDeadlineMs = performance.now() + this.backendTimeoutMs
-		if (typeof next === 'function') {
+		// HB-1004 addendum 389: liveness-judged strategy
+		// slot, as in list() — a dead `next` takes the
+		// toArray walk so the trim listing still runs.
+		if (isLiveFunction(next)) {
 			try {
 				for (;;) {
 					const doc: unknown = await callBackend(
@@ -7984,7 +8159,15 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 		// HB-982 addendum 110: scan is optional, but a present
 		// non-function scan is a config mistake, not a request
 		// for the KEYS fallback (the HB-975 addendum 27 rule).
-		if (scan !== undefined && typeof scan !== 'function') {
+		// HB-1004 addendum 388: presence is judged by
+		// liveness, not typeof alone — scan's presence
+		// SELECTS the enumeration strategy (SCAN replaces
+		// KEYS), so a revoked callable that answers
+		// 'function' yet throws on every call used to pass
+		// construction and fail every list() forever while
+		// the healthy keys path was never tried again. A
+		// present-but-dead scan is the same config mistake.
+		if (scan !== undefined && !isLiveFunction(scan)) {
 			throw new ConfigError('invalid-redis-client', 'useRedisAuthState needs RedisAuthClient.scan to be a function when present')
 		}
 

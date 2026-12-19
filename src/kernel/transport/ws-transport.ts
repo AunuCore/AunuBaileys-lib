@@ -210,11 +210,14 @@ export const snapshotWsHeaders = (headers: unknown): Record<string, string> => {
 	// TransportErrors pass through; any other throw is an
 	// unreadable headers record.
 	try {
-		for (const name in headers as Record<string, unknown>) {
-			if (!Object.prototype.hasOwnProperty.call(headers, name)) {
-				continue
-			}
-
+		// HB-982 addendum 194: enumerate OWN keys only — the
+		// for...in walk traversed inherited keys without
+		// bound (the cap counted only own keys, past the
+		// hasOwnProperty skip), so a hostile prototype chain
+		// made construction work unboundedly. Object.keys
+		// materialises the own-key list the cap then judges.
+		const names = Object.keys(headers as Record<string, unknown>)
+		for (const name of names) {
 			count += 1
 			if (count > MAX_WS_HEADERS) {
 				throw new TransportError('bad-options', `WsTransport accepts at most ${MAX_WS_HEADERS} headers`)
@@ -261,7 +264,12 @@ export const snapshotWsHeaders = (headers: unknown): Record<string, string> => {
 				throw new TransportError('bad-options', 'WsTransport headers exceed the total header length cap')
 			}
 
-			snapshot[name] = value
+			// HB-982 addendum 193: define the entry instead
+			// of assigning it — '__proto__' passes the token
+			// regex, and a plain assignment invoked the
+			// prototype setter instead of creating the own
+			// property, silently dropping the header.
+			Object.defineProperty(snapshot, name, { value, enumerable: true, writable: true, configurable: true })
 		}
 	} catch (err) {
 		if (isTransportErrorValue(err)) {
@@ -424,6 +432,10 @@ export class WsTransport implements Transport {
 	private frameHeaderBytes: number[] = []
 	private frameBodyRemaining = 0
 	private frameTrackerBroken = false
+	/** HB-527 addendum 9: inbound bytes the per-message header bound deferred — resumed at the next message instead of breaking the tracker. Capped at one maximum inbound message; past the cap the tracker breaks and the partial-frame deadline disarms with it. */
+	private frameTrackerPending: Uint8Array | undefined
+	/** HB-930 addendum 4: connect attempts started — emitClose compares it across the handler loop so a handler's own reconnect is not charged a second, timer-scheduled attempt. */
+	private connectGeneration = 0
 	private readonly reconnectTimer: ReconnectTimer | undefined
 	/** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
 	private reconnectStableTimer: ReturnType<typeof setTimeout> | undefined
@@ -706,6 +718,7 @@ export class WsTransport implements Transport {
 		}
 
 		this._state = 'connecting'
+		this.connectGeneration += 1
 		this.closeExpected = false
 		this.lastAttemptFailed = false
 		this.closeNotified = false
@@ -867,7 +880,7 @@ export class WsTransport implements Transport {
 						// copy — the first handler mutating the shared
 						// bytes rewrote the frame for every later one
 						// (the close-info copy of add. 5, for data).
-						invokeHandler(handler, Buffer.from(bytes))
+						this.invokeRegisteredHandler(this.dataHandlers, handler, Buffer.from(bytes))
 					}
 				}
 			})
@@ -1381,6 +1394,13 @@ export class WsTransport implements Transport {
 	 * move the deadline.
 	 */
 	private armPartialFrameTimer(socket: WebSocket): void {
+		// HB-527 addendum 9: a broken tracker cannot
+		// re-anchor a deadline — arming one would fire it
+		// against a stream the tracker stopped judging.
+		if (this.frameTrackerBroken) {
+			return
+		}
+
 		// HB-527 addendum 7: 0 disables the deadline
 		// (see sanitizePartialFrameTimeoutMs) — no
 		// timer arms and no deadline stands.
@@ -1432,6 +1452,14 @@ export class WsTransport implements Transport {
 		this.frameHeaderBytes = []
 		this.frameBodyRemaining = 0
 		this.frameTrackerBroken = false
+		this.frameTrackerPending = undefined
+	}
+
+	/** HB-527 addendum 9: a broken tracker can no longer re-anchor the partial-frame deadline — the deadline disarms with it instead of firing against a stream the tracker stopped judging (the reassembler remains the framing authority). */
+	private breakFrameTracker(): void {
+		this.frameTrackerBroken = true
+		this.frameTrackerPending = undefined
+		this.clearPartialFrameTimer()
 	}
 
 	/**
@@ -1449,9 +1477,18 @@ export class WsTransport implements Transport {
 			return
 		}
 
-		const length = intrinsicByteLength(bytes)
+		// HB-527 addendum 9: resume bytes a previous message
+		// deferred at the header bound before judging the
+		// new message's own bytes.
+		let work = bytes
+		if (this.frameTrackerPending !== undefined) {
+			work = Buffer.concat([this.frameTrackerPending, bytes])
+			this.frameTrackerPending = undefined
+		}
+
+		const length = intrinsicByteLength(work)
 		if (length < 0) {
-			this.frameTrackerBroken = true
+			this.breakFrameTracker()
 			return
 		}
 
@@ -1472,7 +1509,7 @@ export class WsTransport implements Transport {
 			}
 
 			while (this.frameHeaderBytes.length < 3 && offset < length) {
-				this.frameHeaderBytes.push(bytes[offset] as number)
+				this.frameHeaderBytes.push(work[offset] as number)
 				offset += 1
 			}
 
@@ -1484,21 +1521,39 @@ export class WsTransport implements Transport {
 				((this.frameHeaderBytes[0] as number) << 16) | ((this.frameHeaderBytes[1] as number) << 8) | (this.frameHeaderBytes[2] as number)
 			this.frameHeaderBytes = []
 			headersParsed += 1
-			if (headersParsed > FRAME_PROGRESS_MAX_HEADERS_PER_MESSAGE) {
-				this.frameTrackerBroken = true
-				return
-			}
-
-			if (size === 0) {
-				continue
-			}
-
 			if (size > FRAME_PROGRESS_MAX_FRAME_BYTES) {
-				this.frameTrackerBroken = true
+				this.breakFrameTracker()
 				return
 			}
 
-			this.frameBodyRemaining = size
+			if (size > 0) {
+				this.frameBodyRemaining = size
+			}
+
+			if (headersParsed > FRAME_PROGRESS_MAX_HEADERS_PER_MESSAGE) {
+				// HB-527 addendum 9: the header bound and
+				// the reassembler's completion bound count
+				// different things — a legal message can
+				// complete the full completion budget and
+				// still carry one trailing partial header,
+				// parsing one header past this bound.
+				// Breaking the tracker permanently there
+				// left the partial-frame deadline
+				// un-anchorable and killed a healthy
+				// stream. Defer the unjudged tail to the
+				// next message instead; the deferral is
+				// capped at one maximum inbound message,
+				// past which the tracker breaks (and the
+				// deadline disarms with it).
+				const rest = work.subarray(offset)
+				if (rest.length > MAX_INBOUND_MESSAGE_BYTES) {
+					this.breakFrameTracker()
+					return
+				}
+
+				this.frameTrackerPending = Buffer.from(rest)
+				return
+			}
 		}
 	}
 
@@ -1625,8 +1680,30 @@ export class WsTransport implements Transport {
 			// HB-1004 add. 53: each handler gets its own copy, so
 			// one handler rewriting the error cannot rewrite what
 			// later handlers (or the rejection) observe.
-			invokeHandler(handler, copyTransportError(error))
+			this.invokeRegisteredHandler(this.errorHandlers, handler, copyTransportError(error), false)
 		}
+	}
+
+	/**
+	 * HB-1004 addendum 378: liveness was judged only at
+	 * registration — a handler revoked afterwards threw on
+	 * every invocation, the throw was swallowed, and the
+	 * dead registration silently ate every message. The
+	 * verdict is re-judged at invocation: a dead handler is
+	 * deregistered, and (outside the error registry itself)
+	 * the loss surfaces on the error channel.
+	 */
+	private invokeRegisteredHandler<T>(registry: Set<Handler<T>>, handler: Handler<T>, value: T, surfaceDead = true): void {
+		if (!isLiveFunction(handler)) {
+			registry.delete(handler)
+			if (surfaceDead && !this.disposed) {
+				this.emitError(new TransportError('bad-handler', 'a transport handler is no longer callable and was deregistered'))
+			}
+
+			return
+		}
+
+		invokeHandler(handler, value)
 	}
 
 	/** Notify close subscribers, then engage the reconnect policy for an unexpected close (unless a replacement attempt already owns the connection — HB-994 addendum 1). */
@@ -1636,15 +1713,24 @@ export class WsTransport implements Transport {
 		// mutating the shared info object used to cancel the
 		// reconnect (and rewrite what later handlers saw).
 		const unexpected = info.unexpected
+		// HB-930 addendum 4: a close handler that reconnects
+		// synchronously has already started the next attempt
+		// — scheduling the timer on top of it charged that
+		// attempt twice (the next delay priced one level
+		// high, and the armed timer later fired connect()
+		// at an open socket). The generation captured
+		// before the loop decides: a handler-started attempt
+		// owns the reconnect, the timer stays out.
+		const generationBeforeHandlers = this.connectGeneration
 		for (const handler of [...this.closeHandlers]) {
 			if (this.disposed) {
 				return
 			}
 
-			invokeHandler(handler, { ...info, unexpected })
+			this.invokeRegisteredHandler(this.closeHandlers, handler, { ...info, unexpected })
 		}
 
-		if (engageReconnect && unexpected && this.reconnectTimer && !this.disposed) {
+		if (engageReconnect && unexpected && this.reconnectTimer && !this.disposed && this.connectGeneration === generationBeforeHandlers) {
 			this.reconnectTimer.schedule()
 		}
 	}

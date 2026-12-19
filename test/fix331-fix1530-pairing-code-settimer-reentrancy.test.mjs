@@ -50,7 +50,12 @@ const makeHarness = (onArm) => {
 		setTimer: (fn, ms) => {
 			const id = ++timerSeq
 			timers.set(id, { fn, ms })
-			if (onArm && ms === 60000) onArm(manager)
+			// Batch 3.0.32 integration (HB-721 addendum 12):
+			// the expiry arm carries the ref window's
+			// remaining time (60000 minus the save's elapsed
+			// milliseconds), not exactly 60000 — the long
+			// arm is the expiry; the save timers are 10000.
+			if (onArm && ms > 30000) onArm(manager)
 			return id
 		},
 		clearTimer: (id) => {

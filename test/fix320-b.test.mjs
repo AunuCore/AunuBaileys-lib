@@ -543,7 +543,11 @@ test('HB-982 add. 27: creds me.id/me.name/pairingCode length caps bind normalize
 	const ok = normalizeCredentials({
 		...rawBase(),
 		me: { id: SELF, name: 'a'.repeat(1024) },
-		pairingCode: 'A'.repeat(64)
+		pairingCode: 'A'.repeat(64),
+		// HB-974 addendum 85 (fix1596): a `me` beside markers
+		// is the provisional placeholder, so the at-cap code
+		// now rides a complete provisional set.
+		pairingEphemeralKeyPair: { public: genuinePair(11).publicKey, private: genuinePair(11).privateKey }
 	})
 	assert.equal(ok.me.id, SELF)
 	assert.equal(ok.me.name.length, 1024)

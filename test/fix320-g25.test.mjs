@@ -239,7 +239,12 @@ test('HB-975 addendum 52 (fix320-creds-save-array-pair-rejected): save refuses t
 	const arrayPair = []
 	arrayPair.publicKey = eph.publicKey
 	arrayPair.privateKey = eph.privateKey
-	const laundered = { ...baseCreds, pairingEphemeralKeyPair: arrayPair }
+	// Batch 3.0.32 integration (HB-974 addendum 85): an
+	// ephemeral beside the registered `me` is a provisional
+	// marker, so both shapes below carry their pairingCode
+	// — the array pair must refuse for its array shape
+	// (HB-975 addendum 52), not for an incomplete set.
+	const laundered = { ...baseCreds, pairingCode: 'ABCD1234', pairingEphemeralKeyPair: arrayPair }
 
 	// Parity control: the snapshot boundary refuses this shape.
 	assert.throws(() => snapshotCredentials(laundered), hasCode('session/bad-credentials'))
@@ -254,7 +259,7 @@ test('HB-975 addendum 52 (fix320-creds-save-array-pair-rejected): save refuses t
 	await assert.rejects(() => auth.credsStore.save(laundered), hasCode('auth-state/invalid-credentials'))
 
 	// A plain pair still saves and loads as a plain pair.
-	await store.save({ ...baseCreds, pairingEphemeralKeyPair: eph })
+	await store.save({ ...baseCreds, pairingCode: 'ABCD1234', pairingEphemeralKeyPair: eph })
 	const loaded = await store.load()
 	assert.equal(Array.isArray(loaded.pairingEphemeralKeyPair), false)
 	assert.deepEqual(loaded.pairingEphemeralKeyPair.publicKey, eph.publicKey)

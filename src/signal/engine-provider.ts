@@ -22,7 +22,7 @@ import { KernelError, SignalError } from '../kernel/errors.js'
 import { sliceWellFormed, toWellFormedText } from '../kernel/safe-render.js'
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
-import { readProtoFields } from '../kernel/session/proto.js'
+import { readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 import { engine, type EngineSessionRecord, type EngineStorage } from './engine-api.js'
 import { InMemorySignalStore } from './memory-store.js'
 import type {
@@ -124,7 +124,18 @@ const MAX_DISTRIBUTION_RESYNC_STEPS = 100_000
  * refusal was proven against, so a chain that has since
  * advanced is re-verified, never answered from a stale memo.
  */
-const MAX_DISTRIBUTION_REFUSALS_PER_STATE_KEY = 8
+// HB-1048 addendum 11 (fix1576): the per-state-key slot
+// counts are sized against cycling, not just repetition —
+// with 8 slots, nine distinct refused targets evicted the
+// first from both the refusal memo and the walk cache, so
+// a peer cycling nine fork shapes re-walked the full
+// chain on every lap (the addendum-10 ladder resume only
+// bounded the tail of that re-walk). Refusal entries are
+// short strings, so 64 slots cost little; walk results
+// keep 32. The 1_000 state-key budget above still bounds
+// the total, and the ladder resume still bounds any
+// re-walk past the slots.
+const MAX_DISTRIBUTION_REFUSALS_PER_STATE_KEY = 64
 /**
  * HB-1090 addendum 4: cross-session budget for the pre-check's
  * fresh-chain trial decryptions, in MAC steps (one DH counts
@@ -137,7 +148,7 @@ const MAX_FRESH_CHAIN_TRIAL_STEPS = 6_400
 /** HB-1048 addendum 3: state keys holding refusal memos, the sibling 1_000-key budget. */
 const MAX_DISTRIBUTION_REFUSAL_STATE_KEYS = 1_000
 /** fix1323: verification-walk results remembered per state key (one per stored-chain/target-iteration pair). */
-const MAX_DISTRIBUTION_WALKS_PER_STATE_KEY = 8
+const MAX_DISTRIBUTION_WALKS_PER_STATE_KEY = 32
 /** fix1324: duplicate-slot sync walk checkpoints remembered across all copy chains. */
 const MAX_SENDER_KEY_SYNC_WALKS = 1_000
 /** Per-group holder snapshot cap (HB-1044 addendum 1), aligned with the messaging layer's distribution-record bound. */
@@ -449,23 +460,22 @@ const reqMessageSecretId = (value: unknown, what: string): string => {
 	return value
 }
 
+// HB-795 addendum 116 (fix1628): the secret was judged by the
+// shadowable `value.length` and returned live — a 5-byte
+// subclass claiming 32 was accepted and stored short (load
+// then refused it as corrupt), and a post-call mutation
+// reached the store through the queued save. The intrinsic
+// byte length judges, and the store receives a snapshot.
 const reqMessageSecretBytes = (value: unknown, what: string): Uint8Array => {
-	if (!isBytes(value)) {
+	if (!isBytes(value) || byteLengthOf(value) !== 32) {
 		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
 	}
 
-	let length: number
 	try {
-		length = value.length
+		return new Uint8Array(value)
 	} catch {
 		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
 	}
-
-	if (length !== 32) {
-		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
-	}
-
-	return value
 }
 
 // HB-1004 addendum 165: `err instanceof SignalError` in a catch
@@ -480,6 +490,27 @@ const isSignalError = (err: unknown): err is SignalError => {
 	} catch {
 		return false
 	}
+}
+
+// HB-1004 addendum 379 (fix1629): the err.code reads after
+// isSignalError ran without the addendum-230 guard — a
+// numeric code reached startsWith as a raw TypeError and a
+// throwing code getter escaped raw from the classification
+// sites. The code is read through this one guarded door: a
+// SignalError whose code cannot be read as a string states
+// no structured verdict, so it answers undefined and takes
+// the raw-throw branch like any other host throw.
+const signalCodeOf = (err: unknown): string | undefined => {
+	try {
+		if (err instanceof SignalError) {
+			const code: unknown = err.code
+			return typeof code === 'string' ? code : undefined
+		}
+	} catch {
+		return undefined
+	}
+
+	return undefined
 }
 
 // HB-1004 addenda 222/229: the same revoked-proxy guard for the
@@ -2401,8 +2432,10 @@ const signedPreKeyHealFloor = (keyId: unknown): number =>
  * a genuinely broken store still fails the bootstrap
  * with the mint path's structured error.
  */
-const isHealableSignedPreKeyLoadThrow = (err: unknown): boolean =>
-	!isSignalError(err) || err.code === 'signal/corrupt-signed-pre-key'
+const isHealableSignedPreKeyLoadThrow = (err: unknown): boolean => {
+	const code = signalCodeOf(err)
+	return code === undefined || code === 'signal/corrupt-signed-pre-key'
+}
 
 /** Largest counter value the wire formats carry (an unsigned 32-bit field). */
 const MAX_WIRE_COUNTER = 0xffffffff
@@ -2831,6 +2864,33 @@ const assertSessionRecordShape = (record: EngineSessionRecord, id: string): void
  */
 const storedSessionRecordInLoadDomain = (sessionsRaw: Record<string, unknown>): boolean => {
 	const decodedBytes = (value: unknown, exactLength: number): Uint8Array | undefined => {
+		// HB-636 addendum 59 (fix1659): the deserializer
+		// accepts a plain number array as key material
+		// (Buffer.from(array) ignores the encoding), so a
+		// record spelling its material that way loads and
+		// decrypts — but this predicate answered only the
+		// base64 spelling, read the record as outside the
+		// load domain, and a corrupt ciphertext against it
+		// degraded to decrypt-failed instead of the
+		// invalid-ciphertext verdict the pristine record
+		// draws. The array spelling decodes here under the
+		// same exact-length domain; lookup keys stay
+		// canonical strings (canonicalKeyBytes and the
+		// session-key comparison below are untouched), so
+		// only non-lookup material gains the spelling.
+		try {
+			if (Array.isArray(value)) {
+				if (value.length !== exactLength) return undefined
+				for (const entry of value) {
+					if (!Number.isInteger(entry) || (entry as number) < 0 || (entry as number) > 255) return undefined
+				}
+
+				return Uint8Array.from(value as number[])
+			}
+		} catch {
+			return undefined
+		}
+
 		if (typeof value !== 'string') return undefined
 		const bytes = Buffer.from(value, 'base64')
 		return bytes.length === exactLength ? new Uint8Array(bytes) : undefined
@@ -3710,7 +3770,7 @@ export class EngineSignalProvider implements SignalProvider {
 	 * cached walk. Bounded per state key and overall,
 	 * oldest evicted; in-memory only.
 	 */
-	private readonly distributionWalks = new Map<string, Map<string, { chainKey: Uint8Array; derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }> }>>()
+	private readonly distributionWalks = new Map<string, Map<string, { chainKey: Uint8Array; derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }>; hasTail: boolean }>>()
 	/**
 	 * fix1324 (HB-1048 addendum 8): incremental
 	 * duplicate-slot sync walks. A demoted genuine copy
@@ -4387,6 +4447,19 @@ export class EngineSignalProvider implements SignalProvider {
 		let probes = 0
 		let sawCorruptOccupant = false
 		for (;;) {
+			// HB-1059 addendum 13 (fix1577): the probe loop
+			// checkpoints abandonment before every store
+			// read. Without it a caller that already timed
+			// out left this loop probing a slow store to
+			// the enumeration cap, holding the prekeys
+			// chain against the next operation — and then
+			// minted a signed pre-key nobody asked for.
+			if (this.operationAbandoned()) {
+				throw new SignalError('lock-timeout', 'signed pre-key probe abandoned after the caller timed out', {
+					keyId: candidate
+				})
+			}
+
 			if (!isIntegerInRange(candidate, 1, MAX_KEY_ID)) {
 				// HB-870 addendum 3: id-space exhaustion is the
 				// provider's own state, not a caller error —
@@ -4435,7 +4508,7 @@ export class EngineSignalProvider implements SignalProvider {
 				try {
 					assertStoredSignedPreKey(occupant as SignedPreKeyRecord)
 				} catch (err) {
-					if (!isSignalError(err) || err.code !== 'signal/corrupt-signed-pre-key') throw err
+					if (signalCodeOf(err) !== 'signal/corrupt-signed-pre-key') throw err
 					const keyPair: unknown = isRecord(occupant) ? occupant.keyPair : undefined
 					if (!isRecord(keyPair)) {
 						return candidate
@@ -4636,6 +4709,17 @@ export class EngineSignalProvider implements SignalProvider {
 				},
 				signature: new Uint8Array(generated.signature)
 			}
+			// HB-1059 addendum 13 (fix1577): an abandoned
+			// operation mints nothing — the checkpoint sits
+			// between generation and the save, so an
+			// abandonment landing after the probe returned
+			// still cannot persist a zombie signed pre-key.
+			if (this.operationAbandoned()) {
+				throw new SignalError('lock-timeout', 'signed pre-key mint abandoned after the caller timed out', {
+					keyId
+				})
+			}
+
 			// HB-1004 addendum 332: a store failure on the
 			// save is store-failed, not prekey-failed — the
 			// generation succeeded and only the store is
@@ -5426,7 +5510,7 @@ export class EngineSignalProvider implements SignalProvider {
 				// loaded record failing the assert below,
 				// instead of leaving it wedged. Other read
 				// failures stay best-effort skips.
-				if (isSignalError(err) && err.code === 'signal/corrupt-signed-pre-key') {
+				if (signalCodeOf(err) === 'signal/corrupt-signed-pre-key') {
 					await this.createSignedPreKeyRaw(identity, keyId, true)
 				}
 
@@ -7846,12 +7930,188 @@ export class EngineSignalProvider implements SignalProvider {
 		// minimum <= 3.
 		const versionByte = data[0]
 		const versionCompatible = versionByte !== undefined && (versionByte >> 4) >= 3 && (versionByte & 0xf) <= 3
-		const walkFields = (span: Uint8Array) => {
-			try {
-				return readProtoFields(span)
-			} catch {
+		// HB-636 addendum 58 (fix1575): the mirror walk takes
+		// the ENGINE decoder's semantics, not the kernel
+		// walker's stricter ones. readProtoFields refused
+		// three body shapes the engine decodes and decrypts:
+		// a field-0 tag ahead of the judged fields (the
+		// engine skips field 0 silently), a wire-3 group
+		// field (the engine skips the group), and more than
+		// 1024 fields (the kernel cap is a handshake bound,
+		// not an engine one) — each landed as
+		// invalid-ciphertext here while the engine would
+		// have decrypted, ack-dropping a genuine message a
+		// relay merely re-framed. This walk therefore:
+		// truncates tags to the engine's uint32 domain (a
+		// giant tag wrapping onto a judged field counts as
+		// that field, so duplicate detection sees what the
+		// engine's last-wins reader sees), skips field 0 and
+		// groups structurally, ends the walk at a top-level
+		// group-end like the engine's decode loop, refuses
+		// wire 6/7 and any truncation, and records only the
+		// judged fields 1-8 (at most two occurrences each —
+		// the mirror needs the first occurrence and the
+		// duplicate verdict). The work bound is the span
+		// itself: every field costs at least two span
+		// bytes, so the walk is linear in the body the
+		// caller already bounded. Tag and value varints
+		// past the engine's 5-byte uint32 domain refuse
+		// the walk, the same verdict engineVarintViolation
+		// reached before.
+		const walkFields = (span: Uint8Array): ProtoField[] | undefined => {
+			const spanLength = byteLengthOf(span)
+			if (spanLength < 0) {
 				return undefined
 			}
+
+			const fields: ProtoField[] = []
+			const recorded = new Map<number, number>()
+			let cursor = 0
+			const readVarint = (): { value: bigint; bytes: number } | undefined => {
+				let result = 0n
+				let shift = 0n
+				for (let i = 0; i < 10; i++) {
+					if (cursor >= spanLength) {
+						return undefined
+					}
+
+					const byte = span[cursor++] as number
+					result |= BigInt(byte & 0x7f) << shift
+					if ((byte & 0x80) === 0) {
+						return { value: result, bytes: i + 1 }
+					}
+
+					shift += 7n
+				}
+
+				return undefined
+			}
+			const skipValue = (wire: number, depth: number): boolean => {
+				if (wire === 0) {
+					const value = readVarint()
+					return value !== undefined && value.bytes <= 5
+				}
+
+				if (wire === 1 || wire === 5) {
+					const fixed = wire === 1 ? 8 : 4
+					if (cursor + fixed > spanLength) {
+						return false
+					}
+
+					cursor += fixed
+					return true
+				}
+
+				if (wire === 2) {
+					const length = readVarint()
+					if (length === undefined || length.bytes > 5 || length.value > BigInt(spanLength - cursor)) {
+						return false
+					}
+
+					cursor += Number(length.value)
+					return true
+				}
+
+				if (wire === 3) {
+					if (depth >= 100) {
+						return false
+					}
+
+					for (;;) {
+						if (cursor >= spanLength) {
+							return false
+						}
+
+						const groupTag = readVarint()
+						if (groupTag === undefined || groupTag.bytes > 5) {
+							return false
+						}
+
+						const groupWire = Number(groupTag.value & 0xffffffffn) & 7
+						if (groupWire === 4) {
+							return true
+						}
+
+						if (groupWire === 6 || groupWire === 7 || !skipValue(groupWire, depth + 1)) {
+							return false
+						}
+					}
+				}
+
+				return false
+			}
+			while (cursor < spanLength) {
+				const tag = readVarint()
+				if (tag === undefined || tag.bytes > 5) {
+					return undefined
+				}
+
+				const tag32 = Number(tag.value & 0xffffffffn)
+				const field = tag32 >>> 3
+				const wire = tag32 & 7
+				if (wire === 4) {
+					break
+				}
+
+				if (wire === 6 || wire === 7) {
+					return undefined
+				}
+
+				const occurrences = recorded.get(field) ?? 0
+				const record = field >= 1 && field <= 8 && occurrences < 2
+				if (wire === 0) {
+					const value = readVarint()
+					if (value === undefined || value.bytes > 5) {
+						return undefined
+					}
+
+					if (record) {
+						fields.push({ field, wire: 0, varint: value.value, tagBytes: tag.bytes, valueBytes: value.bytes })
+						recorded.set(field, occurrences + 1)
+					}
+				} else if (wire === 2) {
+					const length = readVarint()
+					if (length === undefined || length.bytes > 5 || length.value > BigInt(spanLength - cursor)) {
+						return undefined
+					}
+
+					const fieldLength = Number(length.value)
+					if (record) {
+						fields.push({ field, wire: 2, bytes: span.subarray(cursor, cursor + fieldLength), tagBytes: tag.bytes, valueBytes: length.bytes })
+						recorded.set(field, occurrences + 1)
+					}
+
+					cursor += fieldLength
+				} else if (wire === 1 || wire === 5) {
+					const fixed = wire === 1 ? 8 : 4
+					if (cursor + fixed > spanLength) {
+						return undefined
+					}
+
+					if (record) {
+						fields.push({ field, wire, bytes: span.subarray(cursor, cursor + fixed), tagBytes: tag.bytes })
+						recorded.set(field, occurrences + 1)
+					}
+
+					cursor += fixed
+				} else {
+					// A judged field carried as a group records
+					// its presence with no usable value, so
+					// the mirror refuses its shape exactly
+					// like a wrong-wire field; the group
+					// itself is skipped structurally.
+					if (record) {
+						fields.push({ field, wire: 2, tagBytes: tag.bytes })
+						recorded.set(field, occurrences + 1)
+					}
+
+					if (!skipValue(wire, 0)) {
+						return undefined
+					}
+				}
+			}
+
+			return fields
 		}
 		// Required-field validation (HB-609 addenda 15-19, 21, 23,
 		// 24): presence alone is not enough — the engine reads the
@@ -9827,23 +10087,32 @@ export class EngineSignalProvider implements SignalProvider {
 				// the entry this decrypt will actually use
 				// when that entry disagrees with the pin the
 				// envelope itself speaks for.
-				const envelopeFields = walkFields(data.subarray(1))
-				const envelopeKeyOf = (fieldNumber: number): Uint8Array | undefined => {
-					const found = envelopeFields?.find((field) => field.field === fieldNumber)
-					return found !== undefined && isBytes(found.bytes) && byteLengthOf(found.bytes) === 33 ? new Uint8Array(found.bytes) : undefined
+				// HB-636 addendum 58 (fix1575): the envelope
+				// material comes from the mirror's own
+				// capture above (pkIdentityKey/pkBaseKey,
+				// key-validated in both the strict and the
+				// trimmed branches), not from a second walk
+				// here. The re-walk failed on exactly the
+				// trimmed-fallback bodies the mirror had
+				// already accepted, answered no envelope
+				// material, and the suspension fell back to
+				// the legacy identity-only bind — a corrupt
+				// stored record then loaded without the
+				// HB-800 addendum 3 guard and its redelivery
+				// answered replayed-message where the
+				// verdict owed corrupt-session.
+				const envelopeIdentity =
+					pkIdentityKey !== undefined && isBytes(pkIdentityKey) && byteLengthOf(pkIdentityKey) === 33 ? new Uint8Array(pkIdentityKey) : undefined
+				const envelopeBaseKey =
+					pkBaseKey !== undefined && isBytes(pkBaseKey) && byteLengthOf(pkBaseKey) === 33 ? new Uint8Array(pkBaseKey) : undefined
+				if (envelopeIdentity === undefined || envelopeBaseKey === undefined) {
+					throw new SignalError('invalid-ciphertext', 'decryptFromPeer: pre-key envelope identity material was not captured by the mirror', { peerId })
 				}
-				const envelopeIdentity = envelopeKeyOf(3)
-				const envelopeBaseKey = envelopeKeyOf(2)
-				const decrypted = await this.storage.withPinBindSuspended(
-					address,
-					() => cipher.decryptPreKeyWhisperMessage(Buffer.from(data)),
-					envelopeIdentity === undefined && envelopeBaseKey === undefined
-						? undefined
-						: {
-								...(envelopeIdentity === undefined ? {} : { identity: envelopeIdentity }),
-								...(envelopeBaseKey === undefined ? {} : { baseKey: envelopeBaseKey })
-							}
-				)
+
+				const decrypted = await this.storage.withPinBindSuspended(address, () => cipher.decryptPreKeyWhisperMessage(Buffer.from(data)), {
+					identity: envelopeIdentity,
+					baseKey: envelopeBaseKey
+				})
 				plaintext = new Uint8Array(decrypted)
 			} else {
 				// Drive the engine's decryptWithSessions directly
@@ -10975,7 +11244,7 @@ export class EngineSignalProvider implements SignalProvider {
 		try {
 			snapshot = this.validateGroupHolders(raw, group, 'corrupt-sender-key-state')
 		} catch (err) {
-			if (!isSignalError(err) || err.code !== 'signal/corrupt-sender-key-state') throw err
+			if (!isSignalError(err) || signalCodeOf(err) !== 'signal/corrupt-sender-key-state') throw err
 			// HB-1044 addendum 12: addendum 2's fail-closed
 			// verdict had no recovery surface — the send
 			// path rethrew the corrupt verdict before any
@@ -11634,6 +11903,22 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 
 		const fromHex = Buffer.from(fromChainKey).toString('hex')
+		// HB-1048 addendum 12: a cached walk is eligible
+		// only when the buffered window
+		// [toIteration - tailWindow, toIteration) stays
+		// fully covered — either the resume point sits
+		// at or below the window start (re-derivation
+		// from there covers the window), or the entry
+		// carries a derived tail reaching back to the
+		// window start. Verification walks (heal,
+		// ancestor promotion) cache chain keys with no
+		// tail under keys whose tail segments match
+		// this selection; resuming the merge from one
+		// reported hasTail over an empty tail, the
+		// window's keys were never derived, and a late
+		// message inside it read signal/replayed-message
+		// instead of decrypting.
+		const windowStart = Math.max(fromIteration, toIteration - tailWindow)
 		let bestKey: string | undefined
 		let bestIteration = fromIteration
 		for (const walkKey of walks.keys()) {
@@ -11643,10 +11928,15 @@ export class EngineSignalProvider implements SignalProvider {
 			const hex = parts[parts.length - 2]
 			const from = Number(parts[parts.length - 3])
 			if (hex !== fromHex || from !== fromIteration || !Number.isSafeInteger(target)) continue
-			if (target > bestIteration && target <= toIteration) {
-				bestIteration = target
-				bestKey = walkKey
-			}
+			if (target <= bestIteration || target > toIteration) continue
+			const entry = walks.get(walkKey)
+			if (entry === undefined) continue
+			const coversWindow =
+				target <= windowStart ||
+				(entry.hasTail && entry.derivedSkipped.length > 0 && (entry.derivedSkipped[0] as { iteration: number }).iteration <= windowStart)
+			if (!coversWindow) continue
+			bestIteration = target
+			bestKey = walkKey
 		}
 
 		// HB-1048 addendum 10: a ladder rung below the best
@@ -11691,7 +11981,7 @@ export class EngineSignalProvider implements SignalProvider {
 			iteration: bestIteration,
 			chainKey: new Uint8Array(entry.chainKey),
 			derivedSkipped: entry.derivedSkipped.map((skipped) => ({ iteration: skipped.iteration, messageKey: new Uint8Array(skipped.messageKey) })),
-			hasTail: true
+			hasTail: entry.hasTail
 		}
 	}
 
@@ -11793,7 +12083,11 @@ export class EngineSignalProvider implements SignalProvider {
 			walks = new Map()
 			this.distributionWalks.set(stateKey, walks)
 		}
-		walks.set(walkKey, { chainKey: new Uint8Array(walked), derivedSkipped: [] })
+		// HB-1048 addendum 12: a verification walk caches
+		// no derived tail — hasTail says so, so a merge
+		// resume never mistakes this entry for one that
+		// carries the buffered window.
+		walks.set(walkKey, { chainKey: new Uint8Array(walked), derivedSkipped: [], hasTail: false })
 		while (walks.size > MAX_DISTRIBUTION_WALKS_PER_STATE_KEY) {
 			const oldest = walks.keys().next()
 			if (oldest.done) break
@@ -12060,7 +12354,13 @@ export class EngineSignalProvider implements SignalProvider {
 			const cachedWalk = this.distributionWalks.get(refusalStateKey)?.get(walkKey)
 			let chainKey: Uint8Array
 			let derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }>
-			if (cachedWalk !== undefined) {
+			// HB-1048 addendum 12: only a merge-written
+			// entry carries the derived tail this hit
+			// would serve — a tail-less entry under this
+			// key (written by a verification walk) is a
+			// miss, and the resume below re-derives the
+			// buffered window.
+			if (cachedWalk !== undefined && cachedWalk.hasTail) {
 				// HB-1048 addendum 10: refresh recency on a
 				// hit (see distributionRefusalMemoHit).
 				const hitWalks = this.distributionWalks.get(refusalStateKey)
@@ -12124,7 +12424,8 @@ export class EngineSignalProvider implements SignalProvider {
 				this.noteDistributionWalkRung(refusalStateKey, existing.chainKey, existing.iteration, state.iteration, chainKey)
 				walks.set(walkKey, {
 					chainKey: new Uint8Array(chainKey),
-					derivedSkipped: derivedSkipped.map((entry) => ({ iteration: entry.iteration, messageKey: new Uint8Array(entry.messageKey) }))
+					derivedSkipped: derivedSkipped.map((entry) => ({ iteration: entry.iteration, messageKey: new Uint8Array(entry.messageKey) })),
+					hasTail: true
 				})
 				while (walks.size > MAX_DISTRIBUTION_WALKS_PER_STATE_KEY) {
 					const oldest = walks.keys().next()
@@ -12790,11 +13091,12 @@ export class EngineSignalProvider implements SignalProvider {
 					// in-memory list and owe the slot an
 					// overwrite. Genuine store failures keep
 					// the store-failed verdict below.
-					if (isSignalError(err) && err.code.startsWith('signal/corrupt')) {
+					const retiredCode = signalCodeOf(err)
+					if (retiredCode !== undefined && retiredCode.startsWith('signal/corrupt') && isSignalError(err)) {
 						this.noteStoreFailure(err)
 						this.noteRetiredSlotHealOwed(stateKey)
 						raw = undefined
-					} else if (isSignalError(err)) {
+					} else if (retiredCode !== undefined) {
 						throw err
 					} else {
 						throw new SignalError('store-failed', `failed to load the retired sender-key ids: ${describe(err)}`, {

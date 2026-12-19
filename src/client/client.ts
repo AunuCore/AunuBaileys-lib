@@ -427,6 +427,13 @@ export interface PairingChallenge {
 interface TrackedSendControls {
 	isSettled(): boolean
 	readonly settledSignal: Promise<void>
+	/**
+	 * Record that the frame has been handed to the transport
+	 * (HB-676 addendum 160): a close settling the send from
+	 * here on answers transport-closed with mayStillDeliver,
+	 * because the frame may have landed before the close.
+	 */
+	markHandedOff(): void
 	resolve(): void
 	reject(error: Error): void
 }
@@ -2083,7 +2090,7 @@ class ClientFacade implements Client, SessionPort {
 	/** HB-891 addendum 6: the query whose sendNode call is on the stack — its send failure settles it before the poison close can answer transport-closed. HB-891 addendum 7: a STACK, not a single slot — a re-entrant query sent from inside an outer send (a synchronously delivered stanza whose handler queries) cleared the single slot on its own finally, and the outer query's send failure then settled transport-closed from the poison close instead of send-failed. */
 	private readonly sendingQueryIds: string[] = []
 	/** Reject callbacks of tracked sends still awaiting their socket write (HB-526); settled entries remove themselves, close/end reject the rest. */
-	private readonly pendingSends = new Set<(error: Error) => void>()
+	private readonly pendingSends = new Set<{ reject: (error: Error) => void; handedOff: boolean }>()
 	/** In-flight pre-key replenishment pass; concurrent triggers share it (HB-528). */
 	private preKeyUploadInFlight: Promise<void> | undefined
 	/**
@@ -2131,6 +2138,8 @@ class ClientFacade implements Client, SessionPort {
 	private activeQrExpiresAt: number | undefined
 	/** HB-1026: QR rotation timer; owned here, stopped on close/end/registered. */
 	private qrTimer: ReturnType<typeof setTimeout> | undefined
+	/** HB-609 addendum 146: awaiting-scan deadline while no pair-device has been seen — bounds the wedge where the server never sends one. Cleared with the chain, on pause, and when the witness lands. */
+	private awaitingScanTimer: ReturnType<typeof setTimeout> | undefined
 	/** HB-1026: true while a QR chain is cycling, so a duplicate pair-device appends refs instead of starting a second chain. */
 	private qrChainActive = false
 	/** HB-1033 addendum 1: chain generation — every start/pause/stop bumps it, so an emitNextQr frame that was re-entered by a synchronous listener can tell its chain was superseded and must not arm a timer. */
@@ -2991,11 +3000,15 @@ class ClientFacade implements Client, SessionPort {
 		this.receiptHandoffFailed.add(receiptKeys[0] as string)
 	}
 
-	sendNode(node: BinaryNode): void {
-		// HB-561 addendum 2: a receipt stanza's handoff
-		// outcome is recorded by its (chat, participant, id)
-		// key (see noteReceiptHandoff) — the ack decision
-		// for that message consults the record.
+	/**
+	 * The handoff keys one outbound receipt stanza records
+	 * under (HB-561 addendum 5, fix1573): the receipt's
+	 * `to` is the chat the inbound stanza's `from` named,
+	 * its participant the stanza's participant. Shared by
+	 * sendNode and sendNodeTracked so both send paths
+	 * record the same mark.
+	 */
+	private receiptHandoffKeysOf(node: BinaryNode): string[] | undefined {
 		let receiptId: string | undefined
 		try {
 			receiptId = node.tag === 'receipt' && typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined
@@ -3003,20 +3016,62 @@ class ClientFacade implements Client, SessionPort {
 			receiptId = undefined
 		}
 
-		let receiptKey: string[] | undefined
-		if (receiptId !== undefined) {
-			let receiptChat: string | undefined
-			let receiptParticipant: string | undefined
-			try {
-				receiptChat = typeof node.attrs?.to === 'string' && node.attrs.to.length > 0 ? node.attrs.to : undefined
-				receiptParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined
-			} catch {
-				receiptChat = undefined
-				receiptParticipant = undefined
-			}
-
-			receiptKey = this.receiptHandoffKeys(receiptChat, receiptParticipant, undefined, receiptId)
+		if (receiptId === undefined) {
+			return undefined
 		}
+
+		let receiptChat: string | undefined
+		let receiptParticipant: string | undefined
+		try {
+			receiptChat = typeof node.attrs?.to === 'string' && node.attrs.to.length > 0 ? node.attrs.to : undefined
+			receiptParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined
+		} catch {
+			receiptChat = undefined
+			receiptParticipant = undefined
+		}
+
+		return this.receiptHandoffKeys(receiptChat, receiptParticipant, undefined, receiptId)
+	}
+
+	/**
+	 * Consume the receipt-handoff failure mark one inbound
+	 * stanza's ack decision answers for (HB-561 addenda
+	 * 2-4): the mark is deleted under every linked
+	 * participant form plus the participant-less fallback
+	 * key, and the decision declines when any mark stood.
+	 * Shared by the async ack bound and the synchronous
+	 * ack branch (fix1573) — the sync branch used to ack
+	 * straight past a standing mark.
+	 */
+	private consumeReceiptHandoffFailure(node: BinaryNode): boolean {
+		const stanzaId = typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined
+		if (stanzaId === undefined) {
+			return false
+		}
+
+		const stanzaChat = typeof node.attrs?.from === 'string' && node.attrs.from.length > 0 ? node.attrs.from : undefined
+		const stanzaParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined
+		const stanzaParticipantAlt = typeof node.attrs?.participant_alt === 'string' && node.attrs.participant_alt.length > 0 ? node.attrs.participant_alt : undefined
+		let handoffFailed = false
+		for (const key of this.receiptHandoffKeys(stanzaChat, stanzaParticipant, stanzaParticipantAlt, stanzaId)) {
+			if (this.receiptHandoffFailed.delete(key)) {
+				handoffFailed = true
+			}
+		}
+
+		if (this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId))) {
+			handoffFailed = true
+		}
+
+		return handoffFailed
+	}
+
+	sendNode(node: BinaryNode): void {
+		// HB-561 addendum 2: a receipt stanza's handoff
+		// outcome is recorded by its (chat, participant, id)
+		// key (see noteReceiptHandoff) — the ack decision
+		// for that message consults the record.
+		const receiptKey = this.receiptHandoffKeysOf(node)
 
 		if (!this.isOpen || !this.cipher || !this.transport) {
 			this.noteReceiptHandoff(receiptKey, false)
@@ -3037,8 +3092,9 @@ class ClientFacade implements Client, SessionPort {
 			throw err
 		}
 
+		let sendResult: unknown
 		try {
-			transport.send(frameMessage(this.cipher.encrypt(bytes)))
+			sendResult = transport.send(frameMessage(this.cipher.encrypt(bytes)))
 		} catch (err) {
 			this.noteReceiptHandoff(receiptKey, false)
 			// HB-891: the frame was encrypted — its nonce is spent —
@@ -3059,15 +3115,54 @@ class ClientFacade implements Client, SessionPort {
 			throw failure
 		}
 
+		// HB-891 addendum 9: Transport.send is typed void,
+		// but an async host send is type-legal (a
+		// Promise<void> satisfies a void return) — its
+		// result used to be discarded here, so a write
+		// failing asynchronously spent the nonce, reported
+		// success, orphaned its rejection, and desynced
+		// the stream with no poison. A returned thenable
+		// is adopted: fulfilment notes the handoff,
+		// rejection notes the failure and poisons exactly
+		// like the synchronous throw above. The plain
+		// undefined return keeps the synchronous note.
+		if (sendResult !== undefined) {
+			void adoptThenable(sendResult).then(
+				() => {
+					this.noteReceiptHandoff(receiptKey, true)
+				},
+				(err: unknown) => {
+					this.noteReceiptHandoff(receiptKey, false)
+					const failure = isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err))
+					this.poisonAfterFailedSend(transport, failure)
+				}
+			)
+			return
+		}
+
 		this.noteReceiptHandoff(receiptKey, true)
 	}
 
 	async sendNodeTracked(node: BinaryNode): Promise<void> {
+		// HB-561 addendum 5 (fix1573): the tracked path
+		// records receipt handoffs exactly like sendNode —
+		// it used to record nothing, so a receipt that
+		// failed on the tracked path left no mark and the
+		// ack sealed the loss. The outcome is noted at
+		// settlement below: only a confirmed handoff
+		// clears a standing failure mark, so an external
+		// settlement (close/end) or a send timeout — whose
+		// frame may still deliver but is unconfirmed —
+		// notes the failure and the redelivery retries the
+		// receipt.
+		const receiptKey = this.receiptHandoffKeysOf(node)
 		if (!this.isOpen || !this.cipher || !this.transport) {
+			this.noteReceiptHandoff(receiptKey, false)
 			throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`)
 		}
 
 		if (this.sendPoisoned) {
+			this.noteReceiptHandoff(receiptKey, false)
 			throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established')
 		}
 
@@ -3080,6 +3175,7 @@ class ClientFacade implements Client, SessionPort {
 		// ceiling the send refuses queue-full at once,
 		// before any chain state exists for it.
 		if (this.pendingSends.size >= MAX_TRACKED_SEND_QUEUE) {
+			this.noteReceiptHandoff(receiptKey, false)
 			throw new SessionError('send-queue-full', 'the tracked-send queue is full; the transport write is not keeping up')
 		}
 
@@ -3102,32 +3198,41 @@ class ClientFacade implements Client, SessionPort {
 			signalSettled = resolve
 		})
 		let settled = false
+		const pendingEntry = {
+			handedOff: false,
+			reject: (error: Error) => {
+				if (settle()) {
+					this.noteReceiptHandoff(receiptKey, false)
+					rejectSend(error)
+				}
+			}
+		}
 		const settle = (): boolean => {
 			if (settled) {
 				return false
 			}
 
 			settled = true
-			this.pendingSends.delete(rejectPending)
+			this.pendingSends.delete(pendingEntry)
 			signalSettled()
 			return true
 		}
-		const rejectPending = (error: Error) => {
-			if (settle()) {
-				rejectSend(error)
-			}
-		}
-		this.pendingSends.add(rejectPending)
+		this.pendingSends.add(pendingEntry)
 		const controls: TrackedSendControls = {
 			isSettled: () => settled,
 			settledSignal,
+			markHandedOff: () => {
+				pendingEntry.handedOff = true
+			},
 			resolve: () => {
 				if (settle()) {
+					this.noteReceiptHandoff(receiptKey, true)
 					resolveSend()
 				}
 			},
 			reject: (error: Error) => {
 				if (settle()) {
+					this.noteReceiptHandoff(receiptKey, false)
 					rejectSend(error)
 				}
 			}
@@ -3225,8 +3330,10 @@ class ClientFacade implements Client, SessionPort {
 			// can only hand the frame to the socket synchronously, so
 			// the promise resolves at handoff — exactly sendNode's
 			// semantics — instead of pretending a confirmation exists.
+			controls.markHandedOff()
+			let sendResult: unknown
 			try {
-				transport.send(bytes)
+				sendResult = transport.send(bytes)
 			} catch (err) {
 				// Settle with the real failure BEFORE poisoning:
 				// the poison closes the transport, and a transport
@@ -3238,11 +3345,66 @@ class ClientFacade implements Client, SessionPort {
 				return
 			}
 
+			// HB-891 addendum 9: an async host send (a
+			// Promise<void> is type-legal against the void
+			// signature) used to resolve this tracked send
+			// at handoff while its write was still in
+			// flight — the rejection orphaned, the nonce
+			// spent, no poison. The returned thenable is
+			// the write verdict now: fulfilment resolves,
+			// rejection settles with the real failure
+			// before poisoning, and the same send deadline
+			// as the tracked path bounds a write that
+			// never settles. A plain undefined return
+			// keeps the synchronous resolve.
+			if (sendResult !== undefined) {
+				let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+				const timeoutSignal = new Promise<'timeout'>((resolve) => {
+					timeoutTimer = setTimeout(() => resolve('timeout'), this.sendTimeoutMs)
+				})
+				const verdict = await Promise.race([
+					adoptThenable(sendResult).then(
+						() => 'written' as const,
+						(err: unknown) => ({ failed: err })
+					),
+					timeoutSignal,
+					controls.settledSignal.then(() => 'settled' as const)
+				])
+				if (timeoutTimer !== undefined) {
+					clearTimeout(timeoutTimer)
+				}
+
+				if (verdict === 'written') {
+					controls.resolve()
+					return
+				}
+
+				if (verdict === 'settled') {
+					return
+				}
+
+				if (verdict === 'timeout') {
+					controls.reject(
+						new SessionError('send-timeout', `the tracked send did not settle within ${this.sendTimeoutMs}ms`, {
+							timeoutMs: this.sendTimeoutMs,
+							mayStillDeliver: true
+						})
+					)
+					this.poisonAfterFailedSend(transport)
+					return
+				}
+
+				controls.reject(isKernelError(verdict.failed) ? verdict.failed : new SessionError('send-failed', safeErrorMessage(verdict.failed)))
+				this.poisonAfterFailedSend(transport)
+				return
+			}
+
 			controls.resolve()
 			return
 		}
 
 		let tracked: Promise<void>
+		controls.markHandedOff()
 		try {
 			tracked = (sendTracked as (frame: Uint8Array) => Promise<void>).call(transport, bytes)
 		} catch (err) {
@@ -5538,6 +5700,10 @@ class ClientFacade implements Client, SessionPort {
 
 	private handlePairDevice(stanza: BinaryNode, pairDevices: BinaryNode[]): void {
 		this.pairDeviceSeen = true
+		// HB-609 addendum 146: the witness this deadline
+		// waited for has landed — the chain (or the
+		// exhaustion verdict below) owns the attempt now.
+		this.clearAwaitingScanDeadline()
 		// HB-1026 addendum 3: queue the refs BEFORE answering
 		// the iq. The answer used to go first, and in the
 		// early-frame window (cipher up, session not yet open)
@@ -5680,11 +5846,23 @@ class ClientFacade implements Client, SessionPort {
 			if (this.pairDeviceSeen) {
 				this.stopQrChain()
 				this.closeForServer(408, 'qr-refs-exhausted')
+				return
 			}
 
+			// HB-609 addendum 146: no pair-device seen yet
+			// is the other wedge — the handshake opened
+			// into awaiting-scan and the server simply
+			// never sends one (or its pair-device died
+			// before this attempt): no chain, no timer,
+			// no close, the attempt never spending its
+			// budget. Arm the awaiting-scan deadline: a
+			// witness landing first clears it, expiry
+			// ends the attempt as the exhaustion it is.
+			this.armAwaitingScanDeadline()
 			return
 		}
 
+		this.clearAwaitingScanDeadline()
 		this.qrChainActive = true
 		this.qrChainGeneration += 1
 		// HB-1026 addendum 4: the first-QR lifetime belongs to
@@ -5842,12 +6020,49 @@ class ClientFacade implements Client, SessionPort {
 		)
 	}
 
+	/**
+	 * HB-609 addendum 146: the awaiting-scan deadline.
+	 * Armed once per witness-less wait (a repeated arm
+	 * keeps the first deadline — the wait it bounds
+	 * began then), for the first-QR lifetime: a
+	 * pair-device arriving later than the first QR
+	 * would have lived is not a pairing still in
+	 * flight. Expiry re-judges the wedge conditions
+	 * before ending the attempt, so a witness or a
+	 * chain that landed in the meantime stands.
+	 */
+	private armAwaitingScanDeadline(): void {
+		if (this.awaitingScanTimer !== undefined) {
+			return
+		}
+
+		const lifetimeMs = this.qrTimeoutMs ?? DEFAULT_QR_FIRST_TIMEOUT_MS
+		this.awaitingScanTimer = setTimeout(() => {
+			this.awaitingScanTimer = undefined
+			if (this.ended || this.machine.state !== 'awaiting-scan' || this.pairDeviceSeen || this.qrChainActive) {
+				return
+			}
+
+			this.stopQrChain()
+			this.closeForServer(408, 'qr-pair-device-timeout')
+		}, lifetimeMs)
+		this.awaitingScanTimer.unref?.()
+	}
+
+	private clearAwaitingScanDeadline(): void {
+		if (this.awaitingScanTimer !== undefined) {
+			clearTimeout(this.awaitingScanTimer)
+			this.awaitingScanTimer = undefined
+		}
+	}
+
 	private stopQrChain(): void {
 		if (this.qrTimer !== undefined) {
 			clearTimeout(this.qrTimer)
 			this.qrTimer = undefined
 		}
 
+		this.clearAwaitingScanDeadline()
 		this.qrChainActive = false
 		this.qrChainGeneration += 1
 		this.activeQrRef = undefined
@@ -5867,6 +6082,7 @@ class ClientFacade implements Client, SessionPort {
 			this.qrTimer = undefined
 		}
 
+		this.clearAwaitingScanDeadline()
 		this.qrChainActive = false
 		this.qrChainGeneration += 1
 		// No QR is on display on the code channel — a
@@ -5936,12 +6152,26 @@ class ClientFacade implements Client, SessionPort {
 		// carrying an unpersisted secret can never
 		// validate after a restart, so a failed save ends
 		// the attempt observably instead of re-rendering.
+		// HB-1033 addendum 5: both settle branches judge
+		// the chain generation captured here, like the
+		// mint in emitNextQr — a rotation save settling
+		// after its chain was stopped and a successor
+		// attempt started used to close the healthy
+		// successor with this attempt's 500 (or re-render
+		// under its chain), because only `ended` was
+		// judged. A superseded rotation settles silently:
+		// the successor's own mint owns its secret.
+		const generation = this.qrChainGeneration
 		void this.updateSessionCreds({ advSecretKey: randomBytes(32) }).then(
 			() => {
+				if (generation !== this.qrChainGeneration) {
+					return
+				}
+
 				this.rerenderActiveQr()
 			},
 			() => {
-				if (this.ended) {
+				if (this.ended || generation !== this.qrChainGeneration) {
 					return
 				}
 
@@ -8019,6 +8249,16 @@ class ClientFacade implements Client, SessionPort {
 			// before 'open' is announced.
 			this.assertTransportAttached(transport)
 			this.events.emit('connection', { state: 'open' })
+			// HB-898 addendum 5: the open emit can equally
+			// carry a transport close — the close path moved
+			// the machine to recovering (charging the drop
+			// itself), yet this block armed the keepalive
+			// and resolved connect() over a session already
+			// recovering. Re-validate the attachment the
+			// handshake ran on before holding the session;
+			// the throw takes the catch below, which refuses
+			// the connect verdict while recovery proceeds.
+			this.assertTransportAttached(transport)
 			// HB-690 addendum 6: the open emit is synchronous —
 			// a listener calling end() on it started teardown
 			// (ended=true, isOpen=false in performEnd), and
@@ -8065,7 +8305,21 @@ class ClientFacade implements Client, SessionPort {
 			let exhausted = false
 			if (
 				!this.ended &&
-				(this.machine.state === 'connecting' || this.machine.state === 'handshake' || this.machine.state === 'registered')
+				(this.machine.state === 'connecting' ||
+					this.machine.state === 'handshake' ||
+					this.machine.state === 'registered' ||
+					// HB-898 addendum 5: a synchronous close
+					// inside the handshake-done emit lands
+					// here in an awaiting state — the
+					// wasOpen gate in onTransportClosed
+					// skipped transport-lost for a session
+					// that never opened, so this catch is
+					// the only charge the pre-open drop
+					// will ever take. Without the awaiting
+					// arms a peer dropping every pre-open
+					// session looped forever, never failed.
+					this.machine.state === 'awaiting-scan' ||
+					this.machine.state === 'awaiting-code')
 			) {
 				// The `ended` guard mirrors the pre-attempt branch below
 				// (HB-567 facet 3): a failure caused by end() itself —
@@ -9195,14 +9449,42 @@ class ClientFacade implements Client, SessionPort {
 	 * handshake from carrying on over the detached transport.
 	 */
 	private sendHandshakeFrame(transport: Transport, frame: Uint8Array): void {
+		let sendResult: unknown
 		try {
-			transport.send(frame)
+			sendResult = transport.send(frame)
 		} catch (err) {
 			if (isKernelError(err)) {
 				throw err
 			}
 
 			throw new SessionError('handshake-send-failed', `the transport threw while sending a handshake frame: ${safeErrorMessage(err)}`)
+		}
+
+		// HB-891 addendum 9: an async host send's result
+		// used to be discarded here too — a handshake
+		// flight failing asynchronously left the attempt
+		// waiting out its full handshake timeout (or
+		// opening over a flight that never left) with
+		// the rejection orphaned. Adopt it: a rejection
+		// fails the frame waiter at once (the waiter
+		// arms synchronously after this call, before any
+		// adoption callback can run) and closes the
+		// transport so the attempt fails through the
+		// close path even when no waiter is armed.
+		if (sendResult !== undefined) {
+			void adoptThenable(sendResult).then(
+				() => undefined,
+				(err: unknown) => {
+					if (this.transport !== transport) {
+						return
+					}
+
+					this.rejectFrameWaiter(
+						isKernelError(err) ? err : new SessionError('handshake-send-failed', `the transport failed while sending a handshake frame: ${safeErrorMessage(err)}`)
+					)
+					this.closeTransportQuietly(transport)
+				}
+			)
 		}
 
 		this.assertTransportAttached(transport)
@@ -9747,7 +10029,17 @@ class ClientFacade implements Client, SessionPort {
 		// in time.
 		if (ackable) {
 			if (handlerSettlements.length === 0) {
-				if (!handlerDeclined) {
+				// HB-561 addendum 5 (fix1573): the
+				// synchronous ack consults the
+				// receipt-handoff mark like the async
+				// bound below — a receipt that failed
+				// to leave during a synchronous handler
+				// was acked away here, sealing the loss
+				// the mark exists to prevent. A handler
+				// decline leaves the mark standing for
+				// the redelivery's decision, exactly as
+				// ackOnce's decline path does.
+				if (!handlerDeclined && !this.consumeReceiptHandoffFailure(node)) {
 					this.sendStanzaAck(node)
 				}
 			} else {
@@ -9817,29 +10109,16 @@ class ClientFacade implements Client, SessionPort {
 						return
 					}
 
-					if (stanzaId !== undefined) {
-						// fix1288: consume the mark under
-						// every linked participant form —
-						// the recovery receipt recorded it
-						// under the canonical form while
-						// this stanza arrived under the
-						// raw one, and keying on the raw
-						// form alone acked the lost
-						// receipt away.
-						let handoffFailed = false
-						for (const key of this.receiptHandoffKeys(stanzaChat, stanzaParticipant, stanzaParticipantAlt, stanzaId)) {
-							if (this.receiptHandoffFailed.delete(key)) {
-								handoffFailed = true
-							}
-						}
-
-						if (this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId))) {
-							handoffFailed = true
-						}
-
-						if (handoffFailed) {
-							return
-						}
+					// fix1288: consume the mark under every
+					// linked participant form (see
+					// consumeReceiptHandoffFailure) — the
+					// recovery receipt recorded it under
+					// the canonical form while this stanza
+					// arrived under the raw one, and keying
+					// on the raw form alone acked the lost
+					// receipt away.
+					if (this.consumeReceiptHandoffFailure(target)) {
+						return
 					}
 
 					this.sendStanzaAck(target)
@@ -10413,9 +10692,26 @@ class ClientFacade implements Client, SessionPort {
 
 		const pending = [...this.pendingSends]
 		this.pendingSends.clear()
-		for (const reject of pending) {
+		for (const entry of pending) {
 			try {
-				reject(error)
+				// HB-676 addendum 160 (fix1588): a send whose
+				// frame was already handed to the transport
+				// takes the transport-closed verdict with
+				// mayStillDeliver — the frame may have landed
+				// before the close, and the bare verdict
+				// invited a duplicating retry. A send still
+				// queued behind the chain was never handed
+				// off and keeps the unmarked verdict.
+				if (entry.handedOff && isKernelError(error) && error.code === 'session/transport-closed') {
+					entry.reject(
+						new SessionError('transport-closed', error.message, {
+							...(error.context ?? {}),
+							mayStillDeliver: true
+						})
+					)
+				} else {
+					entry.reject(error)
+				}
 			} catch {
 				// A reject callback cannot throw, but one bad entry must
 				// never starve the remaining sends of their settlement.

@@ -123,7 +123,14 @@ await manager.dispose()
 	assert.ok(Number(match[1]) <= 40, `the loop must stop at the spin limit, built ${match[1]} sockets`)
 })
 
-test('HB-992 add.3 control: a socket that stays up still resets the streak', async () => {
+// HB-992 addendum 7 supersedes the addendum-3 control's
+// premise: a macrotask-touched cycle earns the streak reset
+// only past the stability floor, so the 60 ms first session
+// below is a young session whose charge stands — the budget
+// spends on it and the two instant cycles after it (3 builds,
+// not 4). The pure-microtask settlement addendum 3 filed is
+// unchanged (the two tests above).
+test('HB-992 add.3 control (add.7): a 60 ms session is young and does not reset the streak', async () => {
 	const stdout = await runChild(`
 import { createReconnectManager } from ${JSON.stringify(MANAGER_URL)}
 const makeSocket = (dropAfterMs) => {
@@ -170,9 +177,10 @@ while (!gaveUp) {
 }
 await manager.dispose()
 `)
-	// The lived session resets the streak, so the budget
-	// spends on the three instant cycles after it: 1 + 3.
-	assert.match(stdout, /GAVEUP builds=4/, `a lived session must reset the streak, got: ${JSON.stringify(stdout)}`)
+	// HB-992 addendum 7: the 60 ms session is young (under
+	// the stability floor), so its charge stands and the
+	// budget spends on it plus two instant cycles: 3 builds.
+	assert.match(stdout, /GAVEUP builds=3/, `a young session must not reset the streak, got: ${JSON.stringify(stdout)}`)
 })
 
 test('HB-992 add.4: a factory resolving after its bound has its socket ended', async () => {

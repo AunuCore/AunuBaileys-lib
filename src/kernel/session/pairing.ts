@@ -533,6 +533,22 @@ export class PairingMachine {
 	 * to the scan channel (HB-609 addendum 120).
 	 */
 	chargeChallengeReissue(kind: 'qr' | 'code'): void {
+		// HB-1028 addendum 4: the kind domain is enforced at
+		// runtime, not only in the type — every value other
+		// than 'qr' used to fall into the code channel, so a
+		// host's bogus kind spent (and refunded) the code
+		// budget without a verdict.
+		if (kind !== 'qr' && kind !== 'code') {
+			throw new SessionError('bad-reissue-kind', `challenge reissue kind must be "qr" or "code", got ${sliceWellFormed(safeStringify(kind), 512)}`, { kind: sliceWellFormed(safeStringify(kind), 512) })
+		}
+
+		// HB-1028 addendum 5: a shifted window re-arms the
+		// reissue counters (addendum 3), but the shift is
+		// only observed at prune points — dispatch pruned,
+		// this direct charge did not, so a charge landing
+		// after the shift still met the spent budget the
+		// window had already refunded.
+		this.pruneWindow()
 		const isQr = kind === 'qr'
 		if (isQr ? !this._qrIssued : !this._codeIssued) {
 			if (isQr) {
@@ -573,6 +589,13 @@ export class PairingMachine {
 	 * charged is a no-op.
 	 */
 	refundChallengeReissue(kind: 'qr' | 'code'): void {
+		// HB-1028 addendum 4: the refund takes the same kind
+		// domain as the charge — a bogus kind used to free
+		// the code budget it never legitimately spent.
+		if (kind !== 'qr' && kind !== 'code') {
+			throw new SessionError('bad-reissue-kind', `challenge reissue kind must be "qr" or "code", got ${sliceWellFormed(safeStringify(kind), 512)}`, { kind: sliceWellFormed(safeStringify(kind), 512) })
+		}
+
 		if (kind === 'qr') {
 			if (this._qrReissues > 0) {
 				this._qrReissues -= 1

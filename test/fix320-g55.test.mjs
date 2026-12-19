@@ -20,6 +20,17 @@ const MEMBER = '628333@s.whatsapp.net'
 const GROUP = '120363001@g.us'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const waitFor = async (pred, label) => {
+	for (let i = 0; i < 1000; i++) {
+		if (pred()) {
+			return
+		}
+
+		await sleep(5)
+	}
+
+	throw new Error(`timed out waiting for ${label}`)
+}
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
 
 let unhandledCount = 0
@@ -171,7 +182,21 @@ test('HB-981 add. 2 fix320-abandon-per-group-distribution: an unrelated group di
 	})
 	gates.distributionHangFor = MEMBER
 	const groupSend = svc.send(GROUP, { text: 'grup' }, { groupMembers: [MEMBER] }).catch((err) => err?.code)
-	await sleep(750) // the 600ms abandon horizon has passed
+	// Batch 3.0.32 integration: poll for the abandon
+	// instead of asserting after a fixed sleep — under
+	// coordinator-suite contention the fixed 750ms point
+	// raced scheduler delay (the handoff expiry and the
+	// watchdog horizon are the same 600ms bound, ~60ms
+	// apart in arming), and the assertion read the event
+	// list before the watchdog's callback landed. The
+	// distribution gate stays held throughout, so the
+	// verdict under test is unchanged: the stuck lock
+	// abandons on its own horizon while the unrelated
+	// distribution is still in flight.
+	await waitFor(
+		() => events.lockAbandoned.some((event) => event.chatId === PEER),
+		'the stuck chat lock to be abandoned on its own horizon'
+	)
 	gates.trackedHangFor = undefined // the follow-up send must not hang too
 	try {
 		await svc.send(PEER, { text: 'kedua' })

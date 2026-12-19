@@ -7,13 +7,17 @@
 // receipt. The lookup catch now checks the abandonment
 // before emitting; a fast store failure on a live hop
 // still emits.
+// Batch 3.0.32 (HB-885 addendum 14): per-form progress
+// notes keep a slow-but-in-bound scan's hop alive, so
+// the abandon-mid-scan timing is no longer reachable —
+// the slow-scan case now asserts the same single-signal
+// contract on the live hop.
 // Fully offline.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { TypedBus } from '../dist/esm/bus/index.js'
-import { ACK_DECLINED } from '../dist/esm/client/index.js'
 import { MessagesService } from '../dist/esm/services/messages.js'
 
 const PEER = '628222@s.whatsapp.net'
@@ -78,15 +82,34 @@ const run = async (getImpl) => {
 	return outcome
 }
 
-test('fix1319: a store failure landing after the hop abandoned emits no retry-store-failed', async () => {
+test('fix1319: a slow multi-form scan ending in a store failure emits exactly one failure signal', async () => {
+	// Batch 3.0.32 integration (HB-885 addendum 14): this
+	// test previously pinned the timing where the scan
+	// outlived the fixed 3x hop window — the hop abandoned
+	// at 180ms, the store failure landed at ~220ms, and
+	// fix1319's guard suppressed the second signal beside
+	// the timeout's decline. Addendum 14 notes progress
+	// per settled lookup form, so the same scan now keeps
+	// the hop alive: each form settles inside its own 1x
+	// bound and re-arms the window. The single-signal
+	// contract fix1319 exists for is preserved by
+	// construction — the failure is answered on the live
+	// hop with retry-store-failed alone, no
+	// retry-receipt-timeout beside it, and the ack is the
+	// ordinary answered verdict (not a decline: nothing
+	// timed out). The post-abandon guard remains in the
+	// lookup catch for scheduler races.
 	const outcome = await run(async (call) => {
 		await sleep(55)
 		if (call >= 4) throw new Error('store io failure')
 		return undefined
 	})
-	assert.equal(outcome.ack, ACK_DECLINED, 'the hop timeout declines the ack for redelivery')
-	assert.ok(outcome.receiptFailed.includes('messages/retry-receipt-timeout'), `the timeout signal stands (${outcome.receiptFailed.join(',')})`)
-	assert.equal(outcome.retryStoreFailed, 0, 'the abandoned frame emits no second failure signal')
+	assert.equal(outcome.ack, undefined, 'the answered hop acks normally; no timeout declined it')
+	assert.equal(outcome.retryStoreFailed, 1, 'the store failure surfaces exactly once')
+	assert.ok(
+		!outcome.receiptFailed.includes('messages/retry-receipt-timeout'),
+		`no timeout signal pairs with the store failure (${outcome.receiptFailed.join(',')})`
+	)
 })
 
 test('fix1319 control: a fast store failure on a live hop still emits retry-store-failed', async () => {

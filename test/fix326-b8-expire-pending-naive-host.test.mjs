@@ -70,8 +70,10 @@ test('HB-819 add.2: expiry rolls back provisional creds for a naive isRegistered
 	})
 	await manager.requestPairingCode('6281234567890')
 	assert.ok(current.me !== undefined, 'the request stages a provisional me')
-	// Fire the pending-expiry timer by hand.
-	const expiry = timers.find((timer) => timer.ms === 30_000 && !timer.cleared)
+	// Fire the pending-expiry timer by hand. HB-721
+	// addendum 12: it arms with the window remaining after
+	// the provisional save, just under the 30 s timeout.
+	const expiry = timers.find((timer) => timer.ms <= 30_000 && timer.ms > 29_000 && !timer.cleared)
 	assert.ok(expiry !== undefined, 'a pending expiry timer is armed')
 	expiry.fn()
 	await sleep(80)

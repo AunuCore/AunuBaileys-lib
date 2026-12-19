@@ -577,16 +577,29 @@ const makeManagerHarness = ({ saveImpl, saveTimeoutMs = 50, fakeTimers = false }
 		get saveCalls() {
 			return saveCalls
 		},
+		// HB-721 addendum 12: the expiry timer arms with the
+		// time remaining in the ref window (the save already
+		// spent part of it), so the arm is at most the full
+		// timeout rather than exactly it — fire the largest
+		// timer at or below the requested bound.
 		fireTimerByMs: async (ms) => {
+			let bestId
+			let bestMs = -1
 			for (const [id, entry] of timers) {
-				if (entry.ms === ms) {
-					timers.delete(id)
-					entry.fn()
-					return true
+				if (entry.ms <= ms && entry.ms > bestMs) {
+					bestId = id
+					bestMs = entry.ms
 				}
 			}
 
-			return false
+			if (bestId === undefined) {
+				return false
+			}
+
+			const entry = timers.get(bestId)
+			timers.delete(bestId)
+			entry.fn()
+			return true
 		}
 	}
 }

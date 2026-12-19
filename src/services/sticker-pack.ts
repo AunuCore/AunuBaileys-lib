@@ -283,11 +283,29 @@ const isPlainEntryName = (name: string): boolean =>
  * over-domain value used to wrap into a corrupt header.
  */
 export const buildStoredZip = (entries: readonly { name: string; bytes: Uint8Array }[]): Uint8Array => {
-	if (!isArrayValue(entries) || entries.length > 0xffff) {
+	// HB-982 addendum 197: the entry count is pinned and
+	// judged once, before the walk — the gate used to read
+	// a live length the walk's own entry getters could
+	// grow past 65535 mid-walk, and the end record then
+	// re-read that grown length into a uint16 count that
+	// truncated (65537 read back as 1) beside a central
+	// directory of 65537 records: a corrupt ZIP returned
+	// as success. The walk runs by index under the pin
+	// and the end record carries the walked count.
+	let pinnedCount: unknown
+	try {
+		pinnedCount = isArrayValue(entries) ? entries.length : undefined
+	} catch {
+		return fail('invalid-zip', 'a stored ZIP carries at most 65535 entries', { count: 'unknown' })
+	}
+
+	if (!Number.isSafeInteger(pinnedCount) || (pinnedCount as number) < 0 || (pinnedCount as number) > 0xffff) {
 		return fail('invalid-zip', 'a stored ZIP carries at most 65535 entries', {
-			count: isArrayValue(entries) ? entries.length : 'unknown'
+			count: typeof pinnedCount === 'number' ? pinnedCount : 'unknown'
 		})
 	}
+
+	const entryCount = pinnedCount as number
 
 	const encoder = new TextEncoder()
 	const chunks: Uint8Array[] = []
@@ -301,13 +319,23 @@ export const buildStoredZip = (entries: readonly { name: string; bytes: Uint8Arr
 		}
 	}
 	const seenNames = new Set<string>()
-	for (const entry of entries) {
+	let examined = 0
+	for (let index = 0; index < entryCount; index++) {
+		examined += 1
+		if (examined > entryCount) {
+			return fail('invalid-zip', 'a stored ZIP entry list changed length while it was read')
+		}
+
 		// HB-1004 addendum 350: entry fields are read under
 		// guard — a revoked entry or bytes proxy threw raw
-		// out of the name/bytes probes.
+		// out of the name/bytes probes. The pinned index
+		// read joins the same guard (HB-982 addendum 197):
+		// a hostile entry list must not throw raw from
+		// the slot read either.
 		let entryNameRaw: unknown
 		let entryBytesRaw: unknown
 		try {
+			const entry = entries[index] as { name: string; bytes: Uint8Array } | undefined
 			entryNameRaw = entry?.name
 			entryBytesRaw = entry?.bytes
 		} catch {
@@ -374,6 +402,10 @@ export const buildStoredZip = (entries: readonly { name: string; bytes: Uint8Arr
 		central.push(new Uint8Array(header.buffer), nameBytes)
 	}
 
+	if (examined !== entryCount) {
+		return fail('invalid-zip', 'a stored ZIP entry list changed length while it was read')
+	}
+
 	const centralOffset = offset
 	for (const chunk of central) {
 		push(chunk)
@@ -381,8 +413,8 @@ export const buildStoredZip = (entries: readonly { name: string; bytes: Uint8Arr
 
 	const end = new DataView(new ArrayBuffer(22))
 	end.setUint32(0, 0x06054b50, true)
-	end.setUint16(8, entries.length, true)
-	end.setUint16(10, entries.length, true)
+	end.setUint16(8, examined, true)
+	end.setUint16(10, examined, true)
 	end.setUint32(12, offset - centralOffset, true)
 	end.setUint32(16, centralOffset, true)
 	push(new Uint8Array(end.buffer))

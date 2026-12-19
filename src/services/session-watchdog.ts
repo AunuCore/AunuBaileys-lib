@@ -687,6 +687,17 @@ export class SessionWatchdogService implements DomainService {
 		const now = this.effectiveNow()
 		if (!isValidEpisodeStamp(this.shared.lastInboundAt) || this.shared.lastInboundAt > now + this.checkIntervalMs) {
 			this.shared.lastInboundAt = now
+			// HB-795 addendum 115: the restart cleared the
+			// fired flag silently — a deaf episode this
+			// restart replaces never published 'recovered',
+			// so the host that acted on the deaf report was
+			// never told it ended (the reconnect branch
+			// above already closes its episode with the
+			// report, HB-1004 addendum 328). The restarted
+			// episode closes a fired predecessor the same
+			// way; a failed emit re-arms the flag and the
+			// next markInbound retries it.
+			const wasFired = this.shared.firedForEpisode
 			this.shared.firedForEpisode = false
 			this.shared.clockHighWater = now
 			this.shared.rollbackFloor = undefined
@@ -695,6 +706,9 @@ export class SessionWatchdogService implements DomainService {
 			this.shared.episodeOffsetMs = 0
 			this.shared.lastRawReading = undefined
 			this.shared.lastMonoReading = undefined
+			if (wasFired) {
+				this.emitRecovered()
+			}
 		}
 
 		const quietForMs = now - this.shared.lastInboundAt

@@ -48,9 +48,32 @@ test('staged and answered provisional sets still normalize', () => {
 	assert.equal(answered.pairingCodeGeneratedAt !== undefined, true)
 })
 
-test('registered residue markers stay accepted (HB-1018 verdict)', () => {
-	const registered = normalizeCredentials({ ...base(), me: { id: '628123@s.whatsapp.net' }, pairingCode: 'ABCD1234' })
-	assert.equal(registered.me.id, '628123@s.whatsapp.net')
+test('a me beside an incomplete marker set refuses; plain and complete sets pass (HB-974 add.85)', () => {
+	// Batch 3.0.32 integration (HB-974 addendum 85): this
+	// test previously pinned the HB-1018-era reading that a
+	// registered `me` carrying a pairingCode alone is
+	// residue and stays accepted. Addendum 85 supersedes
+	// that reading: staging writes `me` + code + ephemeral
+	// as one provisional set (HB-611), and pair-success
+	// replaces the whole creds object, so a `me` beside a
+	// code with no ephemeral is a provisional set that can
+	// never finish — it refuses like every other partial
+	// subset. What stays accepted is a plain registered
+	// `me` (no markers) and a complete coherent set.
+	assert.throws(
+		() => normalizeCredentials({ ...base(), me: { id: '628123@s.whatsapp.net' }, pairingCode: 'ABCD1234' }),
+		(err) => err?.code === 'session/bad-credentials',
+		'me + code without its ephemeral must refuse'
+	)
+	const plain = normalizeCredentials({ ...base(), me: { id: '628123@s.whatsapp.net' } })
+	assert.equal(plain.me.id, '628123@s.whatsapp.net')
+	const complete = normalizeCredentials({
+		...base(),
+		me: { id: '628123@s.whatsapp.net' },
+		pairingCode: 'ABCD1234',
+		pairingEphemeralKeyPair: pair()
+	})
+	assert.equal(complete.pairingCode, 'ABCD1234')
 })
 
 test('partial subsets refuse at the snapshot boundary too', () => {

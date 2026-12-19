@@ -417,7 +417,11 @@ test('HB-885 add. 6 (item 252): a healthy retry handler slower than the lock bou
 		assert.equal(messageFramesTo(s.port, PEER).length, 1)
 		// The bundle-injection phase now takes ~55ms: past
 		// the bare 40ms lock bound the old hop used, inside
-		// the 120ms hop bound that spans the phases.
+		// the 120ms hop bound that spans the phases. (Batch
+		// 3.0.32: fix1658 bounds the injection itself at 1x,
+		// so the 55ms injection expires as an ordinary
+		// injection failure — the handler still completes
+		// inside the hop window and frames exactly once.)
 		bundleDelayMs = 55
 		const [settled] = s.port.inject(retryReceipt('R252', PEER, bundleChildren()))
 		assert.equal(await settled, undefined, 'the healthy handler completes, no timeout decline')
@@ -429,19 +433,27 @@ test('HB-885 add. 6 (item 252): a healthy retry handler slower than the lock bou
 })
 
 test('HB-885 add. 6 (item 252): an abandoned hop sends nothing and its cap charge is restored', async () => {
-	// Batch 3.0.25 adjudication: the slow phase is the
-	// bundle injection (item 277 bounds the introspection
-	// phase separately; the hop bound is what abandons a
-	// phase that outlives it).
-	let bundleDelayMs = 0
+	// Batch 3.0.32 integration: the slow phase used to be
+	// bundle injection, but fix1658 (HB-1043 addendum 55)
+	// now bounds injection at 1x the lock bound, so an
+	// injection can no longer outlive the 3x hop window —
+	// its expiry is an ordinary injection failure and the
+	// handler proceeds to answer. The phase that can still
+	// cross the window is the stale-registration reset:
+	// resetPeerTracked rides signalCall's 30x bound
+	// (HB-981 addendum 4), and a slow-but-legitimate reset
+	// abandons the hop exactly as addendum 6 prescribes —
+	// decline for redelivery, charge restored at the
+	// post-staleness checkpoint, no frame.
+	let resetDelayMs = 0
 	const s = makeService({
 		serviceOptions: { lockTimeoutMs: 40 },
 		signal: {
 			peerSessionInfo: async () => ({ registrationId: 4242, baseKey: 'base-key' }),
-			processPeerBundle: async () => {
-				if (bundleDelayMs > 0) {
-					const delay = bundleDelayMs
-					bundleDelayMs = 0
+			resetPeer: async () => {
+				if (resetDelayMs > 0) {
+					const delay = resetDelayMs
+					resetDelayMs = 0
 					await sleep(delay)
 				}
 			}
@@ -450,25 +462,27 @@ test('HB-885 add. 6 (item 252): an abandoned hop sends nothing and its cap charg
 	try {
 		await s.service.send(PEER, { text: 'hello' }, { messageId: 'R252B' })
 		assert.equal(messageFramesTo(s.port, PEER).length, 1)
-		// The bundle-injection phase outlives the 120ms hop bound.
-		bundleDelayMs = 180
-		const [first] = s.port.inject(retryReceipt('R252B', PEER, bundleChildren()))
+		// A bundle-less receipt naming a different
+		// registration id proves staleness; the reset it
+		// triggers runs 300ms against the 120ms hop window.
+		resetDelayMs = 300
+		const [first] = s.port.inject(retryReceipt('R252B', PEER, [registrationChild(9999)]))
 		assert.equal(await first, ACK_DECLINED, 'the timed-out hop declines for redelivery')
 		assert.equal(s.ev.receiptFail.length, 1)
 		assert.equal(s.ev.receiptFail[0].code, 'messages/retry-receipt-timeout')
-		await sleep(160)
+		await sleep(300)
 		assert.equal(messageFramesTo(s.port, PEER).length, 1, 'the abandoned frame sends nothing after its phase settles')
 
 		// The redelivery answers from a restored charge: five
 		// re-sends fit the cap before retry-limit, not four.
 		for (let i = 0; i < 5; i++) {
-			const [settled] = s.port.inject(retryReceipt('R252B', PEER, bundleChildren()))
+			const [settled] = s.port.inject(retryReceipt('R252B', PEER, [registrationChild(9999)]))
 			await settled
 		}
 
 		assert.equal(messageFramesTo(s.port, PEER).length, 6, 'five re-sends after the restored charge')
 		assert.equal(s.ev.retryNotFound.filter((event) => event.reason === 'retry-limit').length, 0)
-		const [over] = s.port.inject(retryReceipt('R252B', PEER, bundleChildren()))
+		const [over] = s.port.inject(retryReceipt('R252B', PEER, [registrationChild(9999)]))
 		await over
 		assert.equal(s.ev.retryNotFound.filter((event) => event.reason === 'retry-limit').length, 1)
 		assert.equal(messageFramesTo(s.port, PEER).length, 6)

@@ -261,7 +261,17 @@ const isShareable = (candidate: GroupHistoryCandidate, nowMs: number): boolean =
 		return false
 	}
 
-	const inner = (candidate.content as Record<string, unknown>)[kind]
+	// HB-1004 addendum 387 (fix1637): this inner read ran
+	// bare between guarded reads — a slot getter answering
+	// the kind read and throwing here made the total
+	// selection throw raw instead of skipping.
+	let inner: unknown
+	try {
+		inner = (candidate.content as Record<string, unknown>)[kind]
+	} catch {
+		return false
+	}
+
 	if (isRecord(inner)) {
 		let viewOnce: unknown
 		try {
@@ -395,7 +405,16 @@ export const buildPollAddOptionLists = (selected: unknown): PollAddOptionList[] 
 			continue
 		}
 
-		const inner = (candidate.content as Record<string, unknown>)['pollCreation']
+		// HB-1004 addendum 387 (fix1637): the bare inner read
+		// let a throwing pollCreation getter escape raw
+		// instead of skipping the poll.
+		let inner: unknown
+		try {
+			inner = (candidate.content as Record<string, unknown>)['pollCreation']
+		} catch {
+			continue
+		}
+
 		if (!isRecord(inner)) {
 			continue
 		}
@@ -447,8 +466,29 @@ export const buildPollAddOptionLists = (selected: unknown): PollAddOptionList[] 
 		const cleanOptions: string[] = []
 		const seenOptions = new Set<string>()
 		let pollReadable = true
-		const examinedOptions = Math.min(optionsLength, GROUP_HISTORY_MAX_POLL_OPTIONS * 64)
-		for (let index = 0; index < examinedOptions; index += 1) {
+		// HB-795 addendum 117 (fix1640): the bound was judged
+		// from the claimed length — a 100-option list
+		// claiming 2 built a truncated 2-option list. The
+		// walk counts examined entries itself and probes
+		// presence past the claimed length, so the claim
+		// cannot shrink the bound.
+		let examinedOptions = 0
+		for (let index = 0; examinedOptions < GROUP_HISTORY_MAX_POLL_OPTIONS * 64; index += 1) {
+			if (index >= optionsLength) {
+				let present: boolean
+				try {
+					present = Object.hasOwn(optionList, index)
+				} catch {
+					pollReadable = false
+					break
+				}
+
+				if (!present) {
+					break
+				}
+			}
+
+			examinedOptions += 1
 			let option: unknown
 			try {
 				option = optionList[index]

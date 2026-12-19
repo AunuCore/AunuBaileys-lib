@@ -343,7 +343,14 @@ export const applyChannelStatusAttribution = (content: ContentInput): ContentInp
 		return fail('invalid-input', 'channel status attribution needs object content to carry its context')
 	}
 
-	return { ...(content as Record<string, unknown>), channelStatusAttribution: buildChannelStatusAttribution() } as unknown as ContentInput
+	// HB-1004 addendum 382 (fix1632): the spread read
+	// own-enumerable getters outside any guard — a throwing
+	// getter escaped raw instead of this verdict.
+	try {
+		return { ...(content as Record<string, unknown>), channelStatusAttribution: buildChannelStatusAttribution() } as unknown as ContentInput
+	} catch {
+		return fail('invalid-input', 'channel status attribution content could not be read (an accessor threw)')
+	}
 }
 
 /** Build the recorded channel-status publish stanza (D-1704-C addenda 1-2). */
@@ -1145,6 +1152,16 @@ export class ChannelStatusService implements DomainService {
 	 * observing nothing.
 	 */
 	private readonly busEmit: TypedBus<ServiceEventMap>['emit'] | undefined
+	/**
+	 * HB-1004 addendum 385 (fix1635): the sendNode slot,
+	 * snapshotted and bound at construction (the
+	 * ChannelStatusReceiver shape) — postStatus read
+	 * `this.port.sendNode` live per post, so a slot flipped
+	 * after construction sent through a function that was
+	 * never judged, and a flip to a revoked callable failed
+	 * every post while the judged function sat unused.
+	 */
+	private readonly portSendNode: SessionPort['sendNode']
 
 	constructor(
 		private readonly port: SessionPort,
@@ -1155,9 +1172,18 @@ export class ChannelStatusService implements DomainService {
 		// module): refuse an unusable port or metadata fetch at
 		// construction with a structured error instead of failing
 		// later with a raw TypeError on first use.
-		if (!isLiveFunction(readPortMethod(port, 'sendNode'))) {
+		const sendNodeSlot = readPortMethod(port, 'sendNode')
+		if (!isLiveFunction(sendNodeSlot)) {
 			fail('invalid-port', 'ChannelStatusService requires a session port with sendNode')
 		}
+
+		this.portSendNode = ((): SessionPort['sendNode'] => {
+			try {
+				return (sendNodeSlot as SessionPort['sendNode']).bind(port)
+			} catch {
+				return fail('invalid-port', 'ChannelStatusService port.sendNode could not be bound')
+			}
+		})()
 
 		if (!isLiveFunction(fetchMetadata)) {
 			fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function')
@@ -1198,6 +1224,10 @@ export class ChannelStatusService implements DomainService {
 		if (this.disposedFlag || this.lifecycleEpoch !== epochAtSend) {
 			throw new KernelError('service/disposed', 'the channel status service has been disposed', {})
 		}
+	}
+
+	private epochCurrent(epochAtSend: number): boolean {
+		return !this.disposedFlag && this.lifecycleEpoch === epochAtSend
 	}
 
 	/** Post one status to a channel the caller owns or administers. */
@@ -1309,7 +1339,7 @@ export class ChannelStatusService implements DomainService {
 		// sends (addendum 83), and a non-structured failure
 		// takes this surface's own send-failed verdict.
 		try {
-			await adoptThenable(this.port.sendNode(node) as unknown)
+			await adoptThenable(this.portSendNode(node) as unknown)
 		} catch (error) {
 			if (isKernelErrorValue(error)) {
 				throw error
@@ -1328,7 +1358,12 @@ export class ChannelStatusService implements DomainService {
 		// a throwing or rejecting bus loses the report,
 		// never the post's verdict, and its rejection is
 		// adopted so it cannot orphan.
-		if (this.busEmit !== undefined) {
+		// HB-631 addendum 33 (fix1638): the emit rechecks
+		// the pinned epoch — a dispose (or dispose -> start)
+		// landing inside sendNode kept the caller's result
+		// but still published 'posted' from a dead
+		// lifecycle into the new one.
+		if (this.busEmit !== undefined && this.epochCurrent(epochAtSend)) {
 			try {
 				void adoptThenable(this.busEmit('newsletter.status', { jid, status: 'posted' })).then(undefined, () => {})
 			} catch {

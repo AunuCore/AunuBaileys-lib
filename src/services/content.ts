@@ -689,6 +689,18 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 	// the direct card owes. Judging the raw 'forward' kind
 	// shipped it without either.
 	const kind = effectiveContentKindOf(effective)
+	if (kind === 'memberLabel') {
+		// HB-1052 addendum 3 (fix1586): pin the memberLabel
+		// build's content before the encode — the meta
+		// companion below used to re-read the caller's
+		// label after buildMessageProto read it, so a
+		// swapping getter shipped a proto installing one
+		// label beside a meta deleting it. The encode, the
+		// meta and the reported effectiveContent now all
+		// read this one snapshot.
+		effective = snapshotPlainValue(effective) as ContentInput
+	}
+
 	const requiresBiz = BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true
 	let secret = suppliedSecret
 	if (secret !== undefined) {

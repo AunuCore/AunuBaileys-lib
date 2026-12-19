@@ -295,7 +295,10 @@ test('rollback from snapshot when the pending pairing expires (injected timer)',
 	await harness.manager.requestPairingCode('628123456789')
 	assert.equal(harness.timers.size, 1)
 	const [{ ms }] = [...harness.timers.values()]
-	assert.equal(ms, 60_000, 'the expiry timer is armed with the configured pairing timeout')
+	// HB-721 addendum 12: the arm is the window remaining
+	// after the provisional save, just under the configured
+	// timeout.
+	assert.ok(ms <= 60_000 && ms > 59_000, `the expiry timer is armed with the pairing timeout window, armed ${ms}`)
 	harness.fireTimers()
 	await flush()
 	assert.equal(harness.manager.hasPendingPairing, false)

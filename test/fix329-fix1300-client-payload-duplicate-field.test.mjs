@@ -72,14 +72,21 @@ test('fix1300 control: single copies still decode and round-trip', () => {
 		userAgent: { platform: 5, appVersion: { primary: 2, secondary: 3000, tertiary: 1 }, mcc: '510' },
 		webInfo: { webSubPlatform: 1 },
 		pushName: 'Rig',
+		// Batch 3.0.32 integration (HB-945 addendum 3): the
+		// proto boundary now enforces each field's recorded
+		// exact length (spec/noise-session.md: eRegid 4,
+		// eKeytype 1, eIdent 33, eSkeyId 3, eSkeyVal 33,
+		// eSkeySig 64, buildHash 16), so the single-copy
+		// control carries donor-shaped fields instead of
+		// one-byte stand-ins.
 		devicePairingData: {
-			eRegid: Buffer.from([1]),
+			eRegid: Buffer.alloc(4, 1),
 			eKeytype: Buffer.from([2]),
-			eIdent: Buffer.from([3]),
-			eSkeyId: Buffer.from([4]),
-			eSkeyVal: Buffer.from([5]),
-			eSkeySig: Buffer.from([6]),
-			buildHash: Buffer.from([7]),
+			eIdent: Buffer.alloc(33, 3),
+			eSkeyId: Buffer.alloc(3, 4),
+			eSkeyVal: Buffer.alloc(33, 5),
+			eSkeySig: Buffer.alloc(64, 6),
+			buildHash: Buffer.alloc(16, 7),
 			deviceProps: { os: 'RigOS', version: { primary: 1, secondary: 0, tertiary: 0 }, platformType: 1 }
 		}
 	}

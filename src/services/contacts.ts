@@ -384,6 +384,14 @@ export class ContactsService implements DomainService {
 	private readonly iq: IqClient
 	private readonly patcher: AppStatePatcher
 	/**
+	 * HB-1004 addendum 384 (fix1634): the patcher applyPatch
+	 * slot, snapshotted and bound at construction — the slot
+	 * was judged once and then read live per patch, so a
+	 * flipping getter handed every app-state spec to a
+	 * function that was never judged.
+	 */
+	private readonly applyPatchBound: AppStatePatcher['applyPatch']
+	/**
 	 * HB-631 addendum 6: the disposed latch — dispose()
 	 * was a no-op, so every query, patch and emit still
 	 * departed from a disposed service, and the patcher
@@ -510,6 +518,7 @@ export class ContactsService implements DomainService {
 			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		}
 
+		let judgedApplyPatch: AppStatePatcher['applyPatch'] | undefined
 		if (patcher !== undefined) {
 			if (typeof patcher !== 'object' || patcher === null || isArrayValue(patcher)) {
 				throw new KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {})
@@ -525,10 +534,17 @@ export class ContactsService implements DomainService {
 			if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
 				throw new KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {})
 			}
+
+			try {
+				judgedApplyPatch = (applyPatchSlot as AppStatePatcher['applyPatch']).bind(patcher)
+			} catch {
+				throw new KernelError('service/invalid-request', 'ContactsService patcher.applyPatch could not be bound', {})
+			}
 		}
 
 		this.ownsPatcher = patcher === undefined
 		this.patcher = patcher ?? new AppStatePatcher(port)
+		this.applyPatchBound = judgedApplyPatch ?? this.patcher.applyPatch.bind(this.patcher)
 	}
 
 	start(): void {
@@ -575,7 +591,7 @@ export class ContactsService implements DomainService {
 		this.assertEpoch(epochAtSend)
 		let result: Promise<void>
 		try {
-			result = this.patcher.applyPatch(spec)
+			result = this.applyPatchBound(spec)
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error

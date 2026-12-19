@@ -1535,9 +1535,34 @@ export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
 		throw new KernelError('service/invalid-response', 'the reaction-senders payload exceeded the examined bound', {})
 	}
 
+	// HB-982 addendum 195 (fix1641): the examined bound was
+	// judged from the claimed length — a 20000-entry list
+	// claiming 3 passed it and surfaced truncated. The walk
+	// counts examined entries itself and probes presence
+	// past the claimed length, so a shadowed claim cannot
+	// shrink the bound.
 	const senders: string[] = []
 	const seen = new Set<string>()
-	for (let index = 0; index < entriesLength; index += 1) {
+	let examinedSenders = 0
+	for (let index = 0; ; index += 1) {
+		if (index >= entriesLength) {
+			let present: boolean
+			try {
+				present = Object.hasOwn(entries, index)
+			} catch {
+				throw invalid()
+			}
+
+			if (!present) {
+				break
+			}
+		}
+
+		examinedSenders += 1
+		if (examinedSenders > MAX_REACTION_SENDERS * 16) {
+			throw new KernelError('service/invalid-response', 'the reaction-senders payload exceeded the examined bound', {})
+		}
+
 		let entry: unknown
 		try {
 			entry = entries[index]
@@ -1966,11 +1991,51 @@ export class NewsletterService implements DomainService {
 			assertDisplayTextBound(description, 'createNewsletter description must be display text within the length cap')
 		}
 
-		const raw = await this.iq.queryMex<unknown>(
-			{ input: { name, description: description ?? null } },
-			QUERY_IDS.create,
-			DATA_PATHS.create
-		)
+		// HB-882 addendum 2 (fix1594): the ambiguous window
+		// opens when the create frame leaves, not when its
+		// answer arrives — a query timeout or transport
+		// close after the send, or an answer too broken to
+		// use, leaves the channel possibly created exactly
+		// like the parse failure below. Those failures take
+		// the same recovery context with the original
+		// verdict preserved; a definitive server refusal
+		// (iq/error, a pre-send invalid-request) does not.
+		let raw: unknown
+		try {
+			raw = await this.iq.queryMex<unknown>(
+				{ input: { name, description: description ?? null } },
+				QUERY_IDS.create,
+				DATA_PATHS.create
+			)
+		} catch (error) {
+			const ambiguousCodes = new Set([
+				'session/query-timeout',
+				'session/transport-closed',
+				'session/send-timeout',
+				'session/client-closed',
+				'service/invalid-response'
+			])
+			if (isKernelErrorValue(error) && ambiguousCodes.has(error.code)) {
+				throw new KernelError(error.code, `${error.message}; the channel may already exist`, {
+					...(error.context ?? {}),
+					possiblyCreated: true,
+					recovery: 'fetchSubscribedNewsletters',
+					name,
+					cause: error.code
+				})
+			}
+
+			if (!isKernelErrorValue(error)) {
+				throw new KernelError('service/invalid-response', 'newsletter create query failed without a definitive answer; the channel may already exist', {
+					possiblyCreated: true,
+					recovery: 'fetchSubscribedNewsletters',
+					name,
+					cause: 'unknown'
+				})
+			}
+
+			throw error
+		}
 		// HB-882 addendum 1: a parse failure after the create
 		// landed carried no recovery context — the host could
 		// not tell the channel may already exist and a blind
@@ -2252,7 +2317,11 @@ export class NewsletterService implements DomainService {
 				try {
 					await sleepBounded()
 				} catch (error) {
-					outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? error.code : 'service/batch-sleep-failed' })
+					// HB-1004 addendum 383 (fix1633): the code read
+					// runs through kernelCodeOf — a throwing code
+					// getter made this catch throw raw and discard
+					// every outcome collected.
+					outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? kernelCodeOf(error) : 'service/batch-sleep-failed' })
 					continue
 				}
 			}
@@ -2272,7 +2341,7 @@ export class NewsletterService implements DomainService {
 				await runOne(jid)
 				outcomes.push({ jid, ok: true })
 			} catch (error) {
-				outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? error.code : 'service/batch-action-failed' })
+				outcomes.push({ jid, ok: false, errorCode: isKernelErrorValue(error) ? kernelCodeOf(error) : 'service/batch-action-failed' })
 			}
 		}
 
@@ -2700,7 +2769,10 @@ export class NewsletterService implements DomainService {
 	): Promise<NewsletterMessageRef[]> {
 		this.assertLive()
 		const channelJid = canonicalNewsletterJid(jid, 'fetchUpdates requires a channel JID')
-		if (!options || typeof options !== 'object' || Array.isArray(options)) {
+		// HB-1004 addendum 380 (fix1630): the bare Array.isArray
+		// threw raw on a revoked options proxy; the guarded
+		// sibling helper answers instead.
+		if (!options || typeof options !== 'object' || isArrayValue(options)) {
 			throw new KernelError('service/invalid-request', 'fetchUpdates options must be an object when present', {})
 		}
 

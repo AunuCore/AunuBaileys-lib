@@ -16,6 +16,18 @@ import { KernelError } from '../kernel/errors.js'
 import type { DomainService } from './host.js'
 import { IqClient } from './iq.js'
 
+// HB-1004 addendum 376: a bare Array.isArray on a revoked
+// variables Proxy throws a raw TypeError out of the public
+// boundary — the guarded probe answers undefined so the
+// caller takes the structured invalid-request verdict.
+const probeIsArray = (value: unknown): boolean | undefined => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return undefined
+	}
+}
+
 export class MexTransportService implements DomainService {
 	readonly name = 'mex-transport'
 	private readonly iq: IqClient
@@ -24,6 +36,12 @@ export class MexTransportService implements DomainService {
 	// latch refuses the public surface after dispose;
 	// start() clears it (the chats shape).
 	private disposedFlag = false
+	// HB-631 addendum 32: dispose bumps the generation — a
+	// query already in flight carries the generation it
+	// started in, and its payload is refused when it settles
+	// into a later generation instead of resolving as a
+	// fresh result after a dispose/start cycle.
+	private generation = 0
 
 	constructor(port: SessionPort) {
 		this.iq = new IqClient(port)
@@ -35,6 +53,7 @@ export class MexTransportService implements DomainService {
 
 	dispose(): void {
 		this.disposedFlag = true
+		this.generation += 1
 	}
 
 	private assertLive(): void {
@@ -55,7 +74,8 @@ export class MexTransportService implements DomainService {
 		dataPath: string
 	): Promise<T> {
 		this.assertLive()
-		if (!variables || typeof variables !== 'object' || Array.isArray(variables)) {
+		const generation = this.generation
+		if (!variables || typeof variables !== 'object' || probeIsArray(variables) !== false) {
 			throw new KernelError('service/invalid-request', 'executeMexQuery requires a variables object', {})
 		}
 
@@ -67,6 +87,17 @@ export class MexTransportService implements DomainService {
 			throw new KernelError('service/invalid-request', 'executeMexQuery requires a non-empty data path', {})
 		}
 
-		return this.iq.queryMex<T>(variables, queryId, dataPath)
+		const payload = await this.iq.queryMex<T>(variables, queryId, dataPath)
+		// HB-631 addendum 32: the latch was only checked at
+		// entry — a query that settled after dispose (or
+		// after a dispose/start cycle moved the generation)
+		// returned its stale payload as a live result. The
+		// generation is re-judged before the payload leaves.
+		this.assertLive()
+		if (generation !== this.generation) {
+			throw new KernelError('service/disposed', 'the mex transport service has been disposed', {})
+		}
+
+		return payload
 	}
 }

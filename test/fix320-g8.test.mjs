@@ -345,7 +345,19 @@ test('HB-975 add. 16: malformed legacy identifiers and signing material reject p
 // ---- creds + stores (HB-975 addenda 15/21/27/32) -----------------------------
 
 test('HB-975 add. 15: falsy-but-present credential fields survive both creds stores', async () => {
-	const creds = validCreds({ pairingCodeGeneratedAt: 0, me: { id: SELF, name: '' } })
+	// Batch 3.0.32 integration (HB-974 addendum 85): the
+	// falsy stamp now rides a complete answered provisional
+	// set — a generatedAt beside the `me` with no ref (and
+	// no code/ephemeral) is an incomplete marker set and
+	// refuses at coherence. The falsy-but-present verdicts
+	// under test (stamp 0, empty name) are unchanged.
+	const creds = validCreds({
+		pairingCode: 'ABCD1234',
+		pairingEphemeralKeyPair: genuineRawPair(9),
+		pairingCodeRef: new Uint8Array([1, 2, 3]),
+		pairingCodeGeneratedAt: 0,
+		me: { id: SELF, name: '' }
+	})
 
 	const memory = new MemoryCredsStore()
 	await memory.save(creds)

@@ -568,7 +568,19 @@ const cloneDescriptorValue = (value: unknown, depth: number, budget: DescriptorC
 	}
 
 	for (const key of keys) {
-		out[key] = cloneDescriptorValue((value as Record<string, unknown>)[key], depth + 1, budget)
+		// HB-507 addendum 5: an own `__proto__` key assigned
+		// plainly installs the snapshot's prototype instead
+		// of landing as a field — the encoder then read an
+		// inherited `id` the descriptor never owned, the
+		// next copy dropped it, and the id-less descriptor
+		// poisoned the upload cache. Define every key as
+		// an own data property, like the view-once copy.
+		Object.defineProperty(out, key, {
+			value: cloneDescriptorValue((value as Record<string, unknown>)[key], depth + 1, budget),
+			enumerable: true,
+			writable: true,
+			configurable: true
+		})
 	}
 
 	return out

@@ -120,6 +120,8 @@ const MAX_TIMER_MS = 2_147_483_647
 const INSTANT_WAIT_LIMIT = 25
 /** Default dangerous-close streak that triggers anti-ban waiting (HB-992). */
 export const RECONNECT_ANTI_BAN_THRESHOLD = 3
+/** HB-992 addendum 6: the anti-ban threshold ceiling — an unbounded threshold (1e15) silently disabled anti-ban for the life of the process; the cap sits far above any streak a window can accumulate at the base backoff cadence. */
+export const RECONNECT_ANTI_BAN_THRESHOLD_MAX = 1000
 /** Default window dangerous closes are counted over (HB-992). */
 export const RECONNECT_ANTI_BAN_WINDOW_MS = 600_000
 /** Default cooldown waited out before reconnecting resumes (HB-992). */
@@ -400,8 +402,8 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 	let threshold = RECONNECT_ANTI_BAN_THRESHOLD
 	const rawThreshold = hostRead(() => opts.threshold)
 	if (rawThreshold !== undefined) {
-		if (typeof rawThreshold !== 'number' || !Number.isSafeInteger(rawThreshold) || rawThreshold < 1) {
-			fail('reconnect-invalid-options', 'antiBan.threshold must be a positive safe integer when present', { threshold: sliceWellFormed(safeStringify(rawThreshold), 512) })
+		if (typeof rawThreshold !== 'number' || !Number.isSafeInteger(rawThreshold) || rawThreshold < 1 || rawThreshold > RECONNECT_ANTI_BAN_THRESHOLD_MAX) {
+			fail('reconnect-invalid-options', `antiBan.threshold must be an integer in 1..${RECONNECT_ANTI_BAN_THRESHOLD_MAX} when present`, { threshold: sliceWellFormed(safeStringify(rawThreshold), 512) })
 		}
 
 		threshold = rawThreshold
@@ -573,6 +575,10 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private lastWaitInstant = false
 	private generation = 0
 	private cancelWait: (() => void) | undefined
+	/** HB-681 addendum 1: the in-flight dispose promise — a concurrent second dispose() joins it instead of resolving ahead of the socket end it is waiting on. */
+	private disposePromise: Promise<void> | undefined
+	/** HB-798 addendum 4: underlying end() settlements still running past their bound, keyed by socket. Entries delete themselves on settlement, and the loop builds no replacement while one stands, so the map holds at most the sockets one serial loop can have ending at once. */
+	private readonly pendingEnds = new Map<ReconnectSocket, Promise<void>>()
 	/** Sockets this manager has already ended: end() must land exactly once per socket, however many teardown paths (dispose, generation race, close handoff) reach for it. */
 	private readonly endedSockets = new WeakSet<ReconnectSocket>()
 	/** Dispose waiters (HB-1043 addendum 26): each race registers one and removes it as it settles — the previous shared disposedSignal promise kept every race's .then reaction for the manager's whole life. dispose() fires and clears the set, waking a loop parked on a connected socket so the loop promise settles instead of outliving the manager. */
@@ -745,10 +751,20 @@ class ReconnectManagerImpl implements ReconnectManager {
 	}
 
 	async dispose(): Promise<void> {
-		if (this.disposed) {
-			return
+		// HB-681 addendum 1: a second dispose() while the
+		// first is still ending the socket used to resolve
+		// immediately on the disposed flag — a successor
+		// could start while the old socket was still being
+		// ended. Concurrent callers join the one disposal.
+		if (this.disposePromise !== undefined) {
+			return this.disposePromise
 		}
 
+		this.disposePromise = this.disposeOnce()
+		return this.disposePromise
+	}
+
+	private async disposeOnce(): Promise<void> {
 		this.disposed = true
 		this.waitingInfo = undefined
 		this.generation += 1
@@ -1009,6 +1025,14 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return { kind: 'stopped' }
 		}
 
+		// HB-798 addendum 4: the previous socket's end may
+		// still be running past its bound — build no
+		// replacement over it.
+		await this.awaitPendingEnds()
+		if (!this.running || generation !== this.generation) {
+			return { kind: 'stopped' }
+		}
+
 		let socket: ReconnectSocket
 		try {
 			// Bounded (HB-798): a factory that never settles is a
@@ -1133,8 +1157,28 @@ class ReconnectManagerImpl implements ReconnectManager {
 			// connect() never settles parked the whole loop (and
 			// start()) forever. A timeout is a failed attempt,
 			// handled by the same teardown below.
-			const connected = await this.settleWithin(socket.connect(), this.connectTimeoutMs)
+			const connectSettled = adoptThenable(socket.connect())
+			const connected = await this.settleWithin(connectSettled, this.connectTimeoutMs)
 			if (!connected.ok) {
+				// HB-681 addendum 2: the bound elapsed while
+				// connect was still in flight. The catch
+				// below ends the socket, but a connect that
+				// then resolves opens it again — end the
+				// late open on sight, past the once-guard
+				// the first end consumed. A race cut by
+				// disposal is not armed: dispose owns that
+				// ending, and its exactly-once contract
+				// (HB-681) stands. The rejection arm keeps
+				// a late connect failure from orphaning.
+				if (!this.disposed && generation === this.generation) {
+					void connectSettled.then(
+						() => {
+							void this.endQuietly(socket, true)
+						},
+						() => {}
+					)
+				}
+
 				throw new Error(`socket connect did not settle within ${this.connectTimeoutMs}ms`)
 			}
 		} catch {
@@ -1458,6 +1502,21 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return
 		}
 
+		// HB-992 addendum 7: a cycle that lived across
+		// macrotasks is a real session, and it earns the
+		// streak reset only past the stability floor — a
+		// peer dropping every session a few milliseconds
+		// after open used to reset the streak every cycle,
+		// so maxAttempts never landed and the loop spun at
+		// the base delay forever. Pure-microtask cycles
+		// keep the addendum-3 settlement above (their reset
+		// is paced by the wait that follows them); a
+		// session at or past the floor resets exactly as
+		// HB-985 prescribes.
+		if (!instantCycle && sessionAgeMs < RESTART_515_STABLE_MS) {
+			return
+		}
+
 		this.consecutiveFailures = 0
 		this.instantWaits = 0
 	}
@@ -1645,7 +1704,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 		this.socket = undefined
 	}
 
-	private async endQuietly(socket: ReconnectSocket): Promise<void> {
+	private async endQuietly(socket: ReconnectSocket, force = false): Promise<void> {
 		const candidate: unknown = socket
 		if (candidate === null || (typeof candidate !== 'object' && typeof candidate !== 'function')) {
 			// A non-object can never enter the ended-socket WeakSet
@@ -1657,19 +1716,61 @@ class ReconnectManagerImpl implements ReconnectManager {
 		}
 
 		if (this.endedSockets.has(socket)) {
-			return
+			if (!force) {
+				return
+			}
+
+			// HB-681 addendum 2: a connect that lost its
+			// timeout race and then opened late — the first
+			// end landed on a not-yet-open socket, so the
+			// once-guard must not refuse ending the socket
+			// that actually opened.
+			this.endedSockets.delete(socket)
 		}
 
 		this.endedSockets.add(socket)
 		try {
 			if (typeof socket.end === 'function') {
+				// HB-798 addendum 4: track the underlying
+				// end settlement itself — the bound below
+				// may give up waiting, but the loop must
+				// not build a replacement over a socket
+				// whose end() is still running.
+				const endSettled: Promise<void> = adoptThenable(socket.end()).then(
+					() => undefined,
+					() => undefined
+				)
+				this.pendingEnds.set(socket, endSettled)
+				void endSettled.then(() => {
+					if (this.pendingEnds.get(socket) === endSettled) {
+						this.pendingEnds.delete(socket)
+					}
+				})
 				// Bounded (HB-798): ending is best-effort, so an end()
 				// that never settles is given up on at the bound —
 				// dispose() in particular must always return.
-				await this.settleWithin(socket.end(), this.endTimeoutMs)
+				await this.settleWithin(endSettled, this.endTimeoutMs)
 			}
 		} catch {
 			// Ending a superseded socket is best-effort.
+		}
+	}
+
+	/**
+	 * HB-798 addendum 4: wait out any end() still running
+	 * past its bound before a replacement socket is built —
+	 * two live sockets on one identity is the exact overlap
+	 * the manager exists to prevent. Disposal cuts the wait;
+	 * the caller re-judges running/generation afterwards.
+	 */
+	private async awaitPendingEnds(): Promise<void> {
+		while (this.pendingEnds.size > 0 && this.running) {
+			const disposal = this.disposedRace<undefined>(undefined)
+			try {
+				await Promise.race([Promise.all([...this.pendingEnds.values()]), disposal.promise])
+			} finally {
+				disposal.release()
+			}
 		}
 	}
 }

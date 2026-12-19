@@ -844,7 +844,11 @@ test('HB-1018 add. 26: control bytes in me.id and pairingCode are refused at the
 		() => normalizeCredentials({ ...base(), pairingCode: 'ABCD\u007f1234' }),
 		(err) => err.code === 'session/bad-credentials'
 	)
-	const good = normalizeCredentials({ ...base(), me: { id: '628123@s.whatsapp.net' }, pairingCode: 'ABCD1234' })
+	// Batch 3.0.32 integration (HB-974 addendum 85): the
+	// healthy control's `me` + pairingCode is a provisional
+	// set (HB-611), so it carries its ephemeral pair — a
+	// code alone beside a `me` now refuses at coherence.
+	const good = normalizeCredentials({ ...base(), me: { id: '628123@s.whatsapp.net' }, pairingCode: 'ABCD1234', pairingEphemeralKeyPair: genuineB64Pair() })
 	assert.equal(good.me.id, '628123@s.whatsapp.net')
 })
 

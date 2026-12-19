@@ -423,6 +423,14 @@ export class ChatsService implements DomainService {
 	readonly name = 'chats'
 	private readonly patcher: AppStatePatcher
 	/**
+	 * HB-1004 addendum 384 (fix1634): the patcher applyPatch
+	 * slot, snapshotted and bound at construction — the slot
+	 * was judged once and then read live per patch, so a
+	 * flipping getter handed every app-state spec to a
+	 * function that was never judged.
+	 */
+	private readonly applyPatchBound: AppStatePatcher['applyPatch']
+	/**
 	 * HB-1004 addendum 200: the bus emit slot, snapshotted
 	 * and bound at construction (the addendum 187 shape) —
 	 * every emit site read `this.bus?.emit` live, so an
@@ -514,6 +522,7 @@ export class ChatsService implements DomainService {
 			this.busEmit = (emitSlot as TypedBus<ServiceEventMap>['emit']).bind(bus)
 		}
 
+		let judgedApplyPatch: AppStatePatcher['applyPatch'] | undefined
 		if (patcher !== undefined) {
 			if (!isRecordValue(patcher)) {
 				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
@@ -528,6 +537,12 @@ export class ChatsService implements DomainService {
 
 			if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
 				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
+			}
+
+			try {
+				judgedApplyPatch = (applyPatchSlot as AppStatePatcher['applyPatch']).bind(patcher)
+			} catch {
+				throw new KernelError('service/invalid-request', 'ChatsService patcher.applyPatch could not be bound', {})
 			}
 		}
 
@@ -553,6 +568,7 @@ export class ChatsService implements DomainService {
 
 		this.ownsPatcher = patcher === undefined
 		this.patcher = patcher ?? new AppStatePatcher(port)
+		this.applyPatchBound = judgedApplyPatch ?? this.patcher.applyPatch.bind(this.patcher)
 	}
 
 	// HB-795 addendum 93: purge the chat's retained message
@@ -636,7 +652,7 @@ export class ChatsService implements DomainService {
 		// else is the app-state provider verdict.
 		let result: Promise<void>
 		try {
-			result = this.patcher.applyPatch(spec)
+			result = this.applyPatchBound(spec)
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error

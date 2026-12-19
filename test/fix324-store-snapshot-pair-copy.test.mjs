@@ -92,7 +92,19 @@ test('HB-1004 add.274: a species-fabricating pairingCodeRef snapshots byte-for-b
 	const creds = validCreds()
 	const blob = new FabricatingSpeciesKey(48)
 	blob.fill(3)
-	const snapshot = snapshotCredentials({ ...creds, pairingCodeRef: blob })
+	// Batch 3.0.32 integration (HB-974 addendum 85): the
+	// ref rides a complete answered provisional set — a
+	// ref beside the registered `me` with no code/stamp
+	// refuses at coherence before the species copy is
+	// judged. The byte-for-byte verdict is unchanged.
+	const eph = generateX25519KeyPair()
+	const snapshot = snapshotCredentials({
+		...creds,
+		pairingCode: 'ABCD1234',
+		pairingEphemeralKeyPair: eph,
+		pairingCodeRef: blob,
+		pairingCodeGeneratedAt: Date.now()
+	})
 	assert.equal(snapshot.pairingCodeRef.length, 48)
 	assert.ok(snapshot.pairingCodeRef.every((byte) => byte === 3))
 })

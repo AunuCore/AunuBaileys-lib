@@ -975,6 +975,19 @@ export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: {
 						continue
 					}
 
+					// HB-982 addendum 196 (fix1642): a
+					// `__proto__` key assigned to the plain
+					// record is a prototype-setter no-op —
+					// no own property landed, yet `copied`
+					// rose, so the ghost copy spent the
+					// budget ahead of the requester jid and
+					// the request vanished silently. The
+					// key never lands, so it is skipped
+					// before the copy.
+					if (name === '__proto__') {
+						continue
+					}
+
 					const value: unknown = attrsRecord[name]
 					// HB-1018 addendum 79: a lone-surrogate
 					// value was copied verbatim into the

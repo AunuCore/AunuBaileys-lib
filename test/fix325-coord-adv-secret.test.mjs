@@ -41,7 +41,11 @@ test('HB-795 add. 58: normalize refuses an adv secret equal to the noise private
 })
 
 test('HB-795 add. 58: normalize refuses an adv secret equal to the pairing-ephemeral private key', () => {
-	const raw = validRaw({ pairingEphemeralKeyPair: pair() })
+	// Batch 3.0.32 integration (HB-974 addendum 85): the
+	// ephemeral carries its pairingCode so the refusal
+	// below is the adv/private equality, not provisional
+	// coherence.
+	const raw = validRaw({ pairingCode: 'ABCD1234', pairingEphemeralKeyPair: pair() })
 	raw.advSecretKey = raw.pairingEphemeralKeyPair.private
 	assert.throws(() => normalizeCredentials(raw), badCreds)
 })
@@ -53,7 +57,11 @@ test('HB-795 add. 58: snapshot refuses an adv secret equal to a private key', ()
 })
 
 test('HB-795 add. 58 control: an independent adv secret passes both boundaries', () => {
-	const creds = normalizeCredentials(validRaw({ advSecretKey: randomBytes(32), pairingEphemeralKeyPair: pair() }))
+	// Batch 3.0.32 integration (HB-974 addendum 85): the
+	// control's ephemeral is paired with its code — an
+	// ephemeral alone beside the `me` is an incomplete
+	// provisional set and refuses at coherence.
+	const creds = normalizeCredentials(validRaw({ advSecretKey: randomBytes(32), pairingCode: 'ABCD1234', pairingEphemeralKeyPair: pair() }))
 	const snapped = snapshotCredentials(creds)
 	assert.equal(snapped.advSecretKey.length, 32)
 })

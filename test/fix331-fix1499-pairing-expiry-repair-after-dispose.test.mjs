@@ -65,7 +65,14 @@ test('dispose joins the in-flight expiry repair before resolving', async () => {
 	const code = await manager.requestPairingCode('628123456789', 'ABCD1234')
 	assert.equal(code, 'ABCD1234')
 	// Fire the expiry timer; the rollback save parks.
-	const expiryTimer = [...timers.values()].find((t) => t.ms === 60000)
+	// Batch 3.0.32 integration (HB-721 addendum 12): the
+	// expiry arms with the time REMAINING in the ref
+	// window, so its ms is 60000 minus the save's elapsed
+	// time — find the one long timer left standing (the
+	// save timers clear as their saves settle) instead of
+	// an exact 60000.
+	const expiryTimer = [...timers.values()].find((t) => t.ms > 30000 && t.ms <= 60000)
+	assert.ok(expiryTimer, 'the expiry timer is armed')
 	expiryTimer.fn()
 	await flush()
 	// Registration intervenes: live creds become registered.

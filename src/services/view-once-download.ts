@@ -2391,12 +2391,21 @@ export const extractViewOnceFromRawMessage = (rawBytes: unknown, base: RawMessag
 	// layer's code, instead of this extract yielding
 	// undefined for an unusable base like every other
 	// unusable input here.
+	// HB-1018 addendum 125: the identity length caps join
+	// the same verdict — an over-cap id/chatId recovered
+	// here was refused by the store's remember, so the
+	// credential recovery this extract exists for was
+	// silently lost while the direct download still
+	// resolved. The caps mirror the store's (id ≤1024,
+	// chat ≤256).
 	if (
 		typeof baseId !== 'string' ||
 		baseId.length === 0 ||
+		baseId.length > 1024 ||
 		CONTROL_OR_SPACE.test(baseId) ||
 		typeof baseChatId !== 'string' ||
 		baseChatId.length === 0 ||
+		baseChatId.length > 256 ||
 		CONTROL_OR_SPACE.test(baseChatId)
 	) {
 		return undefined

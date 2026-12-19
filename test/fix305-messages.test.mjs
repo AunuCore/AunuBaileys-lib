@@ -492,14 +492,18 @@ test('HB-736: a distribution processing failure is recorded uncommitted — its 
 	}
 
 	await settle()
-	assert.equal(events.decryptFailures.length, 4, 'the processing failure and every redelivery failure are surfaced')
+	// Batch 3.0.32 amendment (HB-736 addendum 3, fix1653):
+	// invalid-distribution is a deterministic verdict — the
+	// same bytes can never be accepted — so the first
+	// delivery now acks away recorded (one dead letter, one
+	// surfaced failure) instead of decline-looping through
+	// redeliveries. The never-escalate core of this test is
+	// unchanged: no escalation, no session reset.
+	assert.equal(events.decryptFailures.length, 1, 'the deterministic processing failure is surfaced once')
 	assert.equal(events.escalations.length, 0, 'redeliveries of a never-committed distribution never escalate')
 	assert.deepEqual(signal.resetPeerIds, [], 'the healthy 1:1 session was not reset')
-	// Batch 3.0.25 amendment (HB-609 add. 96): the uncommitted
-	// record draws a recovery receipt on each decrypt-failed
-	// redelivery so the peer re-encrypts instead of the message
-	// being lost; escalation stays off.
-	assert.equal(port.retryReceipts().length, 3, 'each recoverable redelivery drew its recovery receipt')
+	assert.equal(service.deadLetters().length, 1, 'the deterministic refusal dead-letters once')
+	assert.equal(port.retryReceipts().length, 0, 'no recovery-receipt loop for an unhealable distribution')
 	service.dispose()
 })
 

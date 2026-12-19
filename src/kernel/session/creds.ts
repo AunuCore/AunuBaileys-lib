@@ -262,6 +262,26 @@ const MAX_ME_NAME_LENGTH = 1024
 const MAX_PAIRING_CODE_LENGTH = 64
 const MAX_PROP_HASH_LENGTH = 256
 
+// HB-906 addendum 2: a stored pairing code takes the same
+// alphabet domain the generate/custom boundary enforces —
+// the Crockford Base32 symbols the server decodes (digits
+// 1-9, letters except I/O/U, case-folded ASCII). A code
+// spelled with excluded symbols (OOOOOOOO) normalized
+// cleanly here and persisted as a provisional set the
+// server can never decode. The length cap above stays
+// this boundary's own; membership is judged per symbol.
+const PAIRING_CODE_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTVWXYZ'
+const isPairingCodeAlphabet = (code: string): boolean => {
+	for (const ch of code) {
+		const folded = ch >= 'a' && ch <= 'z' ? String.fromCharCode(ch.charCodeAt(0) - 32) : ch
+		if (!PAIRING_CODE_ALPHABET.includes(folded)) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // HB-1035 addendum 14: written caps for the app-state records.
 // Key rotation keeps a handful of live keys; the collection
 // set and the per-collection index map take the same ceilings
@@ -841,13 +861,21 @@ const assertProvisionalPairingCoherence = (fields: {
 	pairingCodeGeneratedAt: number | undefined
 	registered: boolean
 }): void => {
-	// A registered identity's markers are residue of a
-	// completed pairing, not a provisional set: nothing
-	// is pending to strand, and refusing the record
-	// would brick a working session over inert fields
-	// (the HB-1018 boundary verdict accepts a
-	// registered record carrying a pairingCode).
-	if (fields.registered) {
+	// HB-974 addendum 85: a `me` beside provisional
+	// markers is the provisional placeholder itself
+	// (HB-611), never proof of registration — the
+	// pairing-code staging writes exactly that pair.
+	// The registered bypass therefore holds only when
+	// NO marker stands beside the `me`: a registered
+	// record carrying markers carries a provisional
+	// set, and an incomplete one (a code with no
+	// ephemeral to finish with) strands the client in
+	// awaiting-code with a finish that can never run.
+	// A complete, coherent set passes the checks below
+	// on its own merits.
+	const hasMarkers =
+		fields.pairingCode || fields.pairingEphemeralKeyPair || fields.pairingCodeRef || fields.pairingCodeGeneratedAt !== undefined
+	if (fields.registered && !hasMarkers) {
 		return
 	}
 
@@ -1010,8 +1038,8 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 
 	if (pairingCodeRaw !== undefined) {
 		// HB-982 addendum 27: a pairing code is a short code, not a blob.
-		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || pairingCodeRaw.length > MAX_PAIRING_CODE_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pairingCodeRaw)) {
-			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string within the length cap')
+		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || pairingCodeRaw.length > MAX_PAIRING_CODE_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pairingCodeRaw) || !isPairingCodeAlphabet(pairingCodeRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string within the length cap, spelled from the pairing alphabet')
 		}
 
 		creds.pairingCode = pairingCodeRaw
@@ -1349,8 +1377,8 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 
 	if (pairingCodeRaw !== undefined) {
 		// HB-982 addendum 27: a pairing code is a short code, not a blob.
-		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || pairingCodeRaw.length > MAX_PAIRING_CODE_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pairingCodeRaw)) {
-			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string within the length cap')
+		if (typeof pairingCodeRaw !== 'string' || pairingCodeRaw.trim().length === 0 || pairingCodeRaw.length > MAX_PAIRING_CODE_LENGTH || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(pairingCodeRaw) || !isPairingCodeAlphabet(pairingCodeRaw)) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCode must be a non-empty string within the length cap, spelled from the pairing alphabet')
 		}
 
 		copy.pairingCode = pairingCodeRaw
@@ -1926,6 +1954,35 @@ export class MemoryCredsStore implements CredsStore, PairingWindowStore {
 
 		const ephemeralPublic = hostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.publicKey : undefined))
 		const ephemeralPrivate = hostRead(() => (pairingEphemeralKeyPair ? pairingEphemeralKeyPair.privateKey : undefined))
+		// HB-975 addendum 91: the raw view below feeds the
+		// normalization boundary, which accepts base64
+		// strings as key material — but this store's input
+		// claims to be validated Credentials, whose byte
+		// fields are bytes, and snapshotCredentials refuses
+		// a string half outright. Saving through the raw
+		// view laundered exactly the string material the
+		// snapshot boundary rejects into a persisted valid
+		// pair, so the two invariant-B boundaries gave
+		// opposite verdicts on one object. Present byte
+		// fields must be byte arrays here, with the
+		// snapshot boundary's verdict, before the raw view
+		// is built.
+		for (const [label, material] of [
+			['identityKey.publicKey', identityPublic],
+			['identityKey.privateKey', identityPrivate],
+			['noiseKey.publicKey', noisePublic],
+			['noiseKey.privateKey', noisePrivate],
+			['pairingEphemeralKeyPair.publicKey', ephemeralPublic],
+			['pairingEphemeralKeyPair.privateKey', ephemeralPrivate],
+			['advSecretKey', advSecretKey],
+			['accountDetails', accountDetails],
+			['pairingCodeRef', pairingCodeRef]
+		] as const) {
+			if (material !== undefined && !isByteArray(material)) {
+				throw new SessionError('bad-credentials', `credentials.${label} must be bytes, not ${typeof material}`)
+			}
+		}
+
 		// Re-run the normalization boundary on the way in: a Credentials
 		// object assembled by hand is validated exactly like raw input.
 		// HB-975 addendum 15: presence is `!== undefined`, never

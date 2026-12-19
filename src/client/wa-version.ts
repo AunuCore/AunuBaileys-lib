@@ -664,8 +664,8 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
  * isLatest false — the caller (the combined fetcher) then falls back
  * to the secondary source instead of failing the connect.
  */
-export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptions = {}): Promise<LatestWaVersion> => {
-	const { fetchImpl, timeoutMs } = resolveFetchOptions(options)
+const fetchWaWebWith = async (resolved: { fetchImpl: WaVersionFetchImpl; timeoutMs: number }): Promise<LatestWaVersion> => {
+	const { fetchImpl, timeoutMs } = resolved
 	// HB-1012 addendum 4: one deadline covers the fetch AND
 	// the body phase — each phase used to race its own full
 	// timeoutMs, so a slow-headers-then-stalled-body fetch
@@ -753,8 +753,10 @@ export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptio
  * `const version = [x, y, z]` line. Any failure yields the bundled
  * floor with isLatest false.
  */
-export const fetchLatestBaileysVersion = async (options: FetchLatestWaVersionOptions = {}): Promise<LatestWaVersion> => {
-	const { fetchImpl, timeoutMs } = resolveFetchOptions(options)
+export const fetchLatestWaWebVersion = async (options: FetchLatestWaVersionOptions = {}): Promise<LatestWaVersion> => fetchWaWebWith(resolveFetchOptions(options))
+
+const fetchPinWith = async (resolved: { fetchImpl: WaVersionFetchImpl; timeoutMs: number }): Promise<LatestWaVersion> => {
+	const { fetchImpl, timeoutMs } = resolved
 	// HB-1012 addendum 4: one shared fetch+body deadline (see
 	// fetchLatestWaWebVersion). fix1320: monotonic, as there.
 	const deadline = performance.now() + timeoutMs
@@ -841,14 +843,22 @@ export const fetchLatestBaileysVersion = async (options: FetchLatestWaVersionOpt
  * proxy. When neither source can be read, the bundled floor is
  * returned with isLatest false. Never throws.
  */
+export const fetchLatestBaileysVersion = async (options: FetchLatestWaVersionOptions = {}): Promise<LatestWaVersion> => fetchPinWith(resolveFetchOptions(options))
+
 export const fetchLatestWaVersion = async (options: FetchLatestWaVersionOptions = {}): Promise<LatestWaVersion> => {
 	// HB-1004 addendum 127: the options verdict is a caller
 	// error, not a fetch failure — resolve (and refuse) before
 	// the never-throws fetch boundary below, whose fallback
 	// would otherwise swallow the structured bad-options error.
-	resolveFetchOptions(options)
+	// HB-1004 addendum 377: resolve ONCE and hand the resolved
+	// pair to both fetchers — re-resolving the raw options in
+	// each fetcher let a getter that flips its answer pass
+	// the first verdict, throw bad-version-options on the
+	// second read inside the fetch boundary, and be swallowed
+	// into the fallback floor.
+	const resolved = resolveFetchOptions(options)
 	try {
-		const [fromWeb, fromPin] = await Promise.all([fetchLatestWaWebVersion(options), fetchLatestBaileysVersion(options)])
+		const [fromWeb, fromPin] = await Promise.all([fetchWaWebWith(resolved), fetchPinWith(resolved)])
 		// A candidate whose components fail the sanity gate is not a
 		// version at all: it is discarded here instead of reaching
 		// compareVersions, which would reject it with a structured
@@ -904,6 +914,45 @@ export const createConnectVersionResolver = (options: ConnectVersionResolverOpti
 		fetchLatestOption = opts.fetchLatest
 	} catch {
 		throw new SessionError('bad-version-options', 'connect version resolver options could not be read (an accessor threw)')
+	}
+	// HB-872 addendum 3: a non-function fetchLatest used to
+	// construct cleanly and every resolve() silently fell
+	// back to the bundled floor — a permanent misconfiguration
+	// invisible until the server refused the stale version.
+	// Wrong-shaped ports refuse at construction, the
+	// resolveFetchOptions verdict. A revoked callable passes
+	// typeof, so liveness is probed beside it.
+	const isLivePortFunction = (value: unknown): boolean => {
+		if (typeof value !== 'function') {
+			return false
+		}
+
+		try {
+			Object.getPrototypeOf(value)
+			return true
+		} catch {
+			return false
+		}
+	}
+	if (fetchLatestOption !== undefined && !isLivePortFunction(fetchLatestOption)) {
+		throw new SessionError('bad-version-options', 'connect version resolver fetchLatest must be a function when present')
+	}
+
+	if (storageOption !== undefined) {
+		let storageRead: unknown
+		let storageWrite: unknown
+		try {
+			const candidate: unknown = storageOption
+			if (candidate !== null && typeof candidate === 'object' && !isArrayValue(candidate)) {
+				storageRead = (candidate as VersionStorage).read
+				storageWrite = (candidate as VersionStorage).write
+			}
+		} catch {
+			throw new SessionError('bad-version-options', 'connect version resolver storage could not be read (an accessor threw)')
+		}
+		if (!isLivePortFunction(storageRead) || !isLivePortFunction(storageWrite)) {
+			throw new SessionError('bad-version-options', 'connect version resolver storage must be a port with read/write functions when present')
+		}
 	}
 	let memory: string | undefined = JSON.stringify({ version: [...BUNDLED_WA_VERSION] })
 	const storage: VersionStorage = storageOption ?? {

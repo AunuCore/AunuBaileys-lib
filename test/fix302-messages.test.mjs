@@ -350,9 +350,16 @@ class HangOnceSignal {
 
 	async encryptForPeer(_peerId, protoBytes) {
 		this.encryptCalls += 1
-		if (this.encryptCalls === 1) {
+		if (this.encryptCalls <= 2) {
 			// A transport/encrypt path that hangs without ever
 			// settling or closing — the K5 wedge condition.
+			// HB-981 addendum 10: the first hang settles by
+			// signalCall's thirty-bound ceiling into the
+			// retry, whose encrypt hangs too — the abandon
+			// now fires at the window the phase expiry
+			// lands in, not the second window (a phase
+			// settling inside its bound holds the lock
+			// through that window instead).
 			await new Promise(() => {})
 		}
 
@@ -420,14 +427,22 @@ test('K5: a send that never settles abandons its per-chat lock at 10x the bound;
 	assert.equal(signal.encryptCalls, 1, 'serialisation held: the second send never started while the first was in flight')
 	assert.equal(abandoned.length, 0, 'no abandon before the abandon bound')
 
-	// At the abandon bound (10 x 80 ms) the lock is released with an
-	// observable event, and the chat accepts sends again.
-	await waitFor(() => abandoned.length === 1, 'lock-abandoned event at the abandon bound')
+	// HB-981 addendum 10: the hanging encrypt is a noted
+	// phase inside its thirty-bound ceiling, so presence
+	// holds the lock past the second window; the phase
+	// expiry at thirty bounds cancels the credit and the
+	// lock is released with an observable event at that
+	// window, and the chat accepts sends again.
+	for (let i = 0; i < 1200 && abandoned.length === 0; i++) {
+		await sleep(5)
+	}
+
+	assert.equal(abandoned.length, 1, 'lock-abandoned event at the phase-expiry window')
 	assert.equal(abandoned[0].chatId, B_JID)
 	assert.ok(abandoned[0].heldMs >= 800, `heldMs ${abandoned[0].heldMs} covers the abandon horizon`)
 	const stored = await service.send(B_JID, { text: 'jalan lagi' }, { messageId: 'K5-3' })
 	assert.equal(stored.id, 'K5-3')
-	assert.equal(signal.encryptCalls, 2, 'the post-abandon send ran its own encrypt')
+	assert.equal(signal.encryptCalls, 3, 'the post-abandon send ran its own encrypt')
 	assert.ok(service.messageStore.get(B_JID, 'K5-3'), 'the post-abandon send committed')
 	service.dispose()
 })

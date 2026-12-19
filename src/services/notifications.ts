@@ -857,7 +857,14 @@ export class NotificationsService implements DomainService {
 		// for the next dispose() to retry, and every entry is
 		// attempted in this pass regardless.
 		for (const off of [...this.offs]) {
-			if (typeof off !== 'function') {
+			// HB-899 addendum 21 (fix1639): a handle revoked
+			// after start answered typeof 'function', threw on
+			// every release attempt, and stayed retained —
+			// bricking every restart. A handle that is not
+			// live at release is treated as released (the
+			// groups settleUnsubscribe discipline); the
+			// generation guard keeps its handler inert.
+			if (!isLiveFunction(off)) {
 				this.offs.splice(this.offs.indexOf(off), 1)
 				continue
 			}
