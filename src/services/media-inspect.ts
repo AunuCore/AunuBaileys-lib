@@ -103,6 +103,12 @@ const MEDIA_KEYS: readonly (readonly [string, MediaType])[] = [
 	['audioMessage', 'audio'],
 	['documentMessage', 'document'],
 	['stickerMessage', 'sticker'],
+	// HB-984 addendum 11 (fix1931): a sticker pack carries the
+	// same key/location/hash download material as any media
+	// record — without these candidates a complete pack
+	// reported missing-media and no media type.
+	['stickerPackMessage', 'sticker-pack'],
+	['stickerPack', 'sticker-pack'],
 	['image', 'image'],
 	['video', 'video'],
 	['audio', 'audio'],
@@ -2184,6 +2190,78 @@ export const computeVideoMetadata = (input: unknown): ComputedVideoMetadata | un
  * segment's own length, so a hostile marker chain
  * terminates.
  */
+/**
+ * HB-1073 addendum 28 (fix1930): the EXIF Orientation tag
+ * (0x0112) of one APP1 segment, when it carries a readable
+ * Exif header — orientations 5-8 display transposed
+ * against the coded frame, so a portrait camera JPEG
+ * (coded 640x480, orientation 6) displays 480x640. A
+ * malformed or unreadable header answers undefined and
+ * the coded dimensions stand. Every offset is bounded by
+ * the segment end.
+ */
+const exifOrientationOf = (bytes: Uint8Array, segmentStart: number, segmentEnd: number): number | undefined => {
+	// "Exif\0\0" then the TIFF header.
+	if (
+		segmentEnd - segmentStart < 14 ||
+		bytes[segmentStart] !== 0x45 ||
+		bytes[segmentStart + 1] !== 0x78 ||
+		bytes[segmentStart + 2] !== 0x69 ||
+		bytes[segmentStart + 3] !== 0x66 ||
+		bytes[segmentStart + 4] !== 0 ||
+		bytes[segmentStart + 5] !== 0
+	) {
+		return undefined
+	}
+
+	const tiff = segmentStart + 6
+	const littleEndian = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49
+	const bigEndian = bytes[tiff] === 0x4d && bytes[tiff + 1] === 0x4d
+	if (!littleEndian && !bigEndian) {
+		return undefined
+	}
+
+	const u16 = (at: number): number =>
+		littleEndian ? (bytes[at] as number) | ((bytes[at + 1] as number) << 8) : ((bytes[at] as number) << 8) | (bytes[at + 1] as number)
+	const u32 = (at: number): number =>
+		littleEndian
+			? ((bytes[at] as number) |
+					((bytes[at + 1] as number) << 8) |
+					((bytes[at + 2] as number) << 16) |
+					((bytes[at + 3] as number) << 24)) >>>
+				0
+			: (((bytes[at] as number) << 24) |
+					((bytes[at + 1] as number) << 16) |
+					((bytes[at + 2] as number) << 8) |
+					(bytes[at + 3] as number)) >>>
+				0
+	if (u16(tiff + 2) !== 42) {
+		return undefined
+	}
+
+	const ifd = tiff + u32(tiff + 4)
+	if (ifd + 2 > segmentEnd || ifd < tiff) {
+		return undefined
+	}
+
+	const entries = Math.min(u16(ifd), 512)
+	for (let index = 0; index < entries; index += 1) {
+		const entry = ifd + 2 + index * 12
+		if (entry + 12 > segmentEnd) {
+			return undefined
+		}
+
+		// Orientation: tag 0x0112, SHORT, at least one value;
+		// the value sits in the first two bytes of the field.
+		if (u16(entry) === 0x0112 && u16(entry + 2) === 3 && u32(entry + 4) >= 1) {
+			const orientation = u16(entry + 8)
+			return orientation >= 1 && orientation <= 8 ? orientation : undefined
+		}
+	}
+
+	return undefined
+}
+
 export const jpegFrameDimensions = (input: unknown): { width: number; height: number } | undefined => {
 	try {
 		const bytes = metadataBytes(input)
@@ -2193,10 +2271,18 @@ export const jpegFrameDimensions = (input: unknown): { width: number; height: nu
 
 		let at = 2
 		let segments = 0
+		let frame: { width: number; height: number } | undefined
+		let orientation: number | undefined
+		const judged = (): { width: number; height: number } | undefined =>
+			frame === undefined
+				? undefined
+				: orientation !== undefined && orientation >= 5
+					? { width: frame.height, height: frame.width }
+					: frame
 		while (at + 1 < bytes.length) {
 			segments += 1
 			if (segments > 1024 || bytes[at] !== 0xff) {
-				return undefined
+				return judged()
 			}
 
 			let markerAt = at + 1
@@ -2205,14 +2291,14 @@ export const jpegFrameDimensions = (input: unknown): { width: number; height: nu
 			}
 
 			if (markerAt >= bytes.length) {
-				return undefined
+				return judged()
 			}
 
 			const marker = bytes[markerAt] as number
-			// EOI or start-of-scan before any SOF: no frame
-			// header was readable.
+			// EOI or start-of-scan: no further header segments
+			// are readable (scan data is not length-prefixed).
 			if (marker === 0xd9 || marker === 0xda) {
-				return undefined
+				return judged()
 			}
 
 			// Standalone markers carry no length.
@@ -2222,29 +2308,42 @@ export const jpegFrameDimensions = (input: unknown): { width: number; height: nu
 			}
 
 			if (markerAt + 2 >= bytes.length) {
-				return undefined
+				return judged()
 			}
 
 			const segmentLength = ((bytes[markerAt + 1] as number) << 8) | (bytes[markerAt + 2] as number)
 			if (segmentLength < 2 || markerAt + 1 + segmentLength > bytes.length) {
-				return undefined
+				return judged()
+			}
+
+			// fix1930: APP1 Exif orientation, read in the same
+			// walk whether it precedes or follows the frame.
+			if (marker === 0xe1 && orientation === undefined) {
+				orientation = exifOrientationOf(bytes, markerAt + 3, markerAt + 1 + segmentLength)
 			}
 
 			// Start-of-frame markers (all but DHT, JPG, DAC).
-			if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+			if (frame === undefined && marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
 				if (segmentLength < 7) {
 					return undefined
 				}
 
 				const height = ((bytes[markerAt + 4] as number) << 8) | (bytes[markerAt + 5] as number)
 				const width = ((bytes[markerAt + 6] as number) << 8) | (bytes[markerAt + 7] as number)
-				return height > 0 && width > 0 ? { width, height } : undefined
+				if (height <= 0 || width <= 0) {
+					return undefined
+				}
+
+				frame = { width, height }
+				if (orientation !== undefined) {
+					return judged()
+				}
 			}
 
 			at = markerAt + 1 + segmentLength
 		}
 
-		return undefined
+		return judged()
 	} catch {
 		return undefined
 	}
@@ -2301,6 +2400,14 @@ export const sniffMediaContainer = (input: unknown): { container: string; mimety
 			const boxSize = readU32BE(bytes, 0)
 			if (boxSize >= 16 && boxSize <= bytes.length) {
 				const brand = fourCCBE(bytes, 8)
+				// HB-957 addendum 10 (fix1932): the QuickTime
+				// brand names its own container — answering mp4
+				// refused an honest video/quicktime claim and
+				// stamped video/mp4 on a non-MP4 container.
+				if (brand === 'qt  ') {
+					return { container: 'quicktime', mimetypes: ['video/quicktime'] }
+				}
+
 				return brand.startsWith('M4A')
 					? { container: 'm4a', mimetypes: ['audio/mp4', 'audio/x-m4a'] }
 					: { container: 'mp4', mimetypes: ['video/mp4'] }

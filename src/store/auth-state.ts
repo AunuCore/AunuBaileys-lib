@@ -2262,8 +2262,8 @@ interface StoreMethods {
 	list: AuthKeyValueStore['list']
 	listForTrim: ((prefix: string, accept: (key: string) => boolean) => Promise<unknown>) | undefined
 	dispose: (() => void) | undefined
-	/** HB-1043 addendum 24: wait for every backend write issued so far to really settle. */
-	drainWrites: () => Promise<void>
+	/** HB-1043 addendum 24: wait for every backend write issued so far to really settle. HB-1015 addendum 59 (fix1873): with deliverFailure, one recorded drain failure rejects this drain. */
+	drainWrites: (deliverFailure?: boolean) => Promise<void>
 	/** HB-1043 addendum 24: release every drain at once — dispose must not park the chains behind a write that never settles. */
 	releaseWrites: () => void
 }
@@ -2360,17 +2360,45 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	const writeTracker = shared.writeTracker
 	let storeDrain: (() => Promise<void>) | undefined
 	if (isLiveFunction(drainSlot)) {
-		storeDrain = () => adoptThenable((drainSlot as () => unknown).call(store)).then(() => undefined)
+		storeDrain = async () => {
+			const ack: unknown = await adoptThenable((drainSlot as () => unknown).call(store))
+			// HB-1015 addendum 59 (fix1873): a false/null
+			// drain ack is the host store's definitive
+			// "not drained" verdict — the chain and
+			// clearAll advanced as if the inner landing
+			// had been waited out, and the late write
+			// resurrected a cleared record. A void ack
+			// stays lawful.
+			if (ack === false || ack === null) {
+				fail('drain-failed', 'the auth-state backend drain answered no acknowledgement', { operation: 'drainBackendWrites' })
+			}
+		}
 	}
 
 	const trackedWrite = (result: Promise<unknown>): void => {
 		if (storeDrain !== undefined) {
 			const drain = storeDrain
+			// HB-1015 addendum 59 (fix1873): a drain failure
+			// is recorded for the next drainWrites verdict
+			// instead of dying in the tracker — the chain
+			// tail / clearAll awaiting that drain is where
+			// the verdict belongs.
+			const drained = result.then(
+				() => drain(),
+				() => drain()
+			)
 			trackBackendWrite(
 				writeTracker,
-				result.then(
-					() => drain(),
-					() => drain()
+				drained.then(
+					() => undefined,
+					(error: unknown) => {
+						// One pending verdict at a time: a
+						// clear that meets it fails once and
+						// its retry sweeps whatever landed.
+						if (shared.drainFailures.length === 0) {
+							shared.drainFailures.push(error)
+						}
+					}
 				)
 			)
 		}
@@ -2419,8 +2447,20 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 				? (prefix: string, accept: (key: string) => boolean) =>
 						callBackend('listForTrim', () => (listForTrim as (this: unknown, prefix: string, accept: (key: string) => boolean) => unknown).call(store, prefix, accept), backendTimeoutMs)
 				: undefined,
-		drainWrites: async () => {
+		drainWrites: async (deliverFailure = true) => {
 			await Promise.race([drainBackendWrites(writeTracker), shared.drainReleased])
+			// HB-1015 addendum 59 (fix1873): deliver the
+			// recorded drain failure to a verdict-bearing
+			// drain (clearAll / creds clear). A chain
+			// tail's drain only waits — rejecting the
+			// tail would orphan the verdict in the tail
+			// map and poison the next queued save.
+			if (deliverFailure) {
+				const failure = shared.drainFailures.shift()
+				if (failure !== undefined) {
+					throw failure
+				}
+			}
 		},
 		releaseWrites: () => {
 			shared.releaseDrain()
@@ -2512,6 +2552,8 @@ interface SharedNamespaceChains {
 	// release) the same in-flight writes their shared
 	// tails serialize.
 	writeTracker: BackendWriteTracker
+	/** HB-1015 addendum 59 (fix1873): judged drain failures awaiting a drainWrites verdict, oldest first, capped. */
+	drainFailures: unknown[]
 	drainReleased: Promise<void>
 	releaseDrain: () => void
 	instances: number
@@ -2599,6 +2641,7 @@ const sharedChainsFor = (store: AuthKeyValueStore, namespace: string): SharedNam
 			clearDepth: 0,
 			depths: new Map(),
 			writeTracker: { pending: new Set() },
+			drainFailures: [],
 			drainReleased,
 			releaseDrain,
 			instances: 0
@@ -3490,13 +3533,17 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// release rides the tail for the same reason: a
 		// parked write still occupies its queue slot.
 		const tail: Promise<void> = result.then(
-			() => storeMethods.drainWrites(),
-			() => storeMethods.drainWrites()
+			() => storeMethods.drainWrites(false),
+			() => storeMethods.drainWrites(false)
 		)
 		collectionTails.set(innerPrefix, tail)
-		void tail.then(() => {
+		// HB-1015 addendum 59 (fix1873): the tail can now
+		// reject with a drain verdict — the depth release
+		// rides both settlements, never an orphan.
+		const releaseDepth = (): void => {
 			sharedChains.depths.set(innerPrefix, Math.max(0, (sharedChains.depths.get(innerPrefix) ?? 1) - 1))
-		})
+		}
+		void tail.then(releaseDepth, releaseDepth)
 		return result
 	}
 
@@ -3631,7 +3678,11 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					throw firstFailure
 				}
 			} finally {
-				await storeMethods.drainWrites()
+				// HB-1015 addendum 59 (fix1873): the drain
+				// verdict was already delivered above (or
+				// the original error is in flight) — this
+				// last drain must not skip the resets.
+				await storeMethods.drainWrites().catch(() => undefined)
 				sharedChains.clearDepth -= 1
 				sharedChains.epoch += 1
 			}
@@ -5555,8 +5606,11 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				// issued deletes whose landings must not
 				// outlive the epoch bump below reopening the
 				// chains. A no-op after the success path's
-				// drain.
-				await storeMethods.drainWrites()
+				// drain. HB-1015 addendum 59 (fix1873): its
+				// verdict was already delivered above (or
+				// the original error is in flight) — it
+				// must not skip the resets below.
+				await storeMethods.drainWrites().catch(() => undefined)
 				// HB-725 addendum 6: the eviction state is
 				// namespace state — a clear that kept the
 				// pre-clear baseline aged a sibling's fresh
@@ -7091,7 +7145,10 @@ export const useSingleFileAuthState = (path: string, options: SingleFileAuthStat
  * already does). No driver is a dependency of this package.
  */
 export interface SqlAuthClient {
-	execute(sql: string, params: readonly unknown[]): Promise<void>
+	// HB-1015 addendum 58 (fix1872): the execute ack is
+	// judged (false/null = not written), so the contract
+	// carries it instead of typing it away as void.
+	execute(sql: string, params: readonly unknown[]): Promise<unknown>
 	query(sql: string, params: readonly unknown[]): Promise<ReadonlyArray<{ k: string; v: string }>>
 }
 
@@ -7153,9 +7210,13 @@ export const makeNodeSqliteClient = (database: NodeSqliteDatabase): SqlAuthClien
 		}
 	}
 	return {
-		execute: async (sql: string, params: readonly unknown[]): Promise<void> => {
-			prepare(sql).run(...params)
-		},
+		// HB-1015 addendum 58 (fix1872): forward the
+		// driver's run() answer as the execute ack — it
+		// was discarded here, so SqlKeyValueStore's ack
+		// judgement only ever saw void and a refused
+		// write resolved as stored. A driver result
+		// object ({ changes }) stays lawful downstream.
+		execute: async (sql: string, params: readonly unknown[]): Promise<unknown> => prepare(sql).run(...params),
 		query: async (sql: string, params: readonly unknown[]): Promise<ReadonlyArray<{ k: string; v: string }>> => {
 			const rows: unknown = prepare(sql).all(...params)
 			// HB-1004 addendum 351: the rows shape probe and the
@@ -9139,7 +9200,13 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 	async get(key: string): Promise<string | undefined> {
 		checkKey(key)
 		const value: unknown = await this.getCommand(`${this.keyPrefix}${key}`)
-		if (value === null || value === undefined) {
+		// HB-1015 addendum 71 (fix1912): only undefined is
+		// absent on this port — a null answer is a malformed
+		// reply, not a missing record, and reading it as
+		// absent started fresh pairing over a healthy
+		// account. Null falls into checkBackendValue below
+		// and refuses as a corrupt record, like false.
+		if (value === undefined) {
 			return undefined
 		}
 

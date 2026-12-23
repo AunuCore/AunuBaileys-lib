@@ -1163,6 +1163,17 @@ class ReconnectManagerImpl implements ReconnectManager {
 			// handled by the same teardown below.
 			const connectSettled = adoptThenable(socket.connect())
 			const connected = await this.settleWithin(connectSettled, this.connectTimeoutMs)
+			// HB-676 addendum 169 (fix1847): a connect resolving
+			// false/null is the socket's definitive "not
+			// connected" verdict — it used to settle start(),
+			// reset the streak and park the loop on a close
+			// event a never-connected socket will not emit. It
+			// is a failed attempt on the throw path below;
+			// void/object acks stay lawful.
+			if (connected.ok && ((connected.value as unknown) === false || (connected.value as unknown) === null)) {
+				throw new Error('socket connect was refused by the socket')
+			}
+
 			if (!connected.ok) {
 				// HB-681 addendum 2: the bound elapsed while
 				// connect was still in flight. The catch
@@ -1629,7 +1640,13 @@ class ReconnectManagerImpl implements ReconnectManager {
 					// HB-676 addendum 68: adopt so a then() returning
 					// a rejected promise cannot orphan it.
 					adoptThenable(pending).then(
-						(): 'slept' => 'slept',
+						// HB-676 addendum 183 (fix1893): a sleep that
+						// waits and then answers false/null is the
+						// host's definitive refusal — it used to
+						// count as slept and the loop ran on. It
+						// takes the throw path ('failed', observable
+						// give-up); a void ack stays slept.
+						(ack: unknown): 'slept' | 'failed' => (ack === false || ack === null ? 'failed' : 'slept'),
 						(): 'failed' => 'failed'
 					),
 					disposal.promise,

@@ -541,7 +541,7 @@ export class ChatsService {
         const hook = this.purgeChatSecretsHook;
         let timer;
         try {
-            await Promise.race([
+            const ack = await Promise.race([
                 adoptThenable(hook(chatId)),
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
@@ -549,6 +549,15 @@ export class ChatsService {
                     }, CHAT_PURGE_HOOK_TIMEOUT_MS);
                 })
             ]);
+            // HB-676 addendum 184 (fix1902): a false/null ack
+            // is the hook's definitive "not purged" verdict —
+            // discarding it resolved the clear over secrets
+            // still on disk. It takes the throw path below,
+            // so the caller can retry the idempotent purge;
+            // a void ack stays lawful.
+            if (ack === false || ack === null) {
+                throw new KernelError('service/store-failed', 'the chat secrets purge hook refused the purge', { chatId });
+            }
         }
         catch (err) {
             throw new KernelError('service/store-failed', `chatModify: purging the retained message secrets of the cleared chat failed: ${safeErrorMessage(err)}`, { chatId });
@@ -624,7 +633,7 @@ export class ChatsService {
         // its handlers consume the late settlement.
         let onDisposed;
         try {
-            await Promise.race([
+            const ack = await Promise.race([
                 adoptThenable(result),
                 new Promise((_resolve, reject) => {
                     onDisposed = () => {
@@ -633,6 +642,16 @@ export class ChatsService {
                     this.applyDisposeWaiters.add(onDisposed);
                 })
             ]);
+            // HB-676 addendum 185 (fix1903): a false/null ack
+            // is the patcher's definitive "patch not landed"
+            // verdict — discarding it emitted chats.update
+            // and resolved the modification over a patch the
+            // server never took. It takes the provider
+            // throw path before any emit; a void ack stays
+            // lawful.
+            if (ack === false || ack === null) {
+                throw new KernelError('service/app-state-provider-failed', 'the app-state patcher refused the patch', {});
+            }
         }
         finally {
             if (onDisposed !== undefined) {
@@ -2050,6 +2069,14 @@ export class TcTokenManager {
             }
             throw new KernelError('service/send-failed', 'the tc-token store could not be read', {});
         }
+        // HB-1015 addendum 68 (fix1905): a false/null answer
+        // is not an absent entry — decoding it as absent let
+        // an older token overwrite a newer stored one. It
+        // takes the failed-read verdict above; only
+        // undefined is absent.
+        if (raw === false || raw === null) {
+            throw new KernelError('service/send-failed', 'the tc-token store could not be read', {});
+        }
         try {
             return decodeTcTokenEntry(raw, this.nowSeconds());
         }
@@ -2065,7 +2092,16 @@ export class TcTokenManager {
             // the key's chain so it lands in enqueue order
             // even when this call's verdict times out first.
             await this.boundedStore(() => this.enqueueStoreWrite(key, async () => {
-                await this.storeSet(key, encoded);
+                const ack = await this.storeSet(key, encoded);
+                // HB-1015 addendum 67 (fix1904): a false/null
+                // ack is the store's definitive "not written"
+                // verdict — discarding it reported the token
+                // stored while a restart lost it. It takes
+                // the throw path below; a void ack stays
+                // lawful.
+                if (ack === false || ack === null) {
+                    throw new KernelError('service/send-failed', 'the tc-token store refused the write', {});
+                }
             }));
         }
         catch (error) {
@@ -2097,6 +2133,13 @@ export class TcTokenManager {
             if (isKernelError(error)) {
                 throw error;
             }
+            throw new KernelError('service/send-failed', 'the tc-token index could not be read', {});
+        }
+        // HB-1015 addendum 68 (fix1905): the index read is a
+        // write-path read too — a false/null answer decoded
+        // as an empty index and rewrote it peer-only,
+        // orphaning every other peer from the sweep.
+        if (raw === false || raw === null) {
             throw new KernelError('service/send-failed', 'the tc-token index could not be read', {});
         }
         try {
@@ -2182,7 +2225,15 @@ export class TcTokenManager {
         }
         void write.then(() => this.repairStaleIndexWrite(generation), () => this.repairStaleIndexWrite(generation));
         try {
-            await this.boundedStore(() => write);
+            const ack = await this.boundedStore(() => write);
+            // HB-1015 addendum 67 (fix1904): a false/null ack
+            // on the index write is the same definitive
+            // "not written" verdict as the entry write —
+            // discarding it left the peer unindexed for the
+            // sweep while the store reported success.
+            if (ack === false || ack === null) {
+                throw new KernelError('service/send-failed', 'the tc-token index write was refused', {});
+            }
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -2491,6 +2542,12 @@ export class TcTokenManager {
                         if (isKernelError(error)) {
                             throw error;
                         }
+                        throw new KernelError('service/send-failed', 'the tc-token index could not be read', {});
+                    }
+                    // HB-1015 addendum 68 (fix1905): a false/null
+                    // index answer is a failed read, not a
+                    // missing index entry to heal over.
+                    if (rawIndex === false || rawIndex === null) {
                         throw new KernelError('service/send-failed', 'the tc-token index could not be read', {});
                     }
                     let indexed = false;

@@ -111,9 +111,26 @@ export const createBugLogs = (target, options) => {
     if (nowOption !== undefined && typeof nowOption !== 'function') {
         throw new ConfigError('invalid-options', 'createBugLogs now must be a function when supplied');
     }
-    const sink = sinkOption ?? ((line) => console.error(line));
+    // HB-775 addendum 25 (fix1874): sink/now bind to the
+    // options object that carried them — a method sink or
+    // clock keeping audit state on `this` otherwise wrote
+    // onto undefined/module scope, where the host could
+    // never read it back.
+    let sink;
+    try {
+        sink = sinkOption === undefined ? ((line) => console.error(line)) : sinkOption.bind(options);
+    }
+    catch {
+        throw new ConfigError('invalid-options', 'createBugLogs sink could not be bound to its options');
+    }
     const includeStack = includeStackOption === true;
-    const now = nowOption ?? Date.now;
+    let now;
+    try {
+        now = nowOption === undefined ? Date.now : nowOption.bind(options);
+    }
+    catch {
+        throw new ConfigError('invalid-options', 'createBugLogs now could not be bound to its options');
+    }
     const entries = [];
     let enabled = true;
     // HB-1004 addendum 357: recording never throws —

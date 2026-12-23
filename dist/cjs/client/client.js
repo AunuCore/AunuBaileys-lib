@@ -2467,8 +2467,25 @@ class ClientFacade {
         // rejection notes the failure and poisons exactly
         // like the synchronous throw above. The plain
         // undefined return keeps the synchronous note.
+        // HB-676 addendum 168 (fix1846): a false/null ack is
+        // the transport's definitive "not written" verdict —
+        // it used to note a successful handoff over a spent
+        // nonce with no poison. It takes the throw path,
+        // synchronously or on async settlement; a void or
+        // object ack stays lawful.
+        if (sendResult === false || sendResult === null) {
+            this.noteReceiptHandoff(receiptKey, false);
+            const failure = new errors_js_1.SessionError('send-failed', 'the transport refused the send');
+            this.poisonAfterFailedSend(transport, failure);
+            throw failure;
+        }
         if (sendResult !== undefined) {
-            void (0, thenable_js_1.adoptThenable)(sendResult).then(() => {
+            void (0, thenable_js_1.adoptThenable)(sendResult).then((ack) => {
+                if (ack === false || ack === null) {
+                    this.noteReceiptHandoff(receiptKey, false);
+                    this.poisonAfterFailedSend(transport, new errors_js_1.SessionError('send-failed', 'the transport refused the send'));
+                    return;
+                }
                 this.noteReceiptHandoff(receiptKey, true);
             }, (err) => {
                 this.noteReceiptHandoff(receiptKey, false);
@@ -2678,13 +2695,27 @@ class ClientFacade {
             // as the tracked path bounds a write that
             // never settles. A plain undefined return
             // keeps the synchronous resolve.
+            // HB-676 addendum 168 (fix1846): a synchronous
+            // false/null ack refused the write — settle and
+            // poison like a throw, never resolve at handoff.
+            if (sendResult === false || sendResult === null) {
+                controls.reject(new errors_js_1.SessionError('send-failed', 'the transport refused the send'));
+                this.poisonAfterFailedSend(transport);
+                return;
+            }
             if (sendResult !== undefined) {
                 let timeoutTimer;
                 const timeoutSignal = new Promise((resolve) => {
                     timeoutTimer = setTimeout(() => resolve('timeout'), this.sendTimeoutMs);
                 });
                 const verdict = await Promise.race([
-                    (0, thenable_js_1.adoptThenable)(sendResult).then(() => 'written', (err) => ({ failed: err })),
+                    (0, thenable_js_1.adoptThenable)(sendResult).then(
+                    // HB-676 addendum 168 (fix1846): an async
+                    // false/null ack is a refused write, not
+                    // a written frame.
+                    (ack) => ack === false || ack === null
+                        ? { failed: new errors_js_1.SessionError('send-failed', 'the transport refused the send') }
+                        : 'written', (err) => ({ failed: err })),
                     timeoutSignal,
                     controls.settledSignal.then(() => 'settled')
                 ]);
@@ -2824,7 +2855,14 @@ class ClientFacade {
             };
             let returned;
             try {
-                returned = writeThen.call(tracked, () => {
+                returned = writeThen.call(tracked, (ack) => {
+                    // HB-676 addendum 168 (fix1846): a tracked
+                    // write resolving false/null refused the
+                    // frame — settle as a failed write (and
+                    // poison below), never as written.
+                    if (ack === false || ack === null) {
+                        settleWriteFailure(new errors_js_1.SessionError('send-failed', 'the transport refused the tracked send'));
+                    }
                     callbackSettled = true;
                     maybeResolve();
                 }, (err) => {
@@ -7036,7 +7074,18 @@ class ClientFacade {
             // to the structured connect-failed verdict here — the
             // one port whose failures the caller branches on by
             // code. Structured errors keep their identity.
-            const connectAttempt = this.hostCall(() => transport.connect(), 'connect-failed', 'the transport failed to connect').catch((err) => {
+            const connectAttempt = this.hostCall(() => transport.connect(), 'connect-failed', 'the transport failed to connect')
+                .then((ack) => {
+                // HB-676 addendum 181 (fix1889): a false/null ack
+                // is the transport's definitive "not connected"
+                // verdict — the attempt used to handshake and
+                // register over it. It takes the throw path
+                // below; a void or object ack stays lawful.
+                if (ack === false || ack === null) {
+                    throw new errors_js_1.SessionError('connect-failed', 'the transport refused to connect');
+                }
+            })
+                .catch((err) => {
                 if (isKernelError(err)) {
                     throw err;
                 }
@@ -7393,6 +7442,14 @@ class ClientFacade {
             return;
         }
         const stored = await this.withStoreTimeout('load', () => this.credsStore.load());
+        // HB-1015 addendum 72 (fix1913): a false/null answer
+        // is not an absent registration — minting a fresh
+        // identity over it paired anew over a healthy stored
+        // account. It takes the load-failure verdict; only
+        // undefined is absent.
+        if (stored === false || stored === null) {
+            throw new errors_js_1.SessionError('creds-load-failed', 'the credential store answered no credentials on load');
+        }
         if (stored) {
             // Store output passes the same single normalization point as
             // every other creds source (invariant B): a corrupt load is a
@@ -7471,6 +7528,14 @@ class ClientFacade {
             return;
         }
         const snapshot = await this.withStoreTimeout('loadPairingWindow', () => loadPairingWindow.call(store));
+        // HB-1015 addendum 73 (fix1914): a false/null answer
+        // is not an absent attempt window — skipping the
+        // restore refunded the full pairing budget after a
+        // restart. It takes the load-failure verdict; only
+        // undefined is absent.
+        if (snapshot === false || snapshot === null) {
+            throw new errors_js_1.SessionError('creds-load-failed', 'the credential store answered no pairing window on load');
+        }
         if (snapshot) {
             this.machine.restoreAttemptWindow(snapshot);
         }
@@ -7527,6 +7592,21 @@ class ClientFacade {
         }
         return this.startStoreSaveWrite(state, seq, snapshot);
     }
+    /**
+     * One credential-store save with its ack judged
+     * (HB-1015 addendum 61, fix1890): a false/null answer is
+     * the store's definitive "not written" verdict — the write
+     * used to count as landed (landedSeq advanced, pairing
+     * promoted to registered) over credentials a restart would
+     * lose. It rejects like a throw, so no landing is noted;
+     * a void ack stays lawful.
+     */
+    async storeSaveAcked(stored) {
+        const ack = await this.hostCall(() => this.credsStore.save(stored), 'creds-save-failed', 'the credential store failed to save');
+        if (ack === false || ack === null) {
+            throw new errors_js_1.SessionError('creds-save-failed', 'the credential store refused to save');
+        }
+    }
     /** Start one underlying store write on the chain and account it against the pending cap (fix1358). */
     startStoreSaveWrite(state, seq, snapshot) {
         state.pendingSaves = (state.pendingSaves ?? 0) + 1;
@@ -7536,7 +7616,7 @@ class ClientFacade {
         // mutating) its save argument cannot rewrite the
         // snapshot the regression repair re-persists.
         const stored = (0, creds_js_1.snapshotCredentials)(snapshot);
-        const underlying = state.chain.then(() => this.hostCall(() => this.credsStore.save(stored), 'creds-save-failed', 'the credential store failed to save'));
+        const underlying = state.chain.then(() => this.storeSaveAcked(stored));
         this.advanceStoreSaveChain(state, underlying);
         underlying.then(() => {
             state.pendingSaves = Math.max(0, (state.pendingSaves ?? 1) - 1);
@@ -7643,7 +7723,7 @@ class ClientFacade {
         // pending cap, and its landing can settle a
         // coalesced batch it covers.
         state.pendingSaves = (state.pendingSaves ?? 0) + 1;
-        const repair = state.chain.then(() => this.hostCall(() => this.credsStore.save((0, creds_js_1.snapshotCredentials)(latest)), 'creds-save-failed', 'the credential store failed to save'));
+        const repair = state.chain.then(() => this.storeSaveAcked((0, creds_js_1.snapshotCredentials)(latest)));
         this.advanceStoreSaveChain(state, repair);
         this.credsSavesInFlight.add(repair);
         repair.then(() => {
@@ -7973,7 +8053,21 @@ class ClientFacade {
      */
     async runPairingWindowWrite(savePairingWindow, store, snapshot, seq) {
         let timer;
-        const storeWrite = Promise.resolve().then(() => savePairingWindow.call(store, snapshot));
+        // HB-1015 addendum 78 (fix1933): a false/null ack is
+        // the store's definitive "window not persisted"
+        // verdict — it used to count as landed exactly like
+        // void, advancing landedSeq and even drawing the
+        // repair re-persist, while a throw landed nothing.
+        // It takes the throw path; void/object stays lawful.
+        const storeWrite = Promise.resolve()
+            .then(() => savePairingWindow.call(store, snapshot))
+            .then((ack) => {
+            if (ack === false || ack === null) {
+                throw new errors_js_1.SessionError('creds-save-failed', 'the credential store refused to persist the pairing window', {
+                    operation: 'savePairingWindow'
+                });
+            }
+        });
         storeWrite.then(() => {
             this.noteWindowWriteLanded(savePairingWindow, store, snapshot, seq);
         }, () => {
@@ -8315,8 +8409,24 @@ class ClientFacade {
         // adoption callback can run) and closes the
         // transport so the attempt fails through the
         // close path even when no waiter is armed.
+        // HB-676 addendum 168 (fix1846): a false/null ack
+        // refused the handshake flight — it takes the throw
+        // path instead of waiting out the handshake timeout
+        // over a flight that never left.
+        if (sendResult === false || sendResult === null) {
+            throw new errors_js_1.SessionError('handshake-send-failed', 'the transport refused a handshake frame');
+        }
         if (sendResult !== undefined) {
-            void (0, thenable_js_1.adoptThenable)(sendResult).then(() => undefined, (err) => {
+            void (0, thenable_js_1.adoptThenable)(sendResult).then((ack) => {
+                if (ack !== false && ack !== null) {
+                    return;
+                }
+                if (this.transport !== transport) {
+                    return;
+                }
+                this.rejectFrameWaiter(new errors_js_1.SessionError('handshake-send-failed', 'the transport refused a handshake frame'));
+                this.closeTransportQuietly(transport);
+            }, (err) => {
                 if (this.transport !== transport) {
                     return;
                 }

@@ -73,11 +73,11 @@ const enc = (type, body) => ({ tag: 'enc', attrs: { type }, content: body })
 const retryReceipts = (sent) => sent.filter((n) => n.tag === 'receipt' && n.attrs?.type === 'retry')
 const stampsOf = (sent) => retryReceipts(sent).map((n) => n.content.find((c) => c.tag === 'retry')?.attrs?.count)
 
-const runFailures = async (decryptImpl, id, times) => {
+const runFailures = async (decryptImpl, id, times, alternateIds = false) => {
 	const counter = { resets: 0 }
 	const h = makeSvc(validBundleSignal(decryptImpl, counter))
 	try {
-		for (let i = 0; i < times; i++) await h.inject(msgStanza(id, [enc('msg', new Uint8Array([9]))]))
+		for (let i = 0; i < times; i++) await h.inject(msgStanza(alternateIds ? `${id}-${i % 2 === 0 ? 'A' : 'B'}` : id, [enc('msg', new Uint8Array([9]))]))
 		return {
 			receipts: retryReceipts(h.sent).length,
 			stamps: stampsOf(h.sent),
@@ -91,15 +91,23 @@ const runFailures = async (decryptImpl, id, times) => {
 }
 
 test('fix1248 strike path caps recovery receipts at five and dead-letters once', async () => {
-	const r = await runFailures(async () => { throw err('decrypt-failed') }, 'F1248M1', 18)
-	assert.equal(r.receipts, 5)
-	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
-	// fix1758 amendment: below-threshold receipts spend the
-	// shared stamp series earlier, so the cap exhausts before
-	// later threshold multiples — one reset (failure 3) instead
-	// of five; cap + dead-letter + escalation core unchanged.
-	assert.equal(r.resets, 1)
-	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
+	// Batch 3.1.2 amendment (fix1939): redeliveries of one id
+	// no longer advance the strike run, so the strike path is
+	// driven with two alternating failing ids. The stamp
+	// series and its cap are per message id: each series
+	// still caps at five receipts (stamps 1..5) and
+	// dead-letters once, and the run still escalates at
+	// every threshold multiple.
+	const r = await runFailures(async () => { throw err('decrypt-failed') }, 'F1248M1', 18, true)
+	assert.equal(r.receipts, 10)
+	assert.deepEqual(r.stamps, ['1', '1', '2', '2', '3', '3', '4', '4', '5', '5'])
+	// fix1758 amendment: below-threshold receipts spend each
+	// stamp series earlier, so both caps exhaust (failure 10)
+	// before the later threshold multiples — resets at
+	// failures 3, 6 and 9 only; cap + dead-letter +
+	// escalation core unchanged.
+	assert.equal(r.resets, 3)
+	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit', 'messages/recovery-receipt-limit'])
 	assert.equal(r.escalations, 6)
 })
 

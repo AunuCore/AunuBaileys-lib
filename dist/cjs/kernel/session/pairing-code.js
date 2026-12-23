@@ -1074,12 +1074,35 @@ class PairingCodeManager {
         return this.callHostSync(() => this.host.getCreds(), 'getCreds');
     }
     hostSetCreds(creds) {
-        this.callHostSync(() => this.host.setCreds(creds), 'setCreds');
+        const ack = this.callHostSync(() => this.host.setCreds(creds), 'setCreds');
+        // HB-1015 addendum 62 (fix1892): a false/null ack is the
+        // host's definitive "not stored" verdict — the pairing
+        // code used to issue over host credentials that never
+        // took the provisional set, diverging from the store
+        // snapshot. It takes the throw path so the staging
+        // rollback runs; a void ack stays lawful.
+        if (ack === false || ack === null) {
+            throw new errors_js_1.SessionError('pairing-host-failed', 'the pairing creds host refused "setCreds"', {
+                operation: 'setCreds'
+            });
+        }
     }
     /** HB-1028 addendum 2: run the host's issuance gate — a structured refusal (the reissue budget spent) passes through with its identity; any other host throw takes the boundary verdict. */
     hostOnCodeIssuing() {
         if (this.host.onCodeIssuing !== undefined) {
-            this.callHostSync(() => this.host.onCodeIssuing?.(), 'onCodeIssuing');
+            const ack = this.callHostSync(() => this.host.onCodeIssuing?.(), 'onCodeIssuing');
+            // HB-676 addendum 189 (fix1915): a false/null ack
+            // is the gate's definitive "not counted / not
+            // allowed" verdict — discarding it issued the
+            // code with no reissue-budget charge. It takes
+            // the pairing-host-failed path so the
+            // provisional set rolls back and no query
+            // departs; a void ack stays lawful.
+            if (ack === false || ack === null) {
+                throw new errors_js_1.SessionError('pairing-host-failed', 'the pairing creds host refused "onCodeIssuing"', {
+                    operation: 'onCodeIssuing'
+                });
+            }
         }
     }
     /** Refund the gate's budget charge after a definitive server refusal. A host throw here must not replace the refusal being surfaced, so it is contained. */
@@ -2013,7 +2036,16 @@ class PairingCodeManager {
             // unhandled rejection (a process crash
             // under Node's default) instead of
             // reaching the flight's own catch below.
-            return (0, thenable_js_1.adoptThenable)(this.port.sendNode(finishNode)).then(() => undefined);
+            return (0, thenable_js_1.adoptThenable)(this.port.sendNode(finishNode)).then((ack) => {
+                // HB-676 addendum 170 (fix1848): a false/null
+                // ack refused the finish flight — record it
+                // like a throw instead of reporting a landed
+                // finish. Void/object acks stay lawful.
+                if (ack === false || ack === null) {
+                    throw new errors_js_1.SessionError('pairing-finish-send-failed', 'the session port refused the companion finish node');
+                }
+                return undefined;
+            });
         })
             .catch((err) => {
             // Background by design: a failed finish is recorded on
@@ -2190,7 +2222,18 @@ class PairingCodeManager {
         // store retaining and mutating its argument rewrote
         // that comparison into false equality, skipping the
         // repair and diverging the store permanently.
-        const underlying = this.saveChain.then(() => (0, thenable_js_1.adoptThenable)(this.host.saveCreds((0, creds_js_1.snapshotCredentials)(snapshot))));
+        const underlying = this.saveChain.then(async () => {
+            const ack = await (0, thenable_js_1.adoptThenable)(this.host.saveCreds((0, creds_js_1.snapshotCredentials)(snapshot)));
+            // HB-1015 addendum 49 (fix1849): a false/null ack
+            // is the host store's definitive "not written"
+            // verdict — it used to resolve the pairing code
+            // over an empty store. It fails the save like a
+            // throw, into the rollback/repair paths; a void
+            // ack stays lawful.
+            if (ack === false || ack === null) {
+                throw new errors_js_1.SessionError('creds-save-failed', 'the credential store refused to save the credentials', { operation: 'saveCreds' });
+            }
+        });
         // HB-949 add. 1: bound each chain link by the save budget,
         // mirroring runPairingWindowWrite — one never-settling save
         // used to park every later save (rollback and provisional

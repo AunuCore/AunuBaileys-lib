@@ -567,8 +567,12 @@ test('HB-676 add. 29: readMessages async port rejection surfaces on receipt-fail
 			throw new Error('receipt socket closed')
 		}
 
-		const sent = service.readMessages(B_JID, ['READ-1'])
-		assert.equal(sent, 1)
+		// Batch 3.1.2 amendment (fix1917): the count settles
+		// with the port ack — an async rejection is a refused
+		// handoff, so it surfaces on receipt-failed and does
+		// not count (the pre-fix1917 handoff counted as sent).
+		const sent = await service.readMessages(B_JID, ['READ-1'])
+		assert.equal(sent, 0)
 		await settle()
 		assert.equal(failures.length, 1)
 		assert.equal(rejections.length, 0)

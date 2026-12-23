@@ -414,7 +414,15 @@ export class FrameReassembler {
 		}
 
 		this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(partialFrameTimeoutMs)
-		this.onPartialFrameTimeout = onPartialFrameTimeout
+		// HB-775 addendum 22 (fix1850): bind the callback to
+		// the options it was read from — a method callback
+		// keeping its counter on `this` wrote to this
+		// reassembler, where the host could never read it.
+		try {
+			this.onPartialFrameTimeout = onPartialFrameTimeout === undefined ? undefined : onPartialFrameTimeout.bind(options)
+		} catch {
+			throw new SessionError('bad-frame-options', 'onPartialFrameTimeout could not be bound to its options')
+		}
 	}
 
 	push(chunk: Uint8Array): Uint8Array[] {

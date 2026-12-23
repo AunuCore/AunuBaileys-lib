@@ -938,7 +938,14 @@ test('HB-676 add. 40: foreign thenables returning rejected promises stay isolate
 		store.upsert(PEER, { id: 'M1', chatId: PEER, from: PEER, fromMe: false, content: { text: 'x' }, timestamp: 1 })
 		const h2 = makeService({ store, sendNodeResult: evilThenable })
 		try {
-			assert.equal(h2.svc.readMessages(PEER, ['M1']), 1)
+			// Batch 3.1.2 amendment (fix1917): the count defers
+			// into a Promise<number> until the port ack is
+			// judged — this thenable never calls back, so the
+			// count stays pending instead of counting the
+			// handoff as sent; its returned rejection must
+			// still stay isolated (asserted below).
+			const pending = h2.svc.readMessages(PEER, ['M1'])
+			assert.ok(pending instanceof Promise, 'an unjudged ack defers the count')
 			await settle()
 		} finally {
 			h2.svc.dispose()

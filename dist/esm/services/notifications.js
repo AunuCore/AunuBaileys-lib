@@ -18,7 +18,7 @@ import { parseJid } from '../kernel/codec/jid.js';
 import { MEMBER_TAG_APPDATA_VALUE } from '../kernel/codec/tokens.js';
 import { KernelError } from '../kernel/errors.js';
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js';
-import { settleThenable } from '../kernel/thenable.js';
+import { judgeAck, settleThenable } from '../kernel/thenable.js';
 import { APP_STATE_COLLECTIONS } from './appstate.js';
 import { copyGroupMetadata, parseGroupNode } from './groups.js';
 import { parseInteropJid } from './interop.js';
@@ -450,6 +450,8 @@ export class NotificationsService {
     bus;
     name = 'notifications';
     offs = [];
+    /** Handles whose async release ack has not settled yet (fix1927). */
+    pendingReleases = new Set();
     /**
      * HB-899 addendum 11: set by dispose() before any release is
      * attempted — a subscription whose unsubscribe cannot run
@@ -762,6 +764,9 @@ export class NotificationsService {
             // so its rejection must be isolated like a host
             // callback's — discarding the result left it as an
             // unhandled rejection out of dispose().
+            if (this.pendingReleases.has(off)) {
+                continue;
+            }
             let returned;
             try {
                 returned = off();
@@ -771,15 +776,32 @@ export class NotificationsService {
                 // the entry stays so a later dispose() retries it.
                 continue;
             }
-            // HB-899 addendum 16: the thenability pre-read sat
-            // inside the release try — an off() that released
-            // and returned a throwing then getter retained its
-            // entry, wedging every later start(). The release
-            // landed when off() returned; settle its result
-            // through the kernel helper (which guards the
-            // then read itself) and drop the entry.
-            settleThenable(returned);
-            this.offs.splice(this.offs.indexOf(off), 1);
+            // HB-676 addendum 195 (fix1927): a false/null ack is
+            // the port's definitive "not released" verdict —
+            // discarding it dropped the entry and a restart
+            // stacked a second handler over the leaked one.
+            // It keeps the entry like a throw (start() then
+            // refuses rather than stacking); a void ack stays
+            // lawful. An async ack retains the entry until
+            // settlement proves it is not false/null. The
+            // HB-899 addendum 16 throwing-then-getter verdict
+            // stands inside judgeAck: that release landed
+            // when off() returned.
+            const verdict = judgeAck(returned, (asyncVerdict) => {
+                this.pendingReleases.delete(off);
+                if (asyncVerdict === 'released') {
+                    const at = this.offs.indexOf(off);
+                    if (at >= 0) {
+                        this.offs.splice(at, 1);
+                    }
+                }
+            });
+            if (verdict === 'pending') {
+                this.pendingReleases.add(off);
+            }
+            else if (verdict === 'released') {
+                this.offs.splice(this.offs.indexOf(off), 1);
+            }
         }
     }
     async handle(node) {

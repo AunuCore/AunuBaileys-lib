@@ -676,7 +676,7 @@ export class PresenceService {
         let timer;
         let onDisposed;
         try {
-            await Promise.race([
+            const ack = await Promise.race([
                 adoptThenable(this.portSendNode(node)),
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
@@ -693,6 +693,14 @@ export class PresenceService {
                     this.sendDisposeWaiters.add(onDisposed);
                 })
             ]);
+            // HB-676 addendum 179 (fix1886): a false/null ack is
+            // the port's definitive "not sent" verdict — the
+            // send used to resolve and the self-echo announced a
+            // presence that never left. It takes the throw path
+            // below, before any echo; a void ack stays lawful.
+            if (ack === false || ack === null) {
+                throw new KernelError('service/send-failed', 'the session port refused a presence stanza', {});
+            }
         }
         catch (error) {
             if (isKernelError(error)) {

@@ -257,6 +257,20 @@ const hostRead = (read, code, message) => {
         return fail(code, message);
     }
 };
+// HB-775 addenda 23/24 (fix1868/fix1869): a host port
+// defined as a method on its options object keeps its
+// state on `this` — snapshotting it bare ran it against
+// the snapshot/watcher, where the host could never read
+// the state back. Bind at snapshot; a bind that throws
+// is this surface's invalid-options verdict.
+const bindToOwner = (fn, owner, code, message) => {
+    try {
+        return fn.bind(owner);
+    }
+    catch {
+        return fail(code, message);
+    }
+};
 const sanitizeCount = (value, fallback) => {
     if (value === undefined) {
         return fallback;
@@ -638,18 +652,29 @@ export class PhotoReactions {
             fail('photo-reaction-invalid-options', 'PhotoReactions now must be a function when supplied');
         }
         this.portTimeoutMs = sanitizePortTimeoutMs(portTimeoutOption);
+        // HB-775 addendum 23 (fix1868): every port binds to
+        // the options object that carried it; the bound
+        // clock is also the one the upload cache receives.
+        const owner = optionsRecord;
+        const boundNow = nowOption === undefined
+            ? undefined
+            : bindToOwner(nowOption, owner, 'photo-reaction-invalid-options', 'PhotoReactions now could not be bound to its options');
         this.options = {
-            upload: upload,
-            send: send,
-            ...(convertToSticker !== undefined ? { convertToSticker } : {}),
-            ...(sleepOption !== undefined ? { sleep: sleepOption } : {}),
-            ...(nowOption !== undefined ? { now: nowOption } : {}),
+            upload: bindToOwner(upload, owner, 'photo-reaction-invalid-options', 'PhotoReactions upload could not be bound to its options'),
+            send: bindToOwner(send, owner, 'photo-reaction-invalid-options', 'PhotoReactions send could not be bound to its options'),
+            ...(convertToSticker !== undefined
+                ? { convertToSticker: bindToOwner(convertToSticker, owner, 'photo-reaction-invalid-options', 'PhotoReactions convertToSticker could not be bound to its options') }
+                : {}),
+            ...(sleepOption !== undefined
+                ? { sleep: bindToOwner(sleepOption, owner, 'photo-reaction-invalid-options', 'PhotoReactions sleep could not be bound to its options') }
+                : {}),
+            ...(boundNow !== undefined ? { now: boundNow } : {}),
             portTimeoutMs: this.portTimeoutMs
         };
         this.uploadCache = new BoundedMap({
             maxEntries: MAX_UPLOAD_CACHE_ENTRIES,
             ttlMs: PHOTO_REACTION_CACHE_TTL_MS,
-            ...(nowOption !== undefined ? { now: nowOption } : {})
+            ...(boundNow !== undefined ? { now: boundNow } : {})
         });
     }
     /** Number of distinct sticker uploads currently cached. */
@@ -861,7 +886,16 @@ export class PhotoReactions {
             // keeps its code and message; only its context
             // gains the counts.
             try {
-                await this.awaitPortBounded(() => this.options.send(target.chat, { sticker }), 'the photo-reaction send port');
+                const ack = await this.awaitPortBounded(() => this.options.send(target.chat, { sticker }), 'the photo-reaction send port');
+                // HB-676 addendum 173 (fix1867): a false/null
+                // ack is the send port's definitive "not
+                // sent" verdict — the count still rose and
+                // the call resolved full. It takes the
+                // throw path below, partial progress and
+                // all; a void or object ack stays lawful.
+                if (ack === false || ack === null) {
+                    throw new KernelError('service/photo-reaction-send-failed', 'the photo-reaction send port refused the send', {});
+                }
             }
             catch (error) {
                 if (isKernelError(error)) {
@@ -1377,9 +1411,19 @@ export class ReactionTapWatcher {
         if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
             fail('reaction-tap-invalid-options', 'ReactionTapWatcher now must be a function when present');
         }
-        this.allow = allow;
+        // HB-775 addendum 24 (fix1869): allow/now bind to
+        // the options object that carried them — bare, a
+        // method predicate/clock read this watcher instead
+        // of the host's options state.
+        this.allow =
+            allow === undefined
+                ? undefined
+                : bindToOwner(allow, options, 'reaction-tap-invalid-options', 'ReactionTapWatcher allow could not be bound to its options');
         this.cooldownMs = sanitizeDelay(cooldownMs);
-        this.now = nowOption ?? Date.now;
+        this.now =
+            nowOption === undefined
+                ? Date.now
+                : bindToOwner(nowOption, options, 'reaction-tap-invalid-options', 'ReactionTapWatcher now could not be bound to its options');
         const subscribe = onReaction;
         let subscribed;
         try {
@@ -1419,7 +1463,10 @@ export class ReactionTapWatcher {
                 this.stopped = true;
                 fail('reaction-tap-invalid-options', 'ReactionTapWatcher source onReaction must return an unsubscribe function');
             }
-            this.unsubscribe = subscribed;
+            // HB-775 addendum 24 (fix1869): the unsubscribe
+            // belongs to the source — bind it there, not
+            // to this watcher.
+            this.unsubscribe = bindToOwner(subscribed, source, 'reaction-tap-invalid-options', 'ReactionTapWatcher unsubscribe could not be bound to its source');
         }
         else if (typeof thenRead.then === 'function') {
             // HB-676 addendum 130: adopt through
@@ -1438,19 +1485,30 @@ export class ReactionTapWatcher {
                     this.stopped = true;
                     return;
                 }
+                // HB-775 addendum 24 (fix1869): bind the
+                // async unsubscribe to its source too.
+                let boundUnsubscribe;
+                try {
+                    boundUnsubscribe = resolved.bind(source);
+                }
+                catch {
+                    this.handlerErrorCount += 1;
+                    this.stopped = true;
+                    return;
+                }
                 if (this.stopped) {
                     try {
                         // HB-676 addendum 45: isolate an async
                         // unsubscribe's rejection too, not only a
                         // synchronous throw.
-                        isolateUnsubscribeResult(resolved());
+                        isolateUnsubscribeResult(boundUnsubscribe());
                     }
                     catch {
                         // Unsubscribe failures are isolated.
                     }
                 }
                 else {
-                    this.unsubscribe = resolved;
+                    this.unsubscribe = boundUnsubscribe;
                 }
             }, () => {
                 // HB-676 addendum 130: adoption can also

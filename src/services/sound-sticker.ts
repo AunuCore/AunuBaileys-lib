@@ -1210,11 +1210,19 @@ export const sendSoundSticker = async (
 	// HB-1043 addendum 11: the send await is time-bounded
 	// like the upload awaits.
 	try {
-		await awaitPortBounded(
+		const ack: unknown = await awaitPortBounded(
 			() => send.call(sender, jidInput as string, built.content) as Promise<unknown>,
 			resolvedOptions.portTimeoutMs,
 			'the sound sticker sender port'
 		)
+		// HB-676 addendum 172 (fix1866): a false/null ack is
+		// the sender's definitive "not sent" verdict — it
+		// resolved as landed and orphaned both uploads. It
+		// takes the throw path below; a void or object ack
+		// stays lawful.
+		if (ack === false || ack === null) {
+			return fail('sound-sticker-send-failed', 'the sound sticker sender port refused the send', { builtSoundSticker: built })
+		}
 	} catch (error) {
 		// HB-676 addendum 146: the verdict carries the
 		// built sound sticker — the build already

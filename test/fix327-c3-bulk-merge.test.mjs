@@ -134,6 +134,25 @@ test('item 73 mirror: a truncated first communities container yields too', async
 	)
 	const service = new CommunitiesService(port, new TypedBus())
 	const data = await service.communityFetchAllParticipating()
-	assert.deepEqual(Object.keys(data).sort(), ['111@g.us', '222@g.us'])
+	// Batch 3.1.2 amendment (fix1859): the communities
+	// examined budget is now shared across containers, like
+	// groups since fix1824 — 17.000 junk children in the
+	// first container spend it whole and the fuller
+	// container behind is no longer reached.
+	assert.deepEqual(Object.keys(data).sort(), ['111@g.us'])
 	service.dispose()
+
+	// The merge core stands where the first container does not
+	// spend the shared budget: a junk-only first container
+	// yields to the fuller one behind it.
+	const mergePort = new FakeQueryPort(() =>
+		iq([
+			node('communities', {}, junk(100)),
+			node('communities', {}, [communityNode('111@g.us'), communityNode('222@g.us')])
+		])
+	)
+	const mergeService = new CommunitiesService(mergePort, new TypedBus())
+	const merged = await mergeService.communityFetchAllParticipating()
+	assert.deepEqual(Object.keys(merged).sort(), ['111@g.us', '222@g.us'], 'a non-exhausting first container still yields to the fuller one')
+	mergeService.dispose()
 })

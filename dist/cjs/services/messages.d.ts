@@ -1171,6 +1171,24 @@ export declare class MessagesService implements DomainService {
     private readonly decryptFailuresEvicted;
     private readonly decryptFailures;
     /**
+     * HB-609 addendum 158 (fix1939): the last message id
+     * already counted into each channel's decrypt-failure
+     * run — a redelivery of that same id is not new
+     * divergence evidence and must not advance the run.
+     * Bounded like the run itself; an evicted entry
+     * degrades to counting that redelivery again.
+     */
+    private readonly decryptStrikeLastId;
+    /**
+     * HB-723 addendum 12 (fix1937): view-once-unavailable
+     * notices already surfaced, per (chat, id, participant)
+     * — a redelivered notice neither re-emits nor draws
+     * another retry receipt. Bounded like the dedup map;
+     * an evicted entry degrades to surfacing that notice
+     * once more.
+     */
+    private readonly viewOnceNoticeSeen;
+    /**
      * Consecutive MAC-failure counts per (chat, canonical
      * peer) channel (HB-609 addendum 79): the persistence
      * accounting for the validation-class MAC failures the
@@ -1473,6 +1491,19 @@ export declare class MessagesService implements DomainService {
      * no-session classification keeps its evidence);
      * structured errors keep their own code.
      */
+    /**
+     * One send-path bundle injection with its ack judged
+     * (HB-614 addendum 27, fix1900): a false/null answer is
+     * the provider's definitive refusal — the bundle used to
+     * count as landed, encrypt still found no session, and
+     * the send dead-lettered as permanent no-session after
+     * one attempt. It takes the throw path
+     * (signal/session-init-failed, transient, so the retry
+     * budget runs), exactly as the retry-receipt injection
+     * already judges the same ack (fix1838); a void ack stays
+     * a landed bundle.
+     */
+    private processPeerBundleAcked;
     private signalCall;
     /**
      * HB-1069: attach the peer's stored trusted-contact token

@@ -3060,8 +3060,9 @@ const applyMigrationInner = async (result, targets, preRead) => {
     // once the first write has landed.
     let writesLanded = false;
     const applySave = async (slot, invoke) => {
+        let ack;
         try {
-            await (0, thenable_js_1.adoptThenable)(invoke());
+            ack = await (0, thenable_js_1.adoptThenable)(invoke());
         }
         catch (error) {
             // HB-676 addendum 133: a KernelError is the
@@ -3082,6 +3083,19 @@ const applyMigrationInner = async (result, targets, preRead) => {
                 });
             }
             throw migrationError('apply-failed', `applyMigration ${slot} save failed: ${(0, errors_js_1.safeErrorMessage)(error)}`, {
+                slot,
+                partial: writesLanded
+            });
+        }
+        // HB-1015 addendum 57 (fix1871): a false/null ack
+        // is the target store's definitive "not written"
+        // verdict — the summary counted it as landed and
+        // the host could discard the legacy source over
+        // an empty target. It is the same apply-failed
+        // verdict a throw earns; a void or object ack
+        // stays lawful.
+        if (ack === false || ack === null) {
+            throw migrationError('apply-failed', `applyMigration ${slot} save was refused by the target store`, {
                 slot,
                 partial: writesLanded
             });

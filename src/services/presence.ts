@@ -765,7 +765,7 @@ export class PresenceService implements DomainService {
 		let timer: ReturnType<typeof setTimeout> | undefined
 		let onDisposed: (() => void) | undefined
 		try {
-			await Promise.race([
+			const ack: unknown = await Promise.race([
 				adoptThenable(this.portSendNode(node)),
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
@@ -784,6 +784,14 @@ export class PresenceService implements DomainService {
 					this.sendDisposeWaiters.add(onDisposed)
 				})
 			])
+			// HB-676 addendum 179 (fix1886): a false/null ack is
+			// the port's definitive "not sent" verdict — the
+			// send used to resolve and the self-echo announced a
+			// presence that never left. It takes the throw path
+			// below, before any echo; a void ack stays lawful.
+			if (ack === false || ack === null) {
+				throw new KernelError('service/send-failed', 'the session port refused a presence stanza', {})
+			}
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error

@@ -165,8 +165,13 @@ const bindVoiceRecognition = (port, options) => {
         fail('invalid-input', 'bindVoiceRecognition requires an onInvalidTranscript callback when supplied', { scope });
     }
     const store = storeInput;
-    const onWake = onWakeInput;
-    const onInvalid = onInvalidInput;
+    // HB-775 addendum 30 (fix1908): the callbacks bind to
+    // the options object they were read from — a method
+    // keeping its audit state on `this` received undefined
+    // (ESM strict) and threw out of the handler, so the
+    // wake never recorded on the host's options.
+    const onWake = onWakeInput.bind(options);
+    const onInvalid = onInvalidInput?.bind(options);
     // HB-899 addendum 5: the handler starts INERT and only goes
     // live once the port's return has been validated as an
     // unsubscribe function. Registering it live meant a port
@@ -198,6 +203,11 @@ const bindVoiceRecognition = (port, options) => {
     if (typeof unsubscribe !== 'function') {
         fail('invalid-port', 'a recognition port subscribe() must return an unsubscribe function', { scope });
     }
+    // HB-775 addendum 30 (fix1908): the unsubscribe runs
+    // with `this` = the port that issued it — a method
+    // reading its release state off the port threw in
+    // dispose and the subscription never released.
+    const boundUnsubscribe = unsubscribe.bind(port);
     active = true;
     return {
         scope,
@@ -217,8 +227,17 @@ const bindVoiceRecognition = (port, options) => {
             // structured dispose failure and dispose() can be
             // retried until the port releases the handler.
             try {
-                ;
-                unsubscribe();
+                const ack = boundUnsubscribe();
+                // HB-676 addendum 188 (fix1911): a false/null
+                // ack is the port's definitive "not released"
+                // verdict — discarding it marked the binding
+                // inactive over a handler still registered,
+                // and a retry dispose no-oped. It takes the
+                // dispose-failed path below, so dispose can
+                // be retried; a void ack stays lawful.
+                if (ack === false || ack === null) {
+                    fail('dispose-failed', 'the recognition port unsubscribe refused the release; dispose() can be retried', { scope });
+                }
             }
             catch (error) {
                 fail('dispose-failed', 'the recognition port unsubscribe failed; dispose() can be retried', {

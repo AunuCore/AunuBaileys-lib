@@ -239,7 +239,7 @@ const sanitizeRelayTimeout = (value, what) => {
 const sendViaPort = async (what, send, timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) => {
     let timer;
     try {
-        return await Promise.race([
+        const ack = await Promise.race([
             adoptThenable(send()),
             new Promise((_resolve, reject) => {
                 timer = setTimeout(() => {
@@ -250,6 +250,16 @@ const sendViaPort = async (what, send, timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) => 
                 }, timeoutMs);
             })
         ]);
+        // HB-676 addendum 166 (fix1843): a false/null ack is the
+        // sender port's definitive "not sent" verdict — it used
+        // to resolve here as a landed handoff on every surface
+        // riding this helper. It takes the throw path below;
+        // a void or object ack (the location card reads its
+        // id) stays lawful.
+        if (ack === false || ack === null) {
+            throw new KernelError('service/sender-failed', `${what} sender port refused the send`, {});
+        }
+        return ack;
     }
     catch (error) {
         if (isKernelErrorValue(error)) {
@@ -566,8 +576,9 @@ export class BroadcastRelay {
                     mentionFormat: 'keep',
                     ...(built.messageSecret !== undefined ? { messageSecret: new Uint8Array(built.messageSecret) } : {})
                 }));
+                let ack;
                 if (sendTimeoutMs === undefined) {
-                    await sendPromise;
+                    ack = await sendPromise;
                 }
                 else {
                     // HB-676 addendum 99: the send races a
@@ -575,7 +586,7 @@ export class BroadcastRelay {
                     // the send settles; a recipient settling
                     // after its timeout settles into handlers
                     // already attached, never an orphan.
-                    await new Promise((resolve, reject) => {
+                    ack = await new Promise((resolve, reject) => {
                         const timer = setTimeout(() => {
                             reject(new KernelError('service/broadcast-send-timeout', `the broadcast send to ${jid} did not settle within ${sendTimeoutMs} ms and may still be delivered`, {
                                 jid,
@@ -583,14 +594,22 @@ export class BroadcastRelay {
                                 mayStillDeliver: true
                             }));
                         }, sendTimeoutMs);
-                        sendPromise.then(() => {
+                        sendPromise.then((value) => {
                             clearTimeout(timer);
-                            resolve();
+                            resolve(value);
                         }, (error) => {
                             clearTimeout(timer);
                             reject(error);
                         });
                     });
+                }
+                // HB-676 addendum 165 (fix1842): judge the ack
+                // before recording delivery — a false/null ack
+                // is a certain failure (no mayStillDeliver),
+                // not a delivered recipient the host must not
+                // retry. Void/object acks stay lawful.
+                if (ack === false || ack === null) {
+                    throw new KernelError('service/broadcast-send-failed', `the broadcast send to ${jid} was refused by the sender port`, { jid });
                 }
                 delivered.push(jid);
             }
@@ -1047,8 +1066,18 @@ export const normalizeAudioWith = async (processor, audio, params, options) => {
 // service refuses used to reach the port as a keep key.
 const isKeepChatAddress = (jid) => {
     const interop = parseInteropJid(jid);
-    if (interop !== undefined) {
-        return isNonZeroDigitSegment(interop.user);
+    // HB-746 addendum 6 (fix1940): the interop arm binds its
+    // server like fix1773's copy — an interop-shaped user
+    // part on a channel/group/broadcast/ghost domain, or
+    // with an unkeyable device, named a ghost chat the keep
+    // port accepted verbatim.
+    if (interop !== undefined &&
+        (interop.server === 'interop' ||
+            interop.server === 's.whatsapp.net' ||
+            interop.server === 'hosted' ||
+            interop.server === 'lid' ||
+            interop.server === 'hosted.lid')) {
+        return isNonZeroDigitSegment(interop.user) && deviceIndexOf(jid) !== undefined;
     }
     const parsed = parseJid(jid);
     if (parsed === undefined) {
@@ -1078,6 +1107,19 @@ const isKeepChatAddress = (jid) => {
     }
 };
 const isKeepParticipantAddress = (jid) => {
+    // fix1940: a lawful interop participant binds with the
+    // same server/device discipline as the chat arm — it
+    // used to be refused outright, so a genuine interop
+    // message key could not be stated whole.
+    const interop = parseInteropJid(jid);
+    if (interop !== undefined &&
+        (interop.server === 'interop' ||
+            interop.server === 's.whatsapp.net' ||
+            interop.server === 'hosted' ||
+            interop.server === 'lid' ||
+            interop.server === 'hosted.lid')) {
+        return isNonZeroDigitSegment(interop.user) && deviceIndexOf(jid) !== undefined;
+    }
     const kind = classifyAddress(jid);
     if (kind !== 'user-pn' && kind !== 'user-lid') {
         return false;
@@ -1175,7 +1217,7 @@ export class KeepInChat {
             // a port that never settles used to hang the
             // surface; expiry is may-still-apply, since the
             // bound cannot cancel the port call.
-            await Promise.race([
+            const ack = await Promise.race([
                 adoptThenable(setKept.call(port, { key: snapshotPlainValue(key), keep })),
                 new Promise((_resolve, reject) => {
                     timer = setTimeout(() => {
@@ -1186,6 +1228,13 @@ export class KeepInChat {
                     }, this.timeoutMs);
                 })
             ]);
+            // HB-676 addendum 175 (fix1882): a false/null ack is
+            // the port's definitive "not applied" verdict — it
+            // used to resolve as kept/unkept. It takes the throw
+            // path below; a void ack stays lawful.
+            if (ack === false || ack === null) {
+                throw new KernelError('service/keep-in-chat-port-failed', 'the keep-in-chat port refused the update', {});
+            }
         }
         catch (error) {
             if (isKernelErrorValue(error)) {

@@ -4,9 +4,20 @@
 // the kernel through this host. The host's one hard guarantee is
 // isolation: a service that fails to start or dispose is reported in the
 // result and never takes the other services down with it.
-import { ConfigError } from '../kernel/errors.js';
+import { ConfigError, KernelError } from '../kernel/errors.js';
 import { hasLoneSurrogate } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
+// HB-676 addendum 193 (fix1922): a start/dispose ack of
+// false/null is the service's definitive "not running / not
+// released" verdict — discarding it recorded a refused start
+// as running (never retried) and a refused dispose as
+// released (restart over live resources). It faults like a
+// throw; a void or object ack stays lawful.
+const judgeLifecycleAck = (ack, service, phase) => {
+    if (ack === false || ack === null) {
+        throw new KernelError(`service/${phase}-refused`, `the service "${service}" refused to ${phase}`, { service, phase });
+    }
+};
 export class ServiceHost {
     services = [];
     // HB-795 add. 17/24: identity registries beside the name
@@ -131,7 +142,7 @@ export class ServiceHost {
                 // HB-676 addendum 61: adopt the service result so
                 // a then() returning a rejected promise cannot
                 // orphan that rejection.
-                await adoptThenable(service.start());
+                judgeLifecycleAck(await adoptThenable(service.start()), service.name, 'start');
             }
             catch (error) {
                 faults.push({ service: service.name, phase: 'start', error });
@@ -143,7 +154,7 @@ export class ServiceHost {
                 // rather than recording a running service that no later
                 // dispose will ever reach.
                 try {
-                    await adoptThenable(service.dispose());
+                    judgeLifecycleAck(await adoptThenable(service.dispose()), service.name, 'dispose');
                 }
                 catch (error) {
                     faults.push({ service: service.name, phase: 'dispose', error });
@@ -183,10 +194,18 @@ export class ServiceHost {
         this.started = [];
         for (const service of toDispose) {
             try {
-                await adoptThenable(service.dispose());
+                judgeLifecycleAck(await adoptThenable(service.dispose()), service.name, 'dispose');
             }
             catch (error) {
                 faults.push({ service: service.name, phase: 'dispose', error });
+                // fix1922: a refused dispose keeps the service
+                // recorded as running, so a later disposeAll
+                // retries it and startAll never restarts it
+                // over the unreleased resources. A throw keeps
+                // the legacy verdict (the service is dropped).
+                if (error instanceof KernelError && error.code === 'service/dispose-refused' && !this.started.includes(service)) {
+                    this.started.push(service);
+                }
             }
         }
         return faults;

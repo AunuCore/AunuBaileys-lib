@@ -11,7 +11,7 @@ import { classifyAddress, userIdentityKeyOf } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
 import { hasLoneSurrogate, intrinsicByteLength, safeErrorCode, safeErrorContext, sliceWellFormed } from '../kernel/safe-render.js';
-import { settleThenable } from '../kernel/thenable.js';
+import { judgeAck, settleThenable } from '../kernel/thenable.js';
 import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js';
 /**
  * Bot-product values recorded for the participant `bot_product`
@@ -351,7 +351,7 @@ const MAX_GROUP_ENCRYPTION_KEY_BYTES = 1024;
  * promise returned from its then()) must not escape dispose() as
  * an unhandled rejection.
  */
-const settleUnsubscribe = (unsubscribe) => {
+const settleUnsubscribe = (unsubscribe, onAsyncVerdict) => {
     // HB-899 addendum 4: a host bus may hand back a non-function
     // handle — calling it threw a raw TypeError out of dispose().
     // HB-899 addendum 13: a revoked callable answers typeof
@@ -359,18 +359,31 @@ const settleUnsubscribe = (unsubscribe) => {
     // release anything, so it is not called — the subscription
     // generation guard keeps its orphaned handler inert.
     if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
-        return;
+        return 'released';
     }
+    let returned;
     try {
-        // HB-676 addendum 77: the local one-level settle above
-        // discarded whatever the settled then() returned, so a
-        // two/three-level thenable orphaned its deepest
-        // rejection. The kernel settle recurses to the end.
-        settleThenable(unsubscribe());
+        returned = unsubscribe();
     }
     catch {
-        // Teardown never surfaces an unsubscribe failure.
+        // Teardown never surfaces an unsubscribe failure, and a
+        // throw keeps the legacy verdict here: the handle is
+        // dropped and the generation guard silences whatever
+        // registration it stranded.
+        return 'released';
     }
+    // HB-676 addenda 196/197 (fix1928/fix1929): a false/null
+    // ack is the definitive "not released" verdict —
+    // discarding it dropped the handle and a restart stacked
+    // a second handler over the leaked one, one leaked
+    // registration per dispose/start cycle. It is refused,
+    // so the caller retains the handle for a retry; a void
+    // ack stays lawful and an async ack is judged on
+    // settlement through onAsyncVerdict.
+    const verdict = judgeAck(returned, (asyncVerdict) => {
+        onAsyncVerdict?.(asyncVerdict !== 'refused');
+    });
+    return verdict === 'refused' ? 'refused' : verdict === 'pending' ? 'pending' : 'released';
 };
 /**
  * HB-982 addendum 10: nested caps multiplied — 2048 groups x 1024
@@ -907,11 +920,16 @@ export const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'g
             }
             continue;
         }
+        // HB-795 addendum 135 (fix1858): the cap stops only
+        // new requesters — a duplicate behind a full listing
+        // still completes the sparse first copy above, under
+        // the examined budget. Breaking here used to lose
+        // the rich copy's request_method/t.
+        if (records.length >= MAX_APPROVAL_REQUESTS) {
+            continue;
+        }
         seenRequests.set(requestKey, record);
         records.push(record);
-        if (records.length >= MAX_APPROVAL_REQUESTS) {
-            break;
-        }
     }
     return records;
 };
@@ -987,9 +1005,11 @@ const normalizeGroupId = (id, errorCode = 'service/invalid-request') => {
  * from the later copy — a sparse first copy ({id} alone:
  * blank subject, no creator, empty roster) used to shadow
  * the rich copy behind it, so facts the server stated
- * never reached return, cache or emit. Boolean settings
- * carry defaults indistinguishable from a stated false,
- * so they stay first-stated. Returns the participants
+ * never reached return, cache or emit. A boolean true is
+ * a stated child presence and a false is its absence
+ * (HB-795 addendum 140, fix1864), so a true completes a
+ * sparse false; a stated false never erases a true.
+ * Returns the participants
  * the completion added, so the caller spends the shared
  * budget only on roster actually completed.
  */
@@ -1009,6 +1029,14 @@ const completeGroupMetadataFrom = (target, source, roster) => {
     if (target.subject === '' && source.subject !== '') {
         target.subject = source.subject;
     }
+    // HB-795 addendum 140 (fix1864): true is presence the
+    // parser stated from a child tag, false is absence —
+    // the rich copy's stated settings complete the sparse
+    // copy instead of staying first-stated defaults.
+    target.announce ||= source.announce;
+    target.restrict ||= source.restrict;
+    target.joinApprovalMode ||= source.joinApprovalMode;
+    target.isCommunity ||= source.isCommunity;
     // fix1306: paired fields complete only as the unit the
     // parser and the merge keep paired — a description body
     // pairs only with its own id and attribution, subject
@@ -2247,6 +2275,9 @@ export class GroupsService {
     unsubscribeParticipatingSync;
     /** HB-1035 addendum 35: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
     participatingSyncGeneration = 0;
+    /** Cache handlers / participating handle whose async release ack has not settled yet (fix1928/fix1929). */
+    pendingCacheReleases = new Set();
+    pendingParticipatingRelease;
     /**
      * HB-631 addendum 4: the disposed latch reaches the method
      * surface — dispose() used to set the flag that only the
@@ -2401,16 +2432,20 @@ export class GroupsService {
         }
         catch (error) {
             this.cacheSubscriptionGeneration += 1;
-            const unsubscribeGroupsUpdate = this.unsubscribeGroupsUpdate;
-            this.unsubscribeGroupsUpdate = undefined;
-            const unsubscribeGroupParticipantsUpdate = this.unsubscribeGroupParticipantsUpdate;
-            this.unsubscribeGroupParticipantsUpdate = undefined;
             const groupsUpdateHandler = this.groupsUpdateHandler;
-            this.groupsUpdateHandler = undefined;
+            this.releaseCachePair('groups.update', groupsUpdateHandler, this.unsubscribeGroupsUpdate, () => {
+                if (this.groupsUpdateHandler === groupsUpdateHandler) {
+                    this.groupsUpdateHandler = undefined;
+                    this.unsubscribeGroupsUpdate = undefined;
+                }
+            });
             const groupParticipantsHandler = this.groupParticipantsHandler;
-            this.groupParticipantsHandler = undefined;
-            this.releaseCacheSubscription('groups.update', groupsUpdateHandler, unsubscribeGroupsUpdate);
-            this.releaseCacheSubscription('group-participants.update', groupParticipantsHandler, unsubscribeGroupParticipantsUpdate);
+            this.releaseCachePair('group-participants.update', groupParticipantsHandler, this.unsubscribeGroupParticipantsUpdate, () => {
+                if (this.groupParticipantsHandler === groupParticipantsHandler) {
+                    this.groupParticipantsHandler = undefined;
+                    this.unsubscribeGroupParticipantsUpdate = undefined;
+                }
+            });
             throw error;
         }
     }
@@ -2426,9 +2461,45 @@ export class GroupsService {
      * without the optional subscription simply never
      * delivers a core result, as before.
      */
+    /** Release the participating handle, clearing it only on a released verdict (fix1928). */
+    releaseParticipatingSync() {
+        const unsubscribe = this.unsubscribeParticipatingSync;
+        if (unsubscribe === undefined) {
+            return true;
+        }
+        if (this.pendingParticipatingRelease === unsubscribe) {
+            return false;
+        }
+        const verdict = settleUnsubscribe(unsubscribe, (released) => {
+            if (this.pendingParticipatingRelease === unsubscribe) {
+                this.pendingParticipatingRelease = undefined;
+            }
+            if (released && this.unsubscribeParticipatingSync === unsubscribe) {
+                this.unsubscribeParticipatingSync = undefined;
+            }
+        });
+        if (verdict === 'pending') {
+            this.pendingParticipatingRelease = unsubscribe;
+            return false;
+        }
+        if (verdict === 'released' && this.unsubscribeParticipatingSync === unsubscribe) {
+            this.unsubscribeParticipatingSync = undefined;
+        }
+        return verdict === 'released';
+    }
     subscribeParticipatingSync() {
         if (this.unsubscribeParticipatingSync !== undefined) {
-            return;
+            if (!this.disposedFlag) {
+                return;
+            }
+            // fix1928: a handle retained by a refused dispose
+            // ack is released before subscribing fresh; a
+            // still-refused (or unsettled) ack refuses the
+            // start rather than stacking a second handler.
+            this.participatingSyncGeneration += 1;
+            if (!this.releaseParticipatingSync()) {
+                throw new KernelError('service/invalid-request', 'GroupsService previous participating subscription could not be released', {});
+            }
         }
         let slot;
         try {
@@ -2559,31 +2630,81 @@ export class GroupsService {
      * registration to the generation guard, which keeps the
      * orphaned handler inert.
      */
-    releaseCacheSubscription(event, handler, unsubscribe) {
-        settleUnsubscribe(unsubscribe);
-        if (handler === undefined || this.bus === undefined) {
-            return;
+    releaseCacheSubscription(event, handler, unsubscribe, onAsyncReleased) {
+        // fix1929: both release paths are judged — the pair is
+        // released only when neither the unsubscribe handle
+        // nor bus.off() answers false/null. A refusal (or an
+        // ack still in flight) answers false so the caller
+        // retains the pair instead of stacking a fresh one
+        // over the leaked handlers at restart.
+        const pendingKey = (handler ?? unsubscribe);
+        if (pendingKey !== undefined && this.pendingCacheReleases.has(pendingKey)) {
+            return false;
         }
-        let offSlot;
-        try {
-            offSlot = this.bus.off;
+        let pending = 0;
+        let refused = false;
+        const settleOne = (released) => {
+            pending -= 1;
+            if (!released) {
+                refused = true;
+            }
+            if (pending === 0) {
+                if (pendingKey !== undefined) {
+                    this.pendingCacheReleases.delete(pendingKey);
+                }
+                if (!refused) {
+                    onAsyncReleased?.();
+                }
+            }
+        };
+        const judge = (verdict) => {
+            if (verdict === 'pending') {
+                pending += 1;
+            }
+            else if (verdict === 'refused') {
+                refused = true;
+            }
+        };
+        judge(settleUnsubscribe(unsubscribe, settleOne));
+        if (handler !== undefined && this.bus !== undefined) {
+            let offSlot;
+            try {
+                offSlot = this.bus.off;
+            }
+            catch {
+                offSlot = undefined;
+            }
+            if (typeof offSlot === 'function' && isLiveCallable(offSlot)) {
+                let returned;
+                let threw = false;
+                try {
+                    returned = offSlot.call(this.bus, event, handler);
+                }
+                catch {
+                    // The generation guard still silences the
+                    // handler; a throw keeps the legacy verdict.
+                    threw = true;
+                }
+                if (!threw) {
+                    const verdict = judgeAck(returned, (asyncVerdict) => {
+                        settleOne(asyncVerdict !== 'refused');
+                    });
+                    judge(verdict === 'pending' ? 'pending' : verdict === 'refused' ? 'refused' : 'released');
+                }
+            }
         }
-        catch {
-            return;
+        if (pending > 0 && pendingKey !== undefined) {
+            this.pendingCacheReleases.add(pendingKey);
         }
-        if (typeof offSlot !== 'function' || !isLiveCallable(offSlot)) {
-            return;
+        return !refused && pending === 0;
+    }
+    /** Release one cache pair, clearing its fields only on a released verdict (fix1929). */
+    releaseCachePair(event, handler, unsubscribe, clear) {
+        const released = this.releaseCacheSubscription(event, handler, unsubscribe, clear);
+        if (released) {
+            clear();
         }
-        try {
-            // HB-676 addendum 151: the off() result was
-            // discarded — an async off() rejection escaped
-            // dispose() unhandled while the unsubscribe
-            // handle beside it was settled. Settle both.
-            settleThenable(offSlot.call(this.bus, event, handler));
-        }
-        catch {
-            // The generation guard still silences the handler.
-        }
+        return released;
     }
     subscribeCacheListeners() {
         if (this.bus === undefined) {
@@ -2600,22 +2721,44 @@ export class GroupsService {
         // releases its live half first, so the pair always
         // re-subscribes together under the fresh generation
         // instead of the bump inerting the surviving handler.
-        if (this.unsubscribeGroupsUpdate !== undefined && this.unsubscribeGroupParticipantsUpdate !== undefined) {
+        if (!this.disposedFlag &&
+            this.unsubscribeGroupsUpdate !== undefined &&
+            this.unsubscribeGroupParticipantsUpdate !== undefined) {
             return;
         }
-        if (this.unsubscribeGroupsUpdate !== undefined) {
-            const unsubscribe = this.unsubscribeGroupsUpdate;
-            this.unsubscribeGroupsUpdate = undefined;
+        // fix1929: a pair retained by a refused dispose ack
+        // (or a half-installed pair) is released before any
+        // fresh subscription; a release that still refuses —
+        // or whose ack has not settled — refuses the start
+        // rather than stacking a second pair over the leaked
+        // handlers. A later dispose() retries the release.
+        if (this.unsubscribeGroupsUpdate !== undefined || this.groupsUpdateHandler !== undefined) {
             const handler = this.groupsUpdateHandler;
+            const released = this.releaseCacheSubscription('groups.update', handler, this.unsubscribeGroupsUpdate, () => {
+                if (this.groupsUpdateHandler === handler) {
+                    this.groupsUpdateHandler = undefined;
+                    this.unsubscribeGroupsUpdate = undefined;
+                }
+            });
+            if (!released) {
+                throw new KernelError('service/invalid-request', 'GroupsService previous cache subscription could not be released', {});
+            }
+            this.unsubscribeGroupsUpdate = undefined;
             this.groupsUpdateHandler = undefined;
-            this.releaseCacheSubscription('groups.update', handler, unsubscribe);
         }
-        if (this.unsubscribeGroupParticipantsUpdate !== undefined) {
-            const unsubscribe = this.unsubscribeGroupParticipantsUpdate;
-            this.unsubscribeGroupParticipantsUpdate = undefined;
+        if (this.unsubscribeGroupParticipantsUpdate !== undefined || this.groupParticipantsHandler !== undefined) {
             const handler = this.groupParticipantsHandler;
+            const released = this.releaseCacheSubscription('group-participants.update', handler, this.unsubscribeGroupParticipantsUpdate, () => {
+                if (this.groupParticipantsHandler === handler) {
+                    this.groupParticipantsHandler = undefined;
+                    this.unsubscribeGroupParticipantsUpdate = undefined;
+                }
+            });
+            if (!released) {
+                throw new KernelError('service/invalid-request', 'GroupsService previous cache subscription could not be released', {});
+            }
+            this.unsubscribeGroupParticipantsUpdate = undefined;
             this.groupParticipantsHandler = undefined;
-            this.releaseCacheSubscription('group-participants.update', handler, unsubscribe);
         }
         // HB-899 addendum 10: remember whether THIS call
         // installed the first subscription — a throwing
@@ -2692,8 +2835,11 @@ export class GroupsService {
             }
             catch (error) {
                 this.cacheSubscriptionGeneration += 1;
-                this.releaseCacheSubscription('groups.update', handler, undefined);
-                this.groupsUpdateHandler = undefined;
+                this.releaseCachePair('groups.update', handler, undefined, () => {
+                    if (this.groupsUpdateHandler === handler) {
+                        this.groupsUpdateHandler = undefined;
+                    }
+                });
                 throw error;
             }
             // HB-899 addendum 8: a non-function handle stored
@@ -2707,8 +2853,11 @@ export class GroupsService {
             // move instead of leaking for the process life.
             if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
                 this.cacheSubscriptionGeneration += 1;
-                this.releaseCacheSubscription('groups.update', handler, undefined);
-                this.groupsUpdateHandler = undefined;
+                this.releaseCachePair('groups.update', handler, undefined, () => {
+                    if (this.groupsUpdateHandler === handler) {
+                        this.groupsUpdateHandler = undefined;
+                    }
+                });
                 throw new KernelError('service/invalid-request', 'GroupsService bus on must return an unsubscribe function', {});
             }
             this.unsubscribeGroupsUpdate = unsubscribe;
@@ -2756,12 +2905,19 @@ export class GroupsService {
             }
             catch (error) {
                 this.cacheSubscriptionGeneration += 1;
-                this.releaseCacheSubscription('group-participants.update', handler, undefined);
-                this.groupParticipantsHandler = undefined;
+                this.releaseCachePair('group-participants.update', handler, undefined, () => {
+                    if (this.groupParticipantsHandler === handler) {
+                        this.groupParticipantsHandler = undefined;
+                    }
+                });
                 if (firstSubscribedNow) {
-                    this.releaseCacheSubscription('groups.update', this.groupsUpdateHandler, this.unsubscribeGroupsUpdate);
-                    this.unsubscribeGroupsUpdate = undefined;
-                    this.groupsUpdateHandler = undefined;
+                    const firstHandler = this.groupsUpdateHandler;
+                    this.releaseCachePair('groups.update', firstHandler, this.unsubscribeGroupsUpdate, () => {
+                        if (this.groupsUpdateHandler === firstHandler) {
+                            this.groupsUpdateHandler = undefined;
+                            this.unsubscribeGroupsUpdate = undefined;
+                        }
+                    });
                 }
                 throw error;
             }
@@ -2774,12 +2930,19 @@ export class GroupsService {
             // leaks its registration on this path either.
             if (typeof unsubscribe !== 'function' || !isLiveCallable(unsubscribe)) {
                 this.cacheSubscriptionGeneration += 1;
-                this.releaseCacheSubscription('group-participants.update', handler, undefined);
-                this.groupParticipantsHandler = undefined;
+                this.releaseCachePair('group-participants.update', handler, undefined, () => {
+                    if (this.groupParticipantsHandler === handler) {
+                        this.groupParticipantsHandler = undefined;
+                    }
+                });
                 if (firstSubscribedNow) {
-                    this.releaseCacheSubscription('groups.update', this.groupsUpdateHandler, this.unsubscribeGroupsUpdate);
-                    this.unsubscribeGroupsUpdate = undefined;
-                    this.groupsUpdateHandler = undefined;
+                    const firstHandler = this.groupsUpdateHandler;
+                    this.releaseCachePair('groups.update', firstHandler, this.unsubscribeGroupsUpdate, () => {
+                        if (this.groupsUpdateHandler === firstHandler) {
+                            this.groupsUpdateHandler = undefined;
+                            this.unsubscribeGroupsUpdate = undefined;
+                        }
+                    });
                 }
                 throw new KernelError('service/invalid-request', 'GroupsService bus on must return an unsubscribe function', {});
             }
@@ -2802,26 +2965,33 @@ export class GroupsService {
         // handler a dead handle strands is inert from
         // here on (the HB-899 discipline).
         this.participatingSyncGeneration += 1;
-        const unsubscribeParticipatingSync = this.unsubscribeParticipatingSync;
-        this.unsubscribeParticipatingSync = undefined;
-        settleUnsubscribe(unsubscribeParticipatingSync);
+        // fix1928: a false/null ack retains the handle for a
+        // retry (dispose again, or start's release attempt)
+        // instead of dropping it and stacking a second
+        // participating handler at restart.
+        this.releaseParticipatingSync();
         // HB-899 addenda 13/15: the generation moves before any
         // handle runs, so a handler whose release fails (dead
         // handle, bus without off()) is inert from here on and
         // a later start() cannot revive it.
         this.cacheSubscriptionGeneration += 1;
-        // HB-899 addendum 4: clear both handles before settling
-        // either, so teardown state is clean whatever a handle does.
-        const unsubscribeGroupsUpdate = this.unsubscribeGroupsUpdate;
-        this.unsubscribeGroupsUpdate = undefined;
-        const unsubscribeGroupParticipantsUpdate = this.unsubscribeGroupParticipantsUpdate;
-        this.unsubscribeGroupParticipantsUpdate = undefined;
+        // fix1929: each pair's fields clear only on a released
+        // verdict — a refused ack retains the pair so restart
+        // cannot stack over the leaked handlers.
         const groupsUpdateHandler = this.groupsUpdateHandler;
-        this.groupsUpdateHandler = undefined;
+        this.releaseCachePair('groups.update', groupsUpdateHandler, this.unsubscribeGroupsUpdate, () => {
+            if (this.groupsUpdateHandler === groupsUpdateHandler) {
+                this.groupsUpdateHandler = undefined;
+                this.unsubscribeGroupsUpdate = undefined;
+            }
+        });
         const groupParticipantsHandler = this.groupParticipantsHandler;
-        this.groupParticipantsHandler = undefined;
-        this.releaseCacheSubscription('groups.update', groupsUpdateHandler, unsubscribeGroupsUpdate);
-        this.releaseCacheSubscription('group-participants.update', groupParticipantsHandler, unsubscribeGroupParticipantsUpdate);
+        this.releaseCachePair('group-participants.update', groupParticipantsHandler, this.unsubscribeGroupParticipantsUpdate, () => {
+            if (this.groupParticipantsHandler === groupParticipantsHandler) {
+                this.groupParticipantsHandler = undefined;
+                this.unsubscribeGroupParticipantsUpdate = undefined;
+            }
+        });
         this.clearMetadataCache();
         this.metadataInFlight.clear();
         this.metadataFetchTicket.clear();
@@ -4405,8 +4575,12 @@ export class GroupsService {
                         }
                         continue;
                     }
+                    // HB-795 addendum 135 (fix1858): a new
+                    // record past the cap is skipped, not a
+                    // stop — a later duplicate still completes
+                    // its sparse first copy.
                     if (records.length >= MAX_APPROVAL_REQUESTS) {
-                        break;
+                        continue;
                     }
                     seenRecords.set(recordKey, record);
                     records.push(record);
@@ -4417,9 +4591,10 @@ export class GroupsService {
                 firstError ??= error;
                 continue;
             }
-            if (records.length >= MAX_APPROVAL_REQUESTS) {
-                break;
-            }
+            // HB-795 addendum 135 (fix1858): no cap break
+            // between containers either — duplicates in a
+            // later container still complete, bounded by
+            // the shared examined budget.
         }
         if (!sawRequests) {
             throw new KernelError('groups/invalid-response', 'approval requests response carried no membership_approval_requests node', {});
@@ -5293,13 +5468,19 @@ export class GroupsService {
                 // HB-982 addendum 108: junk-tag children
                 // spend the budget too.
                 groupsExamined += 1;
-                if (groupsExamined > MAX_PARTICIPATING_EXAMINE || groupsParsed >= MAX_PARTICIPATING_GROUPS) {
+                if (groupsExamined > MAX_PARTICIPATING_EXAMINE) {
                     // HB-795 addendum 54: the scan stopped
                     // before the container ended — absence
                     // from this answer proves nothing.
                     candidateComplete = false;
                     break;
                 }
+                // HB-795 addendum 136 (fix1860): the parsed cap
+                // no longer breaks the scan — it stops only
+                // new ids (judged after the duplicate check
+                // below), so a rich duplicate behind a full
+                // listing still completes its sparse first
+                // copy under the examined budget.
                 if (groupTag !== 'group') {
                     continue;
                 }
@@ -5365,6 +5546,13 @@ export class GroupsService {
                                 this.cacheMetadata(copyGroupMetadata(existing));
                             }
                         }
+                        continue;
+                    }
+                    if (groupsParsed >= MAX_PARTICIPATING_GROUPS) {
+                        // A new id past the cap: the listing is
+                        // truncated (absence proves nothing),
+                        // but the scan continues for duplicates.
+                        candidateComplete = false;
                         continue;
                     }
                     groupsParsed += 1;

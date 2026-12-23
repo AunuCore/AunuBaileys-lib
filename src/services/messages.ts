@@ -36,7 +36,7 @@
 //   spec Bagian 7 budget) and exhausted/permanent failures land in an
 //   observable bounded dead-letter list (Bagian 7).
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 import type { TypedBus } from '../bus/bus.js'
 import { ACK_DECLINED, type SessionPort } from '../client/client.js'
@@ -5180,6 +5180,24 @@ export class MessagesService implements DomainService {
 		}
 	})
 	/**
+	 * HB-609 addendum 158 (fix1939): the last message id
+	 * already counted into each channel's decrypt-failure
+	 * run — a redelivery of that same id is not new
+	 * divergence evidence and must not advance the run.
+	 * Bounded like the run itself; an evicted entry
+	 * degrades to counting that redelivery again.
+	 */
+	private readonly decryptStrikeLastId = new BoundedMap<string, string>({ maxEntries: RETRY_COUNT_LIMIT })
+	/**
+	 * HB-723 addendum 12 (fix1937): view-once-unavailable
+	 * notices already surfaced, per (chat, id, participant)
+	 * — a redelivered notice neither re-emits nor draws
+	 * another retry receipt. Bounded like the dedup map;
+	 * an evicted entry degrades to surfacing that notice
+	 * once more.
+	 */
+	private readonly viewOnceNoticeSeen = new BoundedMap<string, true>({ maxEntries: DEDUP_LIMIT })
+	/**
 	 * Consecutive MAC-failure counts per (chat, canonical
 	 * peer) channel (HB-609 addendum 79): the persistence
 	 * accounting for the validation-class MAC failures the
@@ -7753,6 +7771,25 @@ export class MessagesService implements DomainService {
 	 * no-session classification keeps its evidence);
 	 * structured errors keep their own code.
 	 */
+	/**
+	 * One send-path bundle injection with its ack judged
+	 * (HB-614 addendum 27, fix1900): a false/null answer is
+	 * the provider's definitive refusal — the bundle used to
+	 * count as landed, encrypt still found no session, and
+	 * the send dead-lettered as permanent no-session after
+	 * one attempt. It takes the throw path
+	 * (signal/session-init-failed, transient, so the retry
+	 * budget runs), exactly as the retry-receipt injection
+	 * already judges the same ack (fix1838); a void ack stays
+	 * a landed bundle.
+	 */
+	private async processPeerBundleAcked(what: string, peerId: string, bundle: PeerPreKeyBundle): Promise<void> {
+		const ack: unknown = await this.signalCall('session-init-failed', what, () => this.signal.processPeerBundle(peerId, bundle))
+		if (ack === false || ack === null) {
+			throw new SignalError('session-init-failed', `${what}: the signal provider answered no acknowledgement`)
+		}
+	}
+
 	private async signalCall<T>(code: string, what: string, call: () => Promise<T>): Promise<T> {
 		try {
 			// HB-981 addendum 3: the provider await is bounded
@@ -8368,12 +8405,12 @@ export class MessagesService implements DomainService {
 				// used to hang send() before the lock with
 				// no verdict; expiry takes the store-failure
 				// path below.
-				existing = await this.storeGetBounded(candidate, messageId)
+				existing = await this.storeGetBounded(candidate, messageId, true)
 				// A host store without getInbound falls back to
 				// get() here — the old, shadow-blind behaviour for
 				// colliding ids only; the inbound-only case still
 				// refuses through the !fromMe check below.
-				inbound = this.storeGetInboundFn !== undefined ? await this.storeGetInboundBounded(candidate, messageId) : existing
+				inbound = this.storeGetInboundFn !== undefined ? await this.storeGetInboundBounded(candidate, messageId, true) : existing
 			} catch (err) {
 				existing = undefined
 				inbound = undefined
@@ -10658,7 +10695,7 @@ export class MessagesService implements DomainService {
 		}
 
 		try {
-			await this.signalCall('session-init-failed', 'failed to process the fetched peer bundle', () => this.signal.processPeerBundle(peerId, bundle))
+			await this.processPeerBundleAcked('failed to process the fetched peer bundle', peerId, bundle)
 		} catch (err) {
 			// HB-1056 addendum 2: an identity-changed refusal
 			// on a fetched bundle is the reinstall signature —
@@ -10687,7 +10724,7 @@ export class MessagesService implements DomainService {
 			}
 
 			try {
-				await this.signalCall('session-init-failed', 'failed to process the fetched peer bundle', () => this.signal.processPeerBundle(peerId, bundle))
+				await this.processPeerBundleAcked('failed to process the fetched peer bundle', peerId, bundle)
 			} catch {
 				return 'failed'
 			}
@@ -10872,7 +10909,7 @@ export class MessagesService implements DomainService {
 				return undefined
 			}
 
-			await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
+			await this.processPeerBundleAcked('failed to process the supplied peer bundle', peerId, suppliedBundle)
 			disposedCheck()
 			try {
 				return await encryptOnce(peerId)
@@ -11051,7 +11088,17 @@ export class MessagesService implements DomainService {
 			// entry on schedule; each caller's best-effort
 			// catch judges the expiry exactly like a reset
 			// throw.
-			await this.signalCall('reset-peer-failed', 'failed to reset the peer session', () => this.signal.resetPeer(peerId))
+			const ack: unknown = await this.signalCall('reset-peer-failed', 'failed to reset the peer session', () => this.signal.resetPeer(peerId))
+			// HB-609 addendum 156 (fix1878): a false/null ack
+			// is the provider's definitive "not reset"
+			// verdict — it read as success, so the
+			// escalation issued its receipt and committed
+			// the series stamp over a session that still
+			// stood. It takes the throw path; a void ack
+			// stays lawful.
+			if (ack === false || ack === null) {
+				throw new SignalError('reset-peer-failed', 'failed to reset the peer session: the signal provider refused the reset', {})
+			}
 		})()
 		const tracked = run.then(
 			() => {
@@ -11950,7 +11997,7 @@ export class MessagesService implements DomainService {
 								})
 							}
 
-							await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, bundle))
+							await this.processPeerBundleAcked('failed to process the supplied peer bundle', peerId, bundle)
 							if (this.disposed || generations.some((generation) => generation !== this.generation)) {
 								throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
 									chatId: groupId
@@ -12066,7 +12113,7 @@ export class MessagesService implements DomainService {
 								})
 							}
 
-							await this.signalCall('session-init-failed', 'failed to process the supplied peer bundle', () => this.signal.processPeerBundle(peerId, suppliedBundle))
+							await this.processPeerBundleAcked('failed to process the supplied peer bundle', peerId, suppliedBundle)
 							if (this.disposed || generations.some((generation) => generation !== this.generation)) {
 								throw new KernelError('messages/disposed', 'the messages service was disposed during group distribution', {
 									chatId: groupId
@@ -14369,6 +14416,19 @@ export class MessagesService implements DomainService {
 					let candidatePlaintext: Uint8Array
 					try {
 						candidatePlaintext = await attemptEncDecrypt(candidateNode, candidateType)
+						// HB-609 addendum 157 (fix1918): a
+						// non-bytes answer is not a plaintext —
+						// feeding false/null/undefined into the
+						// proto parse took the parse-failure
+						// verdict (success accounting, no strike,
+						// no retry receipt) for a message that
+						// never decrypted. It takes the same
+						// decrypt-failed verdict a throwing
+						// provider earns; garbage bytes still
+						// take the parse verdict below.
+						if (!isBytesValue(candidatePlaintext)) {
+							throw new KernelError('signal/decrypt-failed', 'the decrypt provider answered no plaintext bytes', {})
+						}
 					} catch (candidateErr) {
 						lastEncFailure = candidateErr
 						verdictHidden = candidateHidden
@@ -14842,6 +14902,9 @@ export class MessagesService implements DomainService {
 			// canonical at this stanza's arrival.
 			for (const key of this.failureKeysFor(chatId, canonicalSenderJid, this.canonicalSessionPeerId(sender))) {
 				this.deleteDecryptFailureCount(key)
+				// fix1939: the broken run forgets its last
+				// counted id with it.
+				this.decryptStrikeLastId.delete(key)
 				// HB-609 addendum 79: the success breaks the
 				// MAC-persistence run on the same channel —
 				// transit corruption interleaved with
@@ -15066,7 +15129,7 @@ export class MessagesService implements DomainService {
 				// away permanently. Expiry takes the same
 				// commit-failed + ACK_DECLINED verdict as a
 				// provider throw.
-				await this.withServiceTimeout(
+				const distributionAck: unknown = await this.withServiceTimeout(
 					this.signal.processGroupDistribution(distribution.groupId, senderPeerId, distribution.distribution),
 					() =>
 						new KernelError('messages/distribution-timeout', `the group distribution processing did not settle within ${this.lockTimeoutMs}ms`, {
@@ -15075,6 +15138,19 @@ export class MessagesService implements DomainService {
 							timeoutMs: this.lockTimeoutMs
 						})
 				)
+				// HB-736 addendum 4 (fix1879): a false/null ack
+				// is the provider's definitive "not written"
+				// verdict — the stanza committed and receipted
+				// as if the sender-key chain had installed.
+				// It takes the transient throw path below
+				// (commit-failed record + declined ack); a
+				// void ack stays lawful.
+				if (distributionAck === false || distributionAck === null) {
+					throw new KernelError('messages/distribution-failed', 'the group distribution processing was refused by the signal provider', {
+						chatId,
+						id
+					})
+				}
 			} catch (err) {
 				// fix1362 (HB-736 addendum 2): a deterministic
 				// engine verdict — the same distribution bytes
@@ -15190,13 +15266,26 @@ export class MessagesService implements DomainService {
 				// only accepts shares from our own device,
 				// and this branch is where the sender was
 				// judged (fromSelf above).
-				await this.withServiceTimeout(this.portNoteAppStateSyncKeyShare(share.keys, { fromSelf }), () =>
+				const ack: unknown = await this.withServiceTimeout(this.portNoteAppStateSyncKeyShare(share.keys, { fromSelf }), () =>
 					new KernelError('messages/key-share-timeout', `the app-state key-share port did not settle within ${this.lockTimeoutMs}ms`, {
 						chatId: commitChatId,
 						id,
 						timeoutMs: this.lockTimeoutMs
 					})
 				)
+				// HB-676 addendum 190 (fix1916): a false/null
+				// ack is the port's definitive "keys not
+				// landed" verdict — discarding it committed
+				// the marker and acked the stanza, so the
+				// share was never re-offered. It takes the
+				// throw path below (commit-failed +
+				// ACK_DECLINED); a void ack stays lawful.
+				if (ack === false || ack === null) {
+					throw new KernelError('messages/commit-failed', 'the app-state key-share port refused the share', {
+						chatId: commitChatId,
+						id
+					})
+				}
 			} catch (err) {
 				this.commitFailedSet(this.uncommittedRecordKeyOf(commitChatId, canonicalSenderJid, id))
 				if (!this.disposed && handlerGeneration === this.generation) {
@@ -16002,6 +16091,14 @@ export class MessagesService implements DomainService {
 		// host lookup could match, and addressed the retry
 		// ask to one device instead of the chat.
 		const canonicalChatId = canonicalReceiptAddress(chatId)
+		// HB-723 addendum 13 (fix1938): a notice naming our
+		// own chat is a false attribution — it emitted an
+		// event for the self chat and addressed the retry
+		// receipt to ourselves.
+		if (this.isSelfAddress(canonicalChatId)) {
+			return
+		}
+
 		const participant = this.pinnedAttr(node, 'participant')
 		const key: { chatId: string; id: string; participant?: string } = { chatId: canonicalChatId, id }
 		// HB-723 addendum 6: a stated participant that fails
@@ -16028,8 +16125,26 @@ export class MessagesService implements DomainService {
 				return
 			}
 
-			key.participant = canonicalReceiptAddress(cleanParticipant)
+			// fix1938: ourselves as participant on a 1:1 peer
+			// chat is not a member attribution — the notice
+			// stands for the peer chat, unattributed.
+			const chatKind = classifyAddress(canonicalChatId)
+			if (!((chatKind === 'user-pn' || chatKind === 'user-lid') && this.isSelfAddress(cleanParticipant))) {
+				key.participant = canonicalReceiptAddress(cleanParticipant)
+			}
 		}
+
+		// fix1937: one notice per (chat, id, participant) —
+		// a redelivery (lost stanza ack, reconnect) used to
+		// re-emit and draw a fresh retry receipt every time,
+		// an unbounded amplification loop when the re-send
+		// stayed unavailable.
+		const noticeKey = `${canonicalChatId}\n${id}\n${key.participant ?? ''}`
+		if (this.viewOnceNoticeSeen.has(noticeKey)) {
+			return
+		}
+
+		this.viewOnceNoticeSeen.set(noticeKey, true)
 
 		const payload: { key: typeof key; timestamp?: number; pushName?: string } = { key }
 		const tRaw = this.pinnedAttr(node, 't')
@@ -17190,7 +17305,7 @@ export class MessagesService implements DomainService {
 		return this.withServiceTimeout(adoptThenable<{ value: unknown }>(boxedThenable), timeoutVerdict)
 	}
 
-	private async storeGet(chatId: string, id: string): Promise<StoredMessage | undefined> {
+	private async storeGet(chatId: string, id: string, failClosedOnFalseNull = false): Promise<StoredMessage | undefined> {
 		// HB-1043 addendum 13: the lookup races the service
 		// time bound — a store get that never settles used
 		// to hang the stanza past the core ack bound with
@@ -17205,6 +17320,20 @@ export class MessagesService implements DomainService {
 				timeoutMs: this.lockTimeoutMs
 			})
 		)).value
+		// HB-737 addendum 15 (fix1920): on the duplicate-id
+		// guard path a false/null load answer is a lookup
+		// failure, not an absence — the validator read it
+		// as no record and the fail-closed guard opened.
+		// Only the guard opts in; other callers keep the
+		// validator's general no-record verdict, and
+		// undefined stays a lawful absence everywhere.
+		if (failClosedOnFalseNull && (stored === false || stored === null)) {
+			throw new KernelError('messages/store-lookup-failed', `the store lookup for ${id} answered no record verdict`, {
+				chatId,
+				id
+			})
+		}
+
 		return this.validatedStoredRecord(stored, chatId, id)
 	}
 
@@ -17224,9 +17353,9 @@ export class MessagesService implements DomainService {
 	 * race, so a late settlement or rejection is consumed,
 	 * never orphaned.
 	 */
-	private async storeGetBounded(chatId: string, id: string): Promise<StoredMessage | undefined> {
+	private async storeGetBounded(chatId: string, id: string, failClosedOnFalseNull = false): Promise<StoredMessage | undefined> {
 		return this.withServiceTimeout(
-			this.storeGet(chatId, id),
+			this.storeGet(chatId, id, failClosedOnFalseNull),
 			() =>
 				new KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
 					chatId,
@@ -17237,9 +17366,9 @@ export class MessagesService implements DomainService {
 	}
 
 	/** The inbound lookup under the same bound (HB-1043 addendum 8): the duplicate-id guard and the read-receipt batch await it on the send path. */
-	private async storeGetInboundBounded(chatId: string, id: string): Promise<StoredMessage | undefined> {
+	private async storeGetInboundBounded(chatId: string, id: string, failClosedOnFalseNull = false): Promise<StoredMessage | undefined> {
 		return this.withServiceTimeout(
-			this.storeGetInbound(chatId, id),
+			this.storeGetInbound(chatId, id, failClosedOnFalseNull),
 			() =>
 				new KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
 					chatId,
@@ -17405,9 +17534,9 @@ export class MessagesService implements DomainService {
 	}
 
 	/** The inbound record, awaited, with the get() fallback for stores without getInbound (HB-910, HB-676 addendum 28). */
-	private async storeGetInbound(chatId: string, id: string): Promise<StoredMessage | undefined> {
+	private async storeGetInbound(chatId: string, id: string, failClosedOnFalseNull = false): Promise<StoredMessage | undefined> {
 		if (this.storeGetInboundFn === undefined) {
-			return this.storeGet(chatId, id)
+			return this.storeGet(chatId, id, failClosedOnFalseNull)
 		}
 
 		// HB-1043 addendum 13: bounded like storeGet — the
@@ -17420,6 +17549,16 @@ export class MessagesService implements DomainService {
 				timeoutMs: this.lockTimeoutMs
 			})
 		)).value
+		// HB-737 addendum 15 (fix1920): the inbound twin of
+		// the storeGet verdict above — a false/null load on
+		// the guard path is a lookup failure, not absence.
+		if (failClosedOnFalseNull && (stored === false || stored === null)) {
+			throw new KernelError('messages/store-lookup-failed', `the store lookup for ${id} answered no record verdict`, {
+				chatId,
+				id
+			})
+		}
+
 		return this.validatedStoredRecord(stored, chatId, id)
 	}
 
@@ -18094,8 +18233,20 @@ export class MessagesService implements DomainService {
 
 		let lastFailureCode: string | undefined
 		let attempted = 0
+		// HB-1038 addendum 18 (fix1877): identical copies
+		// open deterministically to the same verdict, so
+		// they spend only the examined budget, never the
+		// attempt cap — sixteen copies of one broken
+		// payload used to shadow the genuine seventeenth.
+		const seenCandidates = new Set<string>()
+		let examined = 0
 		for (const node of nodes) {
 			if (attempted >= MAX_BOT_MSMSG_CANDIDATES) {
+				break
+			}
+
+			examined += 1
+			if (examined > MAX_BOT_MSMSG_CANDIDATES * 8) {
 				break
 			}
 
@@ -18103,6 +18254,17 @@ export class MessagesService implements DomainService {
 				continue
 			}
 
+			const candidateKey = [
+				createHash('sha256').update(node.content).digest('hex'),
+				this.pinnedCleanAttr(node, 'botEditTargetId') ?? '',
+				this.pinnedCleanAttr(node, 'stanzaId') ?? '',
+				this.pinnedCleanAttr(node, 'metaTargetId') ?? ''
+			].join('\u0000')
+			if (seenCandidates.has(candidateKey)) {
+				continue
+			}
+
+			seenCandidates.add(candidateKey)
 			attempted += 1
 			// HB-698 addendum 24: disposal landing between
 			// candidates stops the walk without the emit,
@@ -19183,8 +19345,33 @@ export class MessagesService implements DomainService {
 		// HB-630 addendum 2: the run is read and written across
 		// every linked form — a link learned mid-run must not
 		// split one consecutive run into two counters.
+		// HB-609 addendum 158 (fix1939): a redelivery of the
+		// id already counted into this run carries no new
+		// divergence evidence — three redeliveries of one
+		// message used to reach the threshold and reset a
+		// healthy session exactly like three distinct
+		// failures. The failure event above still fires per
+		// redelivery, and a diverged-chain verdict still
+		// draws its retry receipt; the run does not advance
+		// and no escalation/recovery re-arms for the same id.
+		const strikeKeys = this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId)
+		if (strikeKeys.some((key) => this.decryptStrikeLastId.get(key) === id)) {
+			if (code === 'signal/decrypt-failed' && isDirectChatAddress(chatId)) {
+				await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId)
+			}
+
+			return
+		}
+
 		const failures = this.decryptFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1
 		this.setDecryptFailureRun(chatId, canonicalSenderJid, senderPeerId, failures)
+		for (const key of strikeKeys) {
+			if (key !== this.failureKeyOf(chatId, senderPeerId)) {
+				this.decryptStrikeLastId.delete(key)
+			}
+		}
+
+		this.decryptStrikeLastId.set(this.failureKeyOf(chatId, senderPeerId), id)
 		// Deterministic corrupt-key load failures (HB-609 addendum
 		// 37) escalate at the FIRST failure: the stored record will
 		// never load, so the usual threshold only burns more
@@ -22372,7 +22559,7 @@ export class MessagesService implements DomainService {
 				// path; the chain advances on the verdict
 				// while the race keeps the abandoned save
 				// subscribed.
-				await this.withServiceTimeout(
+				const ack: unknown = await this.withServiceTimeout(
 					Promise.resolve(this.signal.saveGroupSenderKeyHolders?.(groupId, snapshot)),
 					() =>
 						new SignalError('store-failed', `failed to persist the group sender-key holders: the save did not settle within ${this.lockTimeoutMs}ms`, {
@@ -22380,6 +22567,18 @@ export class MessagesService implements DomainService {
 							timeoutMs: this.lockTimeoutMs
 						})
 				)
+				// HB-1044 addendum 18 (fix1901): a false/null ack
+				// is the provider's definitive "not persisted"
+				// verdict — the group send used to resolve over a
+				// departure baseline a restart would lose. It
+				// takes the throw path below (store-failed,
+				// fail-closed); a void ack stays lawful, as does
+				// the no-surface stand-in's undefined.
+				if (ack === false || ack === null) {
+					throw new SignalError('store-failed', 'failed to persist the group sender-key holders: the save was refused', {
+						chatId: groupId
+					})
+				}
 			} catch (err) {
 				// HB-1044 addendum 5: the provider is a host
 				// surface, and a raw throw from its save used
@@ -23155,7 +23354,12 @@ export class MessagesService implements DomainService {
 	 */
 	private parseRetryReceiptBundle(node: BinaryNode): PeerPreKeyBundle | undefined {
 		try {
-			const children = nodeChildrenByTag(node, BUNDLE_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED)
+			// HB-982 addendum 218 (fix1881): identical
+			// <registration> copies dedupe during
+			// collection like the <keys> level, so they
+			// cannot fill the cap ahead of the <keys>
+			// behind them.
+			const children = nodeChildrenByTag(node, BUNDLE_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED, (child) => bundleChildKey(child))
 			// HB-609 addendum 46: same-tag candidates are tried
 			// in order until one parses whole — a malformed
 			// first <keys> (or <registration>, <identity>,
@@ -23265,7 +23469,11 @@ export class MessagesService implements DomainService {
 
 		let signedPreKey: PeerPreKeyBundle['signedPreKey'] | undefined
 		for (const skeyNode of keysChildren.filter((child) => child.tag === 'skey')) {
-			const skeyChildren = nodeChildrenByTag(skeyNode, BUNDLE_SKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED)
+			// HB-982 addendum 217 (fix1880): identical <id>
+			// copies dedupe during collection like the
+			// <keys> level, so they cannot fill the cap
+			// ahead of the <value>/<signature> behind them.
+			const skeyChildren = nodeChildrenByTag(skeyNode, BUNDLE_SKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED, (child) => bundleChildKey(child))
 			const skeyId = firstValidId(skeyChildren)
 			const skeyPublic = firstValidKeyValue(skeyChildren)
 			let skeySignature: Uint8Array | undefined
@@ -23314,7 +23522,7 @@ export class MessagesService implements DomainService {
 		if (prekeyCandidates.length > 0) {
 			let oneTimePreKey: PeerPreKeyBundle['oneTimePreKey']
 			for (const prekeyNode of prekeyCandidates) {
-				const prekeyChildren = nodeChildrenByTag(prekeyNode, BUNDLE_PREKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED)
+				const prekeyChildren = nodeChildrenByTag(prekeyNode, BUNDLE_PREKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED, (child) => bundleChildKey(child))
 				const prekeyId = firstValidId(prekeyChildren)
 				const prekeyPublic = firstValidKeyValue(prekeyChildren)
 				if (prekeyId !== undefined && prekeyPublic !== undefined) {
@@ -24072,7 +24280,7 @@ export class MessagesService implements DomainService {
 		const type = this.readReceiptsPrivacy !== undefined && this.readReceiptsPrivacy !== 'all' ? 'read-self' : 'read'
 		const isGroupChat = classifyAddress(boundChatId) === 'group'
 		const isBroadcastChat = classifyAddress(boundChatId) === 'broadcast'
-		const sendOne = (id: string, stored: StoredMessage): boolean => {
+		const sendOne = (id: string, stored: StoredMessage): boolean | Promise<boolean> => {
 			// A group read receipt names the message's author in
 			// `participant` (HB-696) — one receipt stanza carries one
 			// participant, and the delivery receipts this service
@@ -24114,18 +24322,50 @@ export class MessagesService implements DomainService {
 				// thenable never ran.
 				const pinned = pinnedThenableOf(result)
 				if (pinned !== undefined) {
-					settleThenable(pinned, undefined, (err: unknown) => {
-						// HB-698 addendum 44: a settle landing
-						// after dispose() must not speak on
-						// the shared bus — the disposed
-						// check addendum 17 added stops the
-						// batch before sendOne, but this
-						// callback (and the sync catch
-						// below) emitted unguarded.
-						if (!generationStale()) {
-							this.busEmit('messages.receipt-failed', { chatId: boundChatId, id, code: errorCodeOf(err) })
+					// HB-676 addendum 191 (fix1917): an async
+					// false/null resolution is the port refusing
+					// the receipt, not taking it — it used to
+					// count as sent with no receipt-failed. The
+					// verdict defers the count: sendOne answers
+					// a promise the batch awaits, and a refused
+					// ack emits receipt-failed and does not
+					// count, exactly like a rejection; a void
+					// resolution still counts.
+					return adoptThenable(pinned).then(
+						(ack: unknown): boolean => {
+							if (ack === false || ack === null) {
+								if (!generationStale()) {
+									this.busEmit('messages.receipt-failed', {
+										chatId: boundChatId,
+										id,
+										code: errorCodeOf(new TransportError('send-failed', 'the send port answered no acknowledgement for the read receipt'))
+									})
+								}
+
+								return false
+							}
+
+							return true
+						},
+						(err: unknown): boolean => {
+							// HB-698 addendum 44: a settle landing
+							// after dispose() must not speak on
+							// the shared bus.
+							if (!generationStale()) {
+								this.busEmit('messages.receipt-failed', { chatId: boundChatId, id, code: errorCodeOf(err) })
+							}
+
+							return false
 						}
-					})
+					)
+				}
+
+				// HB-676 addendum 191 (fix1917): the synchronous
+				// false/null ack takes the same failure path
+				// as a throw (the catch below), never the
+				// count.
+				if (result === false || result === null) {
+					throw new TransportError('send-failed', 'the send port answered no acknowledgement for the read receipt')
 				}
 			} catch (err) {
 				if (!generationStale()) {
@@ -24182,10 +24422,19 @@ export class MessagesService implements DomainService {
 		}
 
 		let sent = 0
+		// HB-676 addendum 191 (fix1917): receipts whose ack
+		// settles asynchronously defer their count — the
+		// batch answers a promise when any send is still
+		// unjudged, so a refused async ack never counts.
+		const pendingSends: Promise<boolean>[] = []
+		const settledCount = (baseCount: number, pending: readonly Promise<boolean>[]): number | Promise<number> =>
+			pending.length === 0
+				? baseCount
+				: Promise.all(pending).then((results) => baseCount + results.filter((landed) => landed).length)
 		for (let index = 0; index < snapshotIds.length; index++) {
 			const id = snapshotIds[index] as string
 			if (generationStale()) {
-				return sent
+				return settledCount(sent, pendingSends)
 			}
 			// The store lookup is guarded per id (HB-703 addendum 1 /
 			// HB-760): a host store whose get() throws used to abort
@@ -24249,9 +24498,10 @@ export class MessagesService implements DomainService {
 				const firstPending = pending
 				const firstIndex = index
 				const sentSoFar = sent
+				const pendingSoFar = [...pendingSends]
 				const recordSoFar = record
 				return (async (): Promise<number> => {
-					let total = sentSoFar
+					let total = sentSoFar + (await Promise.all(pendingSoFar)).filter((landed) => landed).length
 					for (let rest = firstIndex; rest < snapshotIds.length; rest++) {
 						const restId = snapshotIds[rest] as string
 						if (generationStale()) {
@@ -24316,7 +24566,7 @@ export class MessagesService implements DomainService {
 							return total
 						}
 
-						if (!generationStale() && restRecord !== undefined && restRecord.fromMe === false && sendOne(restId, restRecord)) {
+						if (!generationStale() && restRecord !== undefined && restRecord.fromMe === false && (await sendOne(restId, restRecord))) {
 							total += 1
 						}
 					}
@@ -24325,12 +24575,17 @@ export class MessagesService implements DomainService {
 				})()
 			}
 
-			if (!generationStale() && record !== undefined && record.fromMe === false && sendOne(id, record)) {
-				sent += 1
+			if (!generationStale() && record !== undefined && record.fromMe === false) {
+				const outcome = sendOne(id, record)
+				if (outcome === true) {
+					sent += 1
+				} else if (outcome !== false) {
+					pendingSends.push(outcome)
+				}
 			}
 		}
 
-		return sent
+		return settledCount(sent, pendingSends)
 	}
 
 	// ---- internals -----------------------------------------------------------------

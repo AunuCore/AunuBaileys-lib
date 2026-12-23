@@ -258,7 +258,15 @@ export const sendRichMenu = async (sender, jid, spec) => {
     }
     const built = buildRichMenu(spec);
     reqSendTarget(jid);
-    await send.call(sender, jid, built.content);
+    const ack = await send.call(sender, jid, built.content);
+    // HB-676 addendum 192 (fix1919): a false/null ack is
+    // the sender's definitive "not sent" verdict —
+    // discarding it resolved the built menu as delivered.
+    // It refuses structured so the host can retry; a void
+    // or object ack stays lawful.
+    if (ack === false || ack === null) {
+        fail('rich-menu-send-failed', 'the rich menu sender refused the send');
+    }
     return built;
 };
 //# sourceMappingURL=rich-menu.js.map

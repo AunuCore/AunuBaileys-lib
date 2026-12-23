@@ -9,6 +9,8 @@ export declare class ClientEventBridge implements DomainService {
     private readonly subs;
     /** True only while start() has committed; handlers of a retained (leaked) subscription stay inert while false. */
     private active;
+    /** Handles whose async release ack has not settled yet (fix1923). */
+    private readonly pendingReleases;
     /**
      * The service-bus emit snapshot bound once at construction
      * (HB-676 addendum 98): handlers used to read a fresh `emit`

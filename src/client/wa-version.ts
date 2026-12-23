@@ -658,7 +658,11 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
 	}
 
 	return {
-		fetchImpl: fetchImplOption ?? ((url, init) => fetch(url, init) as Promise<WaVersionFetchResponse>),
+		// HB-775 addendum 28 (fix1894): fetchImpl binds to the
+		// host options at snapshot — a method keeping state on
+		// `this` (the options) used to throw on an undefined
+		// receiver and silently fall back to the bundled floor.
+		fetchImpl: fetchImplOption !== undefined ? fetchImplOption.bind(opts) : (url, init) => fetch(url, init) as Promise<WaVersionFetchResponse>,
 		timeoutMs: timeoutMsOption ?? DEFAULT_FETCH_TIMEOUT_MS
 	}
 }
@@ -989,8 +993,12 @@ export const createConnectVersionResolver = (options: ConnectVersionResolverOpti
 			memory = text
 		}
 	}
+	// HB-775 addendum 29 (fix1895): fetchLatest binds to the
+	// resolver options at snapshot — a method keeping state on
+	// `this` (the options) used to throw in the wrapper below
+	// and silently resolve to the bundled floor.
 	const fetchLatestRaw: FetchLatestVersion =
-		fetchLatestOption ??
+		(fetchLatestOption !== undefined ? fetchLatestOption.bind(opts) : undefined) ??
 		(async () => {
 			const latest = await fetchLatestWaVersion()
 			return latest.version

@@ -565,7 +565,11 @@ const resolveFetchOptions = (options) => {
         throw new errors_js_1.SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${(0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(timeoutMsOption), 512)}`);
     }
     return {
-        fetchImpl: fetchImplOption ?? ((url, init) => fetch(url, init)),
+        // HB-775 addendum 28 (fix1894): fetchImpl binds to the
+        // host options at snapshot — a method keeping state on
+        // `this` (the options) used to throw on an undefined
+        // receiver and silently fall back to the bundled floor.
+        fetchImpl: fetchImplOption !== undefined ? fetchImplOption.bind(opts) : (url, init) => fetch(url, init),
         timeoutMs: timeoutMsOption ?? DEFAULT_FETCH_TIMEOUT_MS
     };
 };
@@ -867,7 +871,11 @@ const createConnectVersionResolver = (options = {}) => {
             memory = text;
         }
     };
-    const fetchLatestRaw = fetchLatestOption ??
+    // HB-775 addendum 29 (fix1895): fetchLatest binds to the
+    // resolver options at snapshot — a method keeping state on
+    // `this` (the options) used to throw in the wrapper below
+    // and silently resolve to the bundled floor.
+    const fetchLatestRaw = (fetchLatestOption !== undefined ? fetchLatestOption.bind(opts) : undefined) ??
         (async () => {
             const latest = await (0, exports.fetchLatestWaVersion)();
             return latest.version;

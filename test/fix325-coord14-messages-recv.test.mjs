@@ -349,9 +349,15 @@ test('item 392: a read receipt port settle after dispose emits no receipt-failed
 	const { port, events, service } = makeStubService({}, (signal) => new GatedReceiptPort(signal, A_JID))
 	port.inject(incomingTextNode(B_JID, 'IN-1'))
 	await waitFor(() => events.upserts.some((m) => m.id === 'IN-1'), 'inbound message commits')
-	assert.equal(service.readMessages(B_JID, ['IN-1']), 1, 'the read receipt handoff counts as sent')
+	// Batch 3.1.2 amendment (fix1917): the count defers into a
+	// Promise<number> until the port ack is judged — the gated
+	// handoff no longer counts as sent up front, and its late
+	// rejection settles the count at 0, still silently.
+	const pending = service.readMessages(B_JID, ['IN-1'])
+	assert.ok(pending instanceof Promise, 'an unjudged ack defers the count')
 	service.dispose()
 	rejectReceipt(new Error('port boom after dispose'))
+	assert.equal(await pending, 0, 'the refused ack does not count')
 	await settle()
 	assert.equal(events.receiptFailed.length, 0, 'the late port rejection settles silently after dispose')
 })

@@ -198,4 +198,58 @@ export const settleThenable = (result) => {
         // boundary owns no caller to report it to.
     }
 };
+export const judgeAck = (result, onAsync) => {
+    if (result === false || result === null) {
+        return 'refused';
+    }
+    let then;
+    try {
+        then = readThen(result);
+    }
+    catch {
+        return 'released';
+    }
+    if (then === undefined) {
+        return 'released';
+    }
+    let syncVerdict;
+    let callbackFired = false;
+    let settledSync = false;
+    let returned;
+    try {
+        returned = then.call(result, (value) => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            settleReturned(value);
+            const verdict = value === false || value === null ? 'refused' : 'released';
+            if (!settledSync) {
+                syncVerdict = verdict;
+            }
+            else {
+                onAsync(verdict);
+            }
+        }, () => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            if (!settledSync) {
+                syncVerdict = 'rejected';
+            }
+            else {
+                onAsync('rejected');
+            }
+        });
+    }
+    catch {
+        if (!callbackFired) {
+            return 'rejected';
+        }
+    }
+    settleReturned(returned);
+    settledSync = true;
+    return syncVerdict ?? 'pending';
+};
 //# sourceMappingURL=thenable.js.map

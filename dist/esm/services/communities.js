@@ -1246,10 +1246,11 @@ const copyCommunityMetadata = (metadata) => ({
  * Complete a bulk community record from a duplicate copy
  * (HB-795 addendum 68, mirroring the group bulk pass):
  * the first copy wins every field it stated, fields it
- * left unstated complete from the later copy. Boolean
- * settings and the numeric size carry defaults
- * indistinguishable from stated values, so they stay
- * first-stated. Returns the participants added, so the
+ * left unstated complete from the later copy. A boolean
+ * true is a stated child presence and a false is its
+ * absence (HB-795 addendum 140, fix1864), so a true
+ * completes a sparse false; the numeric size keeps its
+ * first-stated default. Returns the participants added, so the
  * caller spends the shared budget only on roster
  * actually completed.
  */
@@ -1265,6 +1266,12 @@ const completeCommunityMetadataFrom = (target, source, roster) => {
     if (target.subject === '' && source.subject !== '') {
         target.subject = source.subject;
     }
+    // HB-795 addendum 140 (fix1864): true is presence the
+    // parser stated from a child tag, false is absence.
+    target.announce ||= source.announce;
+    target.restrict ||= source.restrict;
+    target.joinApprovalMode ||= source.joinApprovalMode;
+    target.isCommunity ||= source.isCommunity;
     // fix1306: the group completion's pairing discipline —
     // paired fields complete only as their stated unit.
     const pairedPn = (pnCandidate, author) => pnCandidate !== undefined && author !== undefined && classifyAddress(author) === 'user-pn' && pnCandidate.split('@')[0] !== author.split('@')[0]
@@ -1819,14 +1826,43 @@ export class CommunitiesService {
             this.bumpCommunityWriteSeq(id);
             const fresh = this.communityFreshRecords.get(id);
             if (fresh !== undefined) {
+                // HB-795 addendum 138 (fix1862): a subject or
+                // description replaced without attribution
+                // must not keep the old author/stamp — the
+                // fresh copy paired the new text with an
+                // attribution nobody stated for it. The
+                // announce/restrict settings sync like
+                // joinApprovalMode below; without them a
+                // stale bulk revived the pre-setting values.
                 if (typeof update['subject'] === 'string') {
+                    if (update['subject'] !== fresh.subject && update['subjectAuthor'] === undefined) {
+                        delete fresh.subjectAuthor;
+                        delete fresh.subjectAuthorPn;
+                        delete fresh.subjectAuthorUsername;
+                        delete fresh.subjectSetAt;
+                    }
                     fresh.subject = update['subject'];
                 }
-                if (update['description'] === null) {
-                    delete fresh.description;
+                if (update['description'] === null || typeof update['description'] === 'string') {
+                    const nextDescription = update['description'] === null ? undefined : update['description'];
+                    if (nextDescription !== fresh.description && update['descriptionAuthor'] === undefined) {
+                        delete fresh.descriptionAuthor;
+                        delete fresh.descriptionAuthorPn;
+                        delete fresh.descriptionAuthorUsername;
+                        delete fresh.descriptionSetAt;
+                    }
+                    if (nextDescription === undefined) {
+                        delete fresh.description;
+                    }
+                    else {
+                        fresh.description = nextDescription;
+                    }
                 }
-                else if (typeof update['description'] === 'string') {
-                    fresh.description = update['description'];
+                if (typeof update['announce'] === 'boolean') {
+                    fresh.announce = update['announce'];
+                }
+                if (typeof update['restrict'] === 'boolean') {
+                    fresh.restrict = update['restrict'];
                 }
                 if (typeof update['descriptionId'] === 'string') {
                     fresh.descriptionId = update['descriptionId'];
@@ -2333,6 +2369,11 @@ export class CommunitiesService {
         if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
             this.bumpCommunityWriteSeq(communityId);
             this.communityFreshRecords.delete(communityId);
+            // HB-795 addendum 139 (fix1863): the departure is
+            // already announced here — leaving the id in the
+            // seen set made the next complete bulk announce
+            // the same remove a second time.
+            this.seenCommunityIds.delete(communityId);
         }
         this.emitEvent('group-participants.update', { id: communityId, action: 'remove' }, epochAtSend);
     }
@@ -2407,8 +2448,12 @@ export class CommunitiesService {
                         }
                         continue;
                     }
+                    // HB-795 addendum 135 (fix1858): a new
+                    // record past the cap is skipped, not a
+                    // stop — a later duplicate still completes
+                    // its sparse first copy.
                     if (records.length >= MAX_APPROVAL_REQUESTS) {
-                        break;
+                        continue;
                     }
                     seenRecords.set(recordKey, record);
                     records.push(record);
@@ -2419,9 +2464,10 @@ export class CommunitiesService {
                 firstError ??= error;
                 continue;
             }
-            if (records.length >= MAX_APPROVAL_REQUESTS) {
-                break;
-            }
+            // HB-795 addendum 135 (fix1858): no cap break
+            // between containers either — duplicates in a
+            // later container still complete, bounded by
+            // the shared examined budget.
         }
         if (!sawRequests) {
             throw new KernelError('communities/invalid-response', 'approval requests response carried no membership_approval_requests node', {});
@@ -3112,6 +3158,12 @@ export class CommunitiesService {
         const rosterTruncatedById = new Map();
         let participantBudget = MAX_TOTAL_PARTICIPANTS;
         let communitiesParsed = 0;
+        // HB-982 addendum 216 (fix1859): the examined budget
+        // spans every candidate container — it used to reset
+        // per container, so N junk containers forced
+        // N x (MAX_COMMUNITY_EXAMINE + 1) reads in one answer
+        // while every other budget was already shared.
+        let communitiesExamined = 0;
         // HB-795 addendum 72: whether any community element
         // was seen at all — the zero-parse verdict below
         // distinguishes an unreadable list from a lawful
@@ -3145,19 +3197,24 @@ export class CommunitiesService {
             // communities — capping the raw scan first let 2048
             // malformed entries shadow a valid community behind
             // them. A separate examined budget bounds the scan.
-            let communitiesExamined = 0;
             let candidateComplete = true;
             for (const { tag: communityTag, node: communityNode } of iterateChildren(communitiesNode)) {
                 // HB-982 addendum 108: junk-tag children
                 // spend the budget too.
                 communitiesExamined += 1;
-                if (communitiesExamined > MAX_COMMUNITY_EXAMINE || communitiesParsed >= MAX_COMMUNITIES) {
+                if (communitiesExamined > MAX_COMMUNITY_EXAMINE) {
                     // HB-795 addendum 60: the scan stopped
                     // before the container ended — absence
                     // from this answer proves nothing.
                     candidateComplete = false;
                     break;
                 }
+                // HB-795 addendum 137 (fix1861): the parsed cap
+                // no longer breaks the scan — it stops only
+                // new ids (judged after the duplicate check
+                // below), so a rich duplicate behind a full
+                // listing still completes its sparse first
+                // copy under the examined budget.
                 if (communityTag !== 'community') {
                     continue;
                 }
@@ -3221,6 +3278,13 @@ export class CommunitiesService {
                                 this.storeFreshCommunityRecord(existing);
                             }
                         }
+                        continue;
+                    }
+                    if (communitiesParsed >= MAX_COMMUNITIES) {
+                        // A new id past the cap: the listing is
+                        // truncated (absence proves nothing),
+                        // but the scan continues for duplicates.
+                        candidateComplete = false;
                         continue;
                     }
                     seenIds.add(metadata.id);

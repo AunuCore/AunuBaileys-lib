@@ -1766,6 +1766,22 @@ export class NewsletterService implements DomainService {
 		}
 	}
 
+	/**
+	 * HB-1015 addendum 74 (fix1921): one mutation Mex call
+	 * with its payload judged — a false/null payload is a
+	 * mutation that definitively did not land, yet the six
+	 * mutation callers discarded it and emitted success.
+	 * It refuses as an invalid response before any emit;
+	 * read callers keep queryMex directly, where a null
+	 * payload may be a lawful answer their parsers judge.
+	 */
+	private async queryMexMutation(variables: Record<string, unknown>, queryId: string, dataPath: string): Promise<void> {
+		const payload: unknown = await this.iq.queryMex<unknown>(variables, queryId, dataPath)
+		if (payload === false || payload === null) {
+			throw new KernelError('service/invalid-response', `mex mutation answered no payload at "${dataPath}"`, { dataPath })
+		}
+	}
+
 	private emitEvent<K extends keyof ServiceEventMap>(event: K, payload: ServiceEventMap[K], epochAtSend: number): void {
 		// HB-631 addendum 6: no emit leaves a disposed
 		// service — including an emit after an await whose
@@ -2099,7 +2115,7 @@ export class NewsletterService implements DomainService {
 		// HB-961: same unguarded newsletter_id as followNewsletter below.
 		const channelJid = canonicalNewsletterJid(jid, 'deleteNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.delete, DATA_PATHS.delete)
+		await this.queryMexMutation({ newsletter_id: channelJid }, QUERY_IDS.delete, DATA_PATHS.delete)
 		this.emitEvent('newsletter.status', { jid: channelJid, status: 'deleted' }, epochAtSend)
 	}
 
@@ -2283,7 +2299,18 @@ export class NewsletterService implements DomainService {
 		// dropping the inter-action pacing the host asked for.
 		const delayMs =
 			delayOption === undefined ? NEWSLETTER_BATCH_DEFAULT_DELAY_MS : Math.min(Math.trunc(delayOption), MAX_TIMER_MS)
-		const sleep = sleepOption ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)))
+		// HB-775 addendum 21 (fix1845): bind the host sleep to
+		// the options it was read from — a method sleep keeping
+		// pacing state on `this` ran with an undefined receiver
+		// and failed one channel per batch.
+		let boundSleep: ((ms: number) => Promise<void>) | undefined
+		try {
+			boundSleep = sleepOption === undefined ? undefined : sleepOption.bind(options)
+		} catch {
+			throw new KernelError('service/invalid-request', 'newsletterBatchAction sleep could not be bound to its options', {})
+		}
+
+		const sleep = boundSleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)))
 		const runOne = async (jid: string): Promise<void> => {
 			switch (action) {
 				case 'follow':
@@ -2435,7 +2462,7 @@ export class NewsletterService implements DomainService {
 			}
 		}
 
-		await this.iq.queryMex(
+		await this.queryMexMutation(
 			{ newsletter_id: channelJid, updates: { ...updates, settings: null } },
 			QUERY_IDS.updateMetadata,
 			DATA_PATHS.update
@@ -2503,7 +2530,7 @@ export class NewsletterService implements DomainService {
 		// for a channel that was never named.
 		const channelJid = canonicalNewsletterJid(jid, 'followNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.follow, DATA_PATHS.follow)
+		await this.queryMexMutation({ newsletter_id: channelJid }, QUERY_IDS.follow, DATA_PATHS.follow)
 		this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'follow' }, epochAtSend)
 	}
 
@@ -2514,7 +2541,7 @@ export class NewsletterService implements DomainService {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
 		const channelJid = canonicalNewsletterJid(jid, 'unfollowNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow)
+		await this.queryMexMutation({ newsletter_id: channelJid }, QUERY_IDS.unfollow, DATA_PATHS.unfollow)
 		this.emitEvent('newsletter-participants.update', { jid: channelJid, action: 'unfollow' }, epochAtSend)
 	}
 
@@ -2525,7 +2552,7 @@ export class NewsletterService implements DomainService {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
 		const channelJid = canonicalNewsletterJid(jid, 'muteNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.mute, DATA_PATHS.mute)
+		await this.queryMexMutation({ newsletter_id: channelJid }, QUERY_IDS.mute, DATA_PATHS.mute)
 		// HB-669: every other channel state mutation in this class
 		// emits after the Mex call succeeds; mute must too, so stores
 		// tracking muteState do not keep the stale value.
@@ -2539,7 +2566,7 @@ export class NewsletterService implements DomainService {
 		// HB-961: same unguarded newsletter_id as followNewsletter above.
 		const channelJid = canonicalNewsletterJid(jid, 'unmuteNewsletter requires a channel JID')
 
-		await this.iq.queryMex({ newsletter_id: channelJid }, QUERY_IDS.unmute, DATA_PATHS.unmute)
+		await this.queryMexMutation({ newsletter_id: channelJid }, QUERY_IDS.unmute, DATA_PATHS.unmute)
 		this.emitEvent('newsletter-settings.update', { jid: channelJid, settings: { muteState: 'OFF' } }, epochAtSend)
 	}
 
@@ -2700,7 +2727,25 @@ export class NewsletterService implements DomainService {
 			throw new KernelError('iq/query-failed', 'the session port threw when a newsletter message was sent', {})
 		}
 
-		return adoptThenable(result)
+		const answer: unknown = await adoptThenable(result)
+		// HB-676 addendum 167 (fix1844): a false/null (or any
+		// non-node) answer is the port's definitive "not sent"
+		// verdict — assertIqOk alone found no error child in
+		// it and the react/edit/revoke resolved as landed.
+		// Judge the shape like requireIqResult does for iq
+		// answers, before the callers' error-child check.
+		let tag: unknown
+		try {
+			tag = answer !== null && typeof answer === 'object' ? (answer as BinaryNode).tag : undefined
+		} catch {
+			tag = undefined
+		}
+
+		if (answer === null || typeof answer !== 'object' || typeof tag !== 'string' || tag.length === 0) {
+			throw new KernelError('iq/invalid-response', 'newsletter message send received no usable response node', {})
+		}
+
+		return answer as BinaryNode
 	}
 
 	/** Parse the message refs of one message_updates answer (shared by fetchMessages and fetchUpdates). */

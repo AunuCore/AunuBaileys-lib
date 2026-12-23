@@ -11,7 +11,7 @@
 // value as well, so no part of a foreign thenable can orphan a
 // rejection at an awaited or fire-and-forget boundary.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.settleThenable = exports.adoptThenable = void 0;
+exports.judgeAck = exports.settleThenable = exports.adoptThenable = void 0;
 /**
  * HB-676 addendum 81: read a value's `then` exactly once into
  * a local. Testing thenability and then reading `.then`
@@ -203,4 +203,59 @@ const settleThenable = (result) => {
     }
 };
 exports.settleThenable = settleThenable;
+const judgeAck = (result, onAsync) => {
+    if (result === false || result === null) {
+        return 'refused';
+    }
+    let then;
+    try {
+        then = readThen(result);
+    }
+    catch {
+        return 'released';
+    }
+    if (then === undefined) {
+        return 'released';
+    }
+    let syncVerdict;
+    let callbackFired = false;
+    let settledSync = false;
+    let returned;
+    try {
+        returned = then.call(result, (value) => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            settleReturned(value);
+            const verdict = value === false || value === null ? 'refused' : 'released';
+            if (!settledSync) {
+                syncVerdict = verdict;
+            }
+            else {
+                onAsync(verdict);
+            }
+        }, () => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            if (!settledSync) {
+                syncVerdict = 'rejected';
+            }
+            else {
+                onAsync('rejected');
+            }
+        });
+    }
+    catch {
+        if (!callbackFired) {
+            return 'rejected';
+        }
+    }
+    settleReturned(returned);
+    settledSync = true;
+    return syncVerdict ?? 'pending';
+};
+exports.judgeAck = judgeAck;
 //# sourceMappingURL=thenable.js.map

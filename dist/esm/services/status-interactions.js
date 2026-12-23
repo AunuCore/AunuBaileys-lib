@@ -323,7 +323,15 @@ export const makeUserStatusInteractor = (port) => {
             // adopted and awaited, and a non-structured
             // failure takes this surface's send-failed verdict.
             try {
-                await adoptThenable(pinnedSendNode.call(port, node));
+                const ack = await adoptThenable(pinnedSendNode.call(port, node));
+                // HB-676 addendum 176 (fix1883): a false/null ack
+                // is the port's definitive "not sent" verdict —
+                // the view receipt used to resolve as handed off.
+                // It takes the throw path below; a void ack stays
+                // lawful.
+                if (ack === false || ack === null) {
+                    return fail('send-failed', 'the status view handoff to the session port was refused');
+                }
             }
             catch (error) {
                 if (isKernelErrorValue(error)) {

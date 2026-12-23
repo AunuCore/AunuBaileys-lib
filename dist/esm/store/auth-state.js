@@ -1943,12 +1943,37 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
     const writeTracker = shared.writeTracker;
     let storeDrain;
     if (isLiveFunction(drainSlot)) {
-        storeDrain = () => adoptThenable(drainSlot.call(store)).then(() => undefined);
+        storeDrain = async () => {
+            const ack = await adoptThenable(drainSlot.call(store));
+            // HB-1015 addendum 59 (fix1873): a false/null
+            // drain ack is the host store's definitive
+            // "not drained" verdict — the chain and
+            // clearAll advanced as if the inner landing
+            // had been waited out, and the late write
+            // resurrected a cleared record. A void ack
+            // stays lawful.
+            if (ack === false || ack === null) {
+                fail('drain-failed', 'the auth-state backend drain answered no acknowledgement', { operation: 'drainBackendWrites' });
+            }
+        };
     }
     const trackedWrite = (result) => {
         if (storeDrain !== undefined) {
             const drain = storeDrain;
-            trackBackendWrite(writeTracker, result.then(() => drain(), () => drain()));
+            // HB-1015 addendum 59 (fix1873): a drain failure
+            // is recorded for the next drainWrites verdict
+            // instead of dying in the tracker — the chain
+            // tail / clearAll awaiting that drain is where
+            // the verdict belongs.
+            const drained = result.then(() => drain(), () => drain());
+            trackBackendWrite(writeTracker, drained.then(() => undefined, (error) => {
+                // One pending verdict at a time: a
+                // clear that meets it fails once and
+                // its retry sweeps whatever landed.
+                if (shared.drainFailures.length === 0) {
+                    shared.drainFailures.push(error);
+                }
+            }));
         }
     };
     // HB-1043 addendum 24: a drain waits real settlement,
@@ -1991,8 +2016,20 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
         listForTrim: typeof listForTrim === 'function'
             ? (prefix, accept) => callBackend('listForTrim', () => listForTrim.call(store, prefix, accept), backendTimeoutMs)
             : undefined,
-        drainWrites: async () => {
+        drainWrites: async (deliverFailure = true) => {
             await Promise.race([drainBackendWrites(writeTracker), shared.drainReleased]);
+            // HB-1015 addendum 59 (fix1873): deliver the
+            // recorded drain failure to a verdict-bearing
+            // drain (clearAll / creds clear). A chain
+            // tail's drain only waits — rejecting the
+            // tail would orphan the verdict in the tail
+            // map and poison the next queued save.
+            if (deliverFailure) {
+                const failure = shared.drainFailures.shift();
+                if (failure !== undefined) {
+                    throw failure;
+                }
+            }
         },
         releaseWrites: () => {
             shared.releaseDrain();
@@ -2124,6 +2161,7 @@ const sharedChainsFor = (store, namespace) => {
             clearDepth: 0,
             depths: new Map(),
             writeTracker: { pending: new Set() },
+            drainFailures: [],
             drainReleased,
             releaseDrain,
             instances: 0
@@ -2961,11 +2999,15 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // `result`; only the chain waits. The depth
         // release rides the tail for the same reason: a
         // parked write still occupies its queue slot.
-        const tail = result.then(() => storeMethods.drainWrites(), () => storeMethods.drainWrites());
+        const tail = result.then(() => storeMethods.drainWrites(false), () => storeMethods.drainWrites(false));
         collectionTails.set(innerPrefix, tail);
-        void tail.then(() => {
+        // HB-1015 addendum 59 (fix1873): the tail can now
+        // reject with a drain verdict — the depth release
+        // rides both settlements, never an orphan.
+        const releaseDepth = () => {
             sharedChains.depths.set(innerPrefix, Math.max(0, (sharedChains.depths.get(innerPrefix) ?? 1) - 1));
-        });
+        };
+        void tail.then(releaseDepth, releaseDepth);
         return result;
     };
     // fix1279 + fix1280 (HB-725 addenda 12 + 13): a
@@ -3096,7 +3138,11 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 }
             }
             finally {
-                await storeMethods.drainWrites();
+                // HB-1015 addendum 59 (fix1873): the drain
+                // verdict was already delivered above (or
+                // the original error is in flight) — this
+                // last drain must not skip the resets.
+                await storeMethods.drainWrites().catch(() => undefined);
                 sharedChains.clearDepth -= 1;
                 sharedChains.epoch += 1;
             }
@@ -4903,8 +4949,11 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 // issued deletes whose landings must not
                 // outlive the epoch bump below reopening the
                 // chains. A no-op after the success path's
-                // drain.
-                await storeMethods.drainWrites();
+                // drain. HB-1015 addendum 59 (fix1873): its
+                // verdict was already delivered above (or
+                // the original error is in flight) — it
+                // must not skip the resets below.
+                await storeMethods.drainWrites().catch(() => undefined);
                 // HB-725 addendum 6: the eviction state is
                 // namespace state — a clear that kept the
                 // pre-clear baseline aged a sibling's fresh
@@ -6318,9 +6367,13 @@ export const makeNodeSqliteClient = (database) => {
         };
     };
     return {
-        execute: async (sql, params) => {
-            prepare(sql).run(...params);
-        },
+        // HB-1015 addendum 58 (fix1872): forward the
+        // driver's run() answer as the execute ack — it
+        // was discarded here, so SqlKeyValueStore's ack
+        // judgement only ever saw void and a refused
+        // write resolved as stored. A driver result
+        // object ({ changes }) stays lawful downstream.
+        execute: async (sql, params) => prepare(sql).run(...params),
         query: async (sql, params) => {
             const rows = prepare(sql).all(...params);
             // HB-1004 addendum 351: the rows shape probe and the
@@ -8041,7 +8094,13 @@ export class ObjectStorageKeyValueStore {
     async get(key) {
         checkKey(key);
         const value = await this.getCommand(`${this.keyPrefix}${key}`);
-        if (value === null || value === undefined) {
+        // HB-1015 addendum 71 (fix1912): only undefined is
+        // absent on this port — a null answer is a malformed
+        // reply, not a missing record, and reading it as
+        // absent started fresh pairing over a healthy
+        // account. Null falls into checkBackendValue below
+        // and refuses as a corrupt record, like false.
+        if (value === undefined) {
             return undefined;
         }
         // HB-1015 shape: a non-string answer never leaks

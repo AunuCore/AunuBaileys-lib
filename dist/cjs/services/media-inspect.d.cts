@@ -80,27 +80,6 @@ export declare const computeAudioDurationSeconds: (input: unknown) => number | u
  * exported metadata answers must agree.
  */
 export declare const computeVideoMetadata: (input: unknown) => ComputedVideoMetadata | undefined;
-/**
- * Whatever media metadata the bytes prove (HB-1073):
- * duration for audio shapes, duration + dimensions
- * for MP4 video. Empty when nothing computes.
- */
-/**
- * HB-1073 addendum 27 (fix1698): the dimensions a JPEG
- * start-of-frame segment proves — SOI, then
- * length-prefixed marker segments until a start-of-frame
- * segment names the frame size (precision, height,
- * width). The image builder judged only the WebP canvas
- * on the premise that the tree computed no JPEG
- * dimensions; the sticker-pack thumbnail probe had
- * already landed this SOF walk in-tree, so a JPEG claim
- * the held bytes refuted stamped verbatim. Bytes
- * proving no readable frame header answer undefined
- * and leave caller claims standing. The segment walk
- * is bounded by the segment count and by each
- * segment's own length, so a hostile marker chain
- * terminates.
- */
 export declare const jpegFrameDimensions: (input: unknown) => {
     width: number;
     height: number;

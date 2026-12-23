@@ -1055,7 +1055,17 @@ export class ChannelStatusReceiver implements DomainService {
 				})
 				this.statusEmitsInFlight.set(dedupeKey, marker)
 				try {
-					await adoptThenable(this.busEmit?.('newsletter.channel-status', { status: received }) as unknown as PromiseLike<unknown>)
+					const ack: unknown = await adoptThenable(this.busEmit?.('newsletter.channel-status', { status: received }) as unknown as PromiseLike<unknown>)
+					// HB-676 addendum 186 (fix1909): a false/null
+					// ack is the bus's definitive "not delivered"
+					// verdict — discarding it marked and acked a
+					// status nobody received, and the redelivery
+					// acked without re-emitting. It takes the
+					// throw path below (no mark, no ack); a void
+					// ack stays lawful.
+					if (ack === false || ack === null) {
+						throw new Error('the channel-status emit was refused')
+					}
 				} catch {
 					return
 				} finally {
@@ -1100,7 +1110,17 @@ export class ChannelStatusReceiver implements DomainService {
 			// failure (sync or async) releases the mark so
 			// the redelivery emits and acks again.
 			try {
-				await adoptThenable(this.portSendNode(ack) as unknown as PromiseLike<unknown>)
+				const ackResult: unknown = await adoptThenable(this.portSendNode(ack) as unknown as PromiseLike<unknown>)
+				// HB-676 addendum 187 (fix1910): a false/null
+				// ack is the port's definitive "ack not
+				// written" verdict — discarding it kept the
+				// dedupe mark as if the ack had landed. It
+				// takes the throw path below, releasing the
+				// mark so the redelivery emits and acks
+				// again; a void ack stays lawful.
+				if (ackResult === false || ackResult === null) {
+					throw new Error('the channel-status ack send was refused')
+				}
 			} catch {
 				if (dedupeKey !== undefined) {
 					this.seenStatuses.delete(dedupeKey)
@@ -1358,7 +1378,15 @@ export class ChannelStatusService implements DomainService {
 		// sends (addendum 83), and a non-structured failure
 		// takes this surface's own send-failed verdict.
 		try {
-			await adoptThenable(this.portSendNode(node) as unknown)
+			const ack: unknown = await adoptThenable(this.portSendNode(node) as unknown)
+			// HB-676 addendum 177 (fix1884): a false/null ack is
+			// the port's definitive "not sent" verdict — the
+			// post used to resolve and emit as published. It
+			// takes the throw path below, before any emit; a
+			// void ack stays lawful.
+			if (ack === false || ack === null) {
+				return fail('send-failed', 'the channel status handoff to the session port was refused', { jid })
+			}
 		} catch (error) {
 			if (isKernelErrorValue(error)) {
 				throw error
@@ -1557,9 +1585,20 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 	// throw. The KernelError check is guarded (HB-1004
 	// addendum 226) so a revoked thrown value cannot explode
 	// inside the catch.
-	const handoff = async <T>(run: () => PromiseLike<T> | T): Promise<T> => {
+	const handoff = async <T>(run: () => PromiseLike<T> | T, judgeAck = false): Promise<T> => {
 		try {
-			return await adoptThenable(run())
+			const result = await adoptThenable(run())
+			// HB-676 addendum 178 (fix1885): on the sendNode
+			// surfaces a false/null ack is the port's definitive
+			// "not sent" verdict — it used to resolve the node
+			// as sent. It takes the throw path below; a void ack
+			// stays lawful. The reactToStatus query answer is
+			// not judged here: its ack parser owns that verdict.
+			if (judgeAck && ((result as unknown) === false || (result as unknown) === null)) {
+				return fail('send-failed', 'the newsletter status handoff to the session port was refused')
+			}
+
+			return result
 		} catch (error) {
 			if (isKernelErrorValue(error)) {
 				throw error
@@ -1582,7 +1621,7 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 		async sendStatus(input: NewsletterStatusInput): Promise<BinaryNode> {
 			assertStatusContentSendable(input)
 			const node = buildNewsletterStatusNode(input)
-			await handoff(() => port.sendNode(node) as unknown)
+			await handoff(() => port.sendNode(node) as unknown, true)
 			return node
 		},
 		async reactToStatus(input: NewsletterStatusReactionInput): Promise<NewsletterStatusAck> {
@@ -1593,13 +1632,13 @@ export const makeNewsletterStatusSender = (port: SessionPort): NewsletterStatusS
 		},
 		async revokeStatus(input: NewsletterStatusRevokeInput): Promise<BinaryNode> {
 			const node = buildNewsletterStatusRevokeNode(input)
-			await handoff(() => port.sendNode(node) as unknown)
+			await handoff(() => port.sendNode(node) as unknown, true)
 			return node
 		},
 		async publishChannelStatus(input: ChannelStatusPublishInput): Promise<BinaryNode> {
 			assertStatusContentSendable(input)
 			const node = buildChannelStatusPublishNode(input)
-			await handoff(() => port.sendNode(node) as unknown)
+			await handoff(() => port.sendNode(node) as unknown, true)
 			return node
 		}
 	}

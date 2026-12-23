@@ -289,7 +289,7 @@ export declare const useSingleFileAuthState: (path: string, options?: SingleFile
  * already does). No driver is a dependency of this package.
  */
 export interface SqlAuthClient {
-    execute(sql: string, params: readonly unknown[]): Promise<void>;
+    execute(sql: string, params: readonly unknown[]): Promise<unknown>;
     query(sql: string, params: readonly unknown[]): Promise<ReadonlyArray<{
         k: string;
         v: string;

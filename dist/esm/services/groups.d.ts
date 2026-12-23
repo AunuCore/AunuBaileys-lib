@@ -262,6 +262,9 @@ export declare class GroupsService implements DomainService {
     private unsubscribeParticipatingSync;
     /** HB-1035 addendum 35: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
     private participatingSyncGeneration;
+    /** Cache handlers / participating handle whose async release ack has not settled yet (fix1928/fix1929). */
+    private readonly pendingCacheReleases;
+    private pendingParticipatingRelease;
     /**
      * HB-631 addendum 4: the disposed latch reaches the method
      * surface — dispose() used to set the flag that only the
@@ -307,6 +310,8 @@ export declare class GroupsService implements DomainService {
      * without the optional subscription simply never
      * delivers a core result, as before.
      */
+    /** Release the participating handle, clearing it only on a released verdict (fix1928). */
+    private releaseParticipatingSync;
     private subscribeParticipatingSync;
     /**
      * HB-1004 addendum 204: forward one event through the
@@ -351,6 +356,8 @@ export declare class GroupsService implements DomainService {
      * orphaned handler inert.
      */
     private releaseCacheSubscription;
+    /** Release one cache pair, clearing its fields only on a released verdict (fix1929). */
+    private releaseCachePair;
     private subscribeCacheListeners;
     start(): void;
     dispose(): void;

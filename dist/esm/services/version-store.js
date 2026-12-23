@@ -481,6 +481,8 @@ const resolveStorage = (options) => {
 class VersionStoreImpl {
     storage;
     fetchLatest;
+    /** The unbound fetch port's identity: the single-flight key, so siblings sharing one port still join one flight after binding (fix1875). */
+    fetchLatestKey;
     portTimeoutMs;
     /** Serializes the compare-and-persist commit of resolve() (HB-1000), shared across instances over one storage (addendum 1); never rejects. Refreshed from the file map at resolve time (addendum 2), so it is not readonly. */
     shared;
@@ -527,7 +529,23 @@ class VersionStoreImpl {
                 fail('version-invalid-options', 'fetchLatest must be a function when present');
             }
         }
-        this.fetchLatest = fetchLatest;
+        // HB-775 addendum 26 (fix1875): fetchLatest binds to
+        // the options object that carried it — a method
+        // port keeping audit state on `this` otherwise
+        // wrote onto this store. The flight key keeps the
+        // original port identity (see resolve()).
+        this.fetchLatestKey = fetchLatest;
+        if (fetchLatest === undefined) {
+            this.fetchLatest = undefined;
+        }
+        else {
+            try {
+                this.fetchLatest = fetchLatest.bind(options);
+            }
+            catch {
+                fail('version-invalid-options', 'fetchLatest could not be bound to its options');
+            }
+        }
         this.portTimeoutMs = sanitizePortTimeoutMs(hostRead(() => options.portTimeoutMs));
     }
     /**
@@ -627,9 +645,17 @@ class VersionStoreImpl {
                 try {
                     const pendingRepair = this.storage.write(JSON.stringify({ version: highest }));
                     const settled = await this.settlePort(pendingRepair);
-                    if (settled.ok) {
+                    // HB-1015 addendum 60 (fix1876): a false/null
+                    // write ack is "not written" — it recorded a
+                    // durable commit and cleared the pending
+                    // floor, so no repair ever retried. It is a
+                    // failed best-effort write, like a throw.
+                    if (settled.ok && settled.value !== false && settled.value !== null) {
                         this.noteCommitted(shared, highest);
                         shared.floorPending = false;
+                    }
+                    else if (settled.ok) {
+                        shared.floorPending = true;
                     }
                     else {
                         this.repairAfterLateWrite(shared, pendingRepair, highest);
@@ -646,8 +672,11 @@ class VersionStoreImpl {
                 releaseFileChain(shared);
             }
         };
-        void adoptThenable(pendingWrite).then(() => {
-            shared.chain = shared.chain.then(() => repair(true));
+        void adoptThenable(pendingWrite).then(
+        // HB-1015 addendum 60 (fix1876): a late write
+        // answering false/null did not land.
+        (ack) => {
+            shared.chain = shared.chain.then(() => repair(ack !== false && ack !== null));
         }, () => {
             shared.chain = shared.chain.then(() => repair(false));
         });
@@ -704,7 +733,13 @@ class VersionStoreImpl {
                         try {
                             const pendingRepair = this.storage.write(JSON.stringify({ version: floorNow }));
                             const settled = await this.settlePort(pendingRepair);
-                            if (settled.ok) {
+                            // HB-1015 addendum 60 (fix1876): a false/null
+                            // ack did not persist the floor; it stays
+                            // pending for the next remembered() retry.
+                            if (settled.ok && (settled.value === false || settled.value === null)) {
+                                shared.floorPending = true;
+                            }
+                            else if (settled.ok) {
                                 this.noteCommitted(shared, floorNow);
                                 const after = await this.readStored();
                                 const floorAfter = this.floorOf(shared);
@@ -832,7 +867,7 @@ class VersionStoreImpl {
         // Each caller still receives its own copy of the
         // version array.
         if (this.fetchLatest !== undefined) {
-            const key = this.fetchLatest;
+            const key = this.fetchLatestKey;
             let flight = shared.flights.get(key);
             if (flight === undefined) {
                 flight = this.resolveOnce(shared);
@@ -967,7 +1002,15 @@ class VersionStoreImpl {
             try {
                 const pendingWrite = this.storage.write(JSON.stringify({ version: fetched }));
                 const settled = await this.settlePort(pendingWrite);
-                if (settled.ok) {
+                if (settled.ok && (settled.value === false || settled.value === null)) {
+                    // HB-1015 addendum 60 (fix1876): a false/null
+                    // ack is a failed write, like a throw — the
+                    // floor stays pending so remembered() retries
+                    // the repair instead of recording a durable
+                    // commit storage never took.
+                    shared.floorPending = true;
+                }
+                else if (settled.ok) {
                     this.noteCommitted(shared, fetched);
                     // HB-1000 addendum 6: this write landed
                     // the floor version in bound — storage

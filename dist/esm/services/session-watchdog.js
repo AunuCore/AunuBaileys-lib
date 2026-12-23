@@ -457,7 +457,16 @@ export class SessionWatchdogService {
             // emit re-arms the episode exactly like the
             // synchronous throw, while this report is
             // still the latest word on the episode.
-            void adoptThenable(this.emit('session.watchdog', { state: 'recovered' })).then(undefined, () => {
+            void adoptThenable(this.emit('session.watchdog', { state: 'recovered' })).then((ack) => {
+                // HB-676 addendum 182 (fix1891): a false/null
+                // ack is the bus's definitive "not delivered"
+                // verdict — the recovered report used to burn
+                // permanently. It re-arms exactly like a
+                // rejection; a void ack stays delivered.
+                if ((ack === false || ack === null) && this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
+                    this.shared.firedForEpisode = true;
+                }
+            }, () => {
                 if (this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
                     this.shared.firedForEpisode = true;
                 }
@@ -588,7 +597,17 @@ export class SessionWatchdogService {
             // meantime moved the stamp and closed the episode
             // with its own recovered report, so the stale
             // rejection changes nothing then.
-            void adoptThenable(this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` })).then(undefined, () => {
+            void adoptThenable(this.emit('session.watchdog', { state: 'deaf', detail: `no inbound traffic for ${quietForMs}ms` })).then((ack) => {
+                // HB-676 addendum 182 (fix1891): a false/null
+                // ack is the bus's definitive "not delivered"
+                // verdict — the deaf episode used to burn with
+                // no report reaching the host. It un-marks
+                // exactly like a rejection, under the same
+                // stamp guard; a void ack stays delivered.
+                if ((ack === false || ack === null) && this.shared.lastInboundAt === episodeStamp) {
+                    this.shared.firedForEpisode = false;
+                }
+            }, () => {
                 if (this.shared.lastInboundAt === episodeStamp) {
                     this.shared.firedForEpisode = false;
                 }

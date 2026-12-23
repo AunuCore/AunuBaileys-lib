@@ -42,6 +42,8 @@ export declare class NotificationsService implements DomainService {
     private readonly bus?;
     readonly name = "notifications";
     private readonly offs;
+    /** Handles whose async release ack has not settled yet (fix1927). */
+    private readonly pendingReleases;
     /**
      * HB-899 addendum 11: set by dispose() before any release is
      * attempted — a subscription whose unsubscribe cannot run

@@ -15,7 +15,7 @@
 import type { TypedBus } from '../bus/bus.js'
 import type { ClientEventMap } from '../client/client.js'
 import { KernelError } from '../kernel/errors.js'
-import { settleThenable } from '../kernel/thenable.js'
+import { judgeAck, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 
@@ -64,6 +64,8 @@ export class ClientEventBridge implements DomainService {
 	private readonly subs = new Map<BridgedEvent, () => void>()
 	/** True only while start() has committed; handlers of a retained (leaked) subscription stay inert while false. */
 	private active = false
+	/** Handles whose async release ack has not settled yet (fix1923). */
+	private readonly pendingReleases = new Set<() => void>()
 	/**
 	 * The service-bus emit snapshot bound once at construction
 	 * (HB-676 addendum 98): handlers used to read a fresh `emit`
@@ -168,22 +170,59 @@ export class ClientEventBridge implements DomainService {
 
 	/** Run one unsubscribe in isolation; true when it released. */
 	private release(off: () => void): boolean {
+		if (this.pendingReleases.has(off)) {
+			return false
+		}
+
+		let returned: unknown
 		try {
-			// HB-676 addendum 44: an unsubscribe may be async (the
-			// `() => void` type admits an async function), so its
-			// rejection is settled, never orphaned.
-			settleThenable(off())
-			return true
+			returned = off()
 		} catch {
 			// Teardown never surfaces an unsubscribe failure; the
 			// caller keeps the handle for a later retry.
 			return false
 		}
+
+		// HB-676 addendum 194 (fix1923): a false/null ack is the
+		// bus's definitive "not released" verdict — discarding
+		// it dropped the handle and a restart stacked a second
+		// subscription over the leaked one, forwarding every
+		// event twice. It keeps the handle like a throw; a
+		// void ack stays lawful. An async ack is judged on
+		// settlement: the handle is retained until the ack
+		// proves it is not false/null, then dropped from the
+		// registry if it still sits there.
+		const verdict = judgeAck(returned, (asyncVerdict) => {
+			this.pendingReleases.delete(off)
+			if (asyncVerdict === 'released') {
+				for (const [event, handle] of this.subs) {
+					if (handle === off) {
+						this.subs.delete(event)
+					}
+				}
+			}
+		})
+		if (verdict === 'pending') {
+			this.pendingReleases.add(off)
+			return false
+		}
+
+		return verdict === 'released'
 	}
 
 	start(): void {
 		if (this.active) {
 			return
+		}
+
+		// fix1923: a release ack still in flight has not yet
+		// proved the old subscription is gone (or refused) —
+		// reusing it could revive a released handler and
+		// subscribing fresh could stack over a refused one.
+		// Refuse until the ack settles; a settled refusal
+		// reuses the retained handle below.
+		if (this.pendingReleases.size > 0) {
+			throw new KernelError('service/invalid-request', 'ClientEventBridge previous subscription release has not settled', {})
 		}
 
 		// HB-889 addendum 2: subscribe into locals and commit

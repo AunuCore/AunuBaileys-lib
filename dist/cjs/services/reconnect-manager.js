@@ -977,6 +977,16 @@ class ReconnectManagerImpl {
             // handled by the same teardown below.
             const connectSettled = (0, thenable_js_1.adoptThenable)(socket.connect());
             const connected = await this.settleWithin(connectSettled, this.connectTimeoutMs);
+            // HB-676 addendum 169 (fix1847): a connect resolving
+            // false/null is the socket's definitive "not
+            // connected" verdict — it used to settle start(),
+            // reset the streak and park the loop on a close
+            // event a never-connected socket will not emit. It
+            // is a failed attempt on the throw path below;
+            // void/object acks stay lawful.
+            if (connected.ok && (connected.value === false || connected.value === null)) {
+                throw new Error('socket connect was refused by the socket');
+            }
             if (!connected.ok) {
                 // HB-681 addendum 2: the bound elapsed while
                 // connect was still in flight. The catch
@@ -1399,7 +1409,14 @@ class ReconnectManagerImpl {
                 outcome = await Promise.race([
                     // HB-676 addendum 68: adopt so a then() returning
                     // a rejected promise cannot orphan it.
-                    (0, thenable_js_1.adoptThenable)(pending).then(() => 'slept', () => 'failed'),
+                    (0, thenable_js_1.adoptThenable)(pending).then(
+                    // HB-676 addendum 183 (fix1893): a sleep that
+                    // waits and then answers false/null is the
+                    // host's definitive refusal — it used to
+                    // count as slept and the loop ran on. It
+                    // takes the throw path ('failed', observable
+                    // give-up); a void ack stays slept.
+                    (ack) => (ack === false || ack === null ? 'failed' : 'slept'), () => 'failed'),
                     disposal.promise,
                     new Promise((resolve) => {
                         boundTimer = setTimeout(() => resolve('failed'), Math.min(ms + this.sleepTimeoutMs, MAX_TIMER_MS));

@@ -254,7 +254,10 @@ test('HB-696 add. 1: a broadcast read receipt carries the poster as participant,
 	assert.ok(delivery, 'a delivery receipt left for the broadcast message')
 	assert.equal(delivery.attrs.participant, B_JID, 'the delivery receipt names the poster')
 
-	assert.equal(service.readMessages(BROADCAST, ['ST-1']), 1)
+	// Batch 3.1.2 amendment (fix1917): an async port ack defers
+	// the count into a Promise<number> — only a judged ack
+	// counts, so the settled count is awaited.
+	assert.equal(await service.readMessages(BROADCAST, ['ST-1']), 1)
 	const read = port.receipts().find((n) => n.attrs.type === 'read' && n.attrs.id === 'ST-1')
 	assert.ok(read, 'a read receipt left for the broadcast message')
 	assert.equal(read.attrs.to, BROADCAST)
@@ -267,7 +270,7 @@ test('HB-696 add. 1: a broadcast read receipt carries the poster as participant,
 		content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' }, content: new Uint8Array([1, 2, 3]) }]
 	})
 	await waitFor(() => events.upserts.some((m) => m.id === 'IN-1'), 'the 1:1 message committed')
-	assert.equal(service.readMessages(B_JID, ['IN-1']), 1)
+	assert.equal(await service.readMessages(B_JID, ['IN-1']), 1)
 	const directRead = port.receipts().find((n) => n.attrs.type === 'read' && n.attrs.id === 'IN-1')
 	assert.ok(directRead)
 	assert.equal(directRead.attrs.participant, undefined, 'a 1:1 read receipt has no participant')

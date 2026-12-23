@@ -342,7 +342,10 @@ test('HB-698 add. 10: readMessages after dispose refuses and sends no receipt', 
 	await waitFor(() => events.upserts.length === 1, 'the inbound message committed')
 
 	const readReceipts = () => port.receipts().filter((node) => node.attrs.type === 'read')
-	assert.equal(service.readMessages(B_JID, ['IN-READ-1']), 1, 'control: before dispose the receipt is sent')
+	// Batch 3.1.2 amendment (fix1917): an async port ack defers
+	// the count into a Promise<number> — only a judged ack
+	// counts, so the control awaits the settled count.
+	assert.equal(await service.readMessages(B_JID, ['IN-READ-1']), 1, 'control: before dispose the receipt is sent')
 	assert.equal(readReceipts().length, 1)
 
 	service.dispose()

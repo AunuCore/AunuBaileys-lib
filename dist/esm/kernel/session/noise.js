@@ -335,7 +335,16 @@ export class FrameReassembler {
             throw new SessionError('bad-frame-options', 'onPartialFrameTimeout must be a function when supplied');
         }
         this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(partialFrameTimeoutMs);
-        this.onPartialFrameTimeout = onPartialFrameTimeout;
+        // HB-775 addendum 22 (fix1850): bind the callback to
+        // the options it was read from — a method callback
+        // keeping its counter on `this` wrote to this
+        // reassembler, where the host could never read it.
+        try {
+            this.onPartialFrameTimeout = onPartialFrameTimeout === undefined ? undefined : onPartialFrameTimeout.bind(options);
+        }
+        catch {
+            throw new SessionError('bad-frame-options', 'onPartialFrameTimeout could not be bound to its options');
+        }
     }
     push(chunk) {
         // HB-989 add. 1: a disposed reassembler must not revive —

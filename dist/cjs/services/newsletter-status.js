@@ -888,7 +888,17 @@ class ChannelStatusReceiver {
                 });
                 this.statusEmitsInFlight.set(dedupeKey, marker);
                 try {
-                    await (0, thenable_js_1.adoptThenable)(this.busEmit?.('newsletter.channel-status', { status: received }));
+                    const ack = await (0, thenable_js_1.adoptThenable)(this.busEmit?.('newsletter.channel-status', { status: received }));
+                    // HB-676 addendum 186 (fix1909): a false/null
+                    // ack is the bus's definitive "not delivered"
+                    // verdict — discarding it marked and acked a
+                    // status nobody received, and the redelivery
+                    // acked without re-emitting. It takes the
+                    // throw path below (no mark, no ack); a void
+                    // ack stays lawful.
+                    if (ack === false || ack === null) {
+                        throw new Error('the channel-status emit was refused');
+                    }
                 }
                 catch {
                     return;
@@ -930,7 +940,17 @@ class ChannelStatusReceiver {
             // failure (sync or async) releases the mark so
             // the redelivery emits and acks again.
             try {
-                await (0, thenable_js_1.adoptThenable)(this.portSendNode(ack));
+                const ackResult = await (0, thenable_js_1.adoptThenable)(this.portSendNode(ack));
+                // HB-676 addendum 187 (fix1910): a false/null
+                // ack is the port's definitive "ack not
+                // written" verdict — discarding it kept the
+                // dedupe mark as if the ack had landed. It
+                // takes the throw path below, releasing the
+                // mark so the redelivery emits and acks
+                // again; a void ack stays lawful.
+                if (ackResult === false || ackResult === null) {
+                    throw new Error('the channel-status ack send was refused');
+                }
             }
             catch {
                 if (dedupeKey !== undefined) {
@@ -1145,7 +1165,15 @@ class ChannelStatusService {
         // sends (addendum 83), and a non-structured failure
         // takes this surface's own send-failed verdict.
         try {
-            await (0, thenable_js_1.adoptThenable)(this.portSendNode(node));
+            const ack = await (0, thenable_js_1.adoptThenable)(this.portSendNode(node));
+            // HB-676 addendum 177 (fix1884): a false/null ack is
+            // the port's definitive "not sent" verdict — the
+            // post used to resolve and emit as published. It
+            // takes the throw path below, before any emit; a
+            // void ack stays lawful.
+            if (ack === false || ack === null) {
+                return fail('send-failed', 'the channel status handoff to the session port was refused', { jid });
+            }
         }
         catch (error) {
             if (isKernelErrorValue(error)) {
@@ -1309,9 +1337,19 @@ const makeNewsletterStatusSender = (port) => {
     // throw. The KernelError check is guarded (HB-1004
     // addendum 226) so a revoked thrown value cannot explode
     // inside the catch.
-    const handoff = async (run) => {
+    const handoff = async (run, judgeAck = false) => {
         try {
-            return await (0, thenable_js_1.adoptThenable)(run());
+            const result = await (0, thenable_js_1.adoptThenable)(run());
+            // HB-676 addendum 178 (fix1885): on the sendNode
+            // surfaces a false/null ack is the port's definitive
+            // "not sent" verdict — it used to resolve the node
+            // as sent. It takes the throw path below; a void ack
+            // stays lawful. The reactToStatus query answer is
+            // not judged here: its ack parser owns that verdict.
+            if (judgeAck && (result === false || result === null)) {
+                return fail('send-failed', 'the newsletter status handoff to the session port was refused');
+            }
+            return result;
         }
         catch (error) {
             if (isKernelErrorValue(error)) {
@@ -1333,7 +1371,7 @@ const makeNewsletterStatusSender = (port) => {
         async sendStatus(input) {
             assertStatusContentSendable(input);
             const node = (0, exports.buildNewsletterStatusNode)(input);
-            await handoff(() => port.sendNode(node));
+            await handoff(() => port.sendNode(node), true);
             return node;
         },
         async reactToStatus(input) {
@@ -1344,13 +1382,13 @@ const makeNewsletterStatusSender = (port) => {
         },
         async revokeStatus(input) {
             const node = (0, exports.buildNewsletterStatusRevokeNode)(input);
-            await handoff(() => port.sendNode(node));
+            await handoff(() => port.sendNode(node), true);
             return node;
         },
         async publishChannelStatus(input) {
             assertStatusContentSendable(input);
             const node = (0, exports.buildChannelStatusPublishNode)(input);
-            await handoff(() => port.sendNode(node));
+            await handoff(() => port.sendNode(node), true);
             return node;
         }
     };

@@ -745,18 +745,30 @@ export class AppStatePatcher {
      * MediaService.clockNow pattern.
      */
     callKeys() {
+        let provided;
         try {
-            return this.keysProvider?.keys();
+            provided = this.keysProvider?.keys();
         }
         catch (error) {
             throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its keys were read', {
                 reason: safeErrorMessage(error)
             });
         }
+        // HB-1015 addendum 70 (fix1907): a false/null answer
+        // is not absent key material — hasKeys read it as
+        // present (false/null !== undefined) and applyPatch
+        // misdiagnosed it as keys-not-yet-available. It
+        // takes the provider verdict; only undefined is
+        // absent.
+        if (provided === false || provided === null) {
+            throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider answered no key material', {});
+        }
+        return provided;
     }
     callState(collection) {
+        let provided;
         try {
-            return this.keysProvider?.state?.(collection);
+            provided = this.keysProvider?.state?.(collection);
         }
         catch (error) {
             throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its collection state was read', {
@@ -764,6 +776,17 @@ export class AppStatePatcher {
                 reason: safeErrorMessage(error)
             });
         }
+        // HB-1015 addendum 69 (fix1906): a false/null answer
+        // is not an absent collection state — adopting a
+        // fresh version-0 state diverged the LT hash from
+        // the state the provider actually holds. It takes
+        // the provider verdict; only undefined is fresh.
+        if (provided === false || provided === null) {
+            throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider answered no collection state', {
+                collection
+            });
+        }
+        return provided;
     }
     /** HB-1035 addendum 14: the keysFor twin of callKeys — a throwing provider is a structured refusal. */
     callKeysFor(keyId) {

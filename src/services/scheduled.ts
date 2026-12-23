@@ -328,7 +328,7 @@ export const validateScheduleWindow = (chatId: unknown, sendAtSeconds: unknown, 
 
 // ---- media counting ---------------------------------------------------------------
 
-const SINGLE_MEDIA_KINDS: ReadonlySet<string> = new Set(['image', 'video', 'audio', 'document', 'sticker', 'stickerAudio'])
+const SINGLE_MEDIA_KINDS: ReadonlySet<string> = new Set(['image', 'video', 'audio', 'document', 'sticker'])
 
 /**
  * Count the media attachments of one content value under the recorded
@@ -404,6 +404,25 @@ const countScheduledMediaAtDepth = (content: ContentInput, depth: number): numbe
 		}
 
 		return countScheduledMediaAtDepth(inner as ContentInput, depth + 1)
+	}
+
+	// HB-999 addendum 2 (fix1941): the two compound sticker
+	// shapes were blind to the cap — a stickerPack counted 0
+	// however many stickers it carried (also inside a
+	// forward), and a stickerAudio's two full media
+	// attachments counted 1. The pack counts its stickers;
+	// the sound sticker counts both halves.
+	if (kind === 'stickerAudio') {
+		return 2
+	}
+
+	if (kind === 'stickerPack') {
+		const pack = (content as unknown as { stickerPack: unknown }).stickerPack
+		if (!isRecord(pack)) {
+			throw new KernelError('content/invalid-shape', 'stickerPack content must be an object', { what: 'stickerPack' })
+		}
+
+		return isArrayValue(pack['stickers']) ? (pack['stickers'] as unknown[]).length : 0
 	}
 
 	if (kind === 'product') {

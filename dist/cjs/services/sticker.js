@@ -828,7 +828,15 @@ const sendSticker = async (sender, jidInput, bytesInput, upload, optionsInput) =
     // HB-1043 addendum 11: the send await is time-bounded
     // like the upload await.
     try {
-        await awaitPortBounded(() => send.call(sender, jidInput, built.content), resolvedOptions.portTimeoutMs, 'the sticker sender port');
+        const ack = await awaitPortBounded(() => send.call(sender, jidInput, built.content), resolvedOptions.portTimeoutMs, 'the sticker sender port');
+        // HB-676 addendum 171 (fix1865): a false/null ack is
+        // the sender's definitive "not sent" verdict — it
+        // resolved as landed and orphaned the upload with
+        // no signal. It takes the throw path below; a void
+        // or object ack stays lawful.
+        if (ack === false || ack === null) {
+            return fail('sticker-send-failed', 'the sticker sender port refused the send', { builtSticker: built });
+        }
     }
     catch (error) {
         // HB-676 addendum 146: the verdict carries the

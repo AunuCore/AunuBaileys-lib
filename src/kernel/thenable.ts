@@ -240,3 +240,79 @@ export const settleThenable = (result: unknown): void => {
 		// boundary owns no caller to report it to.
 	}
 }
+
+/**
+ * Judge a host ack whose false/null answer is a definitive
+ * refusal (the HB-676 addendum 194 shape): a synchronous
+ * false/null — or a thenable settling synchronously with
+ * one — answers 'refused' at once, any other plain answer
+ * is 'released', and a genuinely async ack answers
+ * 'pending' and reports its verdict through onAsync exactly
+ * once ('released', 'refused', or 'rejected'). The `then`
+ * slot is read exactly once (addendum 81) and whatever
+ * then() returns is settled, so no part of a foreign
+ * thenable orphans a rejection. A throwing `then` getter
+ * reads as released: the host call already returned, so
+ * its effect landed (the HB-899 addendum 16 verdict).
+ */
+export type AckVerdict = 'released' | 'refused' | 'rejected'
+export const judgeAck = (result: unknown, onAsync: (verdict: AckVerdict) => void): AckVerdict | 'pending' => {
+	if (result === false || result === null) {
+		return 'refused'
+	}
+
+	let then: ThenFunction<unknown> | undefined
+	try {
+		then = readThen<unknown>(result)
+	} catch {
+		return 'released'
+	}
+
+	if (then === undefined) {
+		return 'released'
+	}
+
+	let syncVerdict: AckVerdict | undefined
+	let callbackFired = false
+	let settledSync = false
+	let returned: unknown
+	try {
+		returned = then.call(
+			result,
+			(value: unknown) => {
+				if (callbackFired) {
+					return
+				}
+
+				callbackFired = true
+				settleReturned(value)
+				const verdict: AckVerdict = value === false || value === null ? 'refused' : 'released'
+				if (!settledSync) {
+					syncVerdict = verdict
+				} else {
+					onAsync(verdict)
+				}
+			},
+			() => {
+				if (callbackFired) {
+					return
+				}
+
+				callbackFired = true
+				if (!settledSync) {
+					syncVerdict = 'rejected'
+				} else {
+					onAsync('rejected')
+				}
+			}
+		)
+	} catch {
+		if (!callbackFired) {
+			return 'rejected'
+		}
+	}
+
+	settleReturned(returned)
+	settledSync = true
+	return syncVerdict ?? 'pending'
+}

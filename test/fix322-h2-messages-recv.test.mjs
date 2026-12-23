@@ -458,24 +458,36 @@ test('HB-609 add. 71: a reset-aborted recovery does not burn the retry stamp', a
 	signal.decryptBehavior = () => {
 		throw new SignalError('decrypt-failed', 'stub failure')
 	}
+	// Batch 3.1.2 amendment (fix1939): redeliveries of one id
+	// no longer advance the strike run, so reaching the
+	// recovery threshold takes three distinct failing ids.
 	for (let i = 0; i < 3; i++) {
-		port.inject(msgNode(B_JID, 'STAMP-1'))
+		port.inject(msgNode(B_JID, `STAMP-1-${i}`))
 	}
 
 	await waitFor(() => events.sessionResetFailed.length === 1, 'the aborted recovery surfaced')
 	// fix1758 amendment: the two below-threshold failures drew
-	// their bundled receipts (stamps 1, 2); the aborted threshold
-	// attempt itself still issued none and burned no stamp.
+	// their bundled receipts; the aborted threshold attempt
+	// itself still issued none and burned no stamp.
+	// Batch 3.1.2 amendment (fix1939): the stamp series is per
+	// message id, so each distinct id's first receipt carries
+	// stamp 1 — the threshold id STAMP-1-2 has no receipt yet.
 	assert.equal(retryReceipts(port).length, 2, 'only the below-threshold receipts left; none from the aborted attempt (fix1758)')
-	assert.deepEqual(retryReceipts(port).map((n) => stampOf(n)), ['1', '2'])
-	for (let i = 0; i < 3; i++) {
-		port.inject(msgNode(B_JID, 'STAMP-1'))
-	}
+	assert.deepEqual(retryReceipts(port).map((n) => stampOf(n)), ['1', '1'])
+	assert.equal(retryReceipts(port).some((n) => n.attrs.id === 'STAMP-1-2'), false, 'no receipt for the threshold id from the aborted attempt')
+	// Two more distinct failures re-arm the run, then the
+	// threshold id itself fails again at the next multiple.
+	port.inject(msgNode(B_JID, 'STAMP-1-3'))
+	port.inject(msgNode(B_JID, 'STAMP-1-4'))
+	port.inject(msgNode(B_JID, 'STAMP-1-2'))
 
 	await waitFor(() => retryReceipts(port).length === 5, 'the retried recovery receipt left')
-	// fix1758 amendment: stamps stay contiguous 1..5 — the
-	// aborted attempt left no gap in the series.
-	assert.deepEqual(retryReceipts(port).map((n) => stampOf(n)), ['1', '2', '3', '4', '5'], 'no stamp burned by the aborted attempt (fix1758)')
+	// The retried recovery receipt for the threshold id is its
+	// series' first: stamp 1, proving the aborted attempt
+	// burned no stamp in that series.
+	const thresholdReceipt = retryReceipts(port).find((n) => n.attrs.id === 'STAMP-1-2')
+	assert.ok(thresholdReceipt, 'the retried recovery receipt left for the threshold id')
+	assert.equal(stampOf(thresholdReceipt), '1', 'no stamp burned by the aborted attempt (fix1758)')
 	service.dispose()
 })
 
@@ -694,8 +706,12 @@ test('HB-609 add. 74 control: failures of a different message still strike and e
 	signal.decryptBehavior = () => {
 		throw new SignalError('decrypt-failed', 'stub failure')
 	}
+	// Batch 3.1.2 amendment (fix1939): the strike run advances
+	// per distinct failing id — three redeliveries of one
+	// other id would no longer escalate, so the control fails
+	// three different messages, each unlike the DEV-2 record.
 	for (let i = 0; i < 3; i++) {
-		port.inject(msgNode(B_JID, 'DEV-OTHER'))
+		port.inject(msgNode(B_JID, `DEV-OTHER-${i}`))
 	}
 
 	await waitFor(() => events.escalation.length === 1, 'a genuinely failing message still escalates')

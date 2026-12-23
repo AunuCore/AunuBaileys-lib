@@ -158,9 +158,25 @@ export const createBugLogs = <T extends Record<string, unknown>>(target: T, opti
 		throw new ConfigError('invalid-options', 'createBugLogs now must be a function when supplied')
 	}
 
-	const sink = sinkOption ?? ((line: string): void => console.error(line))
+	// HB-775 addendum 25 (fix1874): sink/now bind to the
+	// options object that carried them — a method sink or
+	// clock keeping audit state on `this` otherwise wrote
+	// onto undefined/module scope, where the host could
+	// never read it back.
+	let sink: NonNullable<BugLogsOptions['sink']>
+	try {
+		sink = sinkOption === undefined ? ((line: string): void => console.error(line)) : sinkOption.bind(options)
+	} catch {
+		throw new ConfigError('invalid-options', 'createBugLogs sink could not be bound to its options')
+	}
+
 	const includeStack = includeStackOption === true
-	const now = nowOption ?? Date.now
+	let now: NonNullable<BugLogsOptions['now']>
+	try {
+		now = nowOption === undefined ? Date.now : nowOption.bind(options)
+	} catch {
+		throw new ConfigError('invalid-options', 'createBugLogs now could not be bound to its options')
+	}
 	const entries: BugLogEntry[] = []
 	let enabled = true
 

@@ -859,8 +859,12 @@ class AntiTeleGuard {
         this.rejectVideo = snapshot.rejectVideo ?? true;
         this.autoReplyText = snapshot.autoReplyText;
         this.cooldownMs = snapshot.cooldownMs !== undefined ? Math.min(MAX_COOLDOWN_MS, Math.trunc(snapshot.cooldownMs)) : DEFAULT_COOLDOWN_MS;
-        this.now = snapshot.now ?? Date.now;
-        this.sendText = snapshot.sendText;
+        // HB-775 addendum 27 (fix1888): now/sendText bind to the
+        // host options at snapshot — a method keeping its state
+        // on `this` (the options) used to write onto this guard
+        // instance instead, so the host state never moved.
+        this.now = snapshot.now !== undefined ? snapshot.now.bind(options) : Date.now;
+        this.sendText = snapshot.sendText !== undefined ? snapshot.sendText.bind(options) : undefined;
     }
     start() {
         if (this.subscribed) {
@@ -1020,7 +1024,17 @@ class AntiTeleGuard {
                 if (last === undefined || now - last >= this.cooldownMs) {
                     this.lastReply.set(from, now);
                     try {
-                        await this.sendText(from, this.autoReplyText);
+                        const ack = await this.sendText(from, this.autoReplyText);
+                        // HB-676 addendum 180 (fix1887): a false/null
+                        // ack is the sender's definitive "not sent"
+                        // verdict — the event used to report
+                        // replied=true over a reply that never left.
+                        // It takes the throw path below (the cooldown
+                        // stamp stands, exactly as on a throw); a
+                        // void ack stays lawful.
+                        if (ack === false || ack === null) {
+                            throw new errors_js_1.KernelError('service/send-failed', 'the auto-reply sender refused the reply', {});
+                        }
                         replied = true;
                     }
                     catch {

@@ -296,7 +296,9 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 	const callSlot = <T>(
 		slot: string,
 		read: () => unknown,
-		invoke: (fn: (this: SignalStore, ...args: unknown[]) => T) => T
+		invoke: (fn: (this: SignalStore, ...args: unknown[]) => T) => T,
+		write = false,
+		refuseFalseNullCode?: string
 	): Promise<T> => {
 		let fn: unknown
 		try {
@@ -308,7 +310,44 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			return Promise.reject(new SignalError('store-failed', `the store's ${slot} surface is no longer callable`, { slot }))
 		}
 		try {
-			return adoptThenable(invoke(fn as (this: SignalStore, ...args: unknown[]) => T))
+			const adopted = adoptThenable(invoke(fn as (this: SignalStore, ...args: unknown[]) => T))
+			if (!write && refuseFalseNullCode === undefined) {
+				return adopted
+			}
+
+			// HB-1015 addenda 50-56 (fix1851-fix1857): a write
+			// slot answering false/null — synchronously or on
+			// settlement — is the host store's definitive "not
+			// written / not removed" verdict. It used to
+			// resolve as stored on every write surface riding
+			// this wrapper (identity, pre-keys, sessions, peer
+			// identity pins, sender-key state, removals), so
+			// records silently never landed. It rejects like a
+			// throw, into each caller's structured wrapping;
+			// a void or object ack stays lawful.
+			// HB-1015 addenda 63-66 (fix1896-fix1899): the four
+			// identity-material load slots (loadIdentity,
+			// loadSignedPreKey, loadPreKey, loadSenderKeyState)
+			// share the refusal: their absent answer is
+			// undefined, so a false/null answer is malformed —
+			// it used to read as absent and the provider minted
+			// a replacement identity / signed pre-key / sender
+			// chain over the stored one (or misdiagnosed a
+			// stored one-time pre-key as missing). It rejects
+			// like a throw, into each caller's structured
+			// wrapping; undefined stays absent. Other read
+			// slots keep their lawful null/false answers.
+			return adopted.then((ack) => {
+				if ((ack as unknown) === false || (ack as unknown) === null) {
+					throw new SignalError(
+						refuseFalseNullCode ?? 'store-failed',
+						write ? `the store's ${slot} write was refused` : `the store's ${slot} answer was refused`,
+						{ slot }
+					)
+				}
+
+				return ack
+			})
 		} catch (err) {
 			return Promise.reject(err)
 		}
@@ -321,28 +360,28 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 	// surface as a rejected promise the callers' structured
 	// wrapping handles, never a raw synchronous throw.
 	return {
-		loadIdentity: () => callSlot('loadIdentity', () => store.loadIdentity, (fn) => fn.call(store)),
-		saveIdentity: (identity) => callSlot('saveIdentity', () => store.saveIdentity, (fn) => fn.call(store, identity)),
+		loadIdentity: () => callSlot('loadIdentity', () => store.loadIdentity, (fn) => fn.call(store), false, 'identity-failed'),
+		saveIdentity: (identity) => callSlot('saveIdentity', () => store.saveIdentity, (fn) => fn.call(store, identity), true),
 		loadRegistrationId: () => callSlot('loadRegistrationId', () => store.loadRegistrationId, (fn) => fn.call(store)),
 		saveRegistrationId: (registrationId) =>
-			callSlot('saveRegistrationId', () => store.saveRegistrationId, (fn) => fn.call(store, registrationId)),
-		loadPreKey: (keyId) => callSlot('loadPreKey', () => store.loadPreKey, (fn) => fn.call(store, keyId)),
-		savePreKey: (record) => callSlot('savePreKey', () => store.savePreKey, (fn) => fn.call(store, record)),
-		removePreKey: (keyId) => callSlot('removePreKey', () => store.removePreKey, (fn) => fn.call(store, keyId)),
+			callSlot('saveRegistrationId', () => store.saveRegistrationId, (fn) => fn.call(store, registrationId), true),
+		loadPreKey: (keyId) => callSlot('loadPreKey', () => store.loadPreKey, (fn) => fn.call(store, keyId), false, 'store-failed'),
+		savePreKey: (record) => callSlot('savePreKey', () => store.savePreKey, (fn) => fn.call(store, record), true),
+		removePreKey: (keyId) => callSlot('removePreKey', () => store.removePreKey, (fn) => fn.call(store, keyId), true),
 		preKeyIds: () => callSlot('preKeyIds', () => store.preKeyIds, (fn) => fn.call(store)),
-		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId)),
-		saveSignedPreKey: (record) => callSlot('saveSignedPreKey', () => store.saveSignedPreKey, (fn) => fn.call(store, record)),
+		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId), false, 'store-failed'),
+		saveSignedPreKey: (record) => callSlot('saveSignedPreKey', () => store.saveSignedPreKey, (fn) => fn.call(store, record), true),
 		loadSession: (address) => callSlot('loadSession', () => store.loadSession, (fn) => fn.call(store, address)),
 		saveSession: (address, serialized) =>
-			callSlot('saveSession', () => store.saveSession, (fn) => fn.call(store, address, serialized)),
+			callSlot('saveSession', () => store.saveSession, (fn) => fn.call(store, address, serialized), true),
 		loadPeerIdentity: (identifier) =>
 			callSlot('loadPeerIdentity', () => store.loadPeerIdentity, (fn) => fn.call(store, identifier)),
 		savePeerIdentity: (identifier, identityKey) =>
-			callSlot('savePeerIdentity', () => store.savePeerIdentity, (fn) => fn.call(store, identifier, identityKey)),
+			callSlot('savePeerIdentity', () => store.savePeerIdentity, (fn) => fn.call(store, identifier, identityKey), true),
 		loadSenderKeyState: (stateKey) =>
-			callSlot('loadSenderKeyState', () => store.loadSenderKeyState, (fn) => fn.call(store, stateKey)),
+			callSlot('loadSenderKeyState', () => store.loadSenderKeyState, (fn) => fn.call(store, stateKey), false, 'store-failed'),
 		saveSenderKeyState: (stateKey, state) =>
-			callSlot('saveSenderKeyState', () => store.saveSenderKeyState, (fn) => fn.call(store, stateKey, state)),
+			callSlot('saveSenderKeyState', () => store.saveSenderKeyState, (fn) => fn.call(store, stateKey, state), true),
 		...(typeof pinned.signedPreKeyIds === 'function'
 			? { signedPreKeyIds: () => callSlot('signedPreKeyIds', () => pinned.signedPreKeyIds, (fn) => fn.call(store)) }
 			: {}),
@@ -353,34 +392,34 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			? { peerIdentityIds: () => callSlot('peerIdentityIds', () => pinned.peerIdentityIds, (fn) => fn.call(store)) }
 			: {}),
 		...(typeof pinned.removeSession === 'function'
-			? { removeSession: (address: string) => callSlot('removeSession', () => pinned.removeSession, (fn) => fn.call(store, address)) }
+			? { removeSession: (address: string) => callSlot('removeSession', () => pinned.removeSession, (fn) => fn.call(store, address), true) }
 			: {}),
 		...(typeof pinned.removePeerIdentity === 'function'
-			? { removePeerIdentity: (identifier: string) => callSlot('removePeerIdentity', () => pinned.removePeerIdentity, (fn) => fn.call(store, identifier)) }
+			? { removePeerIdentity: (identifier: string) => callSlot('removePeerIdentity', () => pinned.removePeerIdentity, (fn) => fn.call(store, identifier), true) }
 			: {}),
 		...(typeof pinned.loadPreKeyHighWater === 'function'
 			? { loadPreKeyHighWater: () => callSlot('loadPreKeyHighWater', () => pinned.loadPreKeyHighWater, (fn) => fn.call(store)) }
 			: {}),
 		...(typeof pinned.savePreKeyHighWater === 'function'
-			? { savePreKeyHighWater: (mark: number) => callSlot('savePreKeyHighWater', () => pinned.savePreKeyHighWater, (fn) => fn.call(store, mark)) }
+			? { savePreKeyHighWater: (mark: number) => callSlot('savePreKeyHighWater', () => pinned.savePreKeyHighWater, (fn) => fn.call(store, mark), true) }
 			: {}),
 		...(typeof pinned.loadRetiredSenderKeyIds === 'function'
 			? { loadRetiredSenderKeyIds: (stateKey: string) => callSlot('loadRetiredSenderKeyIds', () => pinned.loadRetiredSenderKeyIds, (fn) => fn.call(store, stateKey)) }
 			: {}),
 		...(typeof pinned.saveRetiredSenderKeyIds === 'function'
-			? { saveRetiredSenderKeyIds: (stateKey: string, keyIds: number[]) => callSlot('saveRetiredSenderKeyIds', () => pinned.saveRetiredSenderKeyIds, (fn) => fn.call(store, stateKey, keyIds)) }
+			? { saveRetiredSenderKeyIds: (stateKey: string, keyIds: number[]) => callSlot('saveRetiredSenderKeyIds', () => pinned.saveRetiredSenderKeyIds, (fn) => fn.call(store, stateKey, keyIds), true) }
 			: {}),
 		...(typeof pinned.loadGroupSenderKeyHolders === 'function'
 			? { loadGroupSenderKeyHolders: (groupId: string) => callSlot('loadGroupSenderKeyHolders', () => pinned.loadGroupSenderKeyHolders, (fn) => fn.call(store, groupId)) }
 			: {}),
 		...(typeof pinned.saveGroupSenderKeyHolders === 'function'
-			? { saveGroupSenderKeyHolders: (groupId: string, holders: GroupSenderKeyHolders) => callSlot('saveGroupSenderKeyHolders', () => pinned.saveGroupSenderKeyHolders, (fn) => fn.call(store, groupId, holders)) }
+			? { saveGroupSenderKeyHolders: (groupId: string, holders: GroupSenderKeyHolders) => callSlot('saveGroupSenderKeyHolders', () => pinned.saveGroupSenderKeyHolders, (fn) => fn.call(store, groupId, holders), true) }
 			: {}),
 		...(typeof pinned.loadSessionPruneTombstones === 'function'
 			? { loadSessionPruneTombstones: (address: string) => callSlot('loadSessionPruneTombstones', () => pinned.loadSessionPruneTombstones, (fn) => fn.call(store, address)) }
 			: {}),
 		...(typeof pinned.saveSessionPruneTombstones === 'function'
-			? { saveSessionPruneTombstones: (address: string, tombstones: SessionPruneTombstone[]) => callSlot('saveSessionPruneTombstones', () => pinned.saveSessionPruneTombstones, (fn) => fn.call(store, address, tombstones)) }
+			? { saveSessionPruneTombstones: (address: string, tombstones: SessionPruneTombstone[]) => callSlot('saveSessionPruneTombstones', () => pinned.saveSessionPruneTombstones, (fn) => fn.call(store, address, tombstones), true) }
 			: {}),
 		// HB-975 addendum 87: senderKeyStateKeys rides the
 		// pinned optional slots like its siblings — adoption
@@ -399,13 +438,13 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			// the wrapper used to drop the fourth argument,
 			// so even a store that enforces expiry retained
 			// the secret past it.
-			? { saveMessageSecret: (chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number) => callSlot('saveMessageSecret', () => pinned.saveMessageSecret, (fn) => fn.call(store, chatId, messageId, secret, expiresAtMs)) }
+			? { saveMessageSecret: (chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number) => callSlot('saveMessageSecret', () => pinned.saveMessageSecret, (fn) => fn.call(store, chatId, messageId, secret, expiresAtMs), true) }
 			: {}),
 		...(typeof pinned.loadMessageSecret === 'function'
 			? { loadMessageSecret: (chatId: string, messageId: string) => callSlot('loadMessageSecret', () => pinned.loadMessageSecret, (fn) => fn.call(store, chatId, messageId)) }
 			: {}),
 		...(typeof pinned.removeMessageSecret === 'function'
-			? { removeMessageSecret: (chatId: string, messageId: string) => callSlot('removeMessageSecret', () => pinned.removeMessageSecret, (fn) => fn.call(store, chatId, messageId)) }
+			? { removeMessageSecret: (chatId: string, messageId: string) => callSlot('removeMessageSecret', () => pinned.removeMessageSecret, (fn) => fn.call(store, chatId, messageId), true) }
 			: {}),
 		...(typeof pinned.listIds === 'function'
 			? { listIds: (type: SignalStoreKeyType) => callSlot('listIds', () => pinned.listIds, (fn) => fn.call(store, type)) }

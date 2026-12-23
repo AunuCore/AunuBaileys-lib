@@ -198,6 +198,16 @@ export declare class NewsletterService implements DomainService {
     dispose(): void;
     private epochCurrent;
     private assertLive;
+    /**
+     * HB-1015 addendum 74 (fix1921): one mutation Mex call
+     * with its payload judged — a false/null payload is a
+     * mutation that definitively did not land, yet the six
+     * mutation callers discarded it and emitted success.
+     * It refuses as an invalid response before any emit;
+     * read callers keep queryMex directly, where a null
+     * payload may be a lawful answer their parsers judge.
+     */
+    private queryMexMutation;
     private emitEvent;
     getNewsletterMetadata(jid: string): Promise<NewsletterMetadata>;
     /**
