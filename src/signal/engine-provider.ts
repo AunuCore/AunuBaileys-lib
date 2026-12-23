@@ -298,7 +298,8 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		read: () => unknown,
 		invoke: (fn: (this: SignalStore, ...args: unknown[]) => T) => T,
 		write = false,
-		refuseFalseNullCode?: string
+		refuseFalseNullCode?: string,
+		strictLoadAnswer = false
 	): Promise<T> => {
 		let fn: unknown
 		try {
@@ -337,8 +338,44 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			// like a throw, into each caller's structured
 			// wrapping; undefined stays absent. Other read
 			// slots keep their lawful null/false answers.
+			// HB-1015 addendum 88 (fix1989): the write judgement
+			// covers every primitive/array ack, not only
+			// false/null — a store answering 0, '', 'ERR', true,
+			// NaN or [] without writing read as written on all
+			// sixteen write slots. Only a void or non-array
+			// object ack is lawful, exactly as the comment above
+			// always stated.
+			// HB-1015 addendum 93 (fix2010): the four
+			// identity-material load slots take the same strict
+			// shape — undefined (absent) or a non-array object
+			// record. A falsy primitive (0, '', NaN) used to fall
+			// into the absent branch and mint a replacement over
+			// the stored record, the loss addenda 63-66 closed
+			// for false/null.
+			// HB-1015 addendum 82 / HB-1044 addendum 19 /
+			// HB-695 addendum 19 / HB-627 addendum 39
+			// (fix1946-fix1949): the registration-id, group
+			// holders, retired-ids and prune-tombstone loads
+			// refuse false/null only. Their absent answer is
+			// undefined, so false/null is a definitive refusal,
+			// not a corrupt stored value — it used to take the
+			// corrupt-slot heal (re-mint, chain rotation,
+			// heal-overwrite) over the stored record. Other
+			// out-of-domain answers keep that heal, which is
+			// what it exists for.
 			return adopted.then((ack) => {
-				if ((ack as unknown) === false || (ack as unknown) === null) {
+				const answer: unknown = ack
+				let answerIsArray = false
+				try {
+					answerIsArray = Array.isArray(answer)
+				} catch {
+					answerIsArray = false
+				}
+
+				const lawfulObject = typeof answer === 'object' && answer !== null && !answerIsArray
+				const refused =
+					write || strictLoadAnswer ? !(answer === undefined || lawfulObject) : answer === false || answer === null
+				if (refused) {
 					throw new SignalError(
 						refuseFalseNullCode ?? 'store-failed',
 						write ? `the store's ${slot} write was refused` : `the store's ${slot} answer was refused`,
@@ -360,16 +397,16 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 	// surface as a rejected promise the callers' structured
 	// wrapping handles, never a raw synchronous throw.
 	return {
-		loadIdentity: () => callSlot('loadIdentity', () => store.loadIdentity, (fn) => fn.call(store), false, 'identity-failed'),
+		loadIdentity: () => callSlot('loadIdentity', () => store.loadIdentity, (fn) => fn.call(store), false, 'identity-failed', true),
 		saveIdentity: (identity) => callSlot('saveIdentity', () => store.saveIdentity, (fn) => fn.call(store, identity), true),
-		loadRegistrationId: () => callSlot('loadRegistrationId', () => store.loadRegistrationId, (fn) => fn.call(store)),
+		loadRegistrationId: () => callSlot('loadRegistrationId', () => store.loadRegistrationId, (fn) => fn.call(store), false, 'identity-failed'),
 		saveRegistrationId: (registrationId) =>
 			callSlot('saveRegistrationId', () => store.saveRegistrationId, (fn) => fn.call(store, registrationId), true),
-		loadPreKey: (keyId) => callSlot('loadPreKey', () => store.loadPreKey, (fn) => fn.call(store, keyId), false, 'store-failed'),
+		loadPreKey: (keyId) => callSlot('loadPreKey', () => store.loadPreKey, (fn) => fn.call(store, keyId), false, 'store-failed', true),
 		savePreKey: (record) => callSlot('savePreKey', () => store.savePreKey, (fn) => fn.call(store, record), true),
 		removePreKey: (keyId) => callSlot('removePreKey', () => store.removePreKey, (fn) => fn.call(store, keyId), true),
 		preKeyIds: () => callSlot('preKeyIds', () => store.preKeyIds, (fn) => fn.call(store)),
-		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId), false, 'store-failed'),
+		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId), false, 'store-failed', true),
 		saveSignedPreKey: (record) => callSlot('saveSignedPreKey', () => store.saveSignedPreKey, (fn) => fn.call(store, record), true),
 		loadSession: (address) => callSlot('loadSession', () => store.loadSession, (fn) => fn.call(store, address)),
 		saveSession: (address, serialized) =>
@@ -379,7 +416,7 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		savePeerIdentity: (identifier, identityKey) =>
 			callSlot('savePeerIdentity', () => store.savePeerIdentity, (fn) => fn.call(store, identifier, identityKey), true),
 		loadSenderKeyState: (stateKey) =>
-			callSlot('loadSenderKeyState', () => store.loadSenderKeyState, (fn) => fn.call(store, stateKey), false, 'store-failed'),
+			callSlot('loadSenderKeyState', () => store.loadSenderKeyState, (fn) => fn.call(store, stateKey), false, 'store-failed', true),
 		saveSenderKeyState: (stateKey, state) =>
 			callSlot('saveSenderKeyState', () => store.saveSenderKeyState, (fn) => fn.call(store, stateKey, state), true),
 		...(typeof pinned.signedPreKeyIds === 'function'
@@ -404,19 +441,19 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			? { savePreKeyHighWater: (mark: number) => callSlot('savePreKeyHighWater', () => pinned.savePreKeyHighWater, (fn) => fn.call(store, mark), true) }
 			: {}),
 		...(typeof pinned.loadRetiredSenderKeyIds === 'function'
-			? { loadRetiredSenderKeyIds: (stateKey: string) => callSlot('loadRetiredSenderKeyIds', () => pinned.loadRetiredSenderKeyIds, (fn) => fn.call(store, stateKey)) }
+			? { loadRetiredSenderKeyIds: (stateKey: string) => callSlot('loadRetiredSenderKeyIds', () => pinned.loadRetiredSenderKeyIds, (fn) => fn.call(store, stateKey), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.saveRetiredSenderKeyIds === 'function'
 			? { saveRetiredSenderKeyIds: (stateKey: string, keyIds: number[]) => callSlot('saveRetiredSenderKeyIds', () => pinned.saveRetiredSenderKeyIds, (fn) => fn.call(store, stateKey, keyIds), true) }
 			: {}),
 		...(typeof pinned.loadGroupSenderKeyHolders === 'function'
-			? { loadGroupSenderKeyHolders: (groupId: string) => callSlot('loadGroupSenderKeyHolders', () => pinned.loadGroupSenderKeyHolders, (fn) => fn.call(store, groupId)) }
+			? { loadGroupSenderKeyHolders: (groupId: string) => callSlot('loadGroupSenderKeyHolders', () => pinned.loadGroupSenderKeyHolders, (fn) => fn.call(store, groupId), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.saveGroupSenderKeyHolders === 'function'
 			? { saveGroupSenderKeyHolders: (groupId: string, holders: GroupSenderKeyHolders) => callSlot('saveGroupSenderKeyHolders', () => pinned.saveGroupSenderKeyHolders, (fn) => fn.call(store, groupId, holders), true) }
 			: {}),
 		...(typeof pinned.loadSessionPruneTombstones === 'function'
-			? { loadSessionPruneTombstones: (address: string) => callSlot('loadSessionPruneTombstones', () => pinned.loadSessionPruneTombstones, (fn) => fn.call(store, address)) }
+			? { loadSessionPruneTombstones: (address: string) => callSlot('loadSessionPruneTombstones', () => pinned.loadSessionPruneTombstones, (fn) => fn.call(store, address), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.saveSessionPruneTombstones === 'function'
 			? { saveSessionPruneTombstones: (address: string, tombstones: SessionPruneTombstone[]) => callSlot('saveSessionPruneTombstones', () => pinned.saveSessionPruneTombstones, (fn) => fn.call(store, address, tombstones), true) }
@@ -4227,7 +4264,16 @@ export class EngineSignalProvider implements SignalProvider {
 		// HB-775 addendum 8 (fix1804): bind the seam to the
 		// options object it was read from — a method hook
 		// keeping its counter on `this` wrote to the provider.
-		this.onStoreFailure = onStoreFailure?.bind(options)
+		// HB-775 addendum 32 (fix1968): a hook whose bind
+		// throws (a shadowed or throwing bind accessor) passes
+		// the liveness verdict above and then exploded raw
+		// from the constructor; the bind failure is the same
+		// invalid-argument verdict as a non-function seam.
+		try {
+			this.onStoreFailure = onStoreFailure?.bind(options)
+		} catch {
+			throw new SignalError('invalid-argument', 'EngineSignalProvider options.onStoreFailure could not be bound')
+		}
 	}
 
 	/**
@@ -5538,7 +5584,13 @@ export class EngineSignalProvider implements SignalProvider {
 			} catch {
 				return true
 			}
-			if (!isArrayValue(raw)) continue
+			// HB-913 addendum 7 (fix2031): a non-array
+			// enumeration answer is not absence — it read as
+			// "no identity-bound state", so a partial restore
+			// never triggered the witness sweep and the corpse
+			// sessions stood without a seam. It answers
+			// "present" like a throwing enumeration.
+			if (!isArrayValue(raw)) return true
 			let scanned = 0
 			try {
 				for (const entry of raw as unknown[]) {
@@ -5750,8 +5802,14 @@ export class EngineSignalProvider implements SignalProvider {
 				const swept = new Set<string>()
 				for (let pass = 0; pass < 100; pass += 1) {
 					const addresses = await sessionAddresses.call(this.store)
+					// HB-913 addendum 8 (fix2032): a non-array
+					// enumeration broke the sweep silently —
+					// old-era sessions survived the reseed with
+					// no host signal, where a throwing
+					// enumeration seams below. It takes the
+					// throw path now.
 					if (!isArrayValue(addresses)) {
-						break
+						throw new SignalError('store-failed', 'the store returned a non-array session address enumeration during the identity sweep')
 					}
 
 					// HB-982 addendum 23: examine at most
@@ -5883,8 +5941,14 @@ export class EngineSignalProvider implements SignalProvider {
 				const sweptPins = new Set<string>()
 				for (let pass = 0; pass < 100; pass += 1) {
 					const identifiers = await peerIdentityIds.call(this.store)
+					// HB-913 addendum 9 (fix2033): a non-array
+					// enumeration broke the pin sweep silently —
+					// old-era TOFU pins survived the reseed with
+					// no host signal, where a throwing
+					// enumeration seams below. It takes the
+					// throw path now.
 					if (!isArrayValue(identifiers)) {
-						break
+						throw new SignalError('store-failed', 'the store returned a non-array peer identity enumeration during the identity sweep')
 					}
 
 					// HB-982 addendum 23: examine at most
@@ -7426,7 +7490,27 @@ export class EngineSignalProvider implements SignalProvider {
 			// record at the store cap evicted a live secret for
 			// a record no load would ever hand back. A stale
 			// stamp must not fail the message path either.
+			// HB-795 addendum 143 (fix1970): the short-circuit
+			// also kept a live record under the same ids alive
+			// past the intended expiry (overwrite-to-dead never
+			// reached the store). An expired re-remember now
+			// drops the record below it: through the removal
+			// slot when the store offers one, otherwise by
+			// forwarding the expired save for the store's own
+			// expired handling.
 			if (expiresAtMs !== undefined && expiresAtMs <= Date.now()) {
+				const remove = this.store.removeMessageSecret
+				try {
+					if (typeof remove === 'function') {
+						await remove.call(this.store, validChatId, validMessageId)
+					} else {
+						await save.call(this.store, validChatId, validMessageId, validSecret, expiresAtMs)
+					}
+				} catch (err) {
+					if (isSignalError(err)) throw err
+					throw new SignalError('store-failed', `failed to drop the expired message secret: ${describe(err)}`)
+				}
+
 				return
 			}
 
@@ -11924,6 +12008,20 @@ export class EngineSignalProvider implements SignalProvider {
 			for (const holder of validated.holders) {
 				if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
 					fail('holderAccounts does not cover every holder account')
+				}
+			}
+
+			// HB-1044 addendum 20 (fix1969): the coherence check
+			// covered only the current holders. A previous
+			// holder whose account is absent from the baseline
+			// was accepted verbatim; departure detection reads
+			// the baseline, so once the per-device previous
+			// list was pruned under companion churn that
+			// account's departure rotated nothing and it kept
+			// decrypting the unrotated chain.
+			for (const holder of validated.previousHolders ?? []) {
+				if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+					fail('holderAccounts does not cover every previous holder account')
 				}
 			}
 		}

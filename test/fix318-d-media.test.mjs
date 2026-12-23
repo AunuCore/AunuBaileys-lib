@@ -354,7 +354,7 @@ test('HB-1018 add. 16: newsletter-status builders refuse whitespace identifiers 
 test('HB-1018 add. 16: postTextStatus refuses whitespace-only text and sends nothing', async () => {
 	const sent = []
 	const port = {
-		sendNode: (sentNode) => sent.push(sentNode),
+		sendNode: (sentNode) => { sent.push(sentNode) }, // fix2017: void ack; push() number is a refused primitive ack
 		onNode: () => () => {},
 		query: async () => node('iq', { type: 'result' })
 	}

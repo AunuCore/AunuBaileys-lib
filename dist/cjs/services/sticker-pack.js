@@ -714,10 +714,13 @@ const buildStickerPack = async (request, ports) => {
     // before the first judgement or await — caller or
     // port mutation during a later lane cannot split a
     // sticker's sha256 name from its ZIP entry.
-    const coverSnapshot = (0, safe_render_js_1.copyIntrinsicBytes)(coverInput);
-    if (coverSnapshot.byteLength > exports.STICKER_PACK_MAX_COVER_BYTES) {
+    // HB-982 addendum 221 (fix1975): judge the cap from
+    // the intrinsic length before copying — an over-cap
+    // cover used to be copied whole only to be refused.
+    if ((0, safe_render_js_1.intrinsicByteLength)(coverInput) > exports.STICKER_PACK_MAX_COVER_BYTES) {
         return fail('invalid-request', `the tray icon exceeds the ${exports.STICKER_PACK_MAX_COVER_BYTES}-byte cap`);
     }
+    const coverSnapshot = (0, safe_render_js_1.copyIntrinsicBytes)(coverInput);
     // HB-982 addendum 191: sources are read by index
     // under the pinned count, never through a fresh
     // length read — examined equals pinned by
@@ -890,10 +893,14 @@ const buildStickerPack = async (request, ports) => {
         try {
             const thumbnailRaw = await awaitPortBounded(() => thumbnailPort((0, safe_render_js_1.copyIntrinsicBytes)(cover)), timeoutMs, 'sticker pack thumbnail');
             if (thumbnailRaw && isBytesValue(thumbnailRaw.bytes) && (0, safe_render_js_1.intrinsicByteLength)(thumbnailRaw.bytes) > 0) {
-                const thumbnailBytes = (0, safe_render_js_1.copyIntrinsicBytes)(thumbnailRaw.bytes);
-                if (thumbnailBytes.byteLength > exports.STICKER_PACK_MAX_THUMBNAIL_BYTES) {
+                // HB-982 addendum 221 (fix1975): the port's
+                // thumbnail answer is capped from its intrinsic
+                // length before copying — an over-cap answer
+                // used to be copied whole, then discarded.
+                if ((0, safe_render_js_1.intrinsicByteLength)(thumbnailRaw.bytes) > exports.STICKER_PACK_MAX_THUMBNAIL_BYTES) {
                     return fail('invalid-sticker', `the pack thumbnail exceeds the ${exports.STICKER_PACK_MAX_THUMBNAIL_BYTES}-byte cap`);
                 }
+                const thumbnailBytes = (0, safe_render_js_1.copyIntrinsicBytes)(thumbnailRaw.bytes);
                 const height = reqThumbnailDimension(thumbnailRaw.height, 'stickerPack.thumbnailHeight');
                 const width = reqThumbnailDimension(thumbnailRaw.width, 'stickerPack.thumbnailWidth');
                 // HB-974 addendum 80: the stated dimensions

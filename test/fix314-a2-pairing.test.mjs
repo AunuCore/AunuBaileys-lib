@@ -169,15 +169,15 @@ class FakeTransport {
 	}
 	onData(handler) {
 		this.dataHandlers.add(handler)
-		return () => this.dataHandlers.delete(handler)
+		return () => { this.dataHandlers.delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 	}
 	onClose(handler) {
 		this.closeHandlers.add(handler)
-		return () => this.closeHandlers.delete(handler)
+		return () => { this.closeHandlers.delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 	}
 	onError(handler) {
 		this.errorHandlers.add(handler)
-		return () => this.errorHandlers.delete(handler)
+		return () => { this.errorHandlers.delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 	}
 }
 
@@ -499,7 +499,7 @@ test('HB-1004 add. 5: provisional pairing-code creds mutated by host mid-query d
 				current = creds
 				if (creds?.pairingCode && !staged) staged = creds
 			},
-			saveCreds: async (creds) => saves.push(creds),
+			saveCreds: async (creds) => { saves.push(creds) }, // fix1987: void ack; push() number is a refused primitive ack
 			isRegistered: () => false
 		},
 		timeoutMs: 60_000,

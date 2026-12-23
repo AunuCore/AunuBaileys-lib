@@ -95,7 +95,7 @@ function makeService(opts = {}) {
 		onNode(tag, handler) {
 			if (!this.handlers.has(tag)) this.handlers.set(tag, new Set())
 			this.handlers.get(tag).add(handler)
-			return () => this.handlers.get(tag).delete(handler)
+			return () => { this.handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		state: () => 'registered',
 		creds: () => ({ me: { id: SELF } }),

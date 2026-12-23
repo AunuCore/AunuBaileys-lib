@@ -107,7 +107,15 @@ class ClientEventBridge {
         if (!isLiveFunction(emitSlot)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
         }
-        this.serviceEmit = emitSlot.bind(serviceBus);
+        // HB-775 addendum 35 (fix1973): a bind that throws
+        // escaped construction raw; it takes the structured
+        // refusal the sibling services already give.
+        try {
+            this.serviceEmit = emitSlot.bind(serviceBus);
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'ClientEventBridge service bus emit could not be bound', {});
+        }
     }
     /** Forward one service event through the bound snapshot, isolated (HB-676 addendum 98). */
     forward(event, payload) {

@@ -71,7 +71,7 @@ class FakePort {
 		let set = this.handlers.get(tag)
 		if (!set) { set = new Set(); this.handlers.set(tag, set) }
 		set.add(handler)
-		return () => set.delete(handler)
+		return () => { set.delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 	}
 	state() { return 'registered' }
 	creds() { return { me: { id: this.meJid } } }
@@ -121,6 +121,12 @@ test('fix1222: group corrupt-skipped-key declines, then acks away with a recover
 			'signal/corrupt-skipped-key',
 			'signal/corrupt-skipped-key'
 		])
+		// Batch 3.1.3 amendment (fix1961): redeliveries of one id
+		// no longer advance the channel load run, so two distinct
+		// failing ids complete the run to its escalation; the
+		// per-message budget, receipt and dead letter are the
+		// target message's own.
+		for (const id of ['F1222G2', 'F1222G3']) { await s.port.inject(groupNode(id)); await settle() }
 		assert.equal(s.events.escalations.length, 1)
 		assert.equal(s.port.receiptsOfType('retry').length, 1)
 		assert.equal(s.port.receiptsOfType('retry')[0].attrs.participant, PEER)

@@ -113,7 +113,7 @@ const makeFakeClientBus = () => {
 			}
 
 			subs.get(event).add(handler)
-			return () => subs.get(event)?.delete(handler)
+			return () => { subs.get(event)?.delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 		},
 		emit(event, payload) {
 			for (const handler of [...(subs.get(event) ?? [])]) {

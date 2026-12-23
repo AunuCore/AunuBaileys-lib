@@ -70,7 +70,7 @@ const makePresence = (t) => {
 	const sent = []
 	const port = {
 		onNode: () => () => {},
-		sendNode: (stanza) => sent.push(stanza),
+		sendNode: (stanza) => { sent.push(stanza) }, // fix2030: void ack (push number is a refused primitive ack)
 		creds: () => ({ me: { id: '628999@s.whatsapp.net' } }),
 		buildTcTokenNode: async () => tokenNode(t)
 	}

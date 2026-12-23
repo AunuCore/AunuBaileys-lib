@@ -43,8 +43,8 @@ const makeRig = (saveAck) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: (node) => sent.push(node),
-		sendNodeTracked: async (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix1983: void ack (push number is a refused primitive ack)
+		sendNodeTracked: async (node) => { sent.push(node) }, // fix1983: void ack (push number is a refused primitive ack)
 		creds: () => ({ me: { id: SELF } }),
 		onNode: () => () => {},
 		query: async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] })

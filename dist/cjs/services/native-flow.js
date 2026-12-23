@@ -118,6 +118,23 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 243: the record probe runs Array.isArray
 // directly inside its own guard — routing through the
 // false-on-throw array probe answered TRUE for a revoked
@@ -756,7 +773,14 @@ const sendReviewAndPay = async (sender, chatJid, input) => {
     // escape this surface with no code. A structured
     // sender failure keeps its own code.
     try {
-        return await (0, thenable_js_1.adoptThenable)(send.call(sender, chatJid, built.content));
+        const ack = await (0, thenable_js_1.adoptThenable)(send.call(sender, chatJid, built.content));
+        // fix1964 (HB-676 addendum 201): a false/null or
+        // primitive/array ack refused the send; void/object
+        // acks stay lawful.
+        if (isRefusedAck(ack)) {
+            return fail('native-flow-sender-failed', 'sendReviewAndPay sender port refused the send');
+        }
+        return ack;
     }
     catch (error) {
         if (isKernelErrorValue(error)) {

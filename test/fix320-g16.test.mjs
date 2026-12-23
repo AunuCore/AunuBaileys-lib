@@ -95,8 +95,7 @@ test('HB-953 add. 4: rich-menu sends refuse ghost-domain, broadcast and non-digi
 	const sent = []
 	const sender = {
 		send: async (jid, content) => {
-			sent.push({ jid, content })
-			return 'ok'
+			sent.push({ jid, content }) // fix2025: void ack; a string ack is a refused primitive ack (builder arm fix1964)
 		}
 	}
 	const spec = { body: { title: 'Menu', buttons: ['One'] } }

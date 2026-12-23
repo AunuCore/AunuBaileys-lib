@@ -85,7 +85,7 @@ function basePort(opts = {}) {
 		onNode(tag, handler) {
 			if (!this.handlers.has(tag)) this.handlers.set(tag, new Set())
 			this.handlers.get(tag).add(handler)
-			return () => this.handlers.get(tag).delete(handler)
+			return () => { this.handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: SELF } }),
 		inject(node) {
@@ -225,7 +225,7 @@ const throwingBus = (throwOn) => {
 		on(event, handler) {
 			if (!handlers.has(event)) handlers.set(event, new Set())
 			handlers.get(event).add(handler)
-			return () => handlers.get(event).delete(handler)
+			return () => { handlers.get(event).delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 		},
 		emit(event, payload) {
 			if (event === throwOn) throw new Error('bus boom')

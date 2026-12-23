@@ -670,6 +670,13 @@ export const buildSticker = async (upload, bytesInput, optionsInput, uploadOptio
     if (!isBytes(bytesInput) || intrinsicByteLength(bytesInput) <= 0) {
         return invalid('a sticker requires the WebP bytes as a non-empty Uint8Array');
     }
+    // HB-982 addendum 220 (fix1974): judge the cap from
+    // the intrinsic length before copying — an over-cap
+    // sticker used to be copied whole only to be refused
+    // by the probe over its copy.
+    if (intrinsicByteLength(bytesInput) > STICKER_MAX_BYTES) {
+        return invalid(`a sticker is capped at ${STICKER_MAX_BYTES} bytes`, { length: intrinsicByteLength(bytesInput) });
+    }
     const source = copyIntrinsicBytes(bytesInput);
     const info = inspectStickerWebp(source);
     const bytes = options.pack !== undefined ? writeStickerExifToWebP(source, options.pack) : source;
@@ -829,7 +836,9 @@ export const sendSticker = async (sender, jidInput, bytesInput, upload, optionsI
         // resolved as landed and orphaned the upload with
         // no signal. It takes the throw path below; a void
         // or object ack stays lawful.
-        if (ack === false || ack === null) {
+        // HB-676 addendum 209 (fix1995): every other
+        // primitive/array ack is the same refusal.
+        if (ack !== undefined && !isRecord(ack)) {
             return fail('sticker-send-failed', 'the sticker sender port refused the send', { builtSticker: built });
         }
     }

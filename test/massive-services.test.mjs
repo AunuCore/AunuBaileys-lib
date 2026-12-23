@@ -74,7 +74,7 @@ class FakePort {
 		}
 
 		set.add(handler)
-		return () => set.delete(handler)
+		return () => { set.delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 	}
 
 	state() {
@@ -160,7 +160,7 @@ class MediaFakePort {
 		}
 
 		this.handlers.get(tag).add(handler)
-		return () => this.handlers.get(tag).delete(handler)
+		return () => { this.handlers.get(tag).delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 	}
 
 	state() {

@@ -1027,7 +1027,9 @@ export class PhotoReactions {
 				// the call resolved full. It takes the
 				// throw path below, partial progress and
 				// all; a void or object ack stays lawful.
-				if (ack === false || ack === null) {
+				// HB-676 addendum 211 (fix1997): every other
+				// primitive/array ack is the same refusal.
+				if (ack !== undefined && (typeof ack !== 'object' || ack === null || isArrayValue(ack))) {
 					throw new KernelError('service/photo-reaction-send-failed', 'the photo-reaction send port refused the send', {})
 				}
 			} catch (error) {
@@ -1149,7 +1151,18 @@ export class PhotoReactions {
 				this.disposedWaiters.add(onDisposed)
 			})
 			try {
-				await Promise.race([adoptThenable(this.options.sleep(ms)), disposedPromise])
+				const ack: unknown = await Promise.race([adoptThenable(this.options.sleep(ms)), disposedPromise])
+				// HB-676 addendum 228 (fix2027): only a void
+				// sleep ack is a slept wait — a non-void answer
+				// (false/null included) never waited, so the
+				// pacing gap it was meant to enforce did not
+				// happen. It takes the throw path the caller
+				// wraps as photo-reaction-sleep-failed with the
+				// partial progress; a dispose winning the race
+				// still settles void and keeps its own verdict.
+				if (ack !== undefined) {
+					throw new Error('the photo-reaction sleep port refused the wait')
+				}
 			} finally {
 				if (onDisposed !== undefined) {
 					this.disposedWaiters.delete(onDisposed)

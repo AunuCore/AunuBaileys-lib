@@ -40,6 +40,23 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 346: typeof alone answers 'function' for a
 // revoked callable Proxy, yet every call on it throws — a dead
 // port accepted on typeof reported a misleading port failure
@@ -174,7 +191,9 @@ const isDigitChatAddress = (value) => {
             return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0;
         }
         case 'broadcast':
-            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
+            // fix1962 (HB-858 addendum 31): status and list
+            // addresses carry no device suffix.
+            return (parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)) && deviceIndexOf(value) === 0;
         default:
             return false;
     }
@@ -259,7 +278,9 @@ const sendViaPort = async (what, send, timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) => 
         // riding this helper. It takes the throw path below;
         // a void or object ack (the location card reads its
         // id) stays lawful.
-        if (ack === false || ack === null) {
+        // fix2004 (HB-676 addendum 215): a primitive/array ack
+        // is refused exactly like false/null.
+        if (isRefusedAck(ack)) {
             throw new errors_js_1.KernelError('service/sender-failed', `${what} sender port refused the send`, {});
         }
         return ack;
@@ -612,7 +633,9 @@ class BroadcastRelay {
                 // is a certain failure (no mayStillDeliver),
                 // not a delivered recipient the host must not
                 // retry. Void/object acks stay lawful.
-                if (ack === false || ack === null) {
+                // fix2005 (HB-676 addendum 216): primitive/array
+                // acks record a failure, never a delivery.
+                if (isRefusedAck(ack)) {
                     throw new errors_js_1.KernelError('service/broadcast-send-failed', `the broadcast send to ${jid} was refused by the sender port`, { jid });
                 }
                 delivered.push(jid);
@@ -1109,7 +1132,9 @@ const isKeepChatAddress = (jid) => {
             // keyable test.
             return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) === 0;
         case 'broadcast':
-            return isNonZeroDigitSegment(parsed.user);
+            // fix1962 (HB-858 addendum 31): a keep key naming a
+            // device-suffixed list address names no chat.
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(jid) === 0;
         case 'group': {
             const segments = parsed.user.split('-');
             return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(jid) === 0;
@@ -1245,7 +1270,9 @@ class KeepInChat {
             // the port's definitive "not applied" verdict — it
             // used to resolve as kept/unkept. It takes the throw
             // path below; a void ack stays lawful.
-            if (ack === false || ack === null) {
+            // fix2006 (HB-676 addendum 217): primitive/array acks
+            // are refused exactly like false/null.
+            if (isRefusedAck(ack)) {
                 throw new errors_js_1.KernelError('service/keep-in-chat-port-failed', 'the keep-in-chat port refused the update', {});
             }
         }

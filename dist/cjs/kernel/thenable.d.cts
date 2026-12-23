@@ -10,9 +10,9 @@ export declare const settleThenable: (result: unknown) => void;
 /**
  * Judge a host ack whose false/null answer is a definitive
  * refusal (the HB-676 addendum 194 shape): a synchronous
- * false/null — or a thenable settling synchronously with
- * one — answers 'refused' at once, any other plain answer
- * is 'released', and a genuinely async ack answers
+ * refusal — or a thenable settling with one — answers
+ * 'refused' at once, a void or plain-object answer is
+ * 'released', and a genuinely async ack answers
  * 'pending' and reports its verdict through onAsync exactly
  * once ('released', 'refused', or 'rejected'). The `then`
  * slot is read exactly once (addendum 81) and whatever

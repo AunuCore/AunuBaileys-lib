@@ -83,7 +83,7 @@ test('HB-795 add. 93: ChatsService purges secrets after clear and delete patches
 	}
 	const port = { query: async () => undefined, sendNode: () => {}, onNode: () => () => {} }
 	const chats = new ChatsService(port, undefined, patcher, {
-		purgeChatSecrets: (chatId) => provider.purgeMessageSecretsForChat(chatId)
+		purgeChatSecrets: async (chatId) => { await provider.purgeMessageSecretsForChat(chatId) } // fix1993: void ack; the purge count number is a refused primitive ack
 	})
 	chats.start()
 

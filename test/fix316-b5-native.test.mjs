@@ -68,10 +68,11 @@ test('A1 native-flow reference/identifier/button-name whitespace is rejected', (
 
 test('A1 sendReviewAndPay whitespace target never reaches the sender', async () => {
 	let sentTo = null
+	const sentAck = { status: 'sent' } // fix1964: void ack contract; an object ack rides back, a primitive 'sent' is refused
 	const sender = {
 		send: async (jid) => {
 			sentTo = jid
-			return 'sent'
+			return sentAck
 		}
 	}
 	await assert.rejects(
@@ -79,7 +80,7 @@ test('A1 sendReviewAndPay whitespace target never reaches the sender', async () 
 		(err) => err.code === 'content/native-flow-invalid-target'
 	)
 	assert.equal(sentTo, null)
-	assert.equal(await sendReviewAndPay(sender, '6281281@s.whatsapp.net', golden), 'sent')
+	assert.equal(await sendReviewAndPay(sender, '6281281@s.whatsapp.net', golden), sentAck)
 	assert.equal(sentTo, '6281281@s.whatsapp.net')
 })
 

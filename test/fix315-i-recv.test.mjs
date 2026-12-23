@@ -71,14 +71,14 @@ const makeHarness = (options = {}, sendNodeImpl) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: sendNodeImpl ?? ((node) => sent.push(node)),
+		sendNode: sendNodeImpl ?? ((node) => { sent.push(node) }), // fix1981: void ack; push() number is a refused primitive ack
 		creds: () => ({ me: { id: ME } }),
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) {
 				handlers.set(tag, new Set())
 			}
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		}
 	}
 	const svc = new MessagesService(port, bus, options)
@@ -109,7 +109,7 @@ test('HB-1018: parseJid and classifyAddress reject whitespace identities', () =>
 
 test('HB-1018: whitespace from/id/participant never commit, decrypt or receipt', async () => {
 	const upserts = []
-	const h = makeHarness({ store: emptyStore((chat, message) => upserts.push(`${chat}/${message.id}`)) })
+	const h = makeHarness({ store: emptyStore((chat, message) => { upserts.push(`${chat}/${message.id}`) }) }) // fix1980: void ack; push() number is a refused primitive ack
 	h.inject(enc({ from: ' @s.whatsapp.net', id: 'WS1' }))
 	h.inject(enc({ from: ' ', id: 'WS2' }))
 	h.inject({
@@ -157,7 +157,7 @@ test('HB-1018: whitespace retry/read/mediaretry receipts surface nothing', async
 test('HB-1019: huge wire timestamps fall back instead of storing Infinity', async () => {
 	for (const t of ['1e308', '99999999999999999999']) {
 		const stored = []
-		const h = makeHarness({ store: emptyStore((chat, message) => stored.push(message.timestamp)) })
+		const h = makeHarness({ store: emptyStore((chat, message) => { stored.push(message.timestamp) }) }) // fix1980: void ack; push() number is a refused primitive ack
 		h.inject({
 			tag: 'message',
 			attrs: { from: '120363@newsletter', id: 'T2', t },
@@ -179,7 +179,7 @@ test('HB-1019: huge wire timestamps fall back instead of storing Infinity', asyn
 	}
 	// Control: a normal wire timestamp is carried through exactly.
 	const stored = []
-	const h = makeHarness({ store: emptyStore((chat, message) => stored.push(message.timestamp)) })
+	const h = makeHarness({ store: emptyStore((chat, message) => { stored.push(message.timestamp) }) }) // fix1980: void ack; push() number is a refused primitive ack
 	h.inject({
 		tag: 'message',
 		attrs: { from: '120363@newsletter', id: 'C2', t: '1700000000' },

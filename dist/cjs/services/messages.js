@@ -79,6 +79,19 @@ const isArrayValue = (value) => {
     }
 };
 /**
+ * Whether a host ack is a lawful handoff answer where the
+ * contract admits a void or an object result: a primitive
+ * or array answer (false/null included) is the host's
+ * refusal, not a handoff, however truthy it reads.
+ */
+const isVoidOrObjectAck = (ack) => ack === undefined || (ack !== null && typeof ack === 'object' && !isArrayValue(ack));
+/**
+ * Whether a host ack is lawful where the contract is
+ * Promise<void>: only the void answer landed — a primitive,
+ * array, or object answer is a refusal, not a completion.
+ */
+const isVoidAck = (ack) => ack === undefined;
+/**
  * Whether a settled host value is a revoked proxy: the one
  * value class whose every probe throws. Array.isArray is the
  * discriminator — it answers for every other value and
@@ -2580,7 +2593,13 @@ const isDigitChatAddress = (jid) => {
             return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(jid) === 0;
         }
         case 'broadcast':
-            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
+            // HB-858 addendum 31 (fix1962): a status or list
+            // address carries no device suffix — the arm
+            // never took the group/newsletter verdict, so a
+            // device-suffixed broadcast spelling passed the
+            // send gate as a ghost target no status or list
+            // surface owns.
+            return (parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)) && deviceIndexOf(jid) === 0;
         default:
             return false;
     }
@@ -4122,6 +4141,18 @@ class MessagesService {
      */
     decryptStrikeLastId = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
     /**
+     * The same last-counted-id dedup for the MAC (HB-609
+     * addendum 159, fix1959), group load-phase (addendum 161,
+     * fix1961), and group signature (addendum 160, fix1960)
+     * runs: a redelivery of the id already counted into a run
+     * is not new persistence evidence for that channel.
+     * Bounded like the runs; an evicted entry degrades to
+     * counting that redelivery again.
+     */
+    macStrikeLastId = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
+    groupLoadStrikeLastId = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
+    groupSignatureStrikeLastId = new bounded_map_js_1.BoundedMap({ maxEntries: RETRY_COUNT_LIMIT });
+    /**
      * HB-723 addendum 12 (fix1937): view-once-unavailable
      * notices already surfaced, per (chat, id, participant)
      * — a redelivered notice neither re-emits nor draws
@@ -4277,6 +4308,19 @@ class MessagesService {
     settingsUnsubscribe;
     /** HB-1035 addendum 26: the app-state key-request subscription's unsubscribe. */
     appStateKeyRequestUnsubscribe;
+    /**
+     * HB-676 addendum 225 (fix2024): unsubscribe handles whose
+     * ack refused the release (false/null or any primitive or
+     * array answer, sync or async). The handle is retained and
+     * retried before a restart registers again, instead of
+     * being dropped at dispose while its handler stays live
+     * and a second handler stacks over it. Bounded by one
+     * start's subscriptions: start() refuses while any entry
+     * stands, so no new subscription can join the set.
+     * Pending entries are the async acks still in flight.
+     */
+    refusedUnsubscribes = new Set();
+    pendingUnsubscribes = new Set();
     disposed = false;
     started = false;
     /**
@@ -5035,14 +5079,22 @@ class MessagesService {
             // Hook failures are isolated from the pipeline by design.
         }
     }
-    /** Call one host unsubscribe defensively (HB-899 addendum 3): a non-function or throwing unsubscribe must not stop teardown halfway. */
+    /**
+     * Call one host unsubscribe defensively (HB-899 addendum 3): a
+     * non-function or throwing unsubscribe must not stop teardown
+     * halfway. HB-676 addendum 225 (fix2024): an ack refusing the
+     * release — false/null or any primitive or array answer, sync
+     * or async — retains the handle for a retry before restart,
+     * exactly like the other services' unsubscribe judgement; a
+     * void or object ack releases. A throw or rejection keeps the
+     * addendum 3 verdict (the release landed or cannot be proven
+     * refused, and restart is never wedged by it).
+     */
     callUnsubscribe(unsubscribe) {
-        if (typeof unsubscribe !== 'function') {
+        if (typeof unsubscribe !== 'function' || this.pendingUnsubscribes.has(unsubscribe)) {
             return;
         }
         try {
-            // HB-676 addendum 46: an async unsubscribe's rejection
-            // must not orphan — settle whatever it returns.
             const result = unsubscribe();
             // HB-676 addendum 114: the single pinned read, as
             // at the receipt handoff — a flipping `then`
@@ -5050,12 +5102,32 @@ class MessagesService {
             // unsettled between the verdict and the adoption.
             const pinned = pinnedThenableOf(result);
             if (pinned !== undefined) {
-                settleThenable(pinned, undefined, () => { });
+                this.pendingUnsubscribes.add(unsubscribe);
+                settleThenable(pinned, (ack) => {
+                    this.pendingUnsubscribes.delete(unsubscribe);
+                    if (isVoidOrObjectAck(ack)) {
+                        this.refusedUnsubscribes.delete(unsubscribe);
+                    }
+                    else {
+                        this.refusedUnsubscribes.add(unsubscribe);
+                    }
+                }, () => {
+                    this.pendingUnsubscribes.delete(unsubscribe);
+                    this.refusedUnsubscribes.delete(unsubscribe);
+                });
+                return;
+            }
+            if (isVoidOrObjectAck(result)) {
+                this.refusedUnsubscribes.delete(unsubscribe);
+            }
+            else {
+                this.refusedUnsubscribes.add(unsubscribe);
             }
         }
         catch {
             // Teardown continues: the remaining subscriptions and the
             // timer/lock cleanup are not hostage to one bad callback.
+            this.refusedUnsubscribes.delete(unsubscribe);
         }
     }
     start() {
@@ -5065,6 +5137,20 @@ class MessagesService {
         this.disposed = false;
         if (this.started) {
             return;
+        }
+        // HB-676 addendum 225 (fix2024): a retained unsubscribe
+        // is retried before anything registers again — stacking a
+        // fresh handler over one whose release was refused leaks
+        // a handler per restart cycle. While a release still
+        // refuses (or its async ack is still in flight) the
+        // restart refuses instead, structured, and the service
+        // stays disposed so the leaked handler stays inert.
+        for (const unsubscribe of [...this.refusedUnsubscribes]) {
+            this.callUnsubscribe(unsubscribe);
+        }
+        if (this.refusedUnsubscribes.size > 0 || this.pendingUnsubscribes.size > 0) {
+            this.disposed = true;
+            throw new errors_js_1.KernelError('messages/invalid-input', 'a previous subscription unsubscribe was refused; the service cannot restart over a live handler', {});
         }
         // Atomic subscription (HB-889 addendum 1): the guard used to
         // check only the `message` subscription, so a throw from a
@@ -5256,8 +5342,15 @@ class MessagesService {
         this.ackUnsubscribe = undefined;
         this.settingsUnsubscribe = undefined;
         this.appStateKeyRequestUnsubscribe = undefined;
+        const previouslyRefused = [...this.refusedUnsubscribes];
         try {
             for (const unsubscribe of unsubscribes) {
+                this.callUnsubscribe(unsubscribe);
+            }
+            // HB-676 addendum 225 (fix2024): handles retained by
+            // an earlier refusal get their retry at this dispose
+            // too, not only at the next start.
+            for (const unsubscribe of previouslyRefused) {
                 this.callUnsubscribe(unsubscribe);
             }
         }
@@ -6487,11 +6580,13 @@ class MessagesService {
      * (signal/session-init-failed, transient, so the retry
      * budget runs), exactly as the retry-receipt injection
      * already judges the same ack (fix1838); a void ack stays
-     * a landed bundle.
+     * a landed bundle. HB-614 addendum 28 (fix1984): a
+     * primitive, array, or object ack is the same refusal —
+     * the contract is Promise<void>, so only void landed.
      */
     async processPeerBundleAcked(what, peerId, bundle) {
         const ack = await this.signalCall('session-init-failed', what, () => this.signal.processPeerBundle(peerId, bundle));
-        if (ack === false || ack === null) {
+        if (!isVoidAck(ack)) {
             throw new errors_js_1.SignalError('session-init-failed', `${what}: the signal provider answered no acknowledgement`);
         }
     }
@@ -6647,9 +6742,11 @@ class MessagesService {
             // dead letter. It raises the canonical transient
             // transport failure so the attempt enters the
             // retry budget exactly like a throw; a void or
-            // object ack stays a lawful handoff.
+            // object ack stays a lawful handoff. HB-676
+            // addendum 204 (fix1983): a primitive or array
+            // ack is the same refusal.
             const judgeAck = (ack) => {
-                if (ack === false || ack === null) {
+                if (!isVoidOrObjectAck(ack)) {
                     throw new errors_js_1.TransportError('send-failed', 'the send port answered no acknowledgement for the stanza handoff');
                 }
             };
@@ -6835,8 +6932,10 @@ class MessagesService {
                     // left, so no redelivery could
                     // re-receipt. It takes the failure
                     // path like a rejection; void/object
-                    // resolutions still confirm.
-                    if (ack === false || ack === null) {
+                    // resolutions still confirm, while a
+                    // primitive/array resolution refuses
+                    // (addendum 203, fix1981).
+                    if (!isVoidOrObjectAck(ack)) {
                         if (!this.disposed && this.generation === handoffGeneration) {
                             this.busEmit('messages.receipt-failed', {
                                 chatId,
@@ -6867,7 +6966,9 @@ class MessagesService {
             // HB-676 addendum 163 (fix1837): the synchronous
             // false/null ack takes the same failure path as
             // a throw (the catch below), never onConfirmed.
-            if (result === false || result === null) {
+            // HB-676 addendum 203 (fix1981): a primitive or
+            // array ack is the same refusal on both arms.
+            if (!isVoidOrObjectAck(result)) {
                 throw new errors_js_1.TransportError('send-failed', 'the send port answered no acknowledgement for the receipt handoff');
             }
         }
@@ -6897,6 +6998,11 @@ class MessagesService {
      * sendWithRetry and reaching the caller as an un-coded error.
      * A throwing sleep degrades to the structured backoff failure
      * here; callers route it through their normal failure path.
+     * HB-676 addendum 224 (fix2023): a non-void sleep ack is the
+     * same failure — the contract is Promise<void>, so a sleep
+     * answering false/null or any primitive, array, or object
+     * without waiting must not read as slept and release the
+     * retry without its backoff.
      */
     async sleepOrStructured(ms) {
         // HB-676 addendum 47: adopt the sleep result through
@@ -6919,7 +7025,10 @@ class MessagesService {
             // as messages/unknown-error instead of the
             // structured backoff verdict.
             work = (0, thenable_js_1.adoptThenable)(this.sleep(ms));
-            await this.raceWithBound(work, Math.min(ms * 2 + 1_000, MAX_TIMER_MS), boundVerdict);
+            const ack = await this.raceWithBound(work, Math.min(ms * 2 + 1_000, MAX_TIMER_MS), boundVerdict);
+            if (!isVoidAck(ack)) {
+                throw new errors_js_1.KernelError('messages/backoff-failed', 'the injected retry backoff sleep answered no acknowledgement');
+            }
         }
         catch (err) {
             // HB-698 addendum 42: disposal settles the bounded
@@ -6932,7 +7041,10 @@ class MessagesService {
             // decrypt bound re-races a won decrypt.
             if (work !== undefined && errorCodeOf(err) === 'messages/disposed' && !this.disposed) {
                 try {
-                    await this.raceWithBound(work, Math.min(ms * 2 + 1_000, MAX_TIMER_MS), boundVerdict);
+                    const ack = await this.raceWithBound(work, Math.min(ms * 2 + 1_000, MAX_TIMER_MS), boundVerdict);
+                    if (!isVoidAck(ack)) {
+                        throw new errors_js_1.KernelError('messages/backoff-failed', 'the injected retry backoff sleep answered no acknowledgement');
+                    }
                     return;
                 }
                 catch (retryErr) {
@@ -9512,8 +9624,10 @@ class MessagesService {
             // escalation issued its receipt and committed
             // the series stamp over a session that still
             // stood. It takes the throw path; a void ack
-            // stays lawful.
-            if (ack === false || ack === null) {
+            // stays lawful. HB-609 addendum 162 (fix1982):
+            // a primitive, array, or object ack is the same
+            // refusal — the contract is Promise<void>.
+            if (!isVoidAck(ack)) {
                 throw new errors_js_1.SignalError('reset-peer-failed', 'failed to reset the peer session: the signal provider refused the reset', {});
             }
         })();
@@ -13030,17 +13144,20 @@ class MessagesService {
                 // transit corruption interleaved with
                 // successes is not a diverged chain.
                 this.deleteMacFailureCount(key);
+                this.macStrikeLastId.delete(key);
                 // HB-609 addendum 83: the success breaks
                 // the group load-phase run the same way —
                 // the distribution landed and the channel
                 // healed, so the persistence evidence is
                 // spent.
                 this.deleteGroupLoadFailureCount(key);
+                this.groupLoadStrikeLastId.delete(key);
                 // HB-609 addendum 117: the success breaks
                 // the group signature run too — the stored
                 // signing key verifies again, so the
                 // divergence evidence is spent.
                 this.deleteGroupSignatureFailureCount(key);
+                this.groupSignatureStrikeLastId.delete(key);
                 // HB-609 addendum 121: this message's
                 // decline budget is spent with it — a
                 // later redelivery under the same id
@@ -13241,8 +13358,10 @@ class MessagesService {
                 // as if the sender-key chain had installed.
                 // It takes the transient throw path below
                 // (commit-failed record + declined ack); a
-                // void ack stays lawful.
-                if (distributionAck === false || distributionAck === null) {
+                // void ack stays lawful. HB-736 addendum 5
+                // (fix1990): a primitive, array, or object ack
+                // is the same refusal.
+                if (!isVoidAck(distributionAck)) {
                     throw new errors_js_1.KernelError('messages/distribution-failed', 'the group distribution processing was refused by the signal provider', {
                         chatId,
                         id
@@ -13367,7 +13486,9 @@ class MessagesService {
                 // share was never re-offered. It takes the
                 // throw path below (commit-failed +
                 // ACK_DECLINED); a void ack stays lawful.
-                if (ack === false || ack === null) {
+                // HB-676 addendum 212 (fix2001): a primitive,
+                // array, or object ack is the same refusal.
+                if (!isVoidAck(ack)) {
                     throw new errors_js_1.KernelError('messages/commit-failed', 'the app-state key-share port refused the share', {
                         chatId: commitChatId,
                         id
@@ -15222,7 +15343,10 @@ class MessagesService {
         // Only the guard opts in; other callers keep the
         // validator's general no-record verdict, and
         // undefined stays a lawful absence everywhere.
-        if (failClosedOnFalseNull && (stored === false || stored === null)) {
+        // HB-737 addendum 16 (fix2022): a primitive or
+        // array load answer is the same lookup failure —
+        // only undefined or a record object answers.
+        if (failClosedOnFalseNull && stored !== undefined && !isVoidOrObjectAck(stored)) {
             throw new errors_js_1.KernelError('messages/store-lookup-failed', `the store lookup for ${id} answered no record verdict`, {
                 chatId,
                 id
@@ -15424,7 +15548,7 @@ class MessagesService {
         // HB-737 addendum 15 (fix1920): the inbound twin of
         // the storeGet verdict above — a false/null load on
         // the guard path is a lookup failure, not absence.
-        if (failClosedOnFalseNull && (stored === false || stored === null)) {
+        if (failClosedOnFalseNull && stored !== undefined && !isVoidOrObjectAck(stored)) {
             throw new errors_js_1.KernelError('messages/store-lookup-failed', `the store lookup for ${id} answered no record verdict`, {
                 chatId,
                 id
@@ -15454,10 +15578,12 @@ class MessagesService {
         // discarding it announced and receipted a record that
         // was never stored, with no commit-failed verdict. It
         // raises the structured commit failure into the
-        // callers' existing commit-failure paths; a void ack
-        // stays a lawful commit.
+        // callers' existing commit-failure paths; a void or
+        // object ack stays a lawful commit. HB-1015
+        // addendum 85 (fix1980): a primitive or array ack
+        // is the same refusal.
         const judgeAck = (ack) => {
-            if (ack === false || ack === null) {
+            if (!isVoidOrObjectAck(ack)) {
                 throw new errors_js_1.KernelError('messages/commit-failed', `the message store answered no acknowledgement for the commit of ${message.id}`, {
                     chatId,
                     id: message.id
@@ -17315,8 +17441,30 @@ class MessagesService {
             return;
         }
         this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden });
+        // HB-609 addendum 159 (fix1959): a redelivery of the id
+        // already counted into this run is not new divergence
+        // evidence — three redeliveries of one MAC-failed
+        // message reached the threshold and reset a healthy
+        // session exactly like three distinct failures. The
+        // failure event above still fires per redelivery and a
+        // 1:1 channel still draws its below-threshold retry
+        // receipt; the run does not advance and no escalation
+        // or recovery re-arms for the same id.
+        const macStrikeKeys = this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId);
+        if (macStrikeKeys.some((key) => this.macStrikeLastId.get(key) === id)) {
+            if (isDirectChatAddress(chatId)) {
+                await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
+            }
+            return;
+        }
         const failures = this.macFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1;
         this.setMacFailureRun(chatId, canonicalSenderJid, senderPeerId, failures);
+        for (const key of macStrikeKeys) {
+            if (key !== this.failureKeyOf(chatId, senderPeerId)) {
+                this.macStrikeLastId.delete(key);
+            }
+        }
+        this.macStrikeLastId.set(this.failureKeyOf(chatId, senderPeerId), id);
         if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD !== 0) {
             // fix1758 (owner order 2026-12-22): below the
             // threshold a 1:1 MAC failure now draws the
@@ -17379,8 +17527,27 @@ class MessagesService {
             return 0;
         }
         this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden });
+        // HB-609 addendum 161 (fix1961): a redelivery of the id
+        // already counted into this run is not new persistence
+        // evidence — the per-message decline budget invites the
+        // same id back, and its third delivery escalated the
+        // channel exactly like three distinct load failures.
+        // The failure event above still fires per redelivery
+        // and the decline budget is untouched; the run does not
+        // advance and no escalation re-arms for the same id
+        // (a corrupt first failure already escalated).
+        const loadStrikeKeys = this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId);
+        if (loadStrikeKeys.some((key) => this.groupLoadStrikeLastId.get(key) === id)) {
+            return this.groupLoadFailureRunOf(chatId, canonicalSenderJid, senderPeerId);
+        }
         const failures = this.groupLoadFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1;
         this.setGroupLoadFailureRun(chatId, canonicalSenderJid, senderPeerId, failures);
+        for (const key of loadStrikeKeys) {
+            if (key !== this.failureKeyOf(chatId, senderPeerId)) {
+                this.groupLoadStrikeLastId.delete(key);
+            }
+        }
+        this.groupLoadStrikeLastId.set(this.failureKeyOf(chatId, senderPeerId), id);
         // HB-609 addendum 148 (fix1708): the corrupt
         // state's threshold of 1 emitted the escalation
         // on every failure — a group whose sender-key
@@ -17498,8 +17665,27 @@ class MessagesService {
             return 0;
         }
         this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden });
+        // HB-609 addendum 160 (fix1960): a redelivery of the id
+        // already counted into this run is not new divergence
+        // evidence — the per-message decline budget invites the
+        // same id back, and its third delivery escalated the
+        // channel exactly like three distinct signature
+        // failures. The failure event above still fires per
+        // redelivery and the decline budget is untouched; the
+        // run does not advance and no escalation re-arms for
+        // the same id.
+        const signatureStrikeKeys = this.failureKeysFor(chatId, canonicalSenderJid, senderPeerId);
+        if (signatureStrikeKeys.some((key) => this.groupSignatureStrikeLastId.get(key) === id)) {
+            return this.groupSignatureFailureRunOf(chatId, canonicalSenderJid, senderPeerId);
+        }
         const failures = this.groupSignatureFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1;
         this.setGroupSignatureFailureRun(chatId, canonicalSenderJid, senderPeerId, failures);
+        for (const key of signatureStrikeKeys) {
+            if (key !== this.failureKeyOf(chatId, senderPeerId)) {
+                this.groupSignatureStrikeLastId.delete(key);
+            }
+        }
+        this.groupSignatureStrikeLastId.set(this.failureKeyOf(chatId, senderPeerId), id);
         if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD !== 0) {
             return failures;
         }
@@ -19940,8 +20126,10 @@ class MessagesService {
                 // departure baseline a restart would lose. It
                 // takes the throw path below (store-failed,
                 // fail-closed); a void ack stays lawful, as does
-                // the no-surface stand-in's undefined.
-                if (ack === false || ack === null) {
+                // the no-surface stand-in's undefined. HB-1044
+                // addendum 21 (fix1985): a primitive, array, or
+                // object ack is the same refusal.
+                if (!isVoidAck(ack)) {
                     throw new errors_js_1.SignalError('store-failed', 'failed to persist the group sender-key holders: the save was refused', {
                         chatId: groupId
                     });
@@ -20362,8 +20550,10 @@ class MessagesService {
             // and kept the injection budget charged. It
             // raises the ordinary (non-identity-changed)
             // injection failure below; a void ack stays
-            // a landed bundle.
-            if (ack === false || ack === null) {
+            // a landed bundle. HB-614 addendum 29
+            // (fix1991): a primitive, array, or object ack
+            // is the same refusal.
+            if (!isVoidAck(ack)) {
                 throw new errors_js_1.SignalError('session-init-failed', 'failed to process the retry receipt bundle: the signal provider answered no acknowledgement');
             }
         });
@@ -21555,7 +21745,7 @@ class MessagesService {
                     // count, exactly like a rejection; a void
                     // resolution still counts.
                     return (0, thenable_js_1.adoptThenable)(pinned).then((ack) => {
-                        if (ack === false || ack === null) {
+                        if (!isVoidOrObjectAck(ack)) {
                             if (!generationStale()) {
                                 this.busEmit('messages.receipt-failed', {
                                     chatId: boundChatId,
@@ -21579,8 +21769,10 @@ class MessagesService {
                 // HB-676 addendum 191 (fix1917): the synchronous
                 // false/null ack takes the same failure path
                 // as a throw (the catch below), never the
-                // count.
-                if (result === false || result === null) {
+                // count. HB-676 addendum 213 (fix2002): a
+                // primitive or array ack is the same refusal
+                // on both arms; void/object acks still count.
+                if (!isVoidOrObjectAck(result)) {
                     throw new errors_js_1.TransportError('send-failed', 'the send port answered no acknowledgement for the read receipt');
                 }
             }

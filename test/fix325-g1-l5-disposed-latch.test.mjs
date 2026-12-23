@@ -97,7 +97,7 @@ test('item 33: presence outbound refuses after dispose but works before the firs
 			handlers.set(tag, handler)
 			return () => handlers.delete(tag)
 		},
-		sendNode: (stanza) => sent.push(stanza),
+		sendNode: (stanza) => { sent.push(stanza) }, // fix2030: void ack; push() number is a refused primitive ack
 		creds: () => ({ me: { id: USER } })
 	}
 	const bus = new TypedBus()

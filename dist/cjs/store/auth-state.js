@@ -312,6 +312,13 @@ const walkStepTimeoutMs = (deadlineMs, operation, timeoutMs) => {
     return Math.max(1, Math.min(Math.ceil(remainingMs), MAX_BACKEND_TIMER_MS));
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && probeIsArray(value) === false;
+// HB-1015 addendum 84 (fix1977) + addendum 89 (fix1998): a
+// write/drain acknowledgement is lawful only as void or a
+// driver result object. Every primitive (false/null already
+// judged, plus 0, '', 'ERR', true, NaN, symbols) and every
+// array is a definitive non-acknowledgement, never proof the
+// write landed or the drain waited the landing out.
+const isLawfulAck = (ack) => ack === undefined || isRecord(ack);
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
 /** HB-974 addenda 7 + 19: epoch-millisecond ceiling (year 2100), mirroring the creds boundary. */
 const MAX_EPOCH_MS = 4_102_444_800_000;
@@ -1955,8 +1962,10 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
             // clearAll advanced as if the inner landing
             // had been waited out, and the late write
             // resurrected a cleared record. A void ack
-            // stays lawful.
-            if (ack === false || ack === null) {
+            // stays lawful. Addendum 89 (fix1998): every
+            // other primitive/array ack takes the same
+            // verdict; void or a result object stays lawful.
+            if (!isLawfulAck(ack)) {
                 fail('drain-failed', 'the auth-state backend drain answered no acknowledgement', { operation: 'drainBackendWrites' });
             }
         };
@@ -2001,8 +2010,11 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
             // result unjudged, so a refused write resolved as
             // stored and the record was silently lost. A void
             // ack stays lawful, like the bundled backends.
+            // Addendum 84 (fix1977): every other primitive/array
+            // ack takes the same verdict; void or a result
+            // object stays lawful.
             return result.then((ack) => {
-                if (ack === false || ack === null) {
+                if (!isLawfulAck(ack)) {
                     fail('write-failed', 'the auth-state backend set answered no acknowledgement', { operation: 'set' });
                 }
             });
@@ -2011,7 +2023,7 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
             const result = callBackend('delete', () => del.call(store, key), backendTimeoutMs, writeTracker);
             trackedWrite(result);
             return result.then((ack) => {
-                if (ack === false || ack === null) {
+                if (!isLawfulAck(ack)) {
                     fail('write-failed', 'the auth-state backend delete answered no acknowledgement', { operation: 'delete' });
                 }
             });
@@ -5082,6 +5094,13 @@ const FILE_LOCK_ABSOLUTE_STEAL_MS = 2 * MAX_FILE_LOCK_TIMEOUT_MS + 300_000;
 // (add. 2's indiscriminate sweep deleted a live writer's temp and
 // broke its rename).
 const TEMP_STALE_MS = 60_000;
+// HB-982 addendum 224 (fix2041): one stale-temp sweep examines
+// at most this many directory entries — the migration
+// enumeration ceiling — streamed through opendir instead of a
+// whole-directory readdir. Entries past the cap (and any stale
+// temp among them) wait for the next cold load's sweep; the
+// sweep is best-effort housekeeping, never a load gate.
+const MAX_TEMP_SWEEP_ENTRIES = 25_000;
 /** True when the process still exists — EPERM means it exists but this process may not signal it. */
 const isPidAlive = (pid) => {
     try {
@@ -5451,44 +5470,59 @@ class SingleFileKeyValueStore {
     async sweepStaleTemps() {
         const dir = (0, node_path_1.dirname)(this.path);
         const prefix = `${(0, node_path_1.basename)(this.path)}.tmp-`;
-        let names;
+        let directory;
         try {
-            names = await (0, promises_1.readdir)(dir);
+            directory = await (0, promises_1.opendir)(dir);
         }
         catch {
             return;
         }
         const now = Date.now();
-        for (const name of names) {
-            if (!name.startsWith(prefix)) {
-                continue;
+        let examined = 0;
+        try {
+            for await (const entry of directory) {
+                examined += 1;
+                if (examined > MAX_TEMP_SWEEP_ENTRIES) {
+                    break;
+                }
+                const name = entry.name;
+                if (!name.startsWith(prefix)) {
+                    continue;
+                }
+                const pidText = name.slice(prefix.length).split('-', 1)[0] ?? '';
+                if (!/^\d+$/.test(pidText)) {
+                    continue;
+                }
+                const pid = Number(pidText);
+                if (!Number.isSafeInteger(pid) || pid <= 0) {
+                    continue;
+                }
+                let mtimeMs;
+                try {
+                    mtimeMs = (await (0, promises_1.stat)((0, node_path_1.join)(dir, name))).mtimeMs;
+                }
+                catch {
+                    continue;
+                }
+                const ageMs = now - mtimeMs;
+                if (ageMs <= TEMP_STALE_MS) {
+                    continue;
+                }
+                // fix1742: the absolute bound sweeps regardless of
+                // pid liveness; inside it a live pid still spares
+                // the temp.
+                if (ageMs <= FILE_LOCK_ABSOLUTE_STEAL_MS && isPidAlive(pid)) {
+                    continue;
+                }
+                await (0, promises_1.unlink)((0, node_path_1.join)(dir, name)).catch(() => undefined);
             }
-            const pidText = name.slice(prefix.length).split('-', 1)[0] ?? '';
-            if (!/^\d+$/.test(pidText)) {
-                continue;
-            }
-            const pid = Number(pidText);
-            if (!Number.isSafeInteger(pid) || pid <= 0) {
-                continue;
-            }
-            let mtimeMs;
-            try {
-                mtimeMs = (await (0, promises_1.stat)((0, node_path_1.join)(dir, name))).mtimeMs;
-            }
-            catch {
-                continue;
-            }
-            const ageMs = now - mtimeMs;
-            if (ageMs <= TEMP_STALE_MS) {
-                continue;
-            }
-            // fix1742: the absolute bound sweeps regardless of
-            // pid liveness; inside it a live pid still spares
-            // the temp.
-            if (ageMs <= FILE_LOCK_ABSOLUTE_STEAL_MS && isPidAlive(pid)) {
-                continue;
-            }
-            await (0, promises_1.unlink)((0, node_path_1.join)(dir, name)).catch(() => undefined);
+        }
+        catch {
+            // Best-effort: an enumeration failure mid-walk
+            // must not fail the load that triggered the sweep.
+        }
+        finally {
+            await directory.close().catch(() => undefined);
         }
     }
     async loadMap() {
@@ -6479,11 +6513,14 @@ class SqlKeyValueStore {
         // interpolated into SQL. The dialect is validated with the
         // same strictness: an unknown one used to fall silently
         // into the sqlite placeholder/upsert branches.
+        // HB-982 addendum 219 (fix1958): the rejected
+        // table/dialect echoes are capped like every other
+        // rejected value in this file.
         if (typeof table !== 'string' || !TABLE_SHAPE.test(table)) {
-            throw new errors_js_1.ConfigError('invalid-table', 'auth-state table must be a plain SQL identifier of at most 64 characters', { table });
+            throw new errors_js_1.ConfigError('invalid-table', 'auth-state table must be a plain SQL identifier of at most 64 characters', { table: echoRejectedValue(table) });
         }
         if (dialect !== 'sqlite' && dialect !== 'mysql' && dialect !== 'postgres') {
-            throw new errors_js_1.ConfigError('invalid-dialect', 'auth-state dialect must be one of sqlite, mysql, postgres', { dialect });
+            throw new errors_js_1.ConfigError('invalid-dialect', 'auth-state dialect must be one of sqlite, mysql, postgres', { dialect: echoRejectedValue(dialect) });
         }
         this.client = methods;
         this.dialect = dialect;
@@ -6511,10 +6548,11 @@ class SqlKeyValueStore {
     // ack (Mongo/Redis/Object judge theirs, addenda
     // 7/8/28), so a refused INSERT/DELETE resolved as
     // stored. A void ack or a driver result object stays
-    // lawful.
+    // lawful. Addendum 84 (fix1977): every other
+    // primitive/array ack takes the same verdict.
     async executeJudged(sql, params) {
         const ack = await this.client.execute(sql, params);
-        if (ack === false || ack === null) {
+        if (!isLawfulAck(ack)) {
             fail('write-failed', 'a SQL auth-state write answered no acknowledgement');
         }
     }
@@ -7015,12 +7053,17 @@ class MongoKeyValueStore {
         // own synchronous throw / plain rejection into
         // auth-state/backend-failed, so direct users of this
         // backend get the structured verdict too. `find` stays
-        // bound raw — it answers a cursor synchronously — and
-        // its call site in list() wraps the throw there.
+        // raw — it answers a cursor synchronously — and its
+        // call site in list() wraps the throw there.
+        // HB-1004 addendum 390 (fix1957): `find` is invoked
+        // through .call like every sibling backend method,
+        // never .bind — a host find whose bind slot throws
+        // escaped this constructor raw, the one unguarded
+        // constructor path left on this backend.
         this.findOne = (filter) => callBackend('findOne', () => findOne.call(collection, filter), backendTimeoutMs);
         this.updateOne = (filter, update, options) => callBackend('updateOne', () => updateOne.call(collection, filter, update, options), backendTimeoutMs, this.writeTracker);
         this.deleteOne = (filter) => callBackend('deleteOne', () => deleteOne.call(collection, filter), backendTimeoutMs, this.writeTracker);
-        this.find = find.bind(collection);
+        this.find = (filter, options) => find.call(collection, filter, options);
     }
     async get(key) {
         checkKey(key);
@@ -7322,60 +7365,69 @@ class MongoKeyValueStore {
             }
         }
         else {
-            if (typeof toArray !== 'function') {
-                fail('corrupt-record', 'a document auth-state query must answer a cursor with toArray');
-            }
-            const docs = await callBackend('find', () => toArray.call(cursor), this.backendTimeoutMs);
-            // HB-1015: a null document (or non-string _id) used to
-            // throw a raw TypeError out of the map.
-            // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
-            if (probeIsArray(docs) !== true) {
-                fail('corrupt-record', 'a document auth-state query must answer an array of documents');
-            }
-            // HB-1004 addendum 153: the iterator acquisition
-            // takes the corrupt-record verdict next() already had.
-            let docIterator;
+            // HB-676 addendum 202 (fix1978): the toArray
+            // branch closes its cursor on every exit —
+            // success, a rejecting toArray, and a judge
+            // refusal mid-walk — like the next branch.
             try {
-                docIterator = docs[Symbol.iterator]();
-            }
-            catch {
-                return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-            }
-            let walkFinished = false;
-            try {
-                for (;;) {
-                    let step = { done: true, value: undefined };
-                    let doc;
-                    try {
-                        step = docIterator.next();
-                        if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                if (typeof toArray !== 'function') {
+                    fail('corrupt-record', 'a document auth-state query must answer a cursor with toArray');
+                }
+                const docs = await callBackend('find', () => toArray.call(cursor), this.backendTimeoutMs);
+                // HB-1015: a null document (or non-string _id) used to
+                // throw a raw TypeError out of the map.
+                // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
+                if (probeIsArray(docs) !== true) {
+                    fail('corrupt-record', 'a document auth-state query must answer an array of documents');
+                }
+                // HB-1004 addendum 153: the iterator acquisition
+                // takes the corrupt-record verdict next() already had.
+                let docIterator;
+                try {
+                    docIterator = docs[Symbol.iterator]();
+                }
+                catch {
+                    return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                }
+                let walkFinished = false;
+                try {
+                    for (;;) {
+                        let step = { done: true, value: undefined };
+                        let doc;
+                        try {
+                            step = docIterator.next();
+                            if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                                fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                            }
+                            // HB-676 addendum 107: a present non-boolean done
+                            // is a malformed listing, not a finished one.
+                            const stepDone = step.done;
+                            if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+                                fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                            }
+                            if (stepDone === true) {
+                                walkFinished = true;
+                                break;
+                            }
+                            doc = step.value;
+                        }
+                        catch (error) {
+                            if (isKernelError(error)) {
+                                throw error;
+                            }
                             fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
                         }
-                        // HB-676 addendum 107: a present non-boolean done
-                        // is a malformed listing, not a finished one.
-                        const stepDone = step.done;
-                        if (stepDone !== undefined && typeof stepDone !== 'boolean') {
-                            fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-                        }
-                        if (stepDone === true) {
-                            walkFinished = true;
-                            break;
-                        }
-                        doc = step.value;
+                        judgeDoc(doc);
                     }
-                    catch (error) {
-                        if (isKernelError(error)) {
-                            throw error;
-                        }
-                        fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                }
+                finally {
+                    if (!walkFinished) {
+                        closeIterator(docIterator);
                     }
-                    judgeDoc(doc);
                 }
             }
             finally {
-                if (!walkFinished) {
-                    closeIterator(docIterator);
-                }
+                closeCursor();
             }
         }
         // HB-1015 addendum 3: cap-check the keys that are ours
@@ -7476,55 +7528,64 @@ class MongoKeyValueStore {
             }
         }
         else {
-            if (typeof toArray !== 'function') {
-                fail('corrupt-record', 'a document auth-state query must answer a cursor with toArray');
-            }
-            const docs = await callBackend('find', () => toArray.call(cursor), this.backendTimeoutMs);
-            if (probeIsArray(docs) !== true) {
-                fail('corrupt-record', 'a document auth-state query must answer an array of documents');
-            }
-            let docIterator;
+            // HB-676 addendum 202 (fix1978): the toArray
+            // branch closes its cursor on every exit —
+            // success, a rejecting toArray, and a judge
+            // refusal mid-walk — like the next branch.
             try {
-                docIterator = docs[Symbol.iterator]();
-            }
-            catch {
-                return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-            }
-            let walkFinished = false;
-            try {
-                for (;;) {
-                    let step = { done: true, value: undefined };
-                    let doc;
-                    try {
-                        step = docIterator.next();
-                        if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                if (typeof toArray !== 'function') {
+                    fail('corrupt-record', 'a document auth-state query must answer a cursor with toArray');
+                }
+                const docs = await callBackend('find', () => toArray.call(cursor), this.backendTimeoutMs);
+                if (probeIsArray(docs) !== true) {
+                    fail('corrupt-record', 'a document auth-state query must answer an array of documents');
+                }
+                let docIterator;
+                try {
+                    docIterator = docs[Symbol.iterator]();
+                }
+                catch {
+                    return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                }
+                let walkFinished = false;
+                try {
+                    for (;;) {
+                        let step = { done: true, value: undefined };
+                        let doc;
+                        try {
+                            step = docIterator.next();
+                            if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                                fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                            }
+                            const stepDone = step.done;
+                            if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+                                fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
+                            }
+                            if (stepDone === true) {
+                                walkFinished = true;
+                                break;
+                            }
+                            doc = step.value;
+                        }
+                        catch (error) {
+                            if (isKernelError(error)) {
+                                throw error;
+                            }
                             fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
                         }
-                        const stepDone = step.done;
-                        if (stepDone !== undefined && typeof stepDone !== 'boolean') {
-                            fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-                        }
-                        if (stepDone === true) {
-                            walkFinished = true;
+                        if (!judgeDoc(doc)) {
                             break;
                         }
-                        doc = step.value;
                     }
-                    catch (error) {
-                        if (isKernelError(error)) {
-                            throw error;
-                        }
-                        fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-                    }
-                    if (!judgeDoc(doc)) {
-                        break;
+                }
+                finally {
+                    if (!walkFinished) {
+                        closeIterator(docIterator);
                     }
                 }
             }
             finally {
-                if (!walkFinished) {
-                    closeIterator(docIterator);
-                }
+                closeCursor();
             }
         }
         return { keys, acceptedTotal, truncated };
@@ -7802,7 +7863,13 @@ class RedisKeyValueStore {
                 catch {
                     fail('corrupt-record', 'a redis scan answer could not be read (an accessor threw)');
                 }
-                const nextCursor = typeof nextCursorRaw === 'string'
+                // HB-982 addendum 223 (fix1979): a string cursor
+                // is judged against the SCAN cursor domain (a
+                // canonical unsigned decimal, at most the 20
+                // digits of a uint64) like the number form —
+                // a garbage or giant string used to ride
+                // verbatim into the next SCAN call.
+                const nextCursor = typeof nextCursorRaw === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(nextCursorRaw)
                     ? nextCursorRaw
                     : typeof nextCursorRaw === 'number' && Number.isSafeInteger(nextCursorRaw) && nextCursorRaw >= 0
                         ? String(nextCursorRaw)
@@ -7953,7 +8020,13 @@ class RedisKeyValueStore {
             catch {
                 fail('corrupt-record', 'a redis scan answer could not be read (an accessor threw)');
             }
-            const nextCursor = typeof nextCursorRaw === 'string'
+            // HB-982 addendum 223 (fix1979): a string cursor
+            // is judged against the SCAN cursor domain (a
+            // canonical unsigned decimal, at most the 20
+            // digits of a uint64) like the number form —
+            // a garbage or giant string used to ride
+            // verbatim into the next SCAN call.
+            const nextCursor = typeof nextCursorRaw === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(nextCursorRaw)
                 ? nextCursorRaw
                 : typeof nextCursorRaw === 'number' && Number.isSafeInteger(nextCursorRaw) && nextCursorRaw >= 0
                     ? String(nextCursorRaw)

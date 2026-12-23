@@ -475,7 +475,7 @@ test('HB-1004 add. 2/9: applyMigration applies the snapshot, not mid-apply mutat
 		}
 	})
 	const linked = []
-	const summary = await applyMigration(result, { ...targets, identityMap: { link: (pn, lid) => linked.push([pn, lid]) } })
+	const summary = await applyMigration(result, { ...targets, identityMap: { link: (pn, lid) => { linked.push([pn, lid]) } } }) // fix2011: void ack; push() number is a refused primitive ack
 	assert.equal(summary.sessions, 1, 'truncating the caller array mid-apply must not lose the session')
 	assert.equal(summary.lidMappings, 1)
 	assert.equal(summary.signedPreKey, true)

@@ -127,7 +127,7 @@ const photoReactions = (uploadPort) => {
 	const sent = []
 	const reactions = new PhotoReactions({
 		upload: uploadPort,
-		send: async (chat, content) => sent.push({ chat, content })
+		send: async (chat, content) => { sent.push({ chat, content }) } // fix1997: void ack (push number is a refused primitive ack)
 	})
 	return { reactions, sent }
 }
@@ -428,7 +428,7 @@ test('HB-1004 add. 61: sound-sticker sender.send is pinned once', async () => {
 				throw new Error('flipped')
 			}
 
-			return async (jid, content) => sent.push({ jid, content })
+			return async (jid, content) => { sent.push({ jid, content }) } // fix1996: void ack (push number is a refused primitive ack)
 		}
 	}
 	const uploadPort = async (bytes) => ({ url: 'https://mmg.whatsapp.net/x', fileSha256: new Uint8Array(createHash('sha256').update(bytes).digest()), mediaKey: new Uint8Array(32).fill(9) })

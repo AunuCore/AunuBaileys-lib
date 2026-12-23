@@ -67,7 +67,7 @@ const makePort = (signal) => ({
 		}
 
 		this.handlers.get(tag).add(handler)
-		return () => this.handlers.get(tag).delete(handler)
+		return () => { this.handlers.get(tag).delete(handler) } // fix2024: void ack (delete boolean is a refused primitive ack)
 	},
 	creds: () => ({ me: { id: SELF } }),
 	inject(node) {

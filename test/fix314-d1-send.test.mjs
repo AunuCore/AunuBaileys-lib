@@ -72,7 +72,7 @@ class FakePort {
 		}
 
 		set.add(handler)
-		return () => set.delete(handler)
+		return () => { set.delete(handler) } // fix1992: void ack; delete() boolean is a refused primitive ack
 	}
 
 	state() {
@@ -197,7 +197,7 @@ test('HB-973 add. 2 control: send() accepts a keyed or plaintext-pair chatTheme 
 test('HB-973 add. 3: channel status posting refuses keyless non-plaintext media on every send surface', async () => {
 	const sent = []
 	const port = {
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2017: void ack; push() number is a refused primitive ack
 		query: async () => {
 			throw new Error('query is not used by these tests')
 		}
@@ -221,7 +221,7 @@ test('HB-973 add. 3: channel status posting refuses keyless non-plaintext media 
 test('HB-973 add. 3 control: channel status posting accepts keyed media', async () => {
 	const sent = []
 	const port = {
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2017: void ack; push() number is a refused primitive ack
 		query: async () => {
 			throw new Error('query is not used by these tests')
 		}

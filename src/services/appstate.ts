@@ -63,6 +63,12 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// A provider answer is lawful only as undefined (absent) or
+// a non-array object; a primitive or array answer is a
+// provider verdict, never an absent value.
+const isProviderRefusal = (value: unknown): boolean =>
+	value !== undefined && (typeof value !== 'object' || value === null || isArrayValue(value))
+
 const isByteArray = (value: unknown): value is Uint8Array => {
 	try {
 		return value instanceof Uint8Array
@@ -1009,8 +1015,9 @@ export class AppStatePatcher implements DomainService {
 		// present (false/null !== undefined) and applyPatch
 		// misdiagnosed it as keys-not-yet-available. It
 		// takes the provider verdict; only undefined is
-		// absent.
-		if ((provided as unknown) === false || (provided as unknown) === null) {
+		// absent. Addendum 100 (fix2021): every other
+		// primitive/array answer is that same verdict.
+		if (isProviderRefusal(provided)) {
 			throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider answered no key material', {})
 		}
 
@@ -1033,7 +1040,9 @@ export class AppStatePatcher implements DomainService {
 		// fresh version-0 state diverged the LT hash from
 		// the state the provider actually holds. It takes
 		// the provider verdict; only undefined is fresh.
-		if ((provided as unknown) === false || (provided as unknown) === null) {
+		// Addendum 99 (fix2020): every other primitive/array
+		// answer is that same verdict, falsy ones included.
+		if (isProviderRefusal(provided)) {
 			throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider answered no collection state', {
 				collection
 			})
@@ -1044,13 +1053,26 @@ export class AppStatePatcher implements DomainService {
 
 	/** HB-1035 addendum 14: the keysFor twin of callKeys — a throwing provider is a structured refusal. */
 	private callKeysFor(keyId: Uint8Array): AppStateKeyMaterial | undefined {
+		let provided: AppStateKeyMaterial | undefined
 		try {
-			return this.keysProvider?.keysFor?.(keyId)
+			provided = this.keysProvider?.keysFor?.(keyId)
 		} catch (error) {
 			throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider threw when its keys were read for a key id', {
 				reason: safeErrorMessage(error)
 			})
 		}
+
+		// HB-1015 addendum 83 (fix1950) + addendum 101
+		// (fix2034): a false/null or other primitive/array
+		// answer is not absent key material — it blocked
+		// the newest-material fallback in resolveKeys and
+		// misdiagnosed a held key as missing. It takes the
+		// provider verdict; only undefined is absent.
+		if (isProviderRefusal(provided)) {
+			throw new KernelError('service/app-state-provider-failed', 'the app-state keys provider answered no key material for a key id', {})
+		}
+
+		return provided
 	}
 
 	/**

@@ -48,12 +48,12 @@ const makeHarness = (options = {}, sendNodeImpl) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: sendNodeImpl ?? ((node) => sent.push(node)),
+		sendNode: sendNodeImpl ?? ((node) => { sent.push(node) }), // fix1983: void ack (push number is a refused primitive ack)
 		creds: () => ({ me: { id: ME } }),
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack (delete boolean is a refused primitive ack)
 		}
 	}
 	const svc = new MessagesService(port, bus, options)
@@ -98,7 +98,7 @@ test('HB-698 add. 17: bot-only msmsg does not commit after dispose', async () =>
 			release = r
 		})
 		const upserts = []
-		const store = { get: () => undefined, getInbound: () => undefined, upsert: (c, m) => upserts.push(m.id) }
+		const store = { get: () => undefined, getInbound: () => undefined, upsert: (c, m) => { upserts.push(m.id) } } // fix1980: void ack (push number is a refused primitive ack)
 		const h = makeHarness({ store, botMessageSecret: () => gate.then(() => botKey) })
 		h.inject({ tag: 'message', attrs: { from: PEER, id: 'BOT2' }, content: [botChild('BOT2')] })
 		await sleep(10)
@@ -168,7 +168,7 @@ test('HB-1004 add. 51: throwing then getter on the receipt port return is contai
 	h.svc.dispose()
 
 	const upserts = []
-	const store2 = { get: () => undefined, getInbound: () => undefined, upsert: (c, m) => upserts.push(m.id) }
+	const store2 = { get: () => undefined, getInbound: () => undefined, upsert: (c, m) => { upserts.push(m.id) } } // fix1980: void ack (push number is a refused primitive ack)
 	const h2 = makeHarness({ store: store2 }, () => evil)
 	h2.inject(encNode('T5B'))
 	await sleep(30)

@@ -124,7 +124,7 @@ test('HB-1004 add. 187: PresenceService emits through the construction-time bus 
 	const sent = []
 	const port = {
 		onNode: () => () => {},
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2030: void ack; push() number is a refused primitive ack
 		creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 	}
 	const service = new PresenceService(port, bus)

@@ -194,7 +194,7 @@ test('getAllCatalogProducts: a bad jid is refused by the underlying getCatalog g
 
 test('muteChatFor: refuses non-positive, fractional, oversize and wrong-typed durations', async () => {
 	const specs = []
-	const chats = new ChatsService(new FakePort(), undefined, { applyPatch: async (spec) => specs.push(spec) })
+	const chats = new ChatsService(new FakePort(), undefined, { applyPatch: async (spec) => { specs.push(spec) } }) // fix1994: void ack; push() number is a refused primitive ack
 	for (const bad of [0, -5, 1.5, Number.NaN, 31_622_401, '3600', null]) {
 		await assert.rejects(() => chats.muteChatFor('628222@s.whatsapp.net', bad, 1_700_000_000), (err) => err.code === 'service/invalid-request')
 	}
@@ -205,7 +205,7 @@ test('muteChatFor: refuses non-positive, fractional, oversize and wrong-typed du
 
 test('muteChatFor: composes muteChat with end = now + duration', async () => {
 	const specs = []
-	const chats = new ChatsService(new FakePort(), undefined, { applyPatch: async (spec) => specs.push(spec) })
+	const chats = new ChatsService(new FakePort(), undefined, { applyPatch: async (spec) => { specs.push(spec) } }) // fix1994: void ack; push() number is a refused primitive ack
 	await chats.muteChatFor('628222@s.whatsapp.net', 3600, 1_700_000_000)
 	assert.equal(specs.length, 1)
 	assert.deepEqual(specs[0].index, ['mute', '628222@s.whatsapp.net'])

@@ -79,7 +79,7 @@ const makeService = (opts = {}) => {
 			}
 
 			this.handlers.get(tag).add(handler)
-			return () => this.handlers.get(tag).delete(handler)
+			return () => { this.handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: SELF } }),
 		inject(node) {
@@ -273,6 +273,13 @@ test('HB-540 add. 4 (item 147): a group load-phase failure declines below the th
 		assert.equal(await second, ACK_DECLINED)
 		const [third] = s.port.inject(groupNode('B1-147'))
 		assert.equal(await third, undefined, 'at the decline budget the stanza acks away')
+		// Batch 3.1.3 amendment (fix1961): redeliveries of one id
+		// no longer advance the channel load run, so two distinct
+		// failing ids complete the run to its escalation.
+		for (const id of ['B1-147b', 'B1-147c']) {
+			const [delivery] = s.port.inject(groupNode(id))
+			assert.equal(await delivery, ACK_DECLINED)
+		}
 		assert.equal(s.ev.escalations.length, 1)
 	} finally {
 		s.service.dispose()

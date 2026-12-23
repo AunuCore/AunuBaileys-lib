@@ -974,17 +974,21 @@ const writeWebpExif = (webp, exif) => {
     if (!isBytes(exif) || (0, safe_render_js_1.intrinsicByteLength)(exif) <= 0) {
         return invalid('the EXIF chunk data must be a non-empty Uint8Array');
     }
-    const exifBytes = (0, safe_render_js_1.copyIntrinsicBytes)(exif);
-    if (exifBytes.length === 0) {
-        return invalid('the EXIF chunk data must be a non-empty Uint8Array');
-    }
     // HB-982 addendum 132: the chunk takes the document
     // cap plus its 26-byte TIFF wrapper — an EXIF past
     // it is one this tree's reader refuses unread, so
     // writing it would mint a sticker whose metadata
     // vanishes at the receiver.
-    if (exifBytes.length > MAX_STICKER_EXIF_DOCUMENT_BYTES + 26) {
+    // HB-982 addendum 222 (fix1976): the cap is judged
+    // from the intrinsic length before copying — an
+    // over-cap EXIF used to be copied whole only to be
+    // refused over its copy.
+    if ((0, safe_render_js_1.intrinsicByteLength)(exif) > MAX_STICKER_EXIF_DOCUMENT_BYTES + 26) {
         return invalid('the EXIF chunk data exceeds the document byte cap');
+    }
+    const exifBytes = (0, safe_render_js_1.copyIntrinsicBytes)(exif);
+    if (exifBytes.length === 0) {
+        return invalid('the EXIF chunk data must be a non-empty Uint8Array');
     }
     const chunks = (0, exports.readWebpChunks)(webp);
     // HB-1037: a container carrying two VP8X headers or two

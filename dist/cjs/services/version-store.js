@@ -48,6 +48,23 @@ const probeIsArray = (value) => {
         return undefined;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 const isKernelError = (error) => {
     try {
         return error instanceof errors_js_1.KernelError;
@@ -655,7 +672,7 @@ class VersionStoreImpl {
                     // durable commit and cleared the pending
                     // floor, so no repair ever retried. It is a
                     // failed best-effort write, like a throw.
-                    if (settled.ok && settled.value !== false && settled.value !== null) {
+                    if (settled.ok && !isRefusedAck(settled.value)) {
                         this.noteCommitted(shared, highest);
                         shared.floorPending = false;
                     }
@@ -681,7 +698,7 @@ class VersionStoreImpl {
         // HB-1015 addendum 60 (fix1876): a late write
         // answering false/null did not land.
         (ack) => {
-            shared.chain = shared.chain.then(() => repair(ack !== false && ack !== null));
+            shared.chain = shared.chain.then(() => repair(!isRefusedAck(ack)));
         }, () => {
             shared.chain = shared.chain.then(() => repair(false));
         });
@@ -741,7 +758,7 @@ class VersionStoreImpl {
                             // HB-1015 addendum 60 (fix1876): a false/null
                             // ack did not persist the floor; it stays
                             // pending for the next remembered() retry.
-                            if (settled.ok && (settled.value === false || settled.value === null)) {
+                            if (settled.ok && isRefusedAck(settled.value)) {
                                 shared.floorPending = true;
                             }
                             else if (settled.ok) {
@@ -1007,7 +1024,7 @@ class VersionStoreImpl {
             try {
                 const pendingWrite = this.storage.write(JSON.stringify({ version: fetched }));
                 const settled = await this.settlePort(pendingWrite);
-                if (settled.ok && (settled.value === false || settled.value === null)) {
+                if (settled.ok && isRefusedAck(settled.value)) {
                     // HB-1015 addendum 60 (fix1876): a false/null
                     // ack is a failed write, like a throw — the
                     // floor stays pending so remembered() retries

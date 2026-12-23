@@ -101,6 +101,23 @@ const probeIsArray = (value) => {
         return undefined;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 const isKernelError = (error) => {
     try {
         return error instanceof KernelError;
@@ -3086,7 +3103,9 @@ const applyMigrationInner = async (result, targets, preRead) => {
         // an empty target. It is the same apply-failed
         // verdict a throw earns; a void or object ack
         // stays lawful.
-        if (ack === false || ack === null) {
+        // fix2011 (HB-1015 addendum 94): a primitive/array ack
+        // is refused exactly like false/null.
+        if (isRefusedAck(ack)) {
             throw migrationError('apply-failed', `applyMigration ${slot} save was refused by the target store`, {
                 slot,
                 partial: writesLanded

@@ -813,10 +813,18 @@ export class InMemorySignalStore implements SignalStore {
 		// HB-775 addendum 17 (fix1817): bind the hook to the
 		// options object it was read from — a method hook
 		// keeping its counter on `this` wrote to the store.
-		this.onEvict =
-			onEvict === undefined
-				? undefined
-				: (onEvict as NonNullable<InMemorySignalStoreOptions['onEvict']>).bind(options)
+		// fix1956 (HB-775 addendum 31): a hook whose bind throws
+		// (a throwing bind getter / shadowed bind) earns the same
+		// structured verdict as the BoundedMap and auth-state
+		// copies, never the host's raw Error.
+		try {
+			this.onEvict =
+				onEvict === undefined
+					? undefined
+					: (onEvict as NonNullable<InMemorySignalStoreOptions['onEvict']>).bind(options)
+		} catch {
+			throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict could not be bound to its options')
+		}
 	}
 
 	/**
@@ -1303,7 +1311,13 @@ export class InMemorySignalStore implements SignalStore {
 		// secret is a no-op — inserting the dead record at cap
 		// evicted the oldest live secret for a record no load
 		// would ever hand back.
+		// HB-795 addendum 143 (fix1970): overwrite-to-dead —
+		// an expired re-save over a live record under the
+		// same ids drops that record instead of leaving it
+		// loadable past the intended expiry. Deleting an
+		// absent key stays a no-op and evicts nothing.
 		if (expiresAtMs !== undefined && expiresAtMs <= Date.now()) {
+			this.messageSecrets.delete(key)
 			return
 		}
 
@@ -1609,6 +1623,18 @@ export class InMemorySignalStore implements SignalStore {
 			for (const holder of copied.holders) {
 				if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
 					throw new SignalError('invalid-record', 'group sender-key holder accounts do not cover every holder account')
+				}
+			}
+
+			// HB-1044 addendum 20 (fix1969): mirror the
+			// provider — a previous holder whose account is
+			// absent from the baseline blinds departure
+			// detection for that account once the per-device
+			// previous list is pruned, so the save boundary
+			// refuses it like a current holder.
+			for (const holder of copied.previousHolders ?? []) {
+				if (!baseline.has(holder.replace(/\.\d+$/, ''))) {
+					throw new SignalError('invalid-record', 'group sender-key holder accounts do not cover every previous holder account')
 				}
 			}
 		}

@@ -1261,7 +1261,11 @@ export class NotificationsService {
                 // terminal for its child: deduped or not, it
                 // never reads as a set.
                 if (attrOf(child, 'delete') === 'true') {
-                    if (statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, 'delete')) {
+                    // fix1951 (HB-795 addendum 141): description is one
+                    // scalar field, so one dedupe slot carries id+body —
+                    // per-id slots swallowed a lawful toggle-back to an
+                    // earlier id's statement.
+                    if (statementOnce('description', JSON.stringify([isNonBlankId(descriptionId) ? descriptionId : '', 'delete']))) {
                         this.emitEvent('groups.update', {
                             groups: [
                                 {
@@ -1274,7 +1278,7 @@ export class NotificationsService {
                         }, generation);
                     }
                 }
-                else if (description !== undefined && statementOnce(`description:${isNonBlankId(descriptionId) ? descriptionId : ''}`, `set:${description}`)) {
+                else if (description !== undefined && statementOnce('description', JSON.stringify([isNonBlankId(descriptionId) ? descriptionId : '', 'set', description]))) {
                     this.emitEvent('groups.update', {
                         groups: [
                             {
@@ -1984,6 +1988,12 @@ export class NotificationsService {
         let cappingParseAttempts = 0;
         let reachoutEmitted = false;
         let cappingEmitted = false;
+        // fix1952 (HB-856 addendum 5): sequential distinct
+        // statements in one stanza each emit; only an exact
+        // repeat of the immediately preceding statement of the
+        // same operation dedupes (the addendum 62 shape).
+        let lastReachoutStatement;
+        let lastCappingStatement;
         // HB-856 addendum 4 (fix1825): a reachout payload
         // stating no is_active fact must not end the scan
         // while a stated update may still follow — its
@@ -1997,9 +2007,6 @@ export class NotificationsService {
         // quota at all.
         let sawQuotaLessCandidate = false;
         for (const { tag, node: update } of iterateChildren(node)) {
-            if (reachoutEmitted && cappingEmitted) {
-                break;
-            }
             updatesExamined += 1;
             if (updatesExamined > MAX_ENTRY_EXAMINE) {
                 break;
@@ -2012,18 +2019,20 @@ export class NotificationsService {
             // payload parses through the reachout parser
             // and emits the same event the fetch emits.
             if (attrOf(update, 'op_name') === REACHOUT_TIMELOCK_NOTIFY_OPERATION) {
-                if (reachoutEmitted) {
-                    continue;
-                }
                 reachoutParseAttempts += 1;
                 if (reachoutParseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
                     continue;
                 }
-                const verdict = this.emitMexReachoutUpdate(update, generation);
-                if (verdict === 'stated') {
+                const verdict = this.parseMexReachoutUpdate(update);
+                if (verdict?.kind === 'stated') {
+                    const statement = JSON.stringify(verdict.state);
+                    if (statement !== lastReachoutStatement) {
+                        lastReachoutStatement = statement;
+                        this.emitEvent('reachout-timelock.update', verdict.state, generation);
+                    }
                     reachoutEmitted = true;
                 }
-                if (verdict === 'fact-less') {
+                if (verdict?.kind === 'fact-less') {
                     sawFactLessReachout = true;
                 }
                 continue;
@@ -2031,18 +2040,20 @@ export class NotificationsService {
             if (attrOf(update, 'op_name') !== 'MessageCappingInfoNotification') {
                 continue;
             }
-            if (cappingEmitted) {
-                continue;
-            }
             cappingParseAttempts += 1;
             if (cappingParseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
                 continue;
             }
-            const verdict = this.emitMexCappingUpdate(update, generation);
-            if (verdict === 'quota') {
+            const verdict = this.parseMexCappingUpdate(update);
+            if (verdict?.kind === 'quota') {
+                const statement = String(verdict.cap);
+                if (statement !== lastCappingStatement) {
+                    lastCappingStatement = statement;
+                    this.emitEvent('message-capping.update', { cap: verdict.cap }, generation);
+                }
                 cappingEmitted = true;
             }
-            if (verdict === 'quota-less') {
+            if (verdict?.kind === 'quota-less') {
                 sawQuotaLessCandidate = true;
             }
         }
@@ -2070,7 +2081,7 @@ export class NotificationsService {
      * sits under data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the
      * same envelope the capping push uses.
      */
-    emitMexReachoutUpdate(update, generation) {
+    parseMexReachoutUpdate(update) {
         const raw = textOf(update);
         if (!raw || raw.length > MAX_MEX_NOTIFICATION_CHARS) {
             return undefined;
@@ -2094,7 +2105,7 @@ export class NotificationsService {
             return undefined;
         }
         if (typeof payload['is_active'] !== 'boolean') {
-            return 'fact-less';
+            return { kind: 'fact-less' };
         }
         let state;
         try {
@@ -2103,10 +2114,9 @@ export class NotificationsService {
         catch {
             return undefined;
         }
-        this.emitEvent('reachout-timelock.update', state, generation);
-        return 'stated';
+        return { kind: 'stated', state };
     }
-    emitMexCappingUpdate(update, generation) {
+    parseMexCappingUpdate(update) {
         const raw = textOf(update);
         if (!raw) {
             return undefined;
@@ -2155,15 +2165,14 @@ export class NotificationsService {
             if (cap === undefined) {
                 return undefined;
             }
-            this.emitEvent('message-capping.update', { cap }, generation);
-            return 'quota';
+            return { kind: 'quota', cap };
         }
         // HB-856 addendum 2: an absent quota states
         // no cap fact — the candidate is usable
         // but must not shadow a quota-bearing
         // update behind it, so the empty emit is
         // the caller's fallback, not this verdict.
-        return 'quota-less';
+        return { kind: 'quota-less' };
     }
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
     parseDevicesNotification(node, from, generation) {

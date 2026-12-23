@@ -102,7 +102,7 @@ const makeService = (options = {}) => {
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: SELF } })
 	}
@@ -684,7 +684,7 @@ test('HB-1004 add. 58: relay sender.send is pinned across location+card, sticker
 		get() {
 			broadcastReads++
 			const label = broadcastReads === 1 ? 'A' : 'B'
-			return async () => broadcastCalls.push(label)
+			return async () => { broadcastCalls.push(label) } // fix2005: void ack; push() number is a refused primitive ack
 		}
 	})
 	const relay = new BroadcastRelay(broadcastSender)
@@ -699,7 +699,7 @@ test('HB-1004 add. 58: relay sender.send is pinned across location+card, sticker
 		get() {
 			payReads++
 			const label = payReads === 1 ? 'A' : 'B'
-			return async () => payCalls.push(label)
+			return async () => { payCalls.push(label) } // fix1964: void ack; push() number is a refused primitive ack
 		}
 	})
 	await sendReviewAndPay(paySender, PEER, {
@@ -774,7 +774,7 @@ test('HB-1004 add. 64: builder sender, audio params and location buttonId are re
 		get() {
 			reads++
 			const label = reads === 1 ? 'A' : 'B'
-			return async () => calls.push(label)
+			return async () => { calls.push(label) } // fix1964: void ack; push() number is a refused primitive ack
 		}
 	})
 	const builder = new ButtonBuilder(sender)

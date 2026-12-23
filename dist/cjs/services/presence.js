@@ -701,7 +701,10 @@ class PresenceService {
             // send used to resolve and the self-echo announced a
             // presence that never left. It takes the throw path
             // below, before any echo; a void ack stays lawful.
-            if (ack === false || ack === null) {
+            // HB-676 addendum 231 (fix2030): every other
+            // primitive/array ack is the same refusal; a
+            // non-array object ack stays lawful.
+            if (ack !== undefined && (typeof ack !== 'object' || ack === null || isArrayValue(ack))) {
                 throw new errors_js_1.KernelError('service/send-failed', 'the session port refused a presence stanza', {});
             }
         }

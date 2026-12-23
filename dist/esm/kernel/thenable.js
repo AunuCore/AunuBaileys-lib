@@ -198,8 +198,28 @@ export const settleThenable = (result) => {
         // boundary owns no caller to report it to.
     }
 };
+// fix1992 (HB-676 addendum 206): only a void or plain-object
+// ack is a release. A primitive or array answer (0, '', 'ERR',
+// true, NaN, []) is the same definitive refusal false/null
+// already were — every unsubscribe consumer of judgeAck
+// (notifications, groups, event-bridge) used to drop its
+// handle over a handler that never detached.
+const isRefusedAckValue = (value) => {
+    if (value === undefined) {
+        return false;
+    }
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return true;
+    }
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return true;
+    }
+};
 export const judgeAck = (result, onAsync) => {
-    if (result === false || result === null) {
+    if (isRefusedAckValue(result)) {
         return 'refused';
     }
     let then;
@@ -223,7 +243,7 @@ export const judgeAck = (result, onAsync) => {
             }
             callbackFired = true;
             settleReturned(value);
-            const verdict = value === false || value === null ? 'refused' : 'released';
+            const verdict = isRefusedAckValue(value) ? 'refused' : 'released';
             if (!settledSync) {
                 syncVerdict = verdict;
             }

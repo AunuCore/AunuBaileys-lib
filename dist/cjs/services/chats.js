@@ -81,6 +81,10 @@ const isRecordValue = (value) => {
         return false;
     }
 };
+// A host ack is lawful only as void or a result object; a
+// primitive or array ack is a definitive refusal verdict,
+// the same class as the false/null acks judged below.
+const isRefusedAck = (ack) => ack !== undefined && !isRecordValue(ack);
 /**
  * HB-795 addendum 29: one chat identity, several spellings
  * (device suffix, leading zeros) — the favorites dedupe keyed on
@@ -472,7 +476,15 @@ class ChatsService {
             if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {});
             }
-            this.busEmit = emitSlot.bind(bus);
+            // HB-775 addendum 33 (fix1971): a bind that throws
+            // escaped construction raw; it takes the structured
+            // refusal the sibling services already give.
+            try {
+                this.busEmit = emitSlot.bind(bus);
+            }
+            catch {
+                throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService bus.emit could not be bound', {});
+            }
         }
         let judgedApplyPatch;
         if (patcher !== undefined) {
@@ -517,7 +529,15 @@ class ChatsService {
                 if (typeof purgeSlot !== 'function' || !isLiveCallable(purgeSlot)) {
                     throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService hooks.purgeChatSecrets must be a function', {});
                 }
-                this.purgeChatSecretsHook = purgeSlot.bind(hooks);
+                // HB-775 addendum 34 (fix1972): a bind that throws
+                // escaped construction raw, like the applyPatch
+                // bind above it takes the structured refusal.
+                try {
+                    this.purgeChatSecretsHook = purgeSlot.bind(hooks);
+                }
+                catch {
+                    throw new errors_js_1.KernelError('service/invalid-request', 'ChatsService hooks.purgeChatSecrets could not be bound', {});
+                }
             }
         }
         this.ownsPatcher = patcher === undefined;
@@ -557,8 +577,10 @@ class ChatsService {
             // discarding it resolved the clear over secrets
             // still on disk. It takes the throw path below,
             // so the caller can retry the idempotent purge;
-            // a void ack stays lawful.
-            if (ack === false || ack === null) {
+            // a void ack stays lawful. Addendum 207 (fix1993):
+            // every other primitive/array ack is that same
+            // verdict, not a purge that happened.
+            if (isRefusedAck(ack)) {
                 throw new errors_js_1.KernelError('service/store-failed', 'the chat secrets purge hook refused the purge', { chatId });
             }
         }
@@ -651,8 +673,9 @@ class ChatsService {
             // and resolved the modification over a patch the
             // server never took. It takes the provider
             // throw path before any emit; a void ack stays
-            // lawful.
-            if (ack === false || ack === null) {
+            // lawful. Addendum 208 (fix1994): every other
+            // primitive/array ack is that same verdict.
+            if (isRefusedAck(ack)) {
                 throw new errors_js_1.KernelError('service/app-state-provider-failed', 'the app-state patcher refused the patch', {});
             }
         }
@@ -2079,8 +2102,11 @@ class TcTokenManager {
         // is not an absent entry — decoding it as absent let
         // an older token overwrite a newer stored one. It
         // takes the failed-read verdict above; only
-        // undefined is absent.
-        if (raw === false || raw === null) {
+        // undefined is absent. Addendum 96 (fix2014): every
+        // other non-string answer is that same failed read,
+        // never an absent entry. A corrupt string still
+        // decodes as absent below.
+        if (raw !== undefined && typeof raw !== 'string') {
             throw new errors_js_1.KernelError('service/send-failed', 'the tc-token store could not be read', {});
         }
         try {
@@ -2104,8 +2130,9 @@ class TcTokenManager {
                 // verdict — discarding it reported the token
                 // stored while a restart lost it. It takes
                 // the throw path below; a void ack stays
-                // lawful.
-                if (ack === false || ack === null) {
+                // lawful. Addendum 95 (fix2013): every other
+                // primitive/array ack is that same verdict.
+                if (isRefusedAck(ack)) {
                     throw new errors_js_1.KernelError('service/send-failed', 'the tc-token store refused the write', {});
                 }
             }));
@@ -2145,7 +2172,9 @@ class TcTokenManager {
         // write-path read too — a false/null answer decoded
         // as an empty index and rewrote it peer-only,
         // orphaning every other peer from the sweep.
-        if (raw === false || raw === null) {
+        // Addendum 97 (fix2015): every other non-string
+        // answer is that same failed read.
+        if (raw !== undefined && typeof raw !== 'string') {
             throw new errors_js_1.KernelError('service/send-failed', 'the tc-token index could not be read', {});
         }
         try {
@@ -2237,7 +2266,9 @@ class TcTokenManager {
             // "not written" verdict as the entry write —
             // discarding it left the peer unindexed for the
             // sweep while the store reported success.
-            if (ack === false || ack === null) {
+            // Addendum 95 (fix2013): every other
+            // primitive/array ack is that same verdict.
+            if (isRefusedAck(ack)) {
                 throw new errors_js_1.KernelError('service/send-failed', 'the tc-token index write was refused', {});
             }
         }
@@ -2553,7 +2584,9 @@ class TcTokenManager {
                     // HB-1015 addendum 68 (fix1905): a false/null
                     // index answer is a failed read, not a
                     // missing index entry to heal over.
-                    if (rawIndex === false || rawIndex === null) {
+                    // Addendum 97 (fix2015): every other
+                    // non-string answer is that same failed read.
+                    if (rawIndex !== undefined && typeof rawIndex !== 'string') {
                         throw new errors_js_1.KernelError('service/send-failed', 'the tc-token index could not be read', {});
                     }
                     let indexed = false;

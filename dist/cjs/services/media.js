@@ -670,11 +670,24 @@ const advertisedLimitIn = (hosts, hostname) => {
     // name — a limit advertised by the placeholder host
     // binds the default host it folds to, on both the
     // upload and download paths.
-    const advertised = hosts?.find((entry) => {
+    // HB-796 addendum 3 (fix1953): several entries can fold
+    // to the same hostname (the placeholder and the default
+    // it folds to are distinct advertisements) — the first
+    // folded match used to shadow a later entry's limit
+    // when it advertised none, so the smallest usable limit
+    // among every folded entry binds.
+    let advertised;
+    for (const entry of hosts ?? []) {
         const parsed = plainHostnameOrUndefined(entry.hostname);
-        return (parsed === PLACEHOLDER_MEDIA_HOST ? exports.DEFAULT_MEDIA_HOST : parsed) === hostname;
-    })?.maxContentLengthBytes;
-    return advertised !== undefined && Number.isInteger(advertised) && advertised > 0 ? advertised : undefined;
+        if ((parsed === PLACEHOLDER_MEDIA_HOST ? exports.DEFAULT_MEDIA_HOST : parsed) !== hostname) {
+            continue;
+        }
+        const limit = entry.maxContentLengthBytes;
+        if (limit !== undefined && Number.isInteger(limit) && limit > 0 && (advertised === undefined || limit < advertised)) {
+            advertised = limit;
+        }
+    }
+    return advertised;
 };
 /**
  * Whether a failed download attempt is a property of the host (worth
@@ -1381,7 +1394,11 @@ class MediaService {
                 // download path burned resume attempts on it.
                 // A malformed response is a structured refusal
                 // at this one boundary instead.
-                if (response === null || typeof response !== 'object') {
+                // HB-676 addendum 234 (fix2038): an array is
+                // malformed here too — it used to pass this gate
+                // and fail downstream as a host outage, burning
+                // failover on a port answer outside its contract.
+                if (response === null || typeof response !== 'object' || isArrayValue(response)) {
                     throw new errors_js_1.KernelError('service/invalid-response', 'media fetch response was malformed', {});
                 }
                 let redirect;
@@ -1596,8 +1613,17 @@ class MediaService {
         catch {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch response metadata could not be read', {});
         }
-        if (typeof finalUrl !== 'string' || finalUrl.length === 0) {
+        // HB-878 addendum 37 (fix2039): only an absent
+        // (undefined) or empty url is no landing evidence —
+        // a present non-string url is unreadable landing
+        // metadata, refused like the throwing getter above
+        // instead of discarded as absent, which waved an
+        // internally-redirected download past the allowlist.
+        if (finalUrl === undefined || finalUrl === '') {
             return undefined;
+        }
+        if (typeof finalUrl !== 'string') {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch response metadata could not be read', {});
         }
         // HB-878 addendum 22: a landing url is a locator like
         // the redirect targets redirectTarget caps — a 100k

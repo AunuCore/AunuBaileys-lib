@@ -49,7 +49,7 @@
 import { backoffDelay } from '../kernel/transport/index.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { sliceWellFormed } from '../kernel/safe-render.js'
-import { adoptThenable, settleThenable } from '../kernel/thenable.js'
+import { adoptThenable, judgeAck, settleThenable } from '../kernel/thenable.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`runtime/${code}`, message, context)
@@ -66,6 +66,25 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 		return Array.isArray(value)
 	} catch {
 		return false
+	}
+}
+
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack: unknown): boolean => {
+	if (ack === undefined) {
+		return false
+	}
+
+	if (ack === null || typeof ack !== 'object') {
+		return true
+	}
+
+	try {
+		return Array.isArray(ack)
+	} catch {
+		return true
 	}
 }
 
@@ -135,7 +154,13 @@ export const RECONNECT_ANTI_BAN_COOLDOWN_MS = 900_000
  * replayed forever is the companion-replacement ping-pong that
  * draws bans.
  */
-export const RECONNECT_TERMINAL_CLOSE_CODES: ReadonlySet<number> = new Set([401, 403, 411, 440])
+const RECONNECT_TERMINAL_CLOSE_CODES_INTERNAL: ReadonlySet<number> = new Set([401, 403, 411, 440])
+// fix1965 (HB-988 addendum 9): the exported set is a defensive
+// copy — ReadonlySet is type-only, and a host mutating the
+// exported instance used to rewrite the logout verdict for
+// every manager in the process. The internal set above is the
+// one isTerminalClose reads.
+export const RECONNECT_TERMINAL_CLOSE_CODES: ReadonlySet<number> = new Set(RECONNECT_TERMINAL_CLOSE_CODES_INTERNAL)
 /** HB-1053 addendum 5: pre-open 515 restarts exempt from the attempt budget in a row; past this the restart charges (mirrors the client's burst cap). */
 const MAX_RESTART_515_BURST = 3
 /** HB-1053 addendum 8: a connected session at least this old counts as stable — its post-open 515 starts a fresh burst, exactly as the client's stability window verdicts it. Measured on the monotonic clock: session age is a duration, and a wall-clock jump must not age a just-opened session past the window. */
@@ -550,6 +575,8 @@ class ReconnectManagerImpl implements ReconnectManager {
 	private readonly sleepTimeoutMs: number
 	private socket: ReconnectSocket | undefined
 	private unsubscribes: Array<() => void> = []
+	/** fix1945 (HB-676 addendum 200): unsubscribe handles whose release was refused twice; retried at the next teardown/dispose instead of dropped. */
+	private retainedUnsubscribes: Array<() => void> = []
 	private started = false
 	private disposed = false
 	private gaveUp = false
@@ -1170,7 +1197,8 @@ class ReconnectManagerImpl implements ReconnectManager {
 			// event a never-connected socket will not emit. It
 			// is a failed attempt on the throw path below;
 			// void/object acks stay lawful.
-			if (connected.ok && ((connected.value as unknown) === false || (connected.value as unknown) === null)) {
+			// fix2028 (HB-676 addendum 229): primitive/array connect acks fail the attempt like false/null.
+			if (connected.ok && isRefusedAck(connected.value as unknown)) {
 				throw new Error('socket connect was refused by the socket')
 			}
 
@@ -1307,7 +1335,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 			return this.safeIsLoggedOut(info)
 		}
 
-		return info.code !== undefined && RECONNECT_TERMINAL_CLOSE_CODES.has(info.code)
+		return info.code !== undefined && RECONNECT_TERMINAL_CLOSE_CODES_INTERNAL.has(info.code)
 	}
 
 	/**
@@ -1646,7 +1674,8 @@ class ReconnectManagerImpl implements ReconnectManager {
 						// count as slept and the loop ran on. It
 						// takes the throw path ('failed', observable
 						// give-up); a void ack stays slept.
-						(ack: unknown): 'slept' | 'failed' => (ack === false || ack === null ? 'failed' : 'slept'),
+						// fix2029 (HB-676 addendum 230): primitive/array sleep acks fail like false/null.
+						(ack: unknown): 'slept' | 'failed' => (isRefusedAck(ack) ? 'failed' : 'slept'),
 						(): 'failed' => 'failed'
 					),
 					disposal.promise,
@@ -1726,20 +1755,50 @@ class ReconnectManagerImpl implements ReconnectManager {
 	}
 
 	private teardownSocket(): void {
-		const unsubscribes = this.unsubscribes
+		const unsubscribes = [...this.retainedUnsubscribes, ...this.unsubscribes]
+		this.retainedUnsubscribes = []
 		this.unsubscribes = []
 		for (const unsubscribe of unsubscribes) {
-			try {
-				// HB-676 addendum 51: an unsubscribe may answer
-				// asynchronously; its rejection (and whatever its
-				// then() returns) must be settled, not discarded.
-				settleThenable(unsubscribe())
-			} catch {
-				// Unsubscribe failures are isolated.
-			}
+			this.releaseUnsubscribe(unsubscribe, false)
 		}
 
 		this.socket = undefined
+	}
+
+	/**
+	 * fix1945 (HB-676 addendum 200): judge the unsubscribe ack
+	 * like every other release in the tree. A refused release
+	 * (false/null or a primitive/array ack) is retried once at
+	 * once; a second refusal retains the handle for the next
+	 * teardown/dispose instead of dropping the only reference
+	 * to a handler that is still registered. Void/object acks
+	 * release; a throw/rejection stays isolated as before.
+	 */
+	private releaseUnsubscribe(unsubscribe: () => void, retried: boolean): void {
+		let returned: unknown
+		try {
+			returned = unsubscribe()
+		} catch {
+			// Unsubscribe failures are isolated.
+			return
+		}
+
+		const verdict = judgeAck(returned, (asyncVerdict) => {
+			if (asyncVerdict === 'refused') {
+				if (retried) {
+					this.retainedUnsubscribes.push(unsubscribe)
+				} else {
+					this.releaseUnsubscribe(unsubscribe, true)
+				}
+			}
+		})
+		if (verdict === 'refused') {
+			if (retried) {
+				this.retainedUnsubscribes.push(unsubscribe)
+			} else {
+				this.releaseUnsubscribe(unsubscribe, true)
+			}
+		}
 	}
 
 	private async endQuietly(socket: ReconnectSocket, force = false): Promise<void> {
@@ -1768,13 +1827,27 @@ class ReconnectManagerImpl implements ReconnectManager {
 
 		this.endedSockets.add(socket)
 		try {
-			if (typeof socket.end === 'function') {
+			// fix1943 (HB-676 addendum 198): judge the end ack. A
+			// refused end (false/null or a primitive/array ack)
+			// left the first socket live under its replacement
+			// while the once-guard made the refusal permanent.
+			// One immediate retry runs before any replacement is
+			// built; a second refusal unmarks the socket so a
+			// later teardown/dispose can end it again. Void and
+			// object acks, throws, and bound expiries keep the
+			// best-effort verdict they already had.
+			for (let endAttempt = 0; endAttempt < 2; endAttempt += 1) {
+				if (typeof socket.end !== 'function') {
+					break
+				}
+
 				// HB-798 addendum 4: track the underlying
 				// end settlement itself — the bound below
 				// may give up waiting, but the loop must
 				// not build a replacement over a socket
 				// whose end() is still running.
-				const endSettled: Promise<void> = adoptThenable(socket.end()).then(
+				const endAck: Promise<unknown> = adoptThenable(socket.end())
+				const endSettled: Promise<void> = endAck.then(
 					() => undefined,
 					() => undefined
 				)
@@ -1793,7 +1866,17 @@ class ReconnectManagerImpl implements ReconnectManager {
 				// Bounded (HB-798): ending is best-effort, so an end()
 				// that never settles is given up on at the bound —
 				// dispose() in particular must always return.
-				await this.settleWithin(endSettled, this.endTimeoutMs)
+				const settled = await this.settleWithin(endAck, this.endTimeoutMs).then(
+					(outcome) => outcome,
+					() => ({ ok: false as const })
+				)
+				if (!settled.ok || !isRefusedAck(settled.value)) {
+					break
+				}
+
+				if (endAttempt === 1) {
+					this.endedSockets.delete(socket)
+				}
 			}
 		} catch {
 			// Ending a superseded socket is best-effort.

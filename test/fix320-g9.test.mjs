@@ -104,7 +104,7 @@ function makeMessages(opts = {}) {
 		onNode(tag, handler) {
 			if (!this.handlers.has(tag)) this.handlers.set(tag, new Set())
 			this.handlers.get(tag).add(handler)
-			return () => this.handlers.get(tag).delete(handler)
+			return () => { this.handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: opts.creds ?? (() => ({ me: { id: SELF } })),
 		inject(node) {
@@ -351,7 +351,7 @@ const mkServiceBus = () => {
 		on(ev, fn) {
 			if (!bus.listeners.has(ev)) bus.listeners.set(ev, new Set())
 			bus.listeners.get(ev).add(fn)
-			return () => bus.listeners.get(ev).delete(fn)
+			return () => { bus.listeners.get(ev).delete(fn) } // fix1992: void ack; delete() boolean is a refused primitive ack
 		},
 		emit(ev, payload) {
 			bus.events.push([ev, payload])
@@ -739,7 +739,7 @@ test('HB-975 add. 44: array vote input, contact, appstate spec/material/state an
 	const patcher = new AppStatePatcher(mkServicePort(), appKeys())
 	throwsCode(() => patcher.buildPatchNode(arr(patchSpec)), 'service/invalid-request')
 	const materialArrPatcher = new AppStatePatcher(mkServicePort(), { keys: () => arr(appKeys().keys()) })
-	throwsCode(() => materialArrPatcher.buildPatchNode(patchSpec), 'service/requires-app-state-keys')
+	throwsCode(() => materialArrPatcher.buildPatchNode(patchSpec), 'service/app-state-provider-failed') // fix2021: void ack contract; an array keys() answer is a provider refusal, not absent material
 	throwsCode(
 		() => patcher.resyncCollection('regular_low', arr({ version: 3, hash: new Uint8Array(128), indexValueMap: new Map() })),
 		'service/invalid-request'

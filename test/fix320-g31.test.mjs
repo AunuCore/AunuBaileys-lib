@@ -81,7 +81,7 @@ const basePort = (opts = {}) => ({
 		}
 
 		this.handlers.get(tag).add(handler)
-		return () => this.handlers.get(tag).delete(handler)
+		return () => { this.handlers.get(tag).delete(handler) } // fix2024: void ack (delete boolean is a refused primitive ack)
 	},
 	creds: () => ({ me: { id: SELF } }),
 	inject(node) {
@@ -310,7 +310,7 @@ test('fix320-newsletter-status-async-send (HB-676 add. 83): an async sendNode re
 test('fix320-newsletter-status-async-send (HB-676 add. 83) control: a synchronous port resolves the sent node', async () => {
 	const sent = []
 	const port = {
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2018: void ack (push number is a refused primitive ack)
 		query: async () => ({ tag: 'iq', attrs: { id: 'q1' }, content: [] })
 	}
 	const sender = makeNewsletterStatusSender(port)
@@ -328,7 +328,7 @@ test('fix320-builder-jid-cap (HB-982 add. 85): an overlong builder target is ref
 	const sender = {
 		send: async (jid) => {
 			received.push(jid.length)
-			return 'ok'
+			return { status: 'ok' } // fix1964: object ack (a primitive 'ok' is a refused ack)
 		}
 	}
 	const builder = new ButtonBuilder(sender).setBody('x').addReply('Ya', 'b1')
@@ -341,7 +341,7 @@ test('fix320-builder-jid-cap (HB-982 add. 85): an overlong builder target is ref
 	// userpart passes, 33 digits refuses, and a 257-char
 	// target refuses on length before any parse.
 	const atCap = `${'6'.repeat(32)}@s.whatsapp.net`
-	assert.equal(await builder.send(atCap), 'ok')
+	assert.deepEqual(await builder.send(atCap), { status: 'ok' })
 	const overSegment = `${'6'.repeat(33)}@s.whatsapp.net`
 	await assert.rejects(() => builder.send(overSegment), hasCode('content/builder-invalid-input'))
 	const overLength = `${'6'.repeat(257 - '@s.whatsapp.net'.length)}@s.whatsapp.net`
@@ -390,13 +390,13 @@ test('fix320-builder-sendvia-thenable (HB-676 add. 84): a foreign thenable canno
 	const sender = {
 		send: () => ({
 			then(resolve) {
-				resolve('delivered')
+				resolve({ status: 'delivered' }) // fix1964: object ack (a primitive is a refused ack)
 				return Promise.reject(new Error('foreign then boom'))
 			}
 		})
 	}
 	const builder = new ButtonBuilder(sender).setBody('x').addReply('Ya', 'b1')
-	assert.equal(await builder.send(PEER), 'delivered')
+	assert.deepEqual(await builder.send(PEER), { status: 'delivered' })
 	await settle(60)
 	assert.equal(unhandled - before, 0, 'no orphaned rejection')
 })

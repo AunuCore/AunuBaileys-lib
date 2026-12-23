@@ -21,7 +21,7 @@ const makeRig = () => {
 	})
 	const port = {
 		onNode: () => () => {},
-		sendNode: (stanza) => sent.push(stanza)
+		sendNode: (stanza) => { sent.push(stanza) } // fix2017: void ack; push() number is a refused primitive ack
 	}
 	const fetchMetadata = async (jid) => {
 		await held

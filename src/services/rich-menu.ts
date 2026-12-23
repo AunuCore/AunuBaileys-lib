@@ -23,6 +23,7 @@ import { KernelError } from '../kernel/errors.js'
 import { buildMessageProto, type ContentInput, type InteractiveInput } from './message-proto.js'
 import type { RichDeferred } from './rich-message.js'
 import type { BuilderSender } from './message-builder.js'
+import { parseInteropJid } from './interop.js'
 
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`content/${code}`, message, context)
@@ -111,14 +112,68 @@ const optText = (value: unknown, what: string): string | undefined =>
  * empty-user address used to pass the '@' check here and
  * reach the sender port verbatim.
  */
+const isCappedDigitSegment = (segment: string): boolean =>
+	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
+
+const isNonZeroDigitSegment = (segment: string): boolean =>
+	isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0'
+
+const deviceIndexOf = (jid: string): number | undefined => {
+	const at = jid.lastIndexOf('@')
+	const userPart = at > 0 ? jid.slice(0, at) : jid
+	const colon = userPart.lastIndexOf(':')
+	if (colon <= 0) {
+		return 0
+	}
+
+	const deviceText = userPart.slice(colon + 1)
+	if (!/^\d+$/.test(deviceText)) {
+		return undefined
+	}
+
+	const device = Number(deviceText)
+	return Number.isSafeInteger(device) && device <= 255 ? device : undefined
+}
+
+// fix1942 (HB-858 addendum 30): this copy mirrors the send
+// path's digit-chat binding whole — capped non-zero segments,
+// the keyable device verdict, dash groups, newsletter device
+// 0, and the server-bound interop arm. The bare digit test it
+// replaces waved ghosts through (user 0, 40-digit users,
+// :999 devices, newsletter :5) and refused lawful dash-group
+// and interop targets the send path accepts.
 const isDigitChatTarget = (value: string): boolean => {
-	const kind = classifyAddress(value)
+	const interop = parseInteropJid(value)
+	if (
+		interop !== undefined &&
+		(interop.server === 'interop' ||
+			interop.server === 's.whatsapp.net' ||
+			interop.server === 'hosted' ||
+			interop.server === 'lid' ||
+			interop.server === 'hosted.lid')
+	) {
+		return isNonZeroDigitSegment(interop.user)
+	}
+
 	const parsed = parseJid(value)
-	return (
-		(kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
-		parsed !== undefined &&
-		/^\d+$/.test(parsed.user)
-	)
+	if (parsed === undefined) {
+		return false
+	}
+
+	switch (classifyAddress(value)) {
+		case 'user-pn':
+		case 'user-lid':
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined
+		case 'newsletter':
+			return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) === 0
+		case 'group': {
+			const segments = parsed.user.split('-')
+			return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0
+		}
+
+		default:
+			return false
+	}
 }
 
 const reqSendTarget = (jid: unknown): string => {
@@ -326,7 +381,16 @@ export class RichMenuBuilder {
 		}
 
 		const built = this.build()
-		return send.call(this.sender, jid, built.content)
+		const ack: unknown = await send.call(this.sender, jid, built.content)
+		// HB-676 addendum 201 (fix1964): the builder send arm
+		// judges the sender ack like sendRichMenu below — a
+		// primitive/array ack (false/null included) is the
+		// sender's definitive "not sent" verdict, not a
+		// delivered menu; a void or object ack stays lawful.
+		if (ack !== undefined && !isRecord(ack)) {
+			fail('rich-menu-send-failed', 'the rich menu sender refused the send')
+		}
+		return ack
 	}
 }
 
@@ -364,7 +428,9 @@ export const sendRichMenu = async (sender: BuilderSender, jid: string, spec: Ric
 	// discarding it resolved the built menu as delivered.
 	// It refuses structured so the host can retry; a void
 	// or object ack stays lawful.
-	if (ack === false || ack === null) {
+	// HB-676 addendum 226 (fix2025): every other
+	// primitive/array ack is the same refusal.
+	if (ack !== undefined && !isRecord(ack)) {
 		fail('rich-menu-send-failed', 'the rich menu sender refused the send')
 	}
 

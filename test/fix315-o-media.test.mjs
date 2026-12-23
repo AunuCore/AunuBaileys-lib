@@ -141,7 +141,7 @@ test('HB-1021: sound-sticker descriptor whitespace url/directPath is refused', a
 
 test('HB-1018 add. 3: whitespace-only sticker target JID never sends', async () => {
 	const sent = []
-	const sender = { send: async (jid) => sent.push(jid) }
+	const sender = { send: async (jid) => { sent.push(jid) } } // fix1995: void ack; push() number is a refused primitive ack
 	await assert.rejects(
 		sendSticker(sender, ' ', vp8l(), descriptor('https://mmg.whatsapp.net/v/abc', '/v/abc')),
 		hasCode('service/invalid-request')

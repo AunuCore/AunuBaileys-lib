@@ -55,6 +55,23 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 225: a revoked callable proxy throws on typeof
 // probing paths that touch its prototype; probe liveness guarded.
 const isLiveFunction = (value) => {
@@ -201,7 +218,10 @@ const isDigitChatAddress = (value) => {
             return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0;
         }
         case 'broadcast':
-            return parsed.user === 'status' || isNonZeroDigitSegment(parsed.user);
+            // fix1962 (HB-858 addendum 31): status and list
+            // addresses carry no device suffix — the arm takes
+            // the newsletter/group device-0 verdict.
+            return (parsed.user === 'status' || isNonZeroDigitSegment(parsed.user)) && deviceIndexOf(value) === 0;
         default:
             return false;
     }
@@ -1222,7 +1242,20 @@ class SendQueue {
                 }, boundMs);
             });
             void bound.catch(() => undefined);
-            return Promise.race([(0, thenable_js_1.adoptThenable)(this.sleep(ms)), this.disposedSignal, bound]).finally(() => {
+            // fix2026 (HB-676 addendum 227): judge the sleep ack
+            // before it counts as slept — a non-void primitive/
+            // array (or false/null) answer never waited, and
+            // takes the throw path instead of spinning the
+            // pacing loop. The dispose race still wins when
+            // disposal lands first.
+            const slept = (0, thenable_js_1.adoptThenable)(this.sleep(ms)).then((ack) => {
+                if (isRefusedAck(ack)) {
+                    throw new errors_js_1.KernelError('runtime/send-queue-wait-failed', 'the injected pacing sleep refused the wait', {
+                        waitMs: ms
+                    });
+                }
+            });
+            return Promise.race([slept, this.disposedSignal, bound]).finally(() => {
                 if (boundTimer !== undefined) {
                     clearTimeout(boundTimer);
                 }

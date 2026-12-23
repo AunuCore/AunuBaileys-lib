@@ -406,7 +406,7 @@ test('HB-1004 add. 16: settingUpdate uses the validated snapshot, not flipped ge
 
 test('HB-1004 add. 16: chatModify mute/star use the validated snapshot', async () => {
 	const patches = []
-	const patcher = { applyPatch: async (spec) => patches.push(spec) }
+	const patcher = { applyPatch: async (spec) => { patches.push(spec) } } // fix1994: void ack; push() number is a refused primitive ack
 	const bus = new TypedBus()
 	const events = []
 	bus.on('chats.update', (payload) => events.push(payload))
@@ -439,7 +439,7 @@ test('HB-1004 add. 16: communityAcceptInviteV4 uses the validated snapshot', asy
 
 test('HB-1004 add. 16: addOrEditContact uses the validated name snapshot', async () => {
 	const patches = []
-	const patcher = { applyPatch: async (spec) => patches.push(spec) }
+	const patcher = { applyPatch: async (spec) => { patches.push(spec) } } // fix1994: void ack; push() number is a refused primitive ack
 	const bus = new TypedBus()
 	const events = []
 	bus.on('contacts.upsert', (payload) => events.push(payload))
@@ -483,7 +483,7 @@ test('HB-1004 add. 30: list element getters cannot flip between validation and w
 	const bus = new TypedBus()
 	const emitted = []
 	bus.on('chats.update', (payload) => emitted.push(...payload.chats.map((chat) => chat.id)))
-	const chats = new ChatsService(new FakePort(() => iqResult([])), bus, { applyPatch: async (spec) => patches.push(spec) })
+	const chats = new ChatsService(new FakePort(() => iqResult([])), bus, { applyPatch: async (spec) => { patches.push(spec) } }) // fix1994: void ack; push() number is a refused primitive ack
 	await chats.addToFavorites(flippingElement('6281281@s.whatsapp.net', ''))
 	assert.deepEqual(emitted, ['6281281@s.whatsapp.net'])
 

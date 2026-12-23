@@ -439,9 +439,14 @@ export class WsTransport implements Transport {
 	private readonly reconnectTimer: ReconnectTimer | undefined
 	/** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
 	private reconnectStableTimer: ReturnType<typeof setTimeout> | undefined
-	private readonly dataHandlers = new Set<Handler<Uint8Array>>()
-	private readonly closeHandlers = new Set<Handler<TransportCloseInfo>>()
-	private readonly errorHandlers = new Set<Handler<Error>>()
+	// fix1966 (HB-795 addendum 142): registries refcount per
+	// handler — two owners subscribing the same function each
+	// hold a registration, and one owner's unsubscribe (or a
+	// stale handle re-invoked after re-registration) must not
+	// detach the other's.
+	private readonly dataHandlers = new Map<Handler<Uint8Array>, number>()
+	private readonly closeHandlers = new Map<Handler<TransportCloseInfo>, number>()
+	private readonly errorHandlers = new Map<Handler<Error>, number>()
 	private disposed = false
 	private closeExpected = false
 	private lastAttemptFailed = false
@@ -871,7 +876,7 @@ export class WsTransport implements Transport {
 					// observes the already re-anchored
 					// timer.
 					this.trackInboundFrameProgress(bytes)
-					for (const handler of [...this.dataHandlers]) {
+					for (const handler of [...this.dataHandlers.keys()]) {
 						if (this.disposed) {
 							break
 						}
@@ -1260,8 +1265,21 @@ export class WsTransport implements Transport {
 		}
 
 		this.requireHandlerCapacity(this.dataHandlers, handler)
-		this.dataHandlers.add(handler)
-		return () => this.dataHandlers.delete(handler)
+		this.dataHandlers.set(handler, (this.dataHandlers.get(handler) ?? 0) + 1)
+		let released = false
+		return () => {
+			if (released) {
+				return
+			}
+
+			released = true
+			const refs = this.dataHandlers.get(handler)
+			if (refs === undefined || refs <= 1) {
+				this.dataHandlers.delete(handler)
+			} else {
+				this.dataHandlers.set(handler, refs - 1)
+			}
+		}
 	}
 
 	onClose(handler: Handler<TransportCloseInfo>): () => void {
@@ -1274,8 +1292,21 @@ export class WsTransport implements Transport {
 		}
 
 		this.requireHandlerCapacity(this.closeHandlers, handler)
-		this.closeHandlers.add(handler)
-		return () => this.closeHandlers.delete(handler)
+		this.closeHandlers.set(handler, (this.closeHandlers.get(handler) ?? 0) + 1)
+		let released = false
+		return () => {
+			if (released) {
+				return
+			}
+
+			released = true
+			const refs = this.closeHandlers.get(handler)
+			if (refs === undefined || refs <= 1) {
+				this.closeHandlers.delete(handler)
+			} else {
+				this.closeHandlers.set(handler, refs - 1)
+			}
+		}
 	}
 
 	onError(handler: Handler<Error>): () => void {
@@ -1288,12 +1319,25 @@ export class WsTransport implements Transport {
 		}
 
 		this.requireHandlerCapacity(this.errorHandlers, handler)
-		this.errorHandlers.add(handler)
-		return () => this.errorHandlers.delete(handler)
+		this.errorHandlers.set(handler, (this.errorHandlers.get(handler) ?? 0) + 1)
+		let released = false
+		return () => {
+			if (released) {
+				return
+			}
+
+			released = true
+			const refs = this.errorHandlers.get(handler)
+			if (refs === undefined || refs <= 1) {
+				this.errorHandlers.delete(handler)
+			} else {
+				this.errorHandlers.set(handler, refs - 1)
+			}
+		}
 	}
 
 	/** HB-795 addendum 81: a registry at its cap refuses a new handler structured; a repeat registration of a handler already present is not new and stays legal. */
-	private requireHandlerCapacity<T>(registry: Set<Handler<T>>, handler: Handler<T>): void {
+	private requireHandlerCapacity<T>(registry: Map<Handler<T>, number>, handler: Handler<T>): void {
 		if (!registry.has(handler) && registry.size >= MAX_WS_HANDLERS_PER_REGISTRY) {
 			throw new TransportError('handler-limit', 'WsTransport handler registry is at its cap')
 		}
@@ -1672,7 +1716,7 @@ export class WsTransport implements Transport {
 	}
 
 	private emitError(error: Error): void {
-		for (const handler of [...this.errorHandlers]) {
+		for (const handler of [...this.errorHandlers.keys()]) {
 			if (this.disposed) {
 				return
 			}
@@ -1693,7 +1737,7 @@ export class WsTransport implements Transport {
 	 * deregistered, and (outside the error registry itself)
 	 * the loss surfaces on the error channel.
 	 */
-	private invokeRegisteredHandler<T>(registry: Set<Handler<T>>, handler: Handler<T>, value: T, surfaceDead = true): void {
+	private invokeRegisteredHandler<T>(registry: Map<Handler<T>, number>, handler: Handler<T>, value: T, surfaceDead = true): void {
 		if (!isLiveFunction(handler)) {
 			registry.delete(handler)
 			if (surfaceDead && !this.disposed) {
@@ -1722,7 +1766,7 @@ export class WsTransport implements Transport {
 		// before the loop decides: a handler-started attempt
 		// owns the reconnect, the timer stays out.
 		const generationBeforeHandlers = this.connectGeneration
-		for (const handler of [...this.closeHandlers]) {
+		for (const handler of [...this.closeHandlers.keys()]) {
 			if (this.disposed) {
 				return
 			}

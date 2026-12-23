@@ -69,14 +69,14 @@ const makeHarness = (options = {}, signalOverrides = {}) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix1983: void ack (push number is a refused primitive ack)
 		creds: () => ({ me: { id: ME } }),
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) {
 				handlers.set(tag, new Set())
 			}
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack (delete boolean is a refused primitive ack)
 		}
 	}
 	const svc = new MessagesService(port, bus, { sleep: async () => {}, ...options })
@@ -131,7 +131,7 @@ test('HB-1018 add. 5: whitespace own-echo recipient falls back instead of a ghos
 			store: {
 				get: () => undefined,
 				getInbound: () => undefined,
-				upsert: (chat, message) => upserts.push(`${chat}/${message.fromMe}`)
+				upsert: (chat, message) => { upserts.push(`${chat}/${message.fromMe}`) } // fix1980: void ack (push number is a refused primitive ack)
 			}
 		})
 		h.inject(enc({ from: ME, id: 'ECHO1', recipient }))

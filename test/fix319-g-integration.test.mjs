@@ -295,7 +295,7 @@ test('HB-1004 add. 61: plain-sticker sender.send is pinned once', async () => {
 				throw new Error('flipped')
 			}
 
-			return async (jid, content) => sent.push({ jid, content })
+			return async (jid, content) => { sent.push({ jid, content }) } // fix1995: void ack; push() number is a refused primitive ack
 		}
 	}
 	await sendSticker(sender, CHAT, vp8lWebP(64, 64), uploadOk)

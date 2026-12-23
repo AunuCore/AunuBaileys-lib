@@ -57,6 +57,17 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// HB-1015 addenda 86/87 + HB-676 addenda 205/219
+// (fix1986/1987/1988/2008): a host/port ack is lawful
+// only as void or a non-array object (a driver-style
+// result record). Every primitive or array ack —
+// false/null, but equally 0, '', 'ERR', true, NaN, a
+// symbol, a function, [] — is a definitive refusal:
+// the callee answered without performing the write,
+// gate charge, or send it was asked for, so the ack
+// takes the same path a false/null refusal already
+// took at each site instead of resolving as success.
+const isRefusedAck = (ack) => ack !== undefined && (typeof ack !== 'object' || ack === null || isArrayValue(ack));
 const isByteArray = (value) => {
     try {
         return value instanceof Uint8Array;
@@ -1064,8 +1075,10 @@ export class PairingCodeManager {
         // code used to issue over host credentials that never
         // took the provisional set, diverging from the store
         // snapshot. It takes the throw path so the staging
-        // rollback runs; a void ack stays lawful.
-        if (ack === false || ack === null) {
+        // rollback runs. fix1986 (HB-1015 addendum 86):
+        // every primitive/array ack is the same refusal;
+        // void/object acks stay lawful.
+        if (isRefusedAck(ack)) {
             throw new SessionError('pairing-host-failed', 'the pairing creds host refused "setCreds"', {
                 operation: 'setCreds'
             });
@@ -1081,8 +1094,10 @@ export class PairingCodeManager {
             // code with no reissue-budget charge. It takes
             // the pairing-host-failed path so the
             // provisional set rolls back and no query
-            // departs; a void ack stays lawful.
-            if (ack === false || ack === null) {
+            // departs. fix1988 (HB-676 addendum 205): every
+            // primitive/array ack is the same refusal;
+            // void/object acks stay lawful.
+            if (isRefusedAck(ack)) {
                 throw new SessionError('pairing-host-failed', 'the pairing creds host refused "onCodeIssuing"', {
                     operation: 'onCodeIssuing'
                 });
@@ -2024,8 +2039,10 @@ export class PairingCodeManager {
                 // HB-676 addendum 170 (fix1848): a false/null
                 // ack refused the finish flight — record it
                 // like a throw instead of reporting a landed
-                // finish. Void/object acks stay lawful.
-                if (ack === false || ack === null) {
+                // finish. fix2008 (HB-676 addendum 219): every
+                // primitive/array ack is the same refusal;
+                // void/object acks stay lawful.
+                if (isRefusedAck(ack)) {
                     throw new SessionError('pairing-finish-send-failed', 'the session port refused the companion finish node');
                 }
                 return undefined;
@@ -2212,9 +2229,11 @@ export class PairingCodeManager {
             // is the host store's definitive "not written"
             // verdict — it used to resolve the pairing code
             // over an empty store. It fails the save like a
-            // throw, into the rollback/repair paths; a void
-            // ack stays lawful.
-            if (ack === false || ack === null) {
+            // throw, into the rollback/repair paths. fix1987
+            // (HB-1015 addendum 87): every primitive/array
+            // ack is the same refusal; void/object acks
+            // stay lawful.
+            if (isRefusedAck(ack)) {
                 throw new SessionError('creds-save-failed', 'the credential store refused to save the credentials', { operation: 'saveCreds' });
             }
         });

@@ -55,12 +55,12 @@ const makeService = () => {
 	const port = {
 		signal,
 		identity: { pnFor: () => undefined, lidFor: () => undefined, linkAltClaim: () => false },
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix1983: void ack; push() number is a refused primitive ack
 		query: async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] }),
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: ME } })
 	}

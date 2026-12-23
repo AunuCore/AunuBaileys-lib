@@ -18,7 +18,7 @@ const makeGroups = (ackRef) => {
 			const set = busHandlers.get(event) ?? new Set()
 			set.add(handler)
 			busHandlers.set(event, set)
-			return () => set.delete(handler)
+			return () => { set.delete(handler) } // fix1992: void ack (delete boolean is a refused primitive ack)
 		},
 		off(event, handler) {
 			busHandlers.get(event)?.delete(handler)

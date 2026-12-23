@@ -90,7 +90,7 @@ const makeHarness = (over = {}) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix1983: void ack; push() number is a refused primitive ack
 		sendNodeTracked: async (node) => {
 			sent.push(node)
 		},
@@ -101,7 +101,7 @@ const makeHarness = (over = {}) => {
 			}
 
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		}
 	}
 	const svc = new MessagesService(port, bus, { sleep: async () => {}, ...(over.store ? { store: over.store } : {}) })
@@ -398,7 +398,8 @@ test('HB-676 addendum 93 fix320-poststatus-sendnode-adopt: postStatus awaits the
 
 test('HB-858 addendum 6 fix320-newsletter-status-jid-binding: ghost newsletter targets are refused before any stanza', async () => {
 	const frames = []
-	const sender = makeNewsletterStatusSender({ sendNode: (n) => frames.push(n), query: async () => { throw new Error('unused') } })
+	const sender = makeNewsletterStatusSender({ sendNode: (n) => { frames.push(n) }, // fix2018: void ack; push() number is a refused primitive ack
+		query: async () => { throw new Error('unused') } })
 	await assert.rejects(sender.publishChannelStatus({ jid: 'abc@newsletter', id: 'S1', content: { text: 'hello' } }), hasCode('newsletter-status/invalid-jid'))
 	await assert.rejects(sender.publishChannelStatus({ jid: '00123@newsletter', id: 'S2', content: { text: 'hello' } }), hasCode('newsletter-status/invalid-jid'))
 	await assert.rejects(sender.sendStatus({ jid: 'abc@newsletter', content: { text: 'hello' } }), hasCode('newsletter-status/invalid-jid'))
@@ -662,7 +663,7 @@ test('HB-676 addendum 95 fix320-viewstatus-sendnode-adopt: viewStatus awaits the
 	const flippingPort = {
 		get sendNode() {
 			reads += 1
-			return reads === 1 ? (node) => flipped.push(node) : () => { throw new Error('flipped') }
+			return reads === 1 ? (node) => { flipped.push(node) } : () => { throw new Error('flipped') } // fix2016: void ack; push() number is a refused primitive ack
 		}
 	}
 	const interactor = makeUserStatusInteractor(flippingPort)

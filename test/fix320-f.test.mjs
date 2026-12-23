@@ -128,7 +128,7 @@ const makeService = (options = {}) => {
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: SELF } })
 	}
@@ -884,7 +884,7 @@ test('HB-1004 add. 87: encryptMsmsgBotMessage snapshots iv/targetJid exactly onc
 test('HB-1007 add. 7: postStatus requires metadata belonging to the target channel', async () => {
 	const sent = []
 	const port = {
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2017: void ack; push() number is a refused primitive ack
 		onNode: () => () => {},
 		creds: () => ({ me: { id: SELF } })
 	}

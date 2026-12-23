@@ -247,7 +247,7 @@ test('HB-849 add. 9: presence drops non-digit userparts and canonicalises the re
 
 test('HB-795 add. 32: chatModify indexes and emits the canonical chat spelling', async () => {
 	const patches = []
-	const chats = new ChatsService(makePort(), makeBus(), { applyPatch: async (spec) => patches.push(spec) })
+	const chats = new ChatsService(makePort(), makeBus(), { applyPatch: async (spec) => { patches.push(spec) } }) // fix1994: void ack; push() number is a refused primitive ack
 	await chats.chatModify('00628111@s.whatsapp.net', { archive: true })
 	assert.deepEqual(patches.at(-1).index, ['archive', '628111@s.whatsapp.net'])
 	await chats.chatModify('628111:5@s.whatsapp.net', { pin: true })
@@ -256,7 +256,7 @@ test('HB-795 add. 32: chatModify indexes and emits the canonical chat spelling',
 
 test('HB-795 add. 32: contact patches, sidelist delete and picture target depart canonical', async () => {
 	const patches = []
-	const fakePatcher = { applyPatch: async (spec) => patches.push(spec) }
+	const fakePatcher = { applyPatch: async (spec) => { patches.push(spec) } } // fix1994: void ack; push() number is a refused primitive ack
 	const bus = makeBus()
 	const contacts = new ContactsService(makePort(), bus, fakePatcher)
 	await contacts.addOrEditContact('628111', { fullName: 'A' })

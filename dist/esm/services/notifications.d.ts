@@ -131,8 +131,8 @@ export declare class NotificationsService implements DomainService {
      * sits under data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the
      * same envelope the capping push uses.
      */
-    private emitMexReachoutUpdate;
-    private emitMexCappingUpdate;
+    private parseMexReachoutUpdate;
+    private parseMexCappingUpdate;
     /** HB-713: a peer's device list changed; the host owns the device cache, so the delta goes to its callback. */
     private parseDevicesNotification;
     /** HB-713: the server reports the remaining pre-key count; a low count is the host's top-up trigger. */

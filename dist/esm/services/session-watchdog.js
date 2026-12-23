@@ -64,6 +64,23 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 const isKernelErrorValue = (value) => {
     try {
         return value instanceof KernelError;
@@ -463,7 +480,8 @@ export class SessionWatchdogService {
                 // verdict — the recovered report used to burn
                 // permanently. It re-arms exactly like a
                 // rejection; a void ack stays delivered.
-                if ((ack === false || ack === null) && this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
+                // fix2012 (HB-676 addendum 220): primitive/array acks re-arm like false/null.
+                if (isRefusedAck(ack) && this.recoveredEmitSeq === emitSeq && !this.shared.firedForEpisode) {
                     this.shared.firedForEpisode = true;
                 }
             }, () => {
@@ -604,7 +622,8 @@ export class SessionWatchdogService {
                 // no report reaching the host. It un-marks
                 // exactly like a rejection, under the same
                 // stamp guard; a void ack stays delivered.
-                if ((ack === false || ack === null) && this.shared.lastInboundAt === episodeStamp) {
+                // fix2012 (HB-676 addendum 220): primitive/array acks un-mark like false/null.
+                if (isRefusedAck(ack) && this.shared.lastInboundAt === episodeStamp) {
                     this.shared.firedForEpisode = false;
                 }
             }, () => {

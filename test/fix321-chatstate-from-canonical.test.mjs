@@ -12,7 +12,7 @@ test('HB-795 add. 42: chatstate from departs in canonical spelling', async () =>
 	const sent = []
 	const port = {
 		onNode: () => () => {},
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2030: void ack; push() number is a refused primitive ack
 		creds: () => ({ me: { id: '628111:5@s.whatsapp.net' } })
 	}
 	const service = new PresenceService(port)
@@ -26,7 +26,7 @@ test('HB-795 add. 42 control: a canonical own id departs unchanged', async () =>
 	const sent = []
 	const port = {
 		onNode: () => () => {},
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2030: void ack; push() number is a refused primitive ack
 		creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 	}
 	const service = new PresenceService(port)

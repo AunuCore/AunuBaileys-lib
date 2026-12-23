@@ -12,7 +12,7 @@ const makeService = () => {
 	const sent = []
 	const port = {
 		onNode: () => () => {},
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix2030: void ack; push() number is a refused primitive ack
 		creds: () => ({ me: { id: '628111@s.whatsapp.net' } })
 	}
 	return { service: new PresenceService(port), sent }

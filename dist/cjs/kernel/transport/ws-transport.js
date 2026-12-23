@@ -388,9 +388,14 @@ class WsTransport {
     reconnectTimer;
     /** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
     reconnectStableTimer;
-    dataHandlers = new Set();
-    closeHandlers = new Set();
-    errorHandlers = new Set();
+    // fix1966 (HB-795 addendum 142): registries refcount per
+    // handler — two owners subscribing the same function each
+    // hold a registration, and one owner's unsubscribe (or a
+    // stale handle re-invoked after re-registration) must not
+    // detach the other's.
+    dataHandlers = new Map();
+    closeHandlers = new Map();
+    errorHandlers = new Map();
     disposed = false;
     closeExpected = false;
     lastAttemptFailed = false;
@@ -798,7 +803,7 @@ class WsTransport {
                     // observes the already re-anchored
                     // timer.
                     this.trackInboundFrameProgress(bytes);
-                    for (const handler of [...this.dataHandlers]) {
+                    for (const handler of [...this.dataHandlers.keys()]) {
                         if (this.disposed) {
                             break;
                         }
@@ -1155,8 +1160,21 @@ class WsTransport {
             throw new errors_js_1.TransportError('disposed', 'cannot subscribe on a disposed transport');
         }
         this.requireHandlerCapacity(this.dataHandlers, handler);
-        this.dataHandlers.add(handler);
-        return () => this.dataHandlers.delete(handler);
+        this.dataHandlers.set(handler, (this.dataHandlers.get(handler) ?? 0) + 1);
+        let released = false;
+        return () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            const refs = this.dataHandlers.get(handler);
+            if (refs === undefined || refs <= 1) {
+                this.dataHandlers.delete(handler);
+            }
+            else {
+                this.dataHandlers.set(handler, refs - 1);
+            }
+        };
     }
     onClose(handler) {
         this.requireHandler(handler);
@@ -1167,8 +1185,21 @@ class WsTransport {
             throw new errors_js_1.TransportError('disposed', 'cannot subscribe on a disposed transport');
         }
         this.requireHandlerCapacity(this.closeHandlers, handler);
-        this.closeHandlers.add(handler);
-        return () => this.closeHandlers.delete(handler);
+        this.closeHandlers.set(handler, (this.closeHandlers.get(handler) ?? 0) + 1);
+        let released = false;
+        return () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            const refs = this.closeHandlers.get(handler);
+            if (refs === undefined || refs <= 1) {
+                this.closeHandlers.delete(handler);
+            }
+            else {
+                this.closeHandlers.set(handler, refs - 1);
+            }
+        };
     }
     onError(handler) {
         this.requireHandler(handler);
@@ -1179,8 +1210,21 @@ class WsTransport {
             throw new errors_js_1.TransportError('disposed', 'cannot subscribe on a disposed transport');
         }
         this.requireHandlerCapacity(this.errorHandlers, handler);
-        this.errorHandlers.add(handler);
-        return () => this.errorHandlers.delete(handler);
+        this.errorHandlers.set(handler, (this.errorHandlers.get(handler) ?? 0) + 1);
+        let released = false;
+        return () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            const refs = this.errorHandlers.get(handler);
+            if (refs === undefined || refs <= 1) {
+                this.errorHandlers.delete(handler);
+            }
+            else {
+                this.errorHandlers.set(handler, refs - 1);
+            }
+        };
     }
     /** HB-795 addendum 81: a registry at its cap refuses a new handler structured; a repeat registration of a handler already present is not new and stays legal. */
     requireHandlerCapacity(registry, handler) {
@@ -1517,7 +1561,7 @@ class WsTransport {
         }
     }
     emitError(error) {
-        for (const handler of [...this.errorHandlers]) {
+        for (const handler of [...this.errorHandlers.keys()]) {
             if (this.disposed) {
                 return;
             }
@@ -1562,7 +1606,7 @@ class WsTransport {
         // before the loop decides: a handler-started attempt
         // owns the reconnect, the timer stays out.
         const generationBeforeHandlers = this.connectGeneration;
-        for (const handler of [...this.closeHandlers]) {
+        for (const handler of [...this.closeHandlers.keys()]) {
             if (this.disposed) {
                 return;
             }

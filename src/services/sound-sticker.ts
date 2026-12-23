@@ -1220,7 +1220,9 @@ export const sendSoundSticker = async (
 		// resolved as landed and orphaned both uploads. It
 		// takes the throw path below; a void or object ack
 		// stays lawful.
-		if (ack === false || ack === null) {
+		// HB-676 addendum 210 (fix1996): every other
+		// primitive/array ack is the same refusal.
+		if (ack !== undefined && !isRecord(ack)) {
 			return fail('sound-sticker-send-failed', 'the sound sticker sender port refused the send', { builtSoundSticker: built })
 		}
 	} catch (error) {

@@ -896,7 +896,10 @@ class ChannelStatusReceiver {
                     // acked without re-emitting. It takes the
                     // throw path below (no mark, no ack); a void
                     // ack stays lawful.
-                    if (ack === false || ack === null) {
+                    // HB-676 addendum 232 (fix2035): every other
+                    // primitive/array ack is the same refusal; a
+                    // non-array object ack stays lawful.
+                    if (ack !== undefined && !isRecord(ack)) {
                         throw new Error('the channel-status emit was refused');
                     }
                 }
@@ -948,7 +951,10 @@ class ChannelStatusReceiver {
                 // takes the throw path below, releasing the
                 // mark so the redelivery emits and acks
                 // again; a void ack stays lawful.
-                if (ackResult === false || ackResult === null) {
+                // HB-676 addendum 233 (fix2036): every other
+                // primitive/array ack is the same refusal; a
+                // non-array object ack stays lawful.
+                if (ackResult !== undefined && !isRecord(ackResult)) {
                     throw new Error('the channel-status ack send was refused');
                 }
             }
@@ -1171,7 +1177,10 @@ class ChannelStatusService {
             // post used to resolve and emit as published. It
             // takes the throw path below, before any emit; a
             // void ack stays lawful.
-            if (ack === false || ack === null) {
+            // HB-676 addendum 222 (fix2017): every other
+            // primitive/array ack is the same refusal; a
+            // non-array object ack stays lawful.
+            if (ack !== undefined && !isRecord(ack)) {
                 return fail('send-failed', 'the channel status handoff to the session port was refused', { jid });
             }
         }
@@ -1346,7 +1355,10 @@ const makeNewsletterStatusSender = (port) => {
             // as sent. It takes the throw path below; a void ack
             // stays lawful. The reactToStatus query answer is
             // not judged here: its ack parser owns that verdict.
-            if (judgeAck && (result === false || result === null)) {
+            // HB-676 addendum 223 (fix2018): every other
+            // primitive/array ack is the same refusal; a
+            // non-array object ack stays lawful.
+            if (judgeAck && result !== undefined && !isRecord(result)) {
                 return fail('send-failed', 'the newsletter status handoff to the session port was refused');
             }
             return result;

@@ -126,7 +126,7 @@ const flakyBus = () => {
 			}
 
 			active.add(event)
-			return () => active.delete(event)
+			return () => { active.delete(event) } // fix1992: void ack; delete() boolean is a refused primitive ack
 		},
 		emit() {}
 	}

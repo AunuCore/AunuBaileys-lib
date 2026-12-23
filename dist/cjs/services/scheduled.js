@@ -350,6 +350,21 @@ const countScheduledMediaAtDepth = (content, depth) => {
         }
         return countScheduledMediaAtDepth(inner, depth + 1);
     }
+    // fix1963 (HB-999 addendum 3): the registration-success
+    // wrapper encodes its inner message recursively like the
+    // bot-forwarded wrapper — media inside it counts toward
+    // the cap instead of sailing past at 0.
+    if (kind === 'botPlatformRegistrationSuccess') {
+        const registration = content.botPlatformRegistrationSuccess;
+        if (!isRecord(registration)) {
+            throw new errors_js_1.KernelError('content/invalid-shape', 'botPlatformRegistrationSuccess content must be an object', { what: 'botPlatformRegistrationSuccess' });
+        }
+        const inner = registration['message'];
+        if (inner === null || typeof inner !== 'object') {
+            throw new errors_js_1.KernelError('content/invalid-shape', 'botPlatformRegistrationSuccess content must carry an inner message value', { what: 'botPlatformRegistrationSuccess.message' });
+        }
+        return countScheduledMediaAtDepth(inner, depth + 1);
+    }
     // HB-999 addendum 2 (fix1941): the two compound sticker
     // shapes were blind to the cap — a stickerPack counted 0
     // however many stickers it carried (also inside a

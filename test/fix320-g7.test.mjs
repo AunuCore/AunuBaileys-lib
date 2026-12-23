@@ -139,7 +139,7 @@ const makeMessagesService = (options = {}) => {
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: SELF } })
 	}
@@ -586,7 +586,7 @@ test('HB-982 add. 65: readMessages with 1025 copies of one id sends one receipt'
 test('HB-982 add. 66: favorites past the total cap refuse before any patch', async () => {
 	const patches = []
 	const chats = new ChatsService(new FakePort(), undefined, {
-		applyPatch: async (spec) => patches.push(spec)
+		applyPatch: async (spec) => { patches.push(spec) } // fix1994: void ack; push() number is a refused primitive ack
 	})
 	await assert.rejects(
 		() => chats.addToFavorites(Array.from({ length: 4097 }, (_, i) => `628${100000 + i}@s.whatsapp.net`)),

@@ -123,9 +123,9 @@ test('item 71 control: canonical holder ids save and load back', async () => {
 		keyId: dist.keyId,
 		holders: ['628222.1', '628333.2'],
 		previousHolders: ['628444.1'],
-		holderAccounts: ['628222', '628333']
+		holderAccounts: ['628222', '628333', '628444'] // fix1969: holderAccounts must also cover the previous holder account
 	})
 	const loaded = await provider.loadGroupSenderKeyHolders(GROUP)
 	assert.deepEqual(loaded?.holders, ['628222.1', '628333.2'])
-	assert.deepEqual(loaded?.holderAccounts, ['628222', '628333'])
+	assert.deepEqual(loaded?.holderAccounts, ['628222', '628333', '628444'])
 })

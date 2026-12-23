@@ -20,6 +20,7 @@ import { classifyAddress } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
 import { buildMessageProto } from './message-proto.js';
+import { parseInteropJid } from './interop.js';
 const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
 };
@@ -53,12 +54,56 @@ const optText = (value, what) => value === undefined ? undefined : reqText(value
  * empty-user address used to pass the '@' check here and
  * reach the sender port verbatim.
  */
+const isCappedDigitSegment = (segment) => /^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
+const isNonZeroDigitSegment = (segment) => isCappedDigitSegment(segment) && segment.replace(/^0+(?=\d)/, '') !== '0';
+const deviceIndexOf = (jid) => {
+    const at = jid.lastIndexOf('@');
+    const userPart = at > 0 ? jid.slice(0, at) : jid;
+    const colon = userPart.lastIndexOf(':');
+    if (colon <= 0) {
+        return 0;
+    }
+    const deviceText = userPart.slice(colon + 1);
+    if (!/^\d+$/.test(deviceText)) {
+        return undefined;
+    }
+    const device = Number(deviceText);
+    return Number.isSafeInteger(device) && device <= 255 ? device : undefined;
+};
+// fix1942 (HB-858 addendum 30): this copy mirrors the send
+// path's digit-chat binding whole — capped non-zero segments,
+// the keyable device verdict, dash groups, newsletter device
+// 0, and the server-bound interop arm. The bare digit test it
+// replaces waved ghosts through (user 0, 40-digit users,
+// :999 devices, newsletter :5) and refused lawful dash-group
+// and interop targets the send path accepts.
 const isDigitChatTarget = (value) => {
-    const kind = classifyAddress(value);
+    const interop = parseInteropJid(value);
+    if (interop !== undefined &&
+        (interop.server === 'interop' ||
+            interop.server === 's.whatsapp.net' ||
+            interop.server === 'hosted' ||
+            interop.server === 'lid' ||
+            interop.server === 'hosted.lid')) {
+        return isNonZeroDigitSegment(interop.user);
+    }
     const parsed = parseJid(value);
-    return ((kind === 'user-pn' || kind === 'user-lid' || kind === 'group' || kind === 'newsletter') &&
-        parsed !== undefined &&
-        /^\d+$/.test(parsed.user));
+    if (parsed === undefined) {
+        return false;
+    }
+    switch (classifyAddress(value)) {
+        case 'user-pn':
+        case 'user-lid':
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) !== undefined;
+        case 'newsletter':
+            return isNonZeroDigitSegment(parsed.user) && deviceIndexOf(value) === 0;
+        case 'group': {
+            const segments = parsed.user.split('-');
+            return segments.length <= 2 && segments.every(isNonZeroDigitSegment) && deviceIndexOf(value) === 0;
+        }
+        default:
+            return false;
+    }
 };
 const reqSendTarget = (jid) => {
     if (typeof jid !== 'string' || jid.length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(jid) || !jid.includes('@') || !isDigitChatTarget(jid)) {
@@ -231,7 +276,16 @@ export class RichMenuBuilder {
             return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port that has no send() method');
         }
         const built = this.build();
-        return send.call(this.sender, jid, built.content);
+        const ack = await send.call(this.sender, jid, built.content);
+        // HB-676 addendum 201 (fix1964): the builder send arm
+        // judges the sender ack like sendRichMenu below — a
+        // primitive/array ack (false/null included) is the
+        // sender's definitive "not sent" verdict, not a
+        // delivered menu; a void or object ack stays lawful.
+        if (ack !== undefined && !isRecord(ack)) {
+            fail('rich-menu-send-failed', 'the rich menu sender refused the send');
+        }
+        return ack;
     }
 }
 /** One-call recorded surface shape: build a rich menu from a spec and deliver it through a sender port. */
@@ -264,7 +318,9 @@ export const sendRichMenu = async (sender, jid, spec) => {
     // discarding it resolved the built menu as delivered.
     // It refuses structured so the host can retry; a void
     // or object ack stays lawful.
-    if (ack === false || ack === null) {
+    // HB-676 addendum 226 (fix2025): every other
+    // primitive/array ack is the same refusal.
+    if (ack !== undefined && !isRecord(ack)) {
         fail('rich-menu-send-failed', 'the rich menu sender refused the send');
     }
     return built;

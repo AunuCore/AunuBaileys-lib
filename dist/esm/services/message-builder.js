@@ -94,6 +94,23 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 const isRecord = (value) => {
     try {
         return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -331,7 +348,7 @@ const sendVia = async (sender, jidInput, built, options) => {
     // the race, and the timer is cleared on every settle.
     let timer;
     try {
-        return await Promise.race([
+        const ack = await Promise.race([
             adoptThenable(send.call(sender, jid, built.content, {
                 legacyInteractive: true,
                 mentionFormat: 'keep',
@@ -346,6 +363,15 @@ const sendVia = async (sender, jidInput, built, options) => {
                 }, timeoutMs);
             })
         ]);
+        // fix1964 (HB-676 addendum 201): a false/null or
+        // primitive/array ack is the sender's definitive
+        // "not sent" verdict — it used to resolve as
+        // delivered on every builder surface. Void/object
+        // acks stay lawful and ride back to the caller.
+        if (isRefusedAck(ack)) {
+            return fail('builder-sender-failed', 'this builder sender port refused the send');
+        }
+        return ack;
     }
     catch (error) {
         if (isKernelErrorValue(error)) {

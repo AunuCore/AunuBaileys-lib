@@ -63,7 +63,7 @@ test('fix1391 control: live ports still work', async () => {
 	assert.equal(result.delivered.length, 1)
 
 	const kept = []
-	const keep = new KeepInChat({ setKept: async (input) => kept.push(input.keep) })
+	const keep = new KeepInChat({ setKept: async (input) => { kept.push(input.keep) } }) // fix2006: void ack; push() number is a refused primitive ack
 	await keep.keepMessage(KEY)
 	assert.deepEqual(kept, [true])
 

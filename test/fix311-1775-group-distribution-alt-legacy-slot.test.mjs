@@ -44,7 +44,7 @@ const makeRig = (healthySlot) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: (n) => sent.push(n),
+		sendNode: (n) => { sent.push(n) }, // fix1983: void ack; push() number is a refused primitive ack
 		onNode: () => () => {},
 		creds: () => ({ me: { id: ME } }),
 		query: async () => ({ tag: 'iq', attrs: { type: 'result' }, content: [] })

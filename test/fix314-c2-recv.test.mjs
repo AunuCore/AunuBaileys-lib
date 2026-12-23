@@ -163,7 +163,7 @@ class FakePort {
 			this.handlers.set(tag, set)
 		}
 		set.add(handler)
-		return () => set.delete(handler)
+		return () => { set.delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 	}
 
 	state() {

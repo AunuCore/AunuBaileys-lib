@@ -1180,6 +1180,18 @@ export declare class MessagesService implements DomainService {
      */
     private readonly decryptStrikeLastId;
     /**
+     * The same last-counted-id dedup for the MAC (HB-609
+     * addendum 159, fix1959), group load-phase (addendum 161,
+     * fix1961), and group signature (addendum 160, fix1960)
+     * runs: a redelivery of the id already counted into a run
+     * is not new persistence evidence for that channel.
+     * Bounded like the runs; an evicted entry degrades to
+     * counting that redelivery again.
+     */
+    private readonly macStrikeLastId;
+    private readonly groupLoadStrikeLastId;
+    private readonly groupSignatureStrikeLastId;
+    /**
      * HB-723 addendum 12 (fix1937): view-once-unavailable
      * notices already surfaced, per (chat, id, participant)
      * — a redelivered notice neither re-emits nor draws
@@ -1300,6 +1312,19 @@ export declare class MessagesService implements DomainService {
     private settingsUnsubscribe;
     /** HB-1035 addendum 26: the app-state key-request subscription's unsubscribe. */
     private appStateKeyRequestUnsubscribe;
+    /**
+     * HB-676 addendum 225 (fix2024): unsubscribe handles whose
+     * ack refused the release (false/null or any primitive or
+     * array answer, sync or async). The handle is retained and
+     * retried before a restart registers again, instead of
+     * being dropped at dispose while its handler stays live
+     * and a second handler stacks over it. Bounded by one
+     * start's subscriptions: start() refuses while any entry
+     * stands, so no new subscription can join the set.
+     * Pending entries are the async acks still in flight.
+     */
+    private readonly refusedUnsubscribes;
+    private readonly pendingUnsubscribes;
     private disposed;
     private started;
     /**
@@ -1451,7 +1476,17 @@ export declare class MessagesService implements DomainService {
      * ignoring it orphaned the rejection.
      */
     private invokeOnContent;
-    /** Call one host unsubscribe defensively (HB-899 addendum 3): a non-function or throwing unsubscribe must not stop teardown halfway. */
+    /**
+     * Call one host unsubscribe defensively (HB-899 addendum 3): a
+     * non-function or throwing unsubscribe must not stop teardown
+     * halfway. HB-676 addendum 225 (fix2024): an ack refusing the
+     * release — false/null or any primitive or array answer, sync
+     * or async — retains the handle for a retry before restart,
+     * exactly like the other services' unsubscribe judgement; a
+     * void or object ack releases. A throw or rejection keeps the
+     * addendum 3 verdict (the release landed or cannot be proven
+     * refused, and restart is never wedged by it).
+     */
     private callUnsubscribe;
     start(): void;
     dispose(): void;
@@ -1501,7 +1536,9 @@ export declare class MessagesService implements DomainService {
      * (signal/session-init-failed, transient, so the retry
      * budget runs), exactly as the retry-receipt injection
      * already judges the same ack (fix1838); a void ack stays
-     * a landed bundle.
+     * a landed bundle. HB-614 addendum 28 (fix1984): a
+     * primitive, array, or object ack is the same refusal —
+     * the contract is Promise<void>, so only void landed.
      */
     private processPeerBundleAcked;
     private signalCall;
@@ -1543,6 +1580,11 @@ export declare class MessagesService implements DomainService {
      * sendWithRetry and reaching the caller as an un-coded error.
      * A throwing sleep degrades to the structured backoff failure
      * here; callers route it through their normal failure path.
+     * HB-676 addendum 224 (fix2023): a non-void sleep ack is the
+     * same failure — the contract is Promise<void>, so a sleep
+     * answering false/null or any primitive, array, or object
+     * without waiting must not read as slept and release the
+     * retry without its backoff.
      */
     private sleepOrStructured;
     /**

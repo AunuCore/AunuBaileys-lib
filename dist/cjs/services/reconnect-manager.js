@@ -69,6 +69,23 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+// A primitive or array ack is the same definitive refusal
+// false/null already were; only a void or plain-object ack
+// is lawful at the judged sites below.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    if (ack === null || typeof ack !== 'object') {
+        return true;
+    }
+    try {
+        return Array.isArray(ack);
+    }
+    catch {
+        return true;
+    }
+};
 const isKernelError = (value) => {
     try {
         return value instanceof errors_js_1.KernelError;
@@ -133,7 +150,13 @@ exports.RECONNECT_ANTI_BAN_COOLDOWN_MS = 900_000;
  * replayed forever is the companion-replacement ping-pong that
  * draws bans.
  */
-exports.RECONNECT_TERMINAL_CLOSE_CODES = new Set([401, 403, 411, 440]);
+const RECONNECT_TERMINAL_CLOSE_CODES_INTERNAL = new Set([401, 403, 411, 440]);
+// fix1965 (HB-988 addendum 9): the exported set is a defensive
+// copy — ReadonlySet is type-only, and a host mutating the
+// exported instance used to rewrite the logout verdict for
+// every manager in the process. The internal set above is the
+// one isTerminalClose reads.
+exports.RECONNECT_TERMINAL_CLOSE_CODES = new Set(RECONNECT_TERMINAL_CLOSE_CODES_INTERNAL);
 /** HB-1053 addendum 5: pre-open 515 restarts exempt from the attempt budget in a row; past this the restart charges (mirrors the client's burst cap). */
 const MAX_RESTART_515_BURST = 3;
 /** HB-1053 addendum 8: a connected session at least this old counts as stable — its post-open 515 starts a fresh burst, exactly as the client's stability window verdicts it. Measured on the monotonic clock: session age is a duration, and a wall-clock jump must not age a just-opened session past the window. */
@@ -405,6 +428,8 @@ class ReconnectManagerImpl {
     sleepTimeoutMs;
     socket;
     unsubscribes = [];
+    /** fix1945 (HB-676 addendum 200): unsubscribe handles whose release was refused twice; retried at the next teardown/dispose instead of dropped. */
+    retainedUnsubscribes = [];
     started = false;
     disposed = false;
     gaveUp = false;
@@ -984,7 +1009,8 @@ class ReconnectManagerImpl {
             // event a never-connected socket will not emit. It
             // is a failed attempt on the throw path below;
             // void/object acks stay lawful.
-            if (connected.ok && (connected.value === false || connected.value === null)) {
+            // fix2028 (HB-676 addendum 229): primitive/array connect acks fail the attempt like false/null.
+            if (connected.ok && isRefusedAck(connected.value)) {
                 throw new Error('socket connect was refused by the socket');
             }
             if (!connected.ok) {
@@ -1107,7 +1133,7 @@ class ReconnectManagerImpl {
         if (this.options.isLoggedOutClose !== undefined) {
             return this.safeIsLoggedOut(info);
         }
-        return info.code !== undefined && exports.RECONNECT_TERMINAL_CLOSE_CODES.has(info.code);
+        return info.code !== undefined && RECONNECT_TERMINAL_CLOSE_CODES_INTERNAL.has(info.code);
     }
     /**
      * Anti-ban waiting (HB-992). A dangerous close is recorded; once
@@ -1416,7 +1442,8 @@ class ReconnectManagerImpl {
                     // count as slept and the loop ran on. It
                     // takes the throw path ('failed', observable
                     // give-up); a void ack stays slept.
-                    (ack) => (ack === false || ack === null ? 'failed' : 'slept'), () => 'failed'),
+                    // fix2029 (HB-676 addendum 230): primitive/array sleep acks fail like false/null.
+                    (ack) => (isRefusedAck(ack) ? 'failed' : 'slept'), () => 'failed'),
                     disposal.promise,
                     new Promise((resolve) => {
                         boundTimer = setTimeout(() => resolve('failed'), Math.min(ms + this.sleepTimeoutMs, MAX_TIMER_MS));
@@ -1488,20 +1515,50 @@ class ReconnectManagerImpl {
         return true;
     }
     teardownSocket() {
-        const unsubscribes = this.unsubscribes;
+        const unsubscribes = [...this.retainedUnsubscribes, ...this.unsubscribes];
+        this.retainedUnsubscribes = [];
         this.unsubscribes = [];
         for (const unsubscribe of unsubscribes) {
-            try {
-                // HB-676 addendum 51: an unsubscribe may answer
-                // asynchronously; its rejection (and whatever its
-                // then() returns) must be settled, not discarded.
-                (0, thenable_js_1.settleThenable)(unsubscribe());
-            }
-            catch {
-                // Unsubscribe failures are isolated.
-            }
+            this.releaseUnsubscribe(unsubscribe, false);
         }
         this.socket = undefined;
+    }
+    /**
+     * fix1945 (HB-676 addendum 200): judge the unsubscribe ack
+     * like every other release in the tree. A refused release
+     * (false/null or a primitive/array ack) is retried once at
+     * once; a second refusal retains the handle for the next
+     * teardown/dispose instead of dropping the only reference
+     * to a handler that is still registered. Void/object acks
+     * release; a throw/rejection stays isolated as before.
+     */
+    releaseUnsubscribe(unsubscribe, retried) {
+        let returned;
+        try {
+            returned = unsubscribe();
+        }
+        catch {
+            // Unsubscribe failures are isolated.
+            return;
+        }
+        const verdict = (0, thenable_js_1.judgeAck)(returned, (asyncVerdict) => {
+            if (asyncVerdict === 'refused') {
+                if (retried) {
+                    this.retainedUnsubscribes.push(unsubscribe);
+                }
+                else {
+                    this.releaseUnsubscribe(unsubscribe, true);
+                }
+            }
+        });
+        if (verdict === 'refused') {
+            if (retried) {
+                this.retainedUnsubscribes.push(unsubscribe);
+            }
+            else {
+                this.releaseUnsubscribe(unsubscribe, true);
+            }
+        }
     }
     async endQuietly(socket, force = false) {
         const candidate = socket;
@@ -1526,13 +1583,26 @@ class ReconnectManagerImpl {
         }
         this.endedSockets.add(socket);
         try {
-            if (typeof socket.end === 'function') {
+            // fix1943 (HB-676 addendum 198): judge the end ack. A
+            // refused end (false/null or a primitive/array ack)
+            // left the first socket live under its replacement
+            // while the once-guard made the refusal permanent.
+            // One immediate retry runs before any replacement is
+            // built; a second refusal unmarks the socket so a
+            // later teardown/dispose can end it again. Void and
+            // object acks, throws, and bound expiries keep the
+            // best-effort verdict they already had.
+            for (let endAttempt = 0; endAttempt < 2; endAttempt += 1) {
+                if (typeof socket.end !== 'function') {
+                    break;
+                }
                 // HB-798 addendum 4: track the underlying
                 // end settlement itself — the bound below
                 // may give up waiting, but the loop must
                 // not build a replacement over a socket
                 // whose end() is still running.
-                const endSettled = (0, thenable_js_1.adoptThenable)(socket.end()).then(() => undefined, () => undefined);
+                const endAck = (0, thenable_js_1.adoptThenable)(socket.end());
+                const endSettled = endAck.then(() => undefined, () => undefined);
                 // HB-798 addendum 5 (fix1714): the tracked
                 // settlement carries a deadline — endTimeoutMs
                 // past the bound this call itself waits below.
@@ -1548,7 +1618,13 @@ class ReconnectManagerImpl {
                 // Bounded (HB-798): ending is best-effort, so an end()
                 // that never settles is given up on at the bound —
                 // dispose() in particular must always return.
-                await this.settleWithin(endSettled, this.endTimeoutMs);
+                const settled = await this.settleWithin(endAck, this.endTimeoutMs).then((outcome) => outcome, () => ({ ok: false }));
+                if (!settled.ok || !isRefusedAck(settled.value)) {
+                    break;
+                }
+                if (endAttempt === 1) {
+                    this.endedSockets.delete(socket);
+                }
             }
         }
         catch {

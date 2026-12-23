@@ -126,6 +126,30 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+/**
+ * A host ack is lawful only as void or a non-array object
+ * (HB-676 addendum 199, fix1944, and the primitive-ack
+ * addenda in this file): a primitive or array answer is
+ * the port's definitive refusal, exactly like the
+ * false/null answers the earlier addenda judged. The same
+ * shape judges load answers, where undefined is the only
+ * absent verdict and an object is the stored record.
+ */
+const isVoidOrObjectAck = (ack: unknown): boolean =>
+	ack === undefined || (typeof ack === 'object' && ack !== null && !isArrayValue(ack))
+
+/**
+ * The synchronous form of the refusal above, for send
+ * sites that must throw on the spot: a primitive or array
+ * return is refused at once, while an object or function
+ * return may still be a thenable whose settled ack is
+ * judged by isVoidOrObjectAck when it lands.
+ */
+const isRefusedSyncAck = (ack: unknown): boolean =>
+	ack === null ||
+	isArrayValue(ack) ||
+	(ack !== undefined && typeof ack !== 'object' && typeof ack !== 'function')
+
 const isByteArray = (value: unknown): value is Uint8Array => {
 	try {
 		return value instanceof Uint8Array
@@ -2387,6 +2411,14 @@ class ClientFacade implements Client, SessionPort {
 	/** The in-flight end() teardown, shared by concurrent end() callers (HB-886); cleared when it settles. */
 	private endInFlight: Promise<void> | undefined
 	/**
+	 * HB-676 addendum 199 (fix1944): a transport whose
+	 * close/dispose ack refused teardown twice is retained
+	 * here so a later end() retries the teardown instead of
+	 * resolving over a live transport the client already
+	 * detached. Cleared when a teardown attempt starts.
+	 */
+	private pendingTeardownTransport: Transport | undefined
+	/**
 	 * The underlying credential-store saves currently in flight
 	 * (HB-944 / HB-948 family): a save whose race is still parked —
 	 * or that already lost its timeout race, or a fire-and-forget
@@ -3196,8 +3228,10 @@ class ClientFacade implements Client, SessionPort {
 		// it used to note a successful handoff over a spent
 		// nonce with no poison. It takes the throw path,
 		// synchronously or on async settlement; a void or
-		// object ack stays lawful.
-		if (sendResult === false || sendResult === null) {
+		// object ack stays lawful. Addendum 214 (fix2003):
+		// every other primitive or array ack is the same
+		// refusal, not a written frame.
+		if (isRefusedSyncAck(sendResult)) {
 			this.noteReceiptHandoff(receiptKey, false)
 			const failure = new SessionError('send-failed', 'the transport refused the send')
 			this.poisonAfterFailedSend(transport, failure)
@@ -3207,7 +3241,7 @@ class ClientFacade implements Client, SessionPort {
 		if (sendResult !== undefined) {
 			void adoptThenable(sendResult).then(
 				(ack) => {
-					if (ack === false || ack === null) {
+					if (!isVoidOrObjectAck(ack)) {
 						this.noteReceiptHandoff(receiptKey, false)
 						this.poisonAfterFailedSend(transport, new SessionError('send-failed', 'the transport refused the send'))
 						return
@@ -3444,7 +3478,9 @@ class ClientFacade implements Client, SessionPort {
 			// HB-676 addendum 168 (fix1846): a synchronous
 			// false/null ack refused the write — settle and
 			// poison like a throw, never resolve at handoff.
-			if (sendResult === false || sendResult === null) {
+			// Addendum 214 (fix2003): a primitive or array
+			// ack is the same refusal on this arm too.
+			if (isRefusedSyncAck(sendResult)) {
 				controls.reject(new SessionError('send-failed', 'the transport refused the send'))
 				this.poisonAfterFailedSend(transport)
 				return
@@ -3459,9 +3495,11 @@ class ClientFacade implements Client, SessionPort {
 					adoptThenable(sendResult).then(
 						// HB-676 addendum 168 (fix1846): an async
 						// false/null ack is a refused write, not
-						// a written frame.
+						// a written frame. Addendum 214
+						// (fix2003): primitive and array acks
+						// refuse the same way.
 						(ack) =>
-							ack === false || ack === null
+							!isVoidOrObjectAck(ack)
 								? { failed: new SessionError('send-failed', 'the transport refused the send') }
 								: ('written' as const),
 						(err: unknown) => ({ failed: err })
@@ -3622,7 +3660,9 @@ class ClientFacade implements Client, SessionPort {
 						// write resolving false/null refused the
 						// frame — settle as a failed write (and
 						// poison below), never as written.
-						if (ack === false || ack === null) {
+						// Addendum 214 (fix2003): a primitive
+						// or array ack refuses it too.
+						if (!isVoidOrObjectAck(ack)) {
 							settleWriteFailure(new SessionError('send-failed', 'the transport refused the tracked send'))
 						}
 
@@ -4277,7 +4317,7 @@ class ClientFacade implements Client, SessionPort {
 			return this.endInFlight
 		}
 
-		if (this.ended) {
+		if (this.ended && this.pendingTeardownTransport === undefined) {
 			return
 		}
 
@@ -4559,51 +4599,27 @@ class ClientFacade implements Client, SessionPort {
 		this.isOpen = false
 		this.cipher = undefined
 
-		const transport = this.transport
+		const transport = this.transport ?? this.pendingTeardownTransport
+		this.pendingTeardownTransport = undefined
 		this.detachTransport()
 		if (transport) {
-			// Bounded drain (spec pipa Bagian 4): closing the transport may
-			// not outlive flushTimeoutMs; the timer is owned here and
-			// always cleared on the way out.
-			let flushTimer: ReturnType<typeof setTimeout> | undefined
-			const bound = new Promise<void>((resolve) => {
-				flushTimer = setTimeout(resolve, this.flushTimeoutMs)
-			})
-			try {
-				// HB-676 addendum 85: adopt the close result
-				// before racing it — Promise.race assimilates
-				// a foreign close() thenable natively and
-				// discards its then() return, orphaning a
-				// rejected return during shutdown.
-				await Promise.race([adoptThenable(transport.close()), bound])
-			} catch {
-				// A failing close during end() must not block the shutdown.
-			} finally {
-				if (flushTimer !== undefined) {
-					clearTimeout(flushTimer)
-				}
-			}
-
-			// HB-1004 addendum 228: the dispose verdict read
-			// itself sits inside a guard — a throwing getter
-			// used to abort end() raw before the close event
-			// and the state transition below. An unreadable
-			// slot counts as absent; the reading is taken
-			// once and the call uses it.
-			let dispose: unknown
-			try {
-				dispose = transport.dispose
-			} catch {
-				dispose = undefined
-			}
-
-			if (typeof dispose === 'function') {
-				try {
-					const disposeFn = dispose as () => void
-					disposeFn.call(transport)
-				} catch {
-					// A failing dispose during end() must not block the shutdown (HB-797).
-				}
+			// HB-676 addendum 199 (fix1944): the close and
+			// dispose acks are judged — a transport answering
+			// a primitive or array ack refused to close, and
+			// end() used to resolve over the live transport
+			// while the machine transitioned closed. A
+			// refused ack is retried once; a refusal that
+			// stands surfaces structured BEFORE the closed
+			// transition, with the transport retained so a
+			// later end() retries the teardown. A throw or a
+			// bound expiry keeps the old verdict: shutdown is
+			// not blocked by a failing close (HB-797).
+			const refused = await this.teardownTransportAcked(transport)
+			if (refused.length > 0) {
+				this.pendingTeardownTransport = transport
+				throw new SessionError('transport-close-failed', 'the transport refused to close during shutdown', {
+					operations: refused.join(',')
+				})
 			}
 		}
 
@@ -4615,9 +4631,139 @@ class ClientFacade implements Client, SessionPort {
 		this.events.emit('close', { unexpected: false })
 	}
 
+	/**
+	 * Judge one transport teardown (HB-676 addendum 199,
+	 * fix1944): close, then dispose, each ack judged
+	 * void-or-object with one retry on a refused ack. The
+	 * whole teardown shares the flush bound — an ack that
+	 * never lands is unknown, not refused, and a throw or
+	 * rejection keeps the HB-797 verdict (shutdown is not
+	 * blocked). Returns the operations whose refusal stood
+	 * after the retry.
+	 */
+	private async teardownTransportAcked(transport: Transport): Promise<string[]> {
+		const deadline = Date.now() + this.flushTimeoutMs
+		const timeoutMark = {}
+		const callAcked = async (call: () => unknown): Promise<'lawful' | 'refused' | 'unknown'> => {
+			let result: unknown
+			try {
+				result = call()
+			} catch {
+				return 'unknown'
+			}
+
+			const remaining = deadline - Date.now()
+			if (remaining <= 0) {
+				settleThenable(result)
+				return 'unknown'
+			}
+
+			let timer: ReturnType<typeof setTimeout> | undefined
+			const bound = new Promise<unknown>((resolve) => {
+				timer = setTimeout(() => resolve(timeoutMark), remaining)
+				// HB-496 addendum 1: ref'd — this bound holds
+				// end()'s settlement.
+			})
+			try {
+				const ack = await Promise.race([adoptThenable(result), bound])
+				if (ack === timeoutMark) {
+					return 'unknown'
+				}
+
+				return isVoidOrObjectAck(ack) ? 'lawful' : 'refused'
+			} catch {
+				return 'unknown'
+			} finally {
+				if (timer !== undefined) {
+					clearTimeout(timer)
+				}
+			}
+		}
+		const refused: string[] = []
+		const closeVerdict = await callAcked(() => transport.close())
+		if (closeVerdict === 'refused' && (await callAcked(() => transport.close())) === 'refused') {
+			refused.push('close')
+		}
+
+		// HB-1004 addendum 228: the dispose verdict read
+		// itself sits inside a guard — a throwing getter
+		// counts as absent, and each attempt re-reads the
+		// slot it calls.
+		const callDispose = (): unknown => {
+			let dispose: unknown
+			try {
+				dispose = transport.dispose
+			} catch {
+				return undefined
+			}
+
+			if (typeof dispose !== 'function') {
+				return undefined
+			}
+
+			const disposeFn = dispose as () => unknown
+			return disposeFn.call(transport)
+		}
+		const disposeVerdict = await callAcked(callDispose)
+		if (disposeVerdict === 'refused' && (await callAcked(callDispose)) === 'refused') {
+			refused.push('dispose')
+		}
+
+		return refused
+	}
+
+	/**
+	 * Fire-and-forget teardown for the synchronous cleanup
+	 * paths (HB-676 addendum 199, fix1944): a refused
+	 * close/dispose ack is retried once, synchronously when
+	 * the refusal is synchronous and on settlement when it
+	 * is async. Throws and rejections are swallowed exactly
+	 * as before — these paths own no caller to surface to,
+	 * and a refusal that stands leaves the ghost guards to
+	 * protect the live session.
+	 */
+	private retryRefusedTeardown(call: () => unknown): void {
+		let result: unknown
+		try {
+			result = call()
+		} catch {
+			return
+		}
+
+		if (isRefusedSyncAck(result)) {
+			try {
+				settleThenable(call())
+			} catch {
+				// The retry threw; cleanup continues.
+			}
+
+			return
+		}
+
+		void adoptThenable(result).then(
+			(ack) => {
+				if (isVoidOrObjectAck(ack)) {
+					return
+				}
+
+				try {
+					settleThenable(call())
+				} catch {
+					// The retry threw; cleanup continues.
+				}
+			},
+			() => {
+				// A rejected teardown ack is swallowed like a throw.
+			}
+		)
+	}
+
 	async dispose(): Promise<void> {
-		await this.end()
-		this.events.dispose()
+		try {
+			await this.end()
+		} finally {
+			this.events.dispose()
+		}
 	}
 
 	// ---- pairing port ------------------------------------------------------
@@ -8287,7 +8433,9 @@ class ClientFacade implements Client, SessionPort {
 					// verdict — the attempt used to handshake and
 					// register over it. It takes the throw path
 					// below; a void or object ack stays lawful.
-					if (ack === false || ack === null) {
+					// Addendum 218 (fix2007): a primitive or array
+					// ack is the same verdict, not a connection.
+					if (!isVoidOrObjectAck(ack)) {
 						throw new SessionError('connect-failed', 'the transport refused to connect')
 					}
 				})
@@ -8676,8 +8824,11 @@ class ClientFacade implements Client, SessionPort {
 		// is not an absent registration — minting a fresh
 		// identity over it paired anew over a healthy stored
 		// account. It takes the load-failure verdict; only
-		// undefined is absent.
-		if ((stored as unknown) === false || (stored as unknown) === null) {
+		// undefined is absent. Addendum 92 (fix2009): every
+		// non-object answer is the same load failure — a
+		// falsy primitive used to fall into the absent
+		// branch and mint over the stored account.
+		if (!isVoidOrObjectAck(stored as unknown)) {
 			throw new SessionError('creds-load-failed', 'the credential store answered no credentials on load')
 		}
 
@@ -8768,8 +8919,11 @@ class ClientFacade implements Client, SessionPort {
 		// is not an absent attempt window — skipping the
 		// restore refunded the full pairing budget after a
 		// restart. It takes the load-failure verdict; only
-		// undefined is absent.
-		if ((snapshot as unknown) === false || (snapshot as unknown) === null) {
+		// undefined is absent. Addendum 98 (fix2019): every
+		// non-object answer is the same load failure — a
+		// falsy primitive used to skip the restore and
+		// refund the budget.
+		if (!isVoidOrObjectAck(snapshot as unknown)) {
 			throw new SessionError('creds-load-failed', 'the credential store answered no pairing window on load')
 		}
 
@@ -8840,11 +8994,13 @@ class ClientFacade implements Client, SessionPort {
 	 * used to count as landed (landedSeq advanced, pairing
 	 * promoted to registered) over credentials a restart would
 	 * lose. It rejects like a throw, so no landing is noted;
-	 * a void ack stays lawful.
+	 * a void ack stays lawful. Addendum 90 (fix1999): the
+	 * contract is Promise<void>, so void is the ONLY lawful
+	 * ack — every other answer rejects the same way.
 	 */
 	private async storeSaveAcked(stored: Credentials): Promise<void> {
 		const ack: unknown = await this.hostCall(() => this.credsStore.save(stored), 'creds-save-failed', 'the credential store failed to save')
-		if (ack === false || ack === null) {
+		if (ack !== undefined) {
 			throw new SessionError('creds-save-failed', 'the credential store refused to save')
 		}
 	}
@@ -9355,10 +9511,12 @@ class ClientFacade implements Client, SessionPort {
 		// void, advancing landedSeq and even drawing the
 		// repair re-persist, while a throw landed nothing.
 		// It takes the throw path; void/object stays lawful.
+		// Addendum 91 (fix2000): a primitive or array ack is
+		// the same refusal, not a landing.
 		const storeWrite = Promise.resolve()
 			.then(() => savePairingWindow.call(store, snapshot))
 			.then((ack: unknown) => {
-				if (ack === false || ack === null) {
+				if (!isVoidOrObjectAck(ack)) {
 					throw new SessionError('creds-save-failed', 'the credential store refused to persist the pairing window', {
 						operation: 'savePairingWindow'
 					})
@@ -9754,15 +9912,16 @@ class ClientFacade implements Client, SessionPort {
 		// HB-676 addendum 168 (fix1846): a false/null ack
 		// refused the handshake flight — it takes the throw
 		// path instead of waiting out the handshake timeout
-		// over a flight that never left.
-		if (sendResult === false || sendResult === null) {
+		// over a flight that never left. Addendum 214
+		// (fix2003): a primitive or array ack refused it too.
+		if (isRefusedSyncAck(sendResult)) {
 			throw new SessionError('handshake-send-failed', 'the transport refused a handshake frame')
 		}
 
 		if (sendResult !== undefined) {
 			void adoptThenable(sendResult).then(
 				(ack) => {
-					if (ack !== false && ack !== null) {
+					if (isVoidOrObjectAck(ack)) {
 						return
 					}
 
@@ -10718,21 +10877,26 @@ class ClientFacade implements Client, SessionPort {
 			// waiter, the 'close' event, and the reconnect
 			// scheduling below. An unreadable slot counts
 			// as absent; the reading is taken once.
-			let dispose: unknown
-			try {
-				dispose = released.dispose
-			} catch {
-				dispose = undefined
-			}
-
-			if (typeof dispose === 'function') {
+			// HB-676 addendum 199 (fix1944): the dispose ack
+			// is judged here too — a refused ack retries
+			// once instead of leaving the released transport
+			// alive on its own timers. The slot is re-read
+			// per attempt inside the retry helper's call.
+			this.retryRefusedTeardown(() => {
+				let dispose: unknown
 				try {
-					const disposeFn = dispose as () => void
-					disposeFn.call(released)
+					dispose = released.dispose
 				} catch {
-					// The close path continues; see the note above.
+					return undefined
 				}
-			}
+
+				if (typeof dispose !== 'function') {
+					return undefined
+				}
+
+				const disposeFn = dispose as () => unknown
+				return disposeFn.call(released)
+			})
 		}
 		this.rejectFrameWaiter(new SessionError('transport-closed', 'the transport closed during the handshake'))
 		// HB-525 add. 2: a close that lands after end() began belongs
@@ -10895,43 +11059,43 @@ class ClientFacade implements Client, SessionPort {
 			// wedging the machine mid-attempt. An unreadable
 			// slot counts as absent; each reading is taken
 			// once and the call uses it.
-			let close: unknown
-			try {
-				close = transport.close
-			} catch {
-				close = undefined
-			}
-
-			if (typeof close === 'function') {
+			// HB-676 addendum 199 (fix1944): both teardown
+			// acks are judged — a refused ack retries once
+			// instead of leaving the failed attempt's
+			// transport alive. The retry helper settles
+			// whatever a foreign thenable returns (addendum
+			// 85) and swallows throws like the guards it
+			// replaces; each slot is re-read per attempt.
+			this.retryRefusedTeardown(() => {
+				let close: unknown
 				try {
-					// HB-676 addendum 85: settle through
-					// settleThenable — Promise.resolve
-					// assimilation (addendum 42) still discarded
-					// whatever a foreign close() thenable's
-					// then() returned, orphaning a rejected
-					// return during an already-failing cleanup.
-					const closeFn = close as () => unknown
-					settleThenable(closeFn.call(transport))
+					close = transport.close
 				} catch {
-					// close() threw synchronously; nothing further to surface
+					return undefined
 				}
-			}
 
-			let dispose: unknown
-			try {
-				dispose = transport.dispose
-			} catch {
-				dispose = undefined
-			}
+				if (typeof close !== 'function') {
+					return undefined
+				}
 
-			if (typeof dispose === 'function') {
+				const closeFn = close as () => unknown
+				return closeFn.call(transport)
+			})
+			this.retryRefusedTeardown(() => {
+				let dispose: unknown
 				try {
-					const disposeFn = dispose as () => void
-					disposeFn.call(transport)
+					dispose = transport.dispose
 				} catch {
-					// already failing; nothing further to surface
+					return undefined
 				}
-			}
+
+				if (typeof dispose !== 'function') {
+					return undefined
+				}
+
+				const disposeFn = dispose as () => unknown
+				return disposeFn.call(transport)
+			})
 		}
 	}
 

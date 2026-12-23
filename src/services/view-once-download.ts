@@ -1284,6 +1284,16 @@ export class ViewOnceDownloader {
 			})
 		}
 
+		// HB-909 addenda 8/9 (fix1954/fix2037): only
+		// undefined is an absent re-fetch — a false/null or
+		// any other primitive/array answer is the store's
+		// definitive refusal, recorded as a re-fetch failure
+		// like a throw instead of read as absent, which
+		// blamed the media for the store's refusal.
+		if (refetched !== undefined && !isRecord(refetched)) {
+			fail('view-once-refetch-failed', 'the view-once re-fetch port refused the re-fetch')
+		}
+
 		// HB-1007 addendum 8: the re-fetched copy must be the
 		// message that was asked for — a port answering a
 		// different message (another chat, another id) used to
@@ -2099,12 +2109,16 @@ export class RecentMessageStore {
 		} catch {
 			fail('recent-store-invalid-options', 'RecentMessageStore options could not be read')
 		}
-		const capacity = capacityInput ?? DEFAULT_RECENT_CAPACITY
+		// HB-975 addendum 95 (fix1955): only an absent bound
+		// defaults — a present null is a host config error
+		// and enters the same validation as any other value
+		// instead of silently taking the full default.
+		const capacity = capacityInput === undefined ? DEFAULT_RECENT_CAPACITY : capacityInput
 		if (!Number.isInteger(capacity) || capacity <= 0 || capacity > MAX_RECENT_CAPACITY) {
 			fail('recent-store-invalid-options', `RecentMessageStore capacity must be a positive integer of at most ${MAX_RECENT_CAPACITY}`, { capacity })
 		}
 
-		const ttlMs = ttlMsInput ?? DEFAULT_RECENT_TTL_MS
+		const ttlMs = ttlMsInput === undefined ? DEFAULT_RECENT_TTL_MS : ttlMsInput
 		if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_RECENT_TTL_MS) {
 			fail('recent-store-invalid-options', `RecentMessageStore ttlMs must be a positive finite number of milliseconds of at most ${MAX_RECENT_TTL_MS}`, { ttlMs })
 		}
@@ -2122,7 +2136,7 @@ export class RecentMessageStore {
 		// capacity discipline — only an absent budget
 		// defaults, and a present one must sit inside the
 		// written ceiling.
-		const maxBytes = maxBytesInput ?? DEFAULT_RECENT_MAX_BYTES
+		const maxBytes = maxBytesInput === undefined ? DEFAULT_RECENT_MAX_BYTES : maxBytesInput
 		if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_RECENT_MAX_BYTES) {
 			fail('recent-store-invalid-options', `RecentMessageStore maxBytes must be a positive safe integer of at most ${MAX_RECENT_MAX_BYTES}`, { maxBytes })
 		}

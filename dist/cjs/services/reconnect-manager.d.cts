@@ -17,15 +17,6 @@ export declare const RECONNECT_ANTI_BAN_THRESHOLD_MAX = 1000;
 export declare const RECONNECT_ANTI_BAN_WINDOW_MS = 600000;
 /** Default cooldown waited out before reconnecting resumes (HB-992). */
 export declare const RECONNECT_ANTI_BAN_COOLDOWN_MS = 900000;
-/**
- * HB-1053 addendum 4: server close codes that revoke the session
- * itself (unauthorized, forbidden, session replaced, logged
- * out) — the same terminal set the client's internal reconnect
- * honours. Without a host `isLoggedOutClose` predicate these
- * codes give up instead of reconnecting: a revoked session
- * replayed forever is the companion-replacement ping-pong that
- * draws bans.
- */
 export declare const RECONNECT_TERMINAL_CLOSE_CODES: ReadonlySet<number>;
 export interface ReconnectCloseInfo {
     unexpected?: boolean;

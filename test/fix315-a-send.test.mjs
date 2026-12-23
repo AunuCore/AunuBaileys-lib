@@ -55,7 +55,7 @@ const makeHarness = (over = {}) => {
 	const port = {
 		signal,
 		identity: new IdentityMap(),
-		sendNode: (node) => sent.push(node),
+		sendNode: (node) => { sent.push(node) }, // fix1983: void ack (push number is a refused primitive ack)
 		...(over.tracked
 			? {
 					sendNodeTracked: (node) =>
@@ -71,7 +71,7 @@ const makeHarness = (over = {}) => {
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack (delete boolean is a refused primitive ack)
 		}
 	}
 	const svc = new MessagesService(port, bus, { sleep: over.sleep ?? (async () => {}), store })

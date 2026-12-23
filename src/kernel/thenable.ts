@@ -244,9 +244,9 @@ export const settleThenable = (result: unknown): void => {
 /**
  * Judge a host ack whose false/null answer is a definitive
  * refusal (the HB-676 addendum 194 shape): a synchronous
- * false/null — or a thenable settling synchronously with
- * one — answers 'refused' at once, any other plain answer
- * is 'released', and a genuinely async ack answers
+ * refusal — or a thenable settling with one — answers
+ * 'refused' at once, a void or plain-object answer is
+ * 'released', and a genuinely async ack answers
  * 'pending' and reports its verdict through onAsync exactly
  * once ('released', 'refused', or 'rejected'). The `then`
  * slot is read exactly once (addendum 81) and whatever
@@ -256,8 +256,31 @@ export const settleThenable = (result: unknown): void => {
  * its effect landed (the HB-899 addendum 16 verdict).
  */
 export type AckVerdict = 'released' | 'refused' | 'rejected'
+
+// fix1992 (HB-676 addendum 206): only a void or plain-object
+// ack is a release. A primitive or array answer (0, '', 'ERR',
+// true, NaN, []) is the same definitive refusal false/null
+// already were — every unsubscribe consumer of judgeAck
+// (notifications, groups, event-bridge) used to drop its
+// handle over a handler that never detached.
+const isRefusedAckValue = (value: unknown): boolean => {
+	if (value === undefined) {
+		return false
+	}
+
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return true
+	}
+
+	try {
+		return Array.isArray(value)
+	} catch {
+		return true
+	}
+}
+
 export const judgeAck = (result: unknown, onAsync: (verdict: AckVerdict) => void): AckVerdict | 'pending' => {
-	if (result === false || result === null) {
+	if (isRefusedAckValue(result)) {
 		return 'refused'
 	}
 
@@ -286,7 +309,7 @@ export const judgeAck = (result: unknown, onAsync: (verdict: AckVerdict) => void
 
 				callbackFired = true
 				settleReturned(value)
-				const verdict: AckVerdict = value === false || value === null ? 'refused' : 'released'
+				const verdict: AckVerdict = isRefusedAckValue(value) ? 'refused' : 'released'
 				if (!settledSync) {
 					syncVerdict = verdict
 				} else {

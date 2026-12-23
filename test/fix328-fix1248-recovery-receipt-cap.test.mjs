@@ -29,7 +29,7 @@ const makeSvc = (signal) => {
 		onNode: (tag, handler) => {
 			if (!handlers.has(tag)) handlers.set(tag, new Set())
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: ME } })
 	}
@@ -112,13 +112,21 @@ test('fix1248 strike path caps recovery receipts at five and dead-letters once',
 })
 
 test('fix1248 MAC path caps recovery receipts at five and dead-letters once', async () => {
-	const r = await runFailures(async () => { throw err('mac-failed') }, 'F1248M2', 18)
-	assert.equal(r.receipts, 5)
-	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
+	// Batch 3.1.3 amendment (fix1959): redeliveries of one id
+	// no longer advance the MAC run, so the MAC path is driven
+	// with two alternating failing ids like the strike path.
+	// The stamp series and its cap are per message id: each
+	// series still caps at five receipts (stamps 1..5) and
+	// dead-letters once, and the run still escalates at every
+	// threshold multiple.
+	const r = await runFailures(async () => { throw err('mac-failed') }, 'F1248M2', 18, true)
+	assert.equal(r.receipts, 10)
+	assert.deepEqual(r.stamps, ['1', '1', '2', '2', '3', '3', '4', '4', '5', '5'])
 	// fix1758 amendment: same shared-series spend as the strike
-	// path — one reset before the cap exhausts.
-	assert.equal(r.resets, 1)
-	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
+	// path — both caps exhaust before the later threshold
+	// multiples, so resets land at failures 3, 6 and 9 only.
+	assert.equal(r.resets, 3)
+	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit', 'messages/recovery-receipt-limit'])
 	assert.equal(r.escalations, 6)
 })
 

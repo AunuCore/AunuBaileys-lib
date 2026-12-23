@@ -334,7 +334,10 @@ const makeUserStatusInteractor = (port) => {
                 // the view receipt used to resolve as handed off.
                 // It takes the throw path below; a void ack stays
                 // lawful.
-                if (ack === false || ack === null) {
+                // HB-676 addendum 221 (fix2016): every other
+                // primitive/array ack is the same refusal; a
+                // non-array object ack stays lawful.
+                if (ack !== undefined && !isRecord(ack)) {
                     return fail('send-failed', 'the status view handoff to the session port was refused');
                 }
             }

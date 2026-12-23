@@ -460,6 +460,19 @@ export class PairingMachine {
         if (kind !== 'qr' && kind !== 'code') {
             throw new SessionError('bad-reissue-kind', `challenge reissue kind must be "qr" or "code", got ${sliceWellFormed(safeStringify(kind), 512)}`, { kind: sliceWellFormed(safeStringify(kind), 512) });
         }
+        // fix1967 (HB-1028 addendum 6): the observedNow
+        // snapshot takes the same epoch-millisecond domain
+        // as an injected clock reading before it may prune
+        // — it used to reach pruneWindow raw, so NaN, a
+        // string, or an astronomical value was accepted
+        // silently and a seconds-unit value clamped the
+        // window start into the distant past, refunding
+        // the attempt budget at the next observation. An
+        // out-of-domain snapshot is a structured refusal
+        // beside bad-reissue-kind, and charges nothing.
+        if (observedNow !== undefined && (!Number.isSafeInteger(observedNow) || observedNow < 0 || observedNow > MAX_EPOCH_MS)) {
+            throw new SessionError('bad-observed-now', `challenge reissue observedNow must be an epoch-millisecond safe integer, got ${sliceWellFormed(safeStringify(observedNow), 512)}`, { observedNow: sliceWellFormed(safeStringify(observedNow), 512) });
+        }
         // HB-1028 addendum 5: a shifted window re-arms the
         // reissue counters (addendum 3), but the shift is
         // only observed at prune points — dispatch pruned,
@@ -469,7 +482,23 @@ export class PairingMachine {
         // 162): a caller that already snapshotted the clock passes
         // it in — a second host-clock read here let a reentrant
         // clock close the machine mid-dispatch.
-        this.pruneWindow(observedNow);
+        // fix1967: an in-domain snapshot still may not move
+        // the window by itself. One earlier than the window
+        // start (the seconds-unit shape) never prunes, so it
+        // cannot clamp the start backwards; one far enough
+        // ahead to shift the window is judged against the
+        // machine's own clock first — the extra read happens
+        // only on that shift path, never on the dispatch
+        // snapshot path fix1779 protects, where the window
+        // was already pruned with the same snapshot — so a
+        // foreign future snapshot cannot refund a failed
+        // machine while a genuinely elapsed window still can.
+        if (observedNow === undefined) {
+            this.pruneWindow();
+        }
+        else if (this._windowStartedAt !== undefined && observedNow >= this._windowStartedAt) {
+            this.pruneWindow(observedNow - this._windowStartedAt >= this.attemptWindowMs ? Math.max(this._windowStartedAt, Math.min(observedNow, this.now())) : observedNow);
+        }
         const isQr = kind === 'qr';
         if (isQr ? !this._qrIssued : !this._codeIssued) {
             if (isQr) {

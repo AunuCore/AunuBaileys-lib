@@ -160,7 +160,7 @@ const makeMessages = (opts = {}) => {
 			}
 
 			handlers.get(tag).add(handler)
-			return () => handlers.get(tag).delete(handler)
+			return () => { handlers.get(tag).delete(handler) } // fix2024: void ack; delete() boolean is a refused primitive ack
 		},
 		creds: () => ({ me: { id: SELF } }),
 		...(opts.port ?? {})
@@ -1574,7 +1574,7 @@ test('HB-676 add. 70: then()-returning-rejected stays isolated at fokus-4 residu
 		const sentNodes = []
 		const service = new ChannelStatusService(
 			{
-				sendNode: (sentNode) => sentNodes.push(sentNode),
+				sendNode: (sentNode) => { sentNodes.push(sentNode) }, // fix2017: void ack; push() number is a refused primitive ack
 				query: async () => iqResult([])
 			},
 			() => evil({ id: CHANNEL, viewerRole: 'OWNER' })
