@@ -100,7 +100,8 @@ test('HB-1004 add. 248: TransportCipher refuses revoked keys and revoked plainte
 		assertSession(err, 'bad-counter', 'recvKey verdict')
 		return true
 	})
-	const cipher = new TransportCipher(KEY32, KEY32)
+	// Batch 3.1.1 amendment (fix1782): equal direction keys refuse.
+	const cipher = new TransportCipher(KEY32, new Uint8Array(32).fill(8))
 	assert.throws(() => cipher.encrypt(revoked()), (err) => {
 		assertSession(err, 'bad-frame', 'plaintext verdict')
 		return true
@@ -121,7 +122,7 @@ test('HB-1004 add. 247: FrameReassembler refuses revoked options structured', ()
 })
 
 test('HB-1004 add. 247: TransportCipher refuses revoked initial counters structured', () => {
-	assert.throws(() => new TransportCipher(KEY32, KEY32, revoked()), (err) => {
+	assert.throws(() => new TransportCipher(KEY32, new Uint8Array(32).fill(8), revoked()), (err) => {
 		assertSession(err, 'bad-counter', 'counters verdict')
 		return true
 	})
@@ -231,8 +232,9 @@ test('HB-1004 add. 247-250 control: live noise values still work end to end', as
 	} finally {
 		reassembler.dispose()
 	}
-	const a = new TransportCipher(KEY32, KEY32)
-	const b = new TransportCipher(KEY32, KEY32)
+	// Batch 3.1.1 amendment (fix1782): mirrored distinct direction keys.
+	const a = new TransportCipher(KEY32, new Uint8Array(32).fill(8))
+	const b = new TransportCipher(new Uint8Array(32).fill(8), KEY32)
 	assert.deepEqual([...b.decrypt(a.encrypt(Uint8Array.of(9, 8, 7)))], [9, 8, 7])
 	const initiator = new NoiseInitiator({ identity: generateX25519KeyPair(), prologue: STREAM_HEADER, clientPayload: {} })
 	assert.ok(initiator.clientHello().length > 0)

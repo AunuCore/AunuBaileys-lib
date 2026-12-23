@@ -1318,6 +1318,52 @@ const parseExifDocument = (exif: Uint8Array): Record<string, unknown> | undefine
 	}
 }
 
+/**
+ * HB-609 addendum 154 (fix1796): whether a parsed document
+ * carries at least one recorded key in the usable shape the
+ * reader below surfaces. A record with no usable recorded
+ * key (`{"x":1}`, or recorded keys in unusable shapes) must
+ * not shadow a later 0x5741 entry that does carry metadata.
+ */
+const hasUsableRecordedExifKey = (document: Record<string, unknown>): boolean => {
+	const textUsable = (value: unknown, control: RegExp): boolean =>
+		typeof value === 'string' && value.length <= MAX_STICKER_EXIF_FIELD_LENGTH && value.trim().length > 0 && !control.test(value)
+	if (
+		textUsable(document['sticker-pack-id'], CONTROL_OR_SPACE) ||
+		textUsable(document['sticker-pack-name'], CONTROL) ||
+		textUsable(document['sticker-pack-publisher'], CONTROL)
+	) {
+		return true
+	}
+
+	const soundSha256 = document['sound-sha256']
+	if (typeof soundSha256 === 'string' && /^[0-9a-f]{64}$/i.test(soundSha256)) {
+		return true
+	}
+
+	const emojis = document['emojis']
+	if (Array.isArray(emojis)) {
+		let examined = 0
+		for (const emoji of emojis as unknown[]) {
+			examined += 1
+			if (examined > MAX_STICKER_EXIF_EMOJIS * 64) {
+				break
+			}
+
+			if (
+				typeof emoji === 'string' &&
+				emoji.length <= MAX_STICKER_EXIF_EMOJI_LENGTH &&
+				emoji.trim().length > 0 &&
+				!CONTROL.test(emoji)
+			) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 const parseExifDocumentInner = (exif: Uint8Array): Record<string, unknown> | undefined => {
 	// 'II', u16LE 0x2a, u32LE IFD offset — the recorded little-endian shape.
 	if (exif.length < 8 || exif[0] !== 0x49 || exif[1] !== 0x49 || exif[2] !== 0x2a || exif[3] !== 0) {
@@ -1375,7 +1421,7 @@ const parseExifDocumentInner = (exif: Uint8Array): Record<string, unknown> | und
 			continue
 		}
 
-		if (isRecord(parsed)) {
+		if (isRecord(parsed) && hasUsableRecordedExifKey(parsed as Record<string, unknown>)) {
 			return parsed as Record<string, unknown>
 		}
 	}

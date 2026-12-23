@@ -69,8 +69,11 @@ test('item 297 / HB-729 add. 27: FrameReassembler refuses a typo deadline key', 
 
 test('item 297 / HB-729 add. 27: TransportCipher refuses a typo counter key', () => {
 	const key = Buffer.alloc(32, 1)
-	assert.throws(() => new TransportCipher(key, key, { sendd: 5 }), isCode('session/bad-counter'))
-	assert.doesNotThrow(() => new TransportCipher(key, key, { send: 5, receive: 2 }))
+	// Batch 3.1.1 amendment (fix1782): equal send/receive keys are
+	// refused, so the fixture keys differ per direction.
+	const other = Buffer.alloc(32, 2)
+	assert.throws(() => new TransportCipher(key, other, { sendd: 5 }), isCode('session/bad-counter'))
+	assert.doesNotThrow(() => new TransportCipher(key, other, { send: 5, receive: 2 }))
 })
 
 test('item 297 / HB-729 add. 27: NoiseInitiator refuses a typo cert-clock key', () => {

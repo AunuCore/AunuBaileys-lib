@@ -55,6 +55,10 @@ test('a namespace rebuilt after full dispose reads the persisted records', async
 	const first = makeAuthStateFromStore(backend, { namespace: 'rebuilt' })
 	await first.signalStore.savePreKey(preKeyRecord(9))
 	first.dispose()
+	// Batch 3.1.1 amendment (fix1765): the entry stays as a
+	// tombstone until the namespace is idle; the collection
+	// tail settles a tick after the save, then it releases.
+	await new Promise((resolve) => setTimeout(resolve, 0))
 	assert.equal(registrySize(backend), 0)
 	const second = makeAuthStateFromStore(backend, { namespace: 'rebuilt' })
 	try {

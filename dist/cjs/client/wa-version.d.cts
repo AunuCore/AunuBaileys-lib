@@ -78,11 +78,5 @@ export interface ConnectVersionResolverOptions {
     /** Memory port override; default is per-instance in-memory storage seeded with the bundled floor. */
     storage?: VersionStorage;
 }
-/**
- * The resolver the client consults at connect time. Wraps a
- * VersionStore whose memory starts at the bundled floor, which is
- * what makes the connect path total: resolution always yields at
- * least the bundled version, even fully offline on first run.
- */
 export declare const createConnectVersionResolver: (options?: ConnectVersionResolverOptions) => ConnectVersionResolver;
 //# sourceMappingURL=wa-version.d.ts.map

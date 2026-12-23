@@ -1213,7 +1213,10 @@ export class PairingCodeManager {
 			saveTimeoutMsOption !== undefined && Number.isFinite(saveTimeoutMsOption) && saveTimeoutMsOption > 0
 				? Math.min(Math.max(1, Math.round(saveTimeoutMsOption)), MAX_TIMER_MS)
 				: DEFAULT_PAIRING_CODE_SAVE_TIMEOUT_MS
-		this.now = nowOption ?? (() => Date.now())
+		// fix1815 (HB-775 addendum 15): the options trio binds to the
+		// host options like the port/host above — method timers keep
+		// their state on options, not on this manager.
+		this.now = nowOption !== undefined ? () => nowOption.call(options) : () => Date.now()
 		// HB-496 addendum 2: the default timers stay ref'd —
 		// an unref'd save/query bound let a process whose
 		// only pending work was the pairing verdict drain its
@@ -1221,12 +1224,14 @@ export class PairingCodeManager {
 		// Every timer this manager arms is cleared on settle
 		// or dispose, so a ref'd timer never outlives the
 		// manager.
-		this.setTimer = setTimerOption ?? ((fn, ms) => setTimeout(fn, ms))
+		this.setTimer =
+			setTimerOption !== undefined ? (fn, ms) => setTimerOption.call(options, fn, ms) : (fn, ms) => setTimeout(fn, ms)
 		this.clearTimer =
-			clearTimerOption ??
-			((handle) => {
-				clearTimeout(handle as ReturnType<typeof setTimeout>)
-			})
+			clearTimerOption !== undefined
+				? (handle) => clearTimerOption.call(options, handle)
+				: (handle) => {
+						clearTimeout(handle as ReturnType<typeof setTimeout>)
+					}
 	}
 
 	get hasPendingPairing(): boolean {

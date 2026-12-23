@@ -120,11 +120,14 @@ export declare class NotificationsService implements DomainService {
      * undefined when the candidate is unusable.
      */
     /**
-     * One reachout-timelock push attempt: true when it
-     * emitted the parsed state. The payload sits under
-     * data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the same
-     * envelope the capping push uses; an unusable payload
-     * emits nothing (never a fabricated state).
+     * One reachout-timelock push attempt: 'stated' when it
+     * emitted a payload carrying an is_active fact,
+     * 'fact-less' when the payload parsed but stated no
+     * is_active boolean (the caller emits the inactive
+     * fallback only if no stated update wins, HB-856
+     * addendum 4), undefined when unusable. The payload
+     * sits under data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the
+     * same envelope the capping push uses.
      */
     private emitMexReachoutUpdate;
     private emitMexCappingUpdate;

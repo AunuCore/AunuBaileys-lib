@@ -787,7 +787,24 @@ const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'groups/i
             catch {
                 throw new errors_js_1.KernelError(errorCode, 'approval request entry attributes could not be read', {});
             }
+            // HB-982 addendum 204 (fix1760): the jid is the
+            // record's identity, not an optional attribute —
+            // read it directly, ahead of the budgeted
+            // enumeration, under the same value judgement, so
+            // attribute order (64 valid attrs, or 512 blank
+            // ones, ahead of the jid) cannot drop the
+            // requester the server stated. The caps below
+            // then bound only the optional attributes; the
+            // enumeration skips the jid it already copied.
             try {
+                const jidValue = attrsRecord['jid'];
+                if (typeof jidValue === 'string' &&
+                    jidValue.length <= MAX_APPROVAL_ATTR_VALUE_CHARS &&
+                    !(0, safe_render_js_1.hasLoneSurrogate)(jidValue) &&
+                    !DISPLAY_TEXT_FORBIDDEN.test(jidValue) &&
+                    jidValue.trim().length > 0) {
+                    record['jid'] = jidValue;
+                }
                 for (const name in attrsRecord) {
                     attrsExamined += 1;
                     if (attrsExamined > MAX_APPROVAL_ATTRS_PER_ENTRY * 8 || copied >= MAX_APPROVAL_ATTRS_PER_ENTRY) {
@@ -805,7 +822,7 @@ const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'groups/i
                     // the request vanished silently. The
                     // key never lands, so it is skipped
                     // before the copy.
-                    if (name === '__proto__') {
+                    if (name === '__proto__' || name === 'jid') {
                         continue;
                     }
                     const value = attrsRecord[name];
@@ -1280,60 +1297,30 @@ const parseGroupEncryptionKey = (node) => {
         key: keyBytes
     };
 };
-/**
- * HB-609 addendum 63: the first child of a tag used to win
- * unconditionally, so a blank or broken first candidate
- * shadowed the valid field behind it. Candidate children
- * of one field node are tried in order until one is
- * usable; the scan of any one candidate's children is
- * bounded like every other wire scan in this parser.
- */
-const MAX_FIELD_CANDIDATE_CHILDREN = 1024;
-const fieldChildrenNamed = (node, tag, budget) => {
-    const children = [];
+const firstUsableFieldChild = (node, tag, budget, judge) => {
     for (const entry of (0, iq_js_1.iterateChildren)(node)) {
         budget.remaining -= 1;
         if (budget.remaining < 0) {
             break;
         }
         if (entry.tag === tag) {
-            children.push(entry.node);
-            if (children.length >= MAX_FIELD_CANDIDATE_CHILDREN) {
-                break;
+            const usable = judge(entry.node);
+            if (usable !== undefined) {
+                return usable;
             }
-        }
-    }
-    return children;
-};
-/** The first usable (non-blank) body text a description candidate states, if any. */
-const usableDescriptionBodyOf = (descNode, budget) => {
-    for (const body of fieldChildrenNamed(descNode, 'body', budget)) {
-        const text = nonBlankText((0, iq_js_1.textOf)(body));
-        if (text !== undefined) {
-            return text;
         }
     }
     return undefined;
 };
+/** The first usable (non-blank) body text a description candidate states, if any. */
+const usableDescriptionBodyOf = (descNode, budget) => firstUsableFieldChild(descNode, 'body', budget, (body) => nonBlankText((0, iq_js_1.textOf)(body)));
 /** The key material an encryption_keys candidate states: the first usable group key, plus the first usable membership form key beside it. */
 const usableEncryptionKeysOf = (node, budget) => {
-    let groupEncryptionKey;
-    for (const child of fieldChildrenNamed(node, 'group_encryption_key', budget)) {
-        groupEncryptionKey = parseGroupEncryptionKey(child);
-        if (groupEncryptionKey !== undefined) {
-            break;
-        }
-    }
+    const groupEncryptionKey = firstUsableFieldChild(node, 'group_encryption_key', budget, parseGroupEncryptionKey);
     if (groupEncryptionKey === undefined) {
         return undefined;
     }
-    let membershipFormKey;
-    for (const child of fieldChildrenNamed(node, 'membership_form_key', budget)) {
-        membershipFormKey = parseGroupEncryptionKey(child);
-        if (membershipFormKey !== undefined) {
-            break;
-        }
-    }
+    const membershipFormKey = firstUsableFieldChild(node, 'membership_form_key', budget, parseGroupEncryptionKey);
     return {
         groupEncryptionKey,
         ...(membershipFormKey !== undefined ? { membershipFormKey } : {})
@@ -1991,6 +1978,13 @@ examinedBudget) => {
     if (seenParticipantCount > participants.length) {
         rosterTruncated = true;
     }
+    // fix1754: surface the truncation on the record itself
+    // (only when truncated), so every return path — single
+    // read, bulk, emit — carries the partial-roster signal
+    // the cache withholding already acted on.
+    if (rosterTruncated) {
+        metadata.rosterTruncated = true;
+    }
     return { metadata, rosterTruncated };
 };
 exports.parseGroupNodeWithTruncation = parseGroupNodeWithTruncation;
@@ -2198,6 +2192,12 @@ class GroupsService {
     metadataCacheBytesTotal = 0;
     metadataCacheBytes;
     metadataInFlight = new Map();
+    // HB-795 addendum 128 (fix1787): flights actually
+    // running, not distinct ids in the map — repeated
+    // fresh fetches for one id each departed as a new
+    // query while the map stayed size 1, bypassing the
+    // in-flight cap entirely.
+    metadataFlightsRunning = 0;
     /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
     metadataFetchTicket = new Map();
     /**
@@ -3540,13 +3540,17 @@ class GroupsService {
         }
         // HB-795 addendum 59: a new distinct id above the
         // written in-flight cap refuses structurally
-        // instead of departing.
-        if (!this.metadataInFlight.has(key) && this.metadataInFlight.size >= MAX_METADATA_IN_FLIGHT) {
+        // instead of departing. HB-795 addendum 128
+        // (fix1787): the cap counts flights running, so a
+        // fresh fetch replacing its own id's flight is
+        // admitted only while the total stays under it.
+        if (this.metadataFlightsRunning >= MAX_METADATA_IN_FLIGHT) {
             throw new errors_js_1.KernelError('service/invalid-request', 'too many group metadata fetches are already in flight', {
-                inFlight: this.metadataInFlight.size,
+                inFlight: this.metadataFlightsRunning,
                 limit: MAX_METADATA_IN_FLIGHT
             });
         }
+        this.metadataFlightsRunning += 1;
         // HB-795: only the newest fetch for a key may write the cache.
         // A fetch that resolves after a fresher one started keeps its
         // own result for its caller but must not overwrite fresher
@@ -3583,11 +3587,13 @@ class GroupsService {
         // fetch, so replacing it here cannot strand the fresh one.
         this.metadataInFlight.set(key, fetch);
         void fetch.then(() => {
+            this.metadataFlightsRunning -= 1;
             if (this.metadataInFlight.get(key) === fetch)
                 this.metadataInFlight.delete(key);
             if (this.metadataFetchTicket.get(key) === ticket)
                 this.metadataFetchTicket.delete(key);
         }, () => {
+            this.metadataFlightsRunning -= 1;
             if (this.metadataInFlight.get(key) === fetch)
                 this.metadataInFlight.delete(key);
             if (this.metadataFetchTicket.get(key) === ticket)
@@ -5251,6 +5257,12 @@ class GroupsService {
         // re-caches only when the combined roster is whole.
         const rosterTruncatedById = new Map();
         let participantBudget = MAX_TOTAL_PARTICIPANTS;
+        // HB-982 addendum 213 (fix1824): the examined budget
+        // spans every candidate container — it used to reset
+        // per container, so N junk containers forced
+        // N x (MAX_PARTICIPATING_EXAMINE + 1) reads in one
+        // answer while every other budget was already shared.
+        let groupsExamined = 0;
         let groupsParsed = 0;
         let sawGroupElement = false;
         let lastCandidateComplete = false;
@@ -5286,7 +5298,6 @@ class GroupsService {
             // parsed groups — capping the raw scan first let 2048
             // malformed entries shadow a valid group behind them. A
             // separate examined budget bounds the scan.
-            let groupsExamined = 0;
             let candidateComplete = true;
             for (const { tag: groupTag, node: groupNode } of (0, iq_js_1.iterateChildren)(groupsNode)) {
                 // HB-982 addendum 108: junk-tag children

@@ -196,9 +196,10 @@ const declaredBound = (port) => port.registrationOptions.find((r) => r.tag === '
 test('the declared settle bound counts the requeue pass', () => {
 	const { port, service } = makeRig()
 	try {
-		// Two pipeline passes (156 units each) plus one
-		// watchdog wait.
-		assert.equal(declaredBound(port), LOCK_MS * 313)
+		// Two pipeline passes (188 units each: 16 candidates
+		// x 11 bounded waits + 12 stage units; fix1768 widened
+		// the fallback slot set) plus one watchdog wait.
+		assert.equal(declaredBound(port), LOCK_MS * 377)
 	} finally {
 		service.dispose()
 	}

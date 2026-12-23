@@ -1464,7 +1464,19 @@ const fFixedBytes = (fields, field, wire) => {
 const fAllBytes = (fields, field) => fields.filter((entry) => entry.field === field && entry.wire === 2 && entry.bytes !== undefined).map((entry) => entry.bytes);
 const fString = (fields, field) => {
     const bytes = fBytes(fields, field);
-    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+    if (bytes === undefined) {
+        return undefined;
+    }
+    const decoded = new TextDecoder().decode(bytes);
+    // HB-982 addendum 202 (fix1745): the encoder's
+    // per-field string cap binds at parse too — a
+    // 300.000-char field inside the total proto cap used
+    // to parse, commit, and then refuse every relay. An
+    // over-cap string reads as absent (the fix1361 shape):
+    // a required field then takes its ghost refusal
+    // below, an optional field degrades to absent, and no
+    // committed record carries a string the relay refuses.
+    return decoded.length <= MAX_CONTENT_STRING_LENGTH ? decoded : undefined;
 };
 const fNum = (fields, field) => {
     const entry = lastFieldOfWire(fields, field, 0);
@@ -2850,7 +2862,10 @@ const parseMessageAssociationBytes = (bytes) => {
     catch {
         return undefined;
     }
-    if (parent.chat.length === 0 || parent.id.length === 0 || !isDigitChatAddress(parent.chat)) {
+    // HB-609 addendum 151 (fix1744): the association's
+    // parent key takes the complete-key judgement — a
+    // malformed participant used to ride through unchecked.
+    if (!isCompleteMessageKey(parent)) {
         return undefined;
     }
     const record = { associationType, parentMessageKey: parent };
@@ -6653,6 +6668,12 @@ const parseCore = (fields, depth = 0) => {
     if (contact !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(contact);
         const card = { displayName: fString(inner, 1) ?? '', vcard: fString(inner, 16) ?? '' };
+        // HB-609 addendum 151 (fix1744): a card missing its
+        // required name or vcard is a ghost the encoder
+        // refuses — refuse it here instead of committing it.
+        if (card.displayName.length === 0 || card.vcard.length === 0) {
+            fail('unknown-shape', 'contact message carried no complete contact card');
+        }
         const parsed = { list: [card] };
         applyCtx(parsed, parseContextInfo(fBytes(inner, 17), depth));
         result.content = { contacts: parsed };
@@ -6859,8 +6880,16 @@ const parseCore = (fields, depth = 0) => {
         const inner = (0, proto_js_1.readProtoFields)(protocol);
         const type = fNum(inner, 2) ?? 0;
         const keyBytes = fBytes(inner, 1);
-        if (type === 0 && keyBytes !== undefined) {
-            result.content = { delete: { key: parseMessageKey(keyBytes) } };
+        if (type === 0) {
+            // HB-609 addendum 151 (fix1744): a delete naming
+            // no complete target key is a ghost shape, like
+            // the pin arm — never a committed record pointing
+            // at the empty key.
+            const deleteKey = keyBytes === undefined ? undefined : parseMessageKey(keyBytes);
+            if (deleteKey === undefined || !isCompleteMessageKey(deleteKey)) {
+                fail('unknown-shape', 'protocol message type 0 (delete) carried no complete target key');
+            }
+            result.content = { delete: { key: deleteKey } };
             return result;
         }
         if (type === 11) {
@@ -7050,7 +7079,7 @@ const parseCore = (fields, depth = 0) => {
             // like the type 30 arm below.
             const keyBytes = fBytes(inner, 1);
             const key = keyBytes === undefined ? undefined : parseMessageKey(keyBytes);
-            if (key === undefined || key.chat.length === 0 || key.id.length === 0) {
+            if (key === undefined || !isCompleteMessageKey(key)) {
                 fail('unknown-shape', 'protocol message type 25 (status mention) carried no complete status key');
             }
             result.content = { statusMention: { key: key } };
@@ -7087,6 +7116,12 @@ const parseCore = (fields, depth = 0) => {
             const card = (0, proto_js_1.readProtoFields)(cardBytes);
             const displayName = fString(card, 1) ?? '';
             const vcard = fString(card, 16) ?? '';
+            // fix1744: a ghost card (no name or no vcard)
+            // drops like a ghost list row; a list left with
+            // no sound card refuses below.
+            if (displayName.length === 0 || vcard.length === 0) {
+                continue;
+            }
             const cardKey = JSON.stringify([displayName, vcard]);
             if (seenCards.has(cardKey)) {
                 continue;
@@ -7094,6 +7129,9 @@ const parseCore = (fields, depth = 0) => {
             seenCards.add(cardKey);
             checkCollectionCap(list.length + 1, MAX_CONTACTS, 'invalid-contacts', 'contacts.list');
             list.push({ displayName, vcard });
+        }
+        if (list.length === 0) {
+            fail('unknown-shape', 'contacts message carried no complete contact card');
         }
         const parsed = { list };
         const displayName = fString(inner, 1);
@@ -7244,6 +7282,11 @@ const parseCore = (fields, depth = 0) => {
             groupJid: fString(inner, 1) ?? '',
             inviteCode: fString(inner, 2) ?? ''
         };
+        // fix1744: the invite's required group address and
+        // code take the encoder's domain at parse.
+        if (!isDigitGroupAddress(parsed.groupJid) || parsed.inviteCode.length === 0) {
+            fail('unknown-shape', 'group invite message carried no complete group invite');
+        }
         const inviteExpiration = fEpochSeconds(inner, 3);
         if (inviteExpiration !== undefined) {
             parsed.inviteExpiration = inviteExpiration;
@@ -7264,6 +7307,9 @@ const parseCore = (fields, depth = 0) => {
     if (templateReply !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(templateReply);
         const parsed = { selectedButtonId: fString(inner, 1) ?? '' };
+        if (parsed.selectedButtonId.length === 0) {
+            fail('unknown-shape', 'button reply message carried no selected button id');
+        }
         const displayText = fString(inner, 2);
         if (displayText !== undefined) {
             parsed.displayText = displayText;
@@ -7281,6 +7327,9 @@ const parseCore = (fields, depth = 0) => {
             productId: fString(snapshot, 2) ?? '',
             title: fString(snapshot, 3) ?? ''
         };
+        if (parsed.productId.length === 0 || parsed.title.length === 0) {
+            fail('unknown-shape', 'product message carried no complete product snapshot');
+        }
         const imageBytes = fBytes(snapshot, 1);
         if (imageBytes !== undefined) {
             const imageInner = (0, proto_js_1.readProtoFields)(imageBytes);
@@ -7307,7 +7356,9 @@ const parseCore = (fields, depth = 0) => {
             parsed.url = url;
         }
         const businessOwnerJid = fString(inner, 2);
-        if (businessOwnerJid !== undefined) {
+        // fix1744: an optional owner outside the user-address
+        // domain degrades to absent, never a ghost fact.
+        if (businessOwnerJid !== undefined && (0, exports.isDigitUserAddress)(businessOwnerJid)) {
             parsed.businessOwnerJid = businessOwnerJid;
         }
         const body = fString(inner, 5);
@@ -7411,6 +7462,9 @@ const parseCore = (fields, depth = 0) => {
         if (description !== undefined) {
             parsed.description = description;
         }
+        if (parsed.selectedRowId.length === 0) {
+            fail('unknown-shape', 'list reply message carried no selected row id');
+        }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 4), depth));
         result.content = { listReply: parsed };
         return result;
@@ -7460,6 +7514,9 @@ const parseCore = (fields, depth = 0) => {
     if (buttonsResponse !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(buttonsResponse);
         const parsed = { selectedButtonId: fString(inner, 1) ?? '' };
+        if (parsed.selectedButtonId.length === 0) {
+            fail('unknown-shape', 'button reply message carried no selected button id');
+        }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth));
         result.content = { buttonReply: parsed };
         return result;
@@ -7525,6 +7582,11 @@ const parseCore = (fields, depth = 0) => {
             key: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' },
             text: fString(inner, 2) ?? ''
         };
+        // fix1744: a reaction naming no complete target, or
+        // carrying no reaction text, is a ghost record.
+        if (!isCompleteMessageKey(parsed.key) || parsed.text.length === 0) {
+            fail('unknown-shape', 'reaction message carried no complete target key and reaction text');
+        }
         const senderTimestampMs = fTimestampMs(inner, 4);
         if (senderTimestampMs !== undefined) {
             parsed.senderTimestampMs = senderTimestampMs;
@@ -7603,6 +7665,13 @@ const parseCore = (fields, depth = 0) => {
             encPayload: fBytes(vote, 1) ?? new Uint8Array(0),
             encIv: fBytes(vote, 2) ?? new Uint8Array(0)
         };
+        // fix1744: a vote naming no complete poll key, or
+        // missing its encrypted payload/IV, is a ghost — the
+        // empty bytes were fabricated here and entered the
+        // vote decryption surface as a real vote.
+        if (!isCompleteMessageKey(parsed.pollKey) || parsed.encPayload.length === 0 || parsed.encIv.length === 0) {
+            fail('unknown-shape', 'poll vote message carried no complete poll key, payload and IV');
+        }
         const senderTimestampMs = fTimestampMs(inner, 4);
         if (senderTimestampMs !== undefined) {
             parsed.senderTimestampMs = senderTimestampMs;
@@ -7697,6 +7766,9 @@ const parseCore = (fields, depth = 0) => {
             name: fString(inner, 3) ?? '',
             startTime: fTimestampMs(inner, 7) ?? 0
         };
+        if (parsed.name.length === 0) {
+            fail('unknown-shape', 'event message carried no event name');
+        }
         const description = fString(inner, 4);
         if (description !== undefined) {
             parsed.description = description;
@@ -7760,12 +7832,15 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {
             targetMessageKey: keyBytes !== undefined ? parseMessageKey(keyBytes) : { chat: '', id: '' }
         };
+        if (!isCompleteMessageKey(parsed.targetMessageKey)) {
+            fail('unknown-shape', 'secret-encrypted message carried no complete target key');
+        }
         const encPayload = fBytes(inner, 2);
-        if (encPayload !== undefined) {
+        if (encPayload !== undefined && encPayload.length > 0) {
             parsed.encPayload = encPayload;
         }
         const encIv = fBytes(inner, 3);
-        if (encIv !== undefined) {
+        if (encIv !== undefined && encIv.length > 0) {
             parsed.encIv = encIv;
         }
         const secretEncType = fNum(inner, 4);
@@ -7882,6 +7957,9 @@ const parseCore = (fields, depth = 0) => {
             publisher: fString(inner, 3) ?? '',
             stickers: parsedStickers
         };
+        if (parsed.stickerPackId.length === 0 || parsed.name.length === 0 || parsed.publisher.length === 0 || parsedStickers.length === 0) {
+            fail('unknown-shape', 'sticker pack message carried no complete sticker pack');
+        }
         // HB-974 addendum 64 / HB-982 addendum 152 /
         // HB-1018 addendum 110: the parse normalises the
         // pack's blob facts to the encoder's domains — an
@@ -7980,6 +8058,9 @@ const parseCore = (fields, depth = 0) => {
         for (const voteBytes of voteEntries) {
             const vote = (0, proto_js_1.readProtoFields)(voteBytes);
             const optionName = fString(vote, 1) ?? '';
+            if (optionName.length === 0) {
+                continue;
+            }
             if (seenVoteOptions.has(optionName)) {
                 continue;
             }
@@ -7995,6 +8076,9 @@ const parseCore = (fields, depth = 0) => {
             name: fString(inner, 1) ?? '',
             votes
         };
+        if (parsed.name.length === 0) {
+            fail('unknown-shape', 'poll result message carried no poll name');
+        }
         applyCtx(parsed, parseContextInfo(fBytes(inner, 3), depth));
         result.content = { pollResult: parsed };
         return result;
@@ -8126,8 +8210,11 @@ const parseCore = (fields, depth = 0) => {
     if (splitPaymentUpdate !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(splitPaymentUpdate);
         const parsed = { splitId: fString(inner, 1) ?? '' };
+        if (parsed.splitId.length === 0) {
+            fail('unknown-shape', 'split payment update carried no split id');
+        }
         const participantJid = fString(inner, 2);
-        if (participantJid !== undefined) {
+        if (participantJid !== undefined && isDigitAuthorAddress(participantJid)) {
             parsed.participantJid = participantJid;
         }
         result.content = { splitPaymentUpdate: parsed };
@@ -8274,6 +8361,9 @@ const parseCore = (fields, depth = 0) => {
     if (newsletterAdminInvite !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(newsletterAdminInvite);
         const parsed = { newsletterJid: fString(inner, 1) ?? '' };
+        if (!/^\d{5,20}@newsletter$/.test(parsed.newsletterJid)) {
+            fail('unknown-shape', 'newsletter admin invite carried no newsletter address');
+        }
         const newsletterName = fString(inner, 2);
         if (newsletterName !== undefined) {
             parsed.newsletterName = newsletterName;
@@ -8304,11 +8394,17 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {};
         const responseKeyBytes = fBytes(inner, 1);
         if (responseKeyBytes !== undefined) {
-            parsed.responseMessageKey = parseMessageKey(responseKeyBytes);
+            const responseKey = parseMessageKey(responseKeyBytes);
+            if (isCompleteMessageKey(responseKey)) {
+                parsed.responseMessageKey = responseKey;
+            }
         }
         const originalKeyBytes = fBytes(inner, 2);
         if (originalKeyBytes !== undefined) {
-            parsed.originalMessageKey = parseMessageKey(originalKeyBytes);
+            const originalKey = parseMessageKey(originalKeyBytes);
+            if (isCompleteMessageKey(originalKey)) {
+                parsed.originalMessageKey = originalKey;
+            }
         }
         // HB-1022 addendum 5: type is a recorded enum
         // (0..4) — a wire value outside it reads as
@@ -8343,7 +8439,10 @@ const parseCore = (fields, depth = 0) => {
         }
         const originalStatusIdBytes = fBytes(inner, 4);
         if (originalStatusIdBytes !== undefined) {
-            parsed.originalStatusId = parseMessageKey(originalStatusIdBytes);
+            const originalStatusId = parseMessageKey(originalStatusIdBytes);
+            if (isCompleteMessageKey(originalStatusId)) {
+                parsed.originalStatusId = originalStatusId;
+            }
         }
         result.content = { statusQuoted: parsed };
         return result;
@@ -8354,7 +8453,10 @@ const parseCore = (fields, depth = 0) => {
         const parsed = {};
         const keyBytes = fBytes(inner, 1);
         if (keyBytes !== undefined) {
-            parsed.key = parseMessageKey(keyBytes);
+            const interactionKey = parseMessageKey(keyBytes);
+            if (isCompleteMessageKey(interactionKey)) {
+                parsed.key = interactionKey;
+            }
         }
         const stickerKey = fString(inner, 2);
         if (stickerKey !== undefined) {
@@ -8375,6 +8477,9 @@ const parseCore = (fields, depth = 0) => {
     if (newsletterFollowerInvite !== undefined) {
         const inner = (0, proto_js_1.readProtoFields)(newsletterFollowerInvite);
         const parsed = { newsletterJid: fString(inner, 1) ?? '' };
+        if (!/^\d{5,20}@newsletter$/.test(parsed.newsletterJid)) {
+            fail('unknown-shape', 'newsletter follower invite carried no newsletter address');
+        }
         const newsletterName = fString(inner, 2);
         if (newsletterName !== undefined) {
             parsed.newsletterName = newsletterName;

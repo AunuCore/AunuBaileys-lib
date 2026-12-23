@@ -4185,7 +4185,10 @@ export class EngineSignalProvider implements SignalProvider {
 				received: typeof onStoreFailure
 			})
 		}
-		this.onStoreFailure = onStoreFailure
+		// HB-775 addendum 8 (fix1804): bind the seam to the
+		// options object it was read from — a method hook
+		// keeping its counter on `this` wrote to the provider.
+		this.onStoreFailure = onStoreFailure?.bind(options)
 	}
 
 	/**
@@ -7379,6 +7382,15 @@ export class EngineSignalProvider implements SignalProvider {
 				throw new SignalError('invalid-record', 'rememberMessageSecret: expiresAtMs must be a positive epoch-millisecond integer within the epoch-ms domain when present')
 			}
 
+			// HB-795 addendum 125 (fix1755): an already-expired
+			// secret is a no-op, not a save — inserting the dead
+			// record at the store cap evicted a live secret for
+			// a record no load would ever hand back. A stale
+			// stamp must not fail the message path either.
+			if (expiresAtMs !== undefined && expiresAtMs <= Date.now()) {
+				return
+			}
+
 			try {
 				await save.call(this.store, validChatId, validMessageId, validSecret, expiresAtMs)
 			} catch (err) {
@@ -7493,6 +7505,12 @@ export class EngineSignalProvider implements SignalProvider {
 			const prefix = `${validChatId}:`
 			let removed = 0
 			let examined = 0
+			// HB-795 addendum 126 (fix1756): dedupe composite
+			// ids under the same examined budget — a host
+			// enumeration repeating one id removed it thousands
+			// of times and reported a `removed` count far past
+			// the records that existed.
+			const seenIds = new Set<string>()
 			try {
 				for (const id of rawIds as unknown[]) {
 					examined += 1
@@ -7515,13 +7533,24 @@ export class EngineSignalProvider implements SignalProvider {
 						throw new SignalError('corrupt-message-secret', 'the store returned a non-string message-secret id')
 					}
 
+					if (seenIds.has(id)) continue
+					seenIds.add(id)
 					if (!id.startsWith(prefix)) continue
 					const messageId = id.slice(prefix.length)
-					// A remainder carrying ':' names another
-					// chat's composite id (stored by a
-					// permissive host store), never this
-					// chat's record — leave it standing.
-					if (messageId.length === 0 || messageId.includes(':')) continue
+					// A remainder outside the message-secret id
+					// domain — carrying ':' (another chat's
+					// composite id), empty, oversize, or with
+					// forbidden characters — names no record
+					// this chat could hold. Leave it standing:
+					// forwarding it to the bundled store's
+					// remove refused structured and wedged the
+					// purge ahead of every valid id behind it
+					// (HB-795 addendum 126, fix1756).
+					try {
+						reqMessageSecretId(messageId, 'purgeMessageSecretsForChat: messageId')
+					} catch {
+						continue
+					}
 					try {
 						await remove.call(this.store, validChatId, messageId)
 					} catch (err) {
@@ -7831,7 +7860,10 @@ export class EngineSignalProvider implements SignalProvider {
 			// rebuilt session's chains are new ratchet keys, so
 			// the mirror starts empty with it.
 			this.tombstoneMapFor(address).clear()
-			this.tombstonesHydrated.add(address)
+			// HB-627 addendum 37 (fix1785): the capped mark, not
+			// a direct add — the direct add bypassed the
+			// 1,000-address hydrated budget entirely.
+			this.markTombstonesHydrated(address)
 			void this.persistSessionPruneTombstones(address).catch(() => undefined)
 		} catch (err) {
 			if (isSignalError(err)) throw err
@@ -8971,6 +9003,11 @@ export class EngineSignalProvider implements SignalProvider {
 			].join(':')
 			const cachedVerdict = this.archivedTrialRefusals.get(archivedTrialCacheKey)
 			if (cachedVerdict !== undefined) {
+				// HB-1090 addendum 6 (fix1818): refresh recency on
+				// a hit — FIFO eviction let filler stanzas evict a
+				// hot entry and the repeat paid the trial fill again.
+				this.archivedTrialRefusals.delete(archivedTrialCacheKey)
+				this.archivedTrialRefusals.set(archivedTrialCacheKey, cachedVerdict)
 				// HB-1090 addendum 4: a memoised strike
 				// (decrypt-failed) answers with its own
 				// verdict, not the content verdict's text.
@@ -9029,6 +9066,10 @@ export class EngineSignalProvider implements SignalProvider {
 				].join(':')
 				const cachedVerdict = this.archivedTrialRefusals.get(archivedTrialCacheKey)
 				if (cachedVerdict !== undefined) {
+					// HB-1090 addendum 6 (fix1818): recency on a hit,
+					// like the msg arm above.
+					this.archivedTrialRefusals.delete(archivedTrialCacheKey)
+					this.archivedTrialRefusals.set(archivedTrialCacheKey, cachedVerdict)
 					throw new SignalError(cachedVerdict, 'decryptFromPeer: pre-key message fails its inner MAC before any session is stored', { peerId })
 				}
 			}
@@ -12295,6 +12336,11 @@ export class EngineSignalProvider implements SignalProvider {
 		// cycle re-walked forever.
 		refusals.delete(memoKey)
 		refusals.add(memoKey)
+		// HB-1048 addendum 14 (fix1786): refresh the OUTER
+		// map too — a hot state key stayed oldest there and
+		// 1,000 other state keys evicted its whole memo.
+		this.distributionRefusals.delete(stateKey)
+		this.distributionRefusals.set(stateKey, refusals)
 		return true
 	}
 
@@ -12403,6 +12449,9 @@ export class EngineSignalProvider implements SignalProvider {
 
 		walks.delete(bestKey as string)
 		walks.set(bestKey as string, entry)
+		// HB-1048 addendum 14 (fix1786): outer recency too.
+		this.distributionWalks.delete(stateKey)
+		this.distributionWalks.set(stateKey, walks)
 		return {
 			iteration: bestIteration,
 			chainKey: new Uint8Array(entry.chainKey),
@@ -12452,6 +12501,12 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 			refusals = new Set<string>()
 			this.distributionRefusals.set(stateKey, refusals)
+		} else {
+			// HB-1048 addendum 14 (fix1786): noting another
+			// refusal for a known state key is a use — refresh
+			// its outer recency like a hit.
+			this.distributionRefusals.delete(stateKey)
+			this.distributionRefusals.set(stateKey, refusals)
 		}
 		refusals.add(memoKey)
 		while (refusals.size > MAX_DISTRIBUTION_REFUSALS_PER_STATE_KEY) {
@@ -12477,6 +12532,11 @@ export class EngineSignalProvider implements SignalProvider {
 			// (see distributionRefusalMemoHit).
 			walksBefore?.delete(walkKey)
 			walksBefore?.set(walkKey, cached)
+			// HB-1048 addendum 14 (fix1786): outer recency too.
+			if (walksBefore !== undefined) {
+				this.distributionWalks.delete(stateKey)
+				this.distributionWalks.set(stateKey, walksBefore)
+			}
 			return new Uint8Array(cached.chainKey)
 		}
 
@@ -12535,6 +12595,11 @@ export class EngineSignalProvider implements SignalProvider {
 				if (!oldest.done) this.distributionWalks.delete(oldest.value)
 			}
 			walks = new Map()
+			this.distributionWalks.set(stateKey, walks)
+		} else {
+			// HB-1048 addendum 14 (fix1786): outer recency on
+			// a note for a known state key, like the memo.
+			this.distributionWalks.delete(stateKey)
 			this.distributionWalks.set(stateKey, walks)
 		}
 		// HB-1048 addendum 12: a verification walk caches
@@ -12838,6 +12903,11 @@ export class EngineSignalProvider implements SignalProvider {
 				const hitWalks = this.distributionWalks.get(refusalStateKey)
 				hitWalks?.delete(walkKey)
 				hitWalks?.set(walkKey, cachedWalk)
+				// HB-1048 addendum 14 (fix1786): outer recency too.
+				if (hitWalks !== undefined) {
+					this.distributionWalks.delete(refusalStateKey)
+					this.distributionWalks.set(refusalStateKey, hitWalks)
+				}
 				chainKey = new Uint8Array(cachedWalk.chainKey)
 				derivedSkipped = cachedWalk.derivedSkipped.map((entry) => ({ iteration: entry.iteration, messageKey: new Uint8Array(entry.messageKey) }))
 			} else {
@@ -12915,6 +12985,11 @@ export class EngineSignalProvider implements SignalProvider {
 					}
 					walks = new Map()
 					this.distributionWalks.set(refusalStateKey, walks)
+				} else {
+					// HB-1048 addendum 14 (fix1786): outer recency on
+					// a note for a known state key, like the memo.
+					this.distributionWalks.delete(refusalStateKey)
+					this.distributionWalks.set(refusalStateKey, walks)
 				}
 				this.noteDistributionWalkRung(refusalStateKey, existing.chainKey, existing.iteration, state.iteration, chainKey)
 				walks.set(walkKey, {
@@ -12943,6 +13018,11 @@ export class EngineSignalProvider implements SignalProvider {
 						if (!oldest.done) this.distributionRefusals.delete(oldest.value)
 					}
 					refusals = new Set<string>()
+					this.distributionRefusals.set(refusalStateKey, refusals)
+				} else {
+					// HB-1048 addendum 14 (fix1786): outer recency on
+					// a note for a known state key, like the memo.
+					this.distributionRefusals.delete(refusalStateKey)
 					this.distributionRefusals.set(refusalStateKey, refusals)
 				}
 				refusals.add(refusalKey)
@@ -13752,7 +13832,21 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 			this.retiredHydrated.add(stateKey)
 		}
-		return this.retiredSenderKeyIds.get(stateKey) ?? []
+		// HB-1046 addendum 11 (fix1820): refresh recency on a
+		// hit, map and hydrated set alike — a hot state key
+		// stayed oldest in both and the next retirement
+		// evicted its list (on a slotless store, the only
+		// copy of the retirement record).
+		const retiredIds = this.retiredSenderKeyIds.get(stateKey)
+		if (retiredIds !== undefined) {
+			this.retiredSenderKeyIds.delete(stateKey)
+			this.retiredSenderKeyIds.set(stateKey, retiredIds)
+		}
+		if (this.retiredHydrated.has(stateKey)) {
+			this.retiredHydrated.delete(stateKey)
+			this.retiredHydrated.add(stateKey)
+		}
+		return retiredIds ?? []
 	}
 
 	/** Remember a replaced sender-key id so a stale copy of its distribution is rejected later (HB-695). */
@@ -13958,6 +14052,24 @@ export class EngineSignalProvider implements SignalProvider {
 		if (existing !== undefined) {
 			existing.dirty = true
 			return existing.running
+		}
+
+		// HB-627 addendum 37 (fix1785): bound the in-flight
+		// persists themselves. A hung store slot kept every
+		// fire-and-forget persist (resetPeer completes while
+		// its persist hangs) in this map forever, and each
+		// hung entry also pinned its tombstone map against
+		// the address cap — all three collections grew
+		// without bound. Past the address budget the new
+		// persist is skipped with a seam; the map stays
+		// in-memory and evictable.
+		if (this.tombstonePersists.size >= 1_000) {
+			this.noteStoreFailure(
+				new SignalError('store-failed', 'session prune tombstone persist skipped: too many in-flight persists', {
+					address
+				})
+			)
+			return Promise.resolve()
 		}
 
 		const entry: { running: Promise<void>; dirty: boolean } = {
@@ -14295,6 +14407,11 @@ export class EngineSignalProvider implements SignalProvider {
 		// return — the silence addendum 34 claimed to
 		// remove was still there. The seam notes again.
 		if (this.tombstoneLoadFailuresNoted.has(address)) {
+			// HB-627 addendum 38 (fix1821): refresh recency on a
+			// hit — FIFO eviction re-seamed the same failure
+			// episode after 1,000 other failing addresses.
+			this.tombstoneLoadFailuresNoted.delete(address)
+			this.tombstoneLoadFailuresNoted.add(address)
 			return
 		}
 
@@ -14870,6 +14987,11 @@ export class EngineSignalProvider implements SignalProvider {
 						.digest('hex')
 				].join(':')
 				if (this.groupRefillRefusals.has(groupRefillCacheKey)) {
+					// HB-1090 addendum 7 (fix1819): refresh recency on
+					// a hit — filler envelopes evicted a hot entry and
+					// the repeat paid the chain fill again.
+					this.groupRefillRefusals.delete(groupRefillCacheKey)
+					this.groupRefillRefusals.set(groupRefillCacheKey, true)
 					throw new SignalError('invalid-ciphertext', 'group ciphertext does not decrypt under the derived message key', {
 						groupId: group,
 						senderId

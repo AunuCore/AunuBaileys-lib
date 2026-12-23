@@ -114,7 +114,7 @@ export declare class PairingMachine {
      * pairingState listener has already switched the machine back
      * to the scan channel (HB-609 addendum 120).
      */
-    chargeChallengeReissue(kind: 'qr' | 'code'): void;
+    chargeChallengeReissue(kind: 'qr' | 'code', observedNow?: number): void;
     /**
      * Refund the most recent charge on the named channel: the
      * budget counts emissions, so an issuance the server

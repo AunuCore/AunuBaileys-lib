@@ -96,6 +96,16 @@ export interface GroupMetadata {
     /** HB-1078: the owner's PN / username forms (`creator_pn` / `creator_username`), when stated. */
     ownerPn?: string;
     ownerUsername?: string;
+    /**
+     * HB-897 addendum 21 (fix1754): present (true) only when
+     * the roster read was truncated by the examined budget
+     * or the storage cap, so `participants` is a partial
+     * roster — a junk prefix ahead of the participants used
+     * to answer participants=[] size=0 indistinguishable
+     * from a genuinely empty group. Absent means the roster
+     * is the whole stated roster.
+     */
+    rosterTruncated?: boolean;
 }
 export interface ParticipantOutcome {
     jid: string;
@@ -192,6 +202,7 @@ export declare class GroupsService implements DomainService {
     private metadataCacheBytesTotal;
     private readonly metadataCacheBytes;
     private readonly metadataInFlight;
+    private metadataFlightsRunning;
     /** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
     private readonly metadataFetchTicket;
     /**

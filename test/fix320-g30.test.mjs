@@ -621,7 +621,11 @@ test('hb982-add84-recv-key-caps: an overlong edit target id never reaches the st
 	s.port.inject(encNode({ from: PEER, id: 'E1' }))
 	await settle()
 	assert.ok(lookups.every((length) => length <= 1024), `no lookup carries the overlong id (saw ${lookups.join(',')})`)
-	assert.ok(failCodes(s.ev).includes('messages/edit-unknown-original'), 'the overlong target is an unknown original')
+	// Batch 3.1.1 amendment (fix1744): an incomplete target key
+	// now refuses at parse (content/unknown-shape) before any
+	// store lookup, instead of edit-unknown-original.
+	assert.ok(failCodes(s.ev).includes('content/unknown-shape'), 'the overlong target refuses at parse')
+	assert.deepEqual(lookups, [], 'no store lookup ran')
 	s.service.dispose()
 })
 

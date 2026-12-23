@@ -702,6 +702,14 @@ export class TransportCipher {
         }
         this.sendKey = Buffer.from(intrinsicSubarray(sendKey, 0, intrinsicByteLength(sendKey)));
         this.recvKey = Buffer.from(intrinsicSubarray(recvKey, 0, intrinsicByteLength(recvKey)));
+        // fix1782 (HB-975 addendum 94): equal direction keys share
+        // one GCM keystream at counter 0 in both directions — the
+        // XOR of two ciphertexts is the XOR of the plaintexts and
+        // nonce reuse exposes the auth key. Refuse the collapse at
+        // this public boundary, like the role-collapse refusals.
+        if (this.sendKey.equals(this.recvKey)) {
+            throw new SessionError('bad-counter', 'transport cipher send and receive keys must differ');
+        }
         // The `= {}` default only covers undefined: a null (or
         // otherwise non-object) counters value from a JS host would
         // dereference into a raw TypeError here (sweep fix, session).

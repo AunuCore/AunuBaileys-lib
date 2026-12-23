@@ -103,16 +103,25 @@ const settleAgainstBound = async (h, stanza) => {
 	}
 }
 
+// Fixture amended for fix1839 (HB-609 addendum 155):
+// identical enc copies (same type + bytes + hidden mark)
+// now dedupe before the attempt cap, so the original
+// 16 identical bodies collapsed to a single attempted
+// candidate and the slow-walk bound was no longer
+// exercised. Each candidate below carries a distinct
+// body, keeping all 16 attempted (and, for the group
+// walk, their alternate-form attempts) so the settle
+// bound is still proven against the full walk budget.
 const peerStanza16 = (id) => ({
 	tag: 'message',
 	attrs: { from: PEER, id, type: 'text' },
-	content: Array.from({ length: 16 }, () => ({ tag: 'enc', attrs: { type: 'msg' }, content: new Uint8Array([9]) }))
+	content: Array.from({ length: 16 }, (_, i) => ({ tag: 'enc', attrs: { type: 'msg' }, content: new Uint8Array([9, i]) }))
 })
 
 const groupStanza16 = (id) => ({
 	tag: 'message',
 	attrs: { from: GROUP, participant: PEER, id, type: 'text' },
-	content: Array.from({ length: 16 }, () => ({ tag: 'enc', attrs: { type: 'skmsg' }, content: new Uint8Array([9]) }))
+	content: Array.from({ length: 16 }, (_, i) => ({ tag: 'enc', attrs: { type: 'skmsg' }, content: new Uint8Array([9, i]) }))
 })
 
 test('fix1473: the declared receive settle bound covers the enc walk budget', async () => {

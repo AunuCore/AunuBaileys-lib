@@ -496,20 +496,24 @@ class ReconnectManagerImpl {
         if (onWaiting !== undefined && !isLiveFunction(onWaiting)) {
             fail('reconnect-invalid-options', 'onWaiting must be a function when present', { onWaiting: typeof onWaiting });
         }
+        // fix1812 (HB-775 addendum 12): every host callback binds to
+        // the host options object — method callbacks used to run
+        // with this internal snapshot as `this`, so their state
+        // accumulated where the host could not see it.
         this.options = {
-            connect,
-            ...(onSocket !== undefined ? { onSocket } : {}),
-            ...(versionProvider !== undefined ? { versionProvider } : {}),
-            ...(onGiveUp !== undefined ? { onGiveUp } : {}),
-            ...(isLoggedOutClose !== undefined ? { isLoggedOutClose } : {}),
+            connect: (info) => connect.call(options, info),
+            ...(onSocket !== undefined ? { onSocket: (socket) => onSocket.call(options, socket) } : {}),
+            ...(versionProvider !== undefined ? { versionProvider: () => versionProvider.call(options) } : {}),
+            ...(onGiveUp !== undefined ? { onGiveUp: (code) => onGiveUp.call(options, code) } : {}),
+            ...(isLoggedOutClose !== undefined ? { isLoggedOutClose: (info) => isLoggedOutClose.call(options, info) } : {}),
             ...(maxAttemptsOption !== undefined ? { maxAttempts: maxAttemptsOption } : {}),
             ...(versionTimeoutMsOption !== undefined ? { versionTimeoutMs: versionTimeoutMsOption } : {}),
             ...(connectTimeoutMsOption !== undefined ? { connectTimeoutMs: connectTimeoutMsOption } : {}),
             ...(endTimeoutMsOption !== undefined ? { endTimeoutMs: endTimeoutMsOption } : {}),
             ...(sleepTimeoutMsOption !== undefined ? { sleepTimeoutMs: sleepTimeoutMsOption } : {}),
-            ...(sleep !== undefined ? { sleep } : {}),
-            ...(onWaiting !== undefined ? { onWaiting } : {}),
-            ...(now !== undefined ? { now } : {})
+            ...(sleep !== undefined ? { sleep: (ms) => sleep.call(options, ms) } : {}),
+            ...(onWaiting !== undefined ? { onWaiting: (info) => onWaiting.call(options, info) } : {}),
+            ...(now !== undefined ? { now: () => now.call(options) } : {})
         };
         this.maxAttempts = sanitizeAttempts(maxAttemptsOption);
         this.versionTimeoutMs = sanitizeTimeoutMs(versionTimeoutMsOption, exports.RECONNECT_VERSION_TIMEOUT_MS, 'versionTimeoutMs');
@@ -1217,7 +1221,15 @@ class ReconnectManagerImpl {
             factor: 2,
             maxMs: exports.RECONNECT_MAX_DELAY_MS
         }), MAX_TIMER_MS);
-        if (!(await this.wait(delay))) {
+        const waited = await this.wait(delay);
+        // fix1780 (HB-698 addendum 60): dispose winning the wait
+        // race stops the loop here — the budget verdict below used
+        // to fire onGiveUp from the disposed generation because
+        // the running/generation check sat after it.
+        if (!this.running || generation !== this.generation) {
+            return false;
+        }
+        if (!waited) {
             // The injected sleep broke the backoff contract (HB-676
             // add. 6): surface it as a give-up instead of letting the
             // loop die silently on the throw or spin hot on a wait

@@ -131,7 +131,11 @@ test('HB-1014 add. 2: clearAll stops when dispose lands mid-flight', async () =>
 	const auth = makeAuthStateFromStore({
 		get: async (key) => entries.get(key),
 		set: async (key, value) => entries.set(key, value),
-		delete: async (key) => entries.delete(key),
+		// Batch 3.1.1 amendment (fix1833): a false delete ack is
+		// a definitive refusal now; the fixture answers void.
+		delete: async (key) => {
+			entries.delete(key)
+		},
 		list: async () => {
 			await gate
 			return [...entries.keys()]
@@ -148,7 +152,9 @@ test('HB-1014 add. 2: clearAll stops when dispose lands mid-flight', async () =>
 	const auth2 = makeAuthStateFromStore({
 		get: async (key) => entries2.get(key),
 		set: async () => undefined,
-		delete: async (key) => entries2.delete(key),
+		delete: async (key) => {
+			entries2.delete(key)
+		},
 		list: async () => [...entries2.keys()]
 	})
 	await auth2.clearAll()

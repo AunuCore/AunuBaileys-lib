@@ -19,6 +19,7 @@ import {
 	intrinsicByteLength,
 	isCanonicalCurvePoint,
 	isLowOrderCurvePoint,
+	isZeroOrErasedFillBytes,
 	legacyEvictedRanges,
 	MAX_EVICTED_RANGES,
 	mergeEvictedRanges,
@@ -809,7 +810,13 @@ export class InMemorySignalStore implements SignalStore {
 			})
 		}
 
-		this.onEvict = onEvict as InMemorySignalStoreOptions['onEvict']
+		// HB-775 addendum 17 (fix1817): bind the hook to the
+		// options object it was read from — a method hook
+		// keeping its counter on `this` wrote to the store.
+		this.onEvict =
+			onEvict === undefined
+				? undefined
+				: (onEvict as NonNullable<InMemorySignalStoreOptions['onEvict']>).bind(options)
 	}
 
 	/**
@@ -853,8 +860,18 @@ export class InMemorySignalStore implements SignalStore {
 		kind: SignalStoreEvictionKind,
 		insertedKey: string | number,
 		insertedValue: unknown,
-		evicted: Array<{ key: string | number; value: unknown }>
+		evicted: Array<{ key: string | number; value: unknown }>,
+		// HB-788 addendum 2 (fix1757): collections sharing a
+		// kind (sender-key state / retired ids / holders, and
+		// tombstones under session) prefix their event keys
+		// with the collection name, exactly like the
+		// auth-state adapter, so the events are distinguishable.
+		keyPrefix = ''
 	): void {
+		if (keyPrefix !== '') {
+			insertedKey = `${keyPrefix}${String(insertedKey)}`
+			evicted = evicted.map((entry) => ({ key: `${keyPrefix}${String(entry.key)}`, value: entry.value }))
+		}
 		if (evicted.length > 0) {
 			this.evictionCountsByKind.set(kind, (this.evictionCountsByKind.get(kind) ?? 0) + evicted.length)
 		}
@@ -1265,6 +1282,13 @@ export class InMemorySignalStore implements SignalStore {
 	async saveMessageSecret(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void> {
 		const key = this.messageSecretKey(chatId, messageId)
 		const copied = copy(reqBytes(secret, 'message secret', 32))
+		// HB-795 addendum 127 (fix1784): a zero or erased-flash
+		// fill is refused at this save boundary too, mirroring
+		// the provider — storing it overwrote a healthy secret
+		// with material every load then refused as corrupt.
+		if (isZeroOrErasedFillBytes(copied)) {
+			throw new SignalError('invalid-record', 'message secret must not be a zero or erased-flash fill')
+		}
 		// HB-795 addendum 91: the expiry takes the epoch-ms
 		// domain — a fractional, negative or unsafe stamp
 		// would poison the load-time verdict below.
@@ -1273,6 +1297,14 @@ export class InMemorySignalStore implements SignalStore {
 		// secret effectively forever.
 		if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > 4_102_444_800_000)) {
 			throw new SignalError('invalid-record', 'message secret expiresAtMs must be a positive epoch-millisecond integer when present')
+		}
+
+		// HB-795 addendum 125 (fix1755): an already-expired
+		// secret is a no-op — inserting the dead record at cap
+		// evicted the oldest live secret for a record no load
+		// would ever hand back.
+		if (expiresAtMs !== undefined && expiresAtMs <= Date.now()) {
+			return
 		}
 
 		const record = { secret: copied, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) }
@@ -1295,6 +1327,12 @@ export class InMemorySignalStore implements SignalStore {
 			return undefined
 		}
 
+		// HB-1046 addendum 10 (fix1783): refresh recency on a
+		// hit, like every capped sibling collection — a secret
+		// read for repeated edits/revokes must not evict ahead
+		// of colder, newer secrets.
+		this.messageSecrets.delete(key)
+		this.messageSecrets.set(key, record)
 		return copy(record.secret)
 	}
 
@@ -1366,7 +1404,8 @@ export class InMemorySignalStore implements SignalStore {
 			'senderKey',
 			validStateKey,
 			copiedState,
-			setBoundedSenderKeyStates(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState)
+			setBoundedSenderKeyStates(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState),
+			'sender-key:'
 		)
 	}
 
@@ -1443,7 +1482,8 @@ export class InMemorySignalStore implements SignalStore {
 			'senderKey',
 			validStateKey,
 			copied,
-			setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied)
+			setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied),
+			'retired-sender-key-ids:'
 		)
 	}
 
@@ -1576,7 +1616,8 @@ export class InMemorySignalStore implements SignalStore {
 			'senderKey',
 			validGroupId,
 			copied,
-			setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied)
+			setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied),
+			'group-sender-key-holders:'
 		)
 	}
 
@@ -1722,7 +1763,8 @@ export class InMemorySignalStore implements SignalStore {
 			'session',
 			validAddress,
 			copied,
-			setBounded(this.sessionPruneTombstones, MAX_SESSIONS, validAddress, copied)
+			setBounded(this.sessionPruneTombstones, MAX_SESSIONS, validAddress, copied),
+			'session-prune-tombstones:'
 		)
 	}
 }

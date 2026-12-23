@@ -2081,11 +2081,15 @@ export class MentionReconciler {
 			throw new ConfigError('invalid-mention-reconciler', 'now must be a function when present')
 		}
 
+		// HB-775 addendum 10 (fix1808): bind the host callbacks
+		// to their options object — snapshotted bare, a
+		// method-style refresh/clock ran with this reconciler
+		// as `this` and its state never moved on options.
 		if (refreshGroupParticipants !== undefined) {
-			this.refreshGroupParticipants = refreshGroupParticipants
+			this.refreshGroupParticipants = refreshGroupParticipants.bind(options)
 		}
 
-		this.now = now ?? Date.now
+		this.now = now === undefined ? Date.now : now.bind(options)
 		this.lastRefresh = new BoundedMap({ maxEntries: MAX_MENTION_REFRESH_GROUPS })
 	}
 

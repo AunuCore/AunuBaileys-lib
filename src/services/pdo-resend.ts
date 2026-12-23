@@ -488,7 +488,11 @@ export const buildPdoResendKeys = (input: PdoResendKeyInput): PdoResendKey[] => 
 		}
 
 		try {
-			const resolved: unknown = (resolveAltJid as (jid: string) => unknown)(jid)
+			// HB-775 addendum 11 (fix1809): the resolver runs
+			// with the input as receiver — called free, a
+			// method-style resolver saw `this` undefined, threw,
+			// and was swallowed as "no alternate form known".
+			const resolved: unknown = (resolveAltJid as (jid: string) => unknown).call(input, jid)
 			// HB-953 addendum 2: a resolved alternate form
 			// takes the same domain binding as a supplied
 			// one — a ghost-domain answer degrades to "no

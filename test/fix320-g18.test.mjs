@@ -92,7 +92,8 @@ test('HB-1004 add. 149: frameMessage refuses a Proxy-wrapped payload structured'
 test('HB-1004 add. 149: TransportCipher refuses a Proxy-wrapped key structured', () => {
 	assert.throws(() => new TransportCipher(proxy32(), new Uint8Array(32)), hasCode('session/bad-counter'))
 	assert.throws(() => new TransportCipher(new Uint8Array(32), proxy32()), hasCode('session/bad-counter'))
-	const cipher = new TransportCipher(new Uint8Array(32), new Uint8Array(32))
+	// Batch 3.1.1 amendment (fix1782): equal direction keys refuse.
+	const cipher = new TransportCipher(new Uint8Array(32), new Uint8Array(32).fill(1))
 	assert.throws(() => cipher.encrypt(proxy32()), hasCode('session/bad-frame'))
 	assert.ok(cipher.encrypt(new Uint8Array([1, 2, 3])).length > 0, 'control: the failed encrypt consumed no nonce')
 })

@@ -30,6 +30,7 @@
 import { classifyAddress } from '../identity/identity.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError } from '../kernel/errors.js'
+import { sliceWellFormed } from '../kernel/safe-render.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import type { PollCreationInput } from './message-proto.js'
 import { sha256HexOf, type PollManager, type PollResults } from './poll.js'
@@ -104,6 +105,9 @@ const isQuizPollId = (value: unknown): value is string =>
 const MAX_QUIZ_DESCRIPTORS = 1_000
 /** The tree encoder's recorded poll option cap. */
 const MAX_POLL_OPTIONS = 64
+/** The tree encoder's content-string cap, mirrored at the descriptor boundary. */
+const MAX_QUIZ_STRING_LENGTH = 262_144
+const QUIZ_POLL_KEYS: ReadonlySet<string> = new Set(['name', 'values', 'correctAnswer', 'hideVoter', 'canAddOption'])
 
 export interface QuizPollInput {
 	name: string
@@ -137,6 +141,23 @@ export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
 	}
 
 	const record = input as unknown as Record<string, unknown>
+	// HB-729 addendum 55 (fix1753): a typo'd key
+	// ('hideVoterr' / 'correctAnswerr') was dropped
+	// silently — the descriptor published with voters
+	// exposed and no correct answer, against the caller's
+	// stated intent. Unknown keys refuse up front.
+	let inputKeys: string[]
+	try {
+		inputKeys = Object.keys(record)
+	} catch {
+		return fail('quiz-invalid-input', 'a quiz poll input could not be read (an accessor threw)')
+	}
+
+	for (const key of inputKeys) {
+		if (!QUIZ_POLL_KEYS.has(key)) {
+			fail('quiz-invalid-input', `buildQuizPoll received an unrecognised key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
+		}
+	}
 	// HB-1004 addendum 41: snapshot every field exactly once.
 	// The name getter used to answer validation with a real name
 	// and the descriptor/pollCreation reads with '' and a number.
@@ -146,8 +167,8 @@ export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
 	const name = hostReadQuiz(() => record['name'], unreadable)
 	// HB-1018 addendum 52: a blank or control-bearing name
 	// names no quiz.
-	if (typeof name !== 'string' || name.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name)) {
-		fail('quiz-invalid-input', 'a quiz poll requires a non-empty name')
+	if (typeof name !== 'string' || name.trim().length === 0 || name.length > MAX_QUIZ_STRING_LENGTH || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name)) {
+		fail('quiz-invalid-input', 'a quiz poll requires a non-empty name within the encoder string cap')
 	}
 
 	const values = hostReadQuiz(() => record['values'], unreadable)
@@ -203,9 +224,17 @@ export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
 	}
 
 	for (const value of valuesSnapshot) {
-		if (typeof value !== 'string' || value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
-			fail('quiz-invalid-input', 'every quiz poll option must be a non-empty string')
+		if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_QUIZ_STRING_LENGTH || /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value)) {
+			fail('quiz-invalid-input', 'every quiz poll option must be a non-empty string within the encoder string cap')
 		}
+	}
+
+	// HB-729 addendum 55 (fix1753): the descriptor shares
+	// the encoder's domain — a duplicated option name the
+	// builder accepted was refused only at encode time,
+	// so a descriptor declared sound could not be sent.
+	if (new Set(valuesSnapshot as string[]).size !== valuesSnapshot.length) {
+		fail('quiz-invalid-input', 'quiz poll options must not repeat an option name')
 	}
 
 	const options = valuesSnapshot as string[]

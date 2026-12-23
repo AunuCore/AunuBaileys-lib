@@ -63,10 +63,29 @@ test('item 73: a truncated first container yields to the fuller one behind it', 
 	)
 	const service = new GroupsService(port, bus)
 	const data = await service.fetchAllParticipating()
-	assert.deepEqual(Object.keys(data).sort(), ['111@g.us', '222@g.us'])
+	// Batch 3.1.1 amendment (fix1824): the examined budget is
+	// shared across containers, so 17.000 junk children in the
+	// first container spend it whole and the fuller container
+	// behind is no longer reached — the answer is the partial
+	// first container, not a merged whole.
+	assert.deepEqual(Object.keys(data).sort(), ['111@g.us'])
 	const emitted = events.flatMap((payload) => payload.groups.map((group) => group.id)).sort()
-	assert.deepEqual(emitted, ['111@g.us', '222@g.us'])
+	assert.deepEqual(emitted, ['111@g.us'])
 	service.dispose()
+
+	// The merge core stands where the first container does not
+	// spend the shared budget: a junk-only first container
+	// yields to the fuller one behind it.
+	const mergePort = new FakeQueryPort(() =>
+		iq([
+			node('groups', {}, junk(100)),
+			node('groups', {}, [groupNode('111@g.us'), groupNode('222@g.us')])
+		])
+	)
+	const mergeService = new GroupsService(mergePort, new TypedBus())
+	const merged = await mergeService.fetchAllParticipating()
+	assert.deepEqual(Object.keys(merged).sort(), ['111@g.us', '222@g.us'], 'a non-exhausting first container still yields to the fuller one')
+	mergeService.dispose()
 })
 
 test('item 73 control: one complete container answers whole', async () => {

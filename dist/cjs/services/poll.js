@@ -746,10 +746,16 @@ class PollManager {
         }
         const votePayload = (0, safe_render_js_1.copyIntrinsicBytes)(encPayload);
         const voteIv = (0, safe_render_js_1.copyIntrinsicBytes)(encIv);
-        const sign = joinChunks([utf8(pollId), utf8(creator), utf8(voterJid), utf8('Poll Vote'), new Uint8Array([1])]);
+        // HB-950 addendum 5 (fix1752): the signing identities
+        // take the canonical spelling storage keeps — a vote
+        // encrypted under a device/leading-zero spelling
+        // failed against the canonical stanza spelling.
+        const canonicalCreator = canonicalPollAddress(creator);
+        const canonicalVoter = canonicalPollAddress(voterJid);
+        const sign = joinChunks([utf8(pollId), utf8(canonicalCreator), utf8(canonicalVoter), utf8('Poll Vote'), new Uint8Array([1])]);
         const key0 = hmacSha256(new Uint8Array(32), poll.secret);
         const decKey = hmacSha256(key0, sign);
-        const aad = utf8(`${pollId}\u0000${voterJid}`);
+        const aad = utf8(`${pollId}\u0000${canonicalVoter}`);
         let plaintext;
         try {
             const decipher = (0, node_crypto_1.createDecipheriv)('aes-256-gcm', Buffer.from(decKey), Buffer.from(voteIv));
@@ -854,10 +860,14 @@ class PollManager {
                 length: encKey instanceof Uint8Array ? (0, safe_render_js_1.intrinsicByteLength)(encKey) : -1
             });
         }
-        const sign = joinChunks([utf8(pollId), utf8(pollCreatorJid), utf8(voterJid), utf8('Poll Vote'), new Uint8Array([1])]);
+        // HB-950 addendum 5 (fix1752): sign/AAD identities
+        // canonicalise exactly as decryptVote's do.
+        const canonicalCreator = canonicalPollAddress(pollCreatorJid);
+        const canonicalVoter = canonicalPollAddress(voterJid);
+        const sign = joinChunks([utf8(pollId), utf8(canonicalCreator), utf8(canonicalVoter), utf8('Poll Vote'), new Uint8Array([1])]);
         const key0 = hmacSha256(new Uint8Array(32), encKey);
         const encKeyDerived = hmacSha256(key0, sign);
-        const aad = utf8(`${pollId}\u0000${voterJid}`);
+        const aad = utf8(`${pollId}\u0000${canonicalVoter}`);
         const voteMessage = buildVoteMessage(hashesSnapshot);
         const encIv = new Uint8Array((0, node_crypto_1.randomBytes)(12));
         const cipher = (0, node_crypto_1.createCipheriv)('aes-256-gcm', Buffer.from(encKeyDerived), Buffer.from(encIv));

@@ -744,7 +744,12 @@ const strictGroupSize = (value: unknown): number | undefined => {
  * tried in order until one is usable; the scan of any
  * one candidate's children is bounded.
  */
-const MAX_FIELD_CANDIDATE_CHILDREN = 1024
+// HB-982 addendum 212 (fix1822): no raw candidate cap —
+// the usable judgement runs during the scan below and
+// stops at the first usable candidate, so the shared
+// examined budget is the only bound; collecting the first
+// 1024 raw candidates first let blank candidates shadow a
+// usable one at position 1025 (mirrors the group parser).
 
 /**
  * HB-982 addendum 149: the inner scan of one field
@@ -804,8 +809,12 @@ const bindExaminedBudget = (examinedBudget: { remaining: number } | undefined, e
 	}
 }
 
-const fieldChildrenNamed = (node: BinaryNode, tag: string, budget: FieldScanBudget): BinaryNode[] => {
-	const children: BinaryNode[] = []
+const firstUsableFieldChild = <T>(
+	node: BinaryNode,
+	tag: string,
+	budget: FieldScanBudget,
+	judge: (child: BinaryNode) => T | undefined
+): T | undefined => {
 	for (const entry of iterateChildren(node)) {
 		budget.remaining -= 1
 		if (budget.remaining < 0) {
@@ -813,27 +822,19 @@ const fieldChildrenNamed = (node: BinaryNode, tag: string, budget: FieldScanBudg
 		}
 
 		if (entry.tag === tag) {
-			children.push(entry.node)
-			if (children.length >= MAX_FIELD_CANDIDATE_CHILDREN) {
-				break
+			const usable = judge(entry.node)
+			if (usable !== undefined) {
+				return usable
 			}
-		}
-	}
-
-	return children
-}
-
-/** The first usable (non-blank) body text a description candidate states, if any. */
-const usableDescriptionBodyOf = (descNode: BinaryNode, budget: FieldScanBudget): string | undefined => {
-	for (const body of fieldChildrenNamed(descNode, 'body', budget)) {
-		const text = nonBlankText(textOf(body))
-		if (text !== undefined) {
-			return text
 		}
 	}
 
 	return undefined
 }
+
+/** The first usable (non-blank) body text a description candidate states, if any. */
+const usableDescriptionBodyOf = (descNode: BinaryNode, budget: FieldScanBudget): string | undefined =>
+	firstUsableFieldChild(descNode, 'body', budget, (body) => nonBlankText(textOf(body)))
 
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
 /**
@@ -2583,7 +2584,12 @@ export class CommunitiesService implements DomainService {
 				// HB-982 addendum 108: junk-tag children
 				// spend the budget too.
 				linkedExamined += 1
-				if (linkedExamined > MAX_COMMUNITY_EXAMINE || linkedGroups.length >= MAX_COMMUNITIES) {
+				// HB-795 addendum 132 (fix1823): the listing cap
+				// no longer breaks the scan — a duplicate behind
+				// a full listing still completes the sparse
+				// first copy (addendum 66) under this examined
+				// budget; only new ids are refused below.
+				if (linkedExamined > MAX_COMMUNITY_EXAMINE) {
 					break
 				}
 
@@ -2608,6 +2614,10 @@ export class CommunitiesService implements DomainService {
 				}
 
 				linkedParsed += 1
+				if (linkedGroups.length >= MAX_COMMUNITIES && !linkedById.has(linkedId)) {
+					continue
+				}
+
 				// HB-865 addendum 9: the community itself is
 				// not one of its own sub-groups — an entry
 				// naming the community returned it as its
@@ -2666,10 +2676,10 @@ export class CommunitiesService implements DomainService {
 				linkedById.set(linkedId, entry)
 				linkedGroups.push(entry)
 			}
-
-			if (linkedGroups.length >= MAX_COMMUNITIES) {
-				break
-			}
+			// HB-795 addendum 132 (fix1823): later containers
+			// are still scanned for duplicate completion
+			// after the listing fills; the examined budgets
+			// bound the walk.
 		}
 
 		if (!sawSubGroups) {

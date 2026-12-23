@@ -874,10 +874,16 @@ export class PollManager {
 		const votePayload = copyIntrinsicBytes(encPayload)
 		const voteIv = copyIntrinsicBytes(encIv)
 
-		const sign = joinChunks([utf8(pollId), utf8(creator), utf8(voterJid), utf8('Poll Vote'), new Uint8Array([1])])
+		// HB-950 addendum 5 (fix1752): the signing identities
+		// take the canonical spelling storage keeps — a vote
+		// encrypted under a device/leading-zero spelling
+		// failed against the canonical stanza spelling.
+		const canonicalCreator = canonicalPollAddress(creator)
+		const canonicalVoter = canonicalPollAddress(voterJid)
+		const sign = joinChunks([utf8(pollId), utf8(canonicalCreator), utf8(canonicalVoter), utf8('Poll Vote'), new Uint8Array([1])])
 		const key0 = hmacSha256(new Uint8Array(32), poll.secret)
 		const decKey = hmacSha256(key0, sign)
-		const aad = utf8(`${pollId}\u0000${voterJid}`)
+		const aad = utf8(`${pollId}\u0000${canonicalVoter}`)
 		let plaintext: Buffer
 		try {
 			const decipher = createDecipheriv('aes-256-gcm', Buffer.from(decKey), Buffer.from(voteIv))
@@ -995,10 +1001,14 @@ export class PollManager {
 			})
 		}
 
-		const sign = joinChunks([utf8(pollId), utf8(pollCreatorJid), utf8(voterJid), utf8('Poll Vote'), new Uint8Array([1])])
+		// HB-950 addendum 5 (fix1752): sign/AAD identities
+		// canonicalise exactly as decryptVote's do.
+		const canonicalCreator = canonicalPollAddress(pollCreatorJid)
+		const canonicalVoter = canonicalPollAddress(voterJid)
+		const sign = joinChunks([utf8(pollId), utf8(canonicalCreator), utf8(canonicalVoter), utf8('Poll Vote'), new Uint8Array([1])])
 		const key0 = hmacSha256(new Uint8Array(32), encKey)
 		const encKeyDerived = hmacSha256(key0, sign)
-		const aad = utf8(`${pollId}\u0000${voterJid}`)
+		const aad = utf8(`${pollId}\u0000${canonicalVoter}`)
 		const voteMessage = buildVoteMessage(hashesSnapshot)
 		const encIv = new Uint8Array(randomBytes(12))
 		const cipher = createCipheriv('aes-256-gcm', Buffer.from(encKeyDerived), Buffer.from(encIv))

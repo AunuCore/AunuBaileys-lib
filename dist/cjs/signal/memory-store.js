@@ -702,7 +702,13 @@ class InMemorySignalStore {
                 received: typeof onEvict
             });
         }
-        this.onEvict = onEvict;
+        // HB-775 addendum 17 (fix1817): bind the hook to the
+        // options object it was read from — a method hook
+        // keeping its counter on `this` wrote to the store.
+        this.onEvict =
+            onEvict === undefined
+                ? undefined
+                : onEvict.bind(options);
     }
     /**
      * Capacity evictions so far, per collection kind. A read-only
@@ -738,7 +744,17 @@ class InMemorySignalStore {
         const batchKey = `${kind}:${String(insertedKey)}`;
         return this.lastNotifiedEvictedValues.has(batchKey) && this.lastNotifiedEvictedValues.get(batchKey) === valueFingerprint(insertedValue);
     }
-    noteEvictions(kind, insertedKey, insertedValue, evicted) {
+    noteEvictions(kind, insertedKey, insertedValue, evicted, 
+    // HB-788 addendum 2 (fix1757): collections sharing a
+    // kind (sender-key state / retired ids / holders, and
+    // tombstones under session) prefix their event keys
+    // with the collection name, exactly like the
+    // auth-state adapter, so the events are distinguishable.
+    keyPrefix = '') {
+        if (keyPrefix !== '') {
+            insertedKey = `${keyPrefix}${String(insertedKey)}`;
+            evicted = evicted.map((entry) => ({ key: `${keyPrefix}${String(entry.key)}`, value: entry.value }));
+        }
         if (evicted.length > 0) {
             this.evictionCountsByKind.set(kind, (this.evictionCountsByKind.get(kind) ?? 0) + evicted.length);
         }
@@ -1106,6 +1122,13 @@ class InMemorySignalStore {
     async saveMessageSecret(chatId, messageId, secret, expiresAtMs) {
         const key = this.messageSecretKey(chatId, messageId);
         const copied = copy(reqBytes(secret, 'message secret', 32));
+        // HB-795 addendum 127 (fix1784): a zero or erased-flash
+        // fill is refused at this save boundary too, mirroring
+        // the provider — storing it overwrote a healthy secret
+        // with material every load then refused as corrupt.
+        if ((0, signal_store_js_1.isZeroOrErasedFillBytes)(copied)) {
+            throw new errors_js_1.SignalError('invalid-record', 'message secret must not be a zero or erased-flash fill');
+        }
         // HB-795 addendum 91: the expiry takes the epoch-ms
         // domain — a fractional, negative or unsafe stamp
         // would poison the load-time verdict below.
@@ -1114,6 +1137,13 @@ class InMemorySignalStore {
         // secret effectively forever.
         if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > 4_102_444_800_000)) {
             throw new errors_js_1.SignalError('invalid-record', 'message secret expiresAtMs must be a positive epoch-millisecond integer when present');
+        }
+        // HB-795 addendum 125 (fix1755): an already-expired
+        // secret is a no-op — inserting the dead record at cap
+        // evicted the oldest live secret for a record no load
+        // would ever hand back.
+        if (expiresAtMs !== undefined && expiresAtMs <= Date.now()) {
+            return;
         }
         const record = { secret: copied, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) };
         this.noteEvictions('messageSecret', key, copied, setBounded(this.messageSecrets, MAX_MESSAGE_SECRETS, key, record));
@@ -1132,6 +1162,12 @@ class InMemorySignalStore {
             this.messageSecrets.delete(key);
             return undefined;
         }
+        // HB-1046 addendum 10 (fix1783): refresh recency on a
+        // hit, like every capped sibling collection — a secret
+        // read for repeated edits/revokes must not evict ahead
+        // of colder, newer secrets.
+        this.messageSecrets.delete(key);
+        this.messageSecrets.set(key, record);
         return copy(record.secret);
     }
     async removeMessageSecret(chatId, messageId) {
@@ -1192,7 +1228,7 @@ class InMemorySignalStore {
         // other malformed save parameter.
         const validStateKey = reqEntryKey(stateKey, 'a sender-key state key');
         const copiedState = copySenderKeyState(state);
-        this.noteEvictions('senderKey', validStateKey, copiedState, setBoundedSenderKeyStates(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState));
+        this.noteEvictions('senderKey', validStateKey, copiedState, setBoundedSenderKeyStates(this.senderKeyStates, MAX_SENDER_KEY_STATES, validStateKey, copiedState), 'sender-key:');
     }
     async loadRetiredSenderKeyIds(stateKey) {
         const validStateKey = reqEntryKey(stateKey, 'a retired sender-key state key');
@@ -1257,7 +1293,7 @@ class InMemorySignalStore {
         // saveSenderKeyState above — a retired-id eviction used to
         // be silent here (no count, no hook) while the auth-state
         // adapter counts the same collection's evictions.
-        this.noteEvictions('senderKey', validStateKey, copied, setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied));
+        this.noteEvictions('senderKey', validStateKey, copied, setBounded(this.retiredSenderKeyIds, MAX_SENDER_KEY_STATES, validStateKey, copied), 'retired-sender-key-ids:');
     }
     async loadGroupSenderKeyHolders(groupId) {
         const validGroupId = reqEntryKey(groupId, 'a group sender-key holders key');
@@ -1382,7 +1418,7 @@ class InMemorySignalStore {
                 }
             }
         }
-        this.noteEvictions('senderKey', validGroupId, copied, setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied));
+        this.noteEvictions('senderKey', validGroupId, copied, setBounded(this.groupSenderKeyHolders, MAX_SENDER_KEY_STATES, validGroupId, copied), 'group-sender-key-holders:');
     }
     async loadSessionPruneTombstones(address) {
         const validAddress = reqEntryKey(address, 'a session prune tombstone address');
@@ -1503,7 +1539,7 @@ class InMemorySignalStore {
                 throw err;
             throw new errors_js_1.SignalError('invalid-record', 'session prune tombstones could not be read');
         }
-        this.noteEvictions('session', validAddress, copied, setBounded(this.sessionPruneTombstones, MAX_SESSIONS, validAddress, copied));
+        this.noteEvictions('session', validAddress, copied, setBounded(this.sessionPruneTombstones, MAX_SESSIONS, validAddress, copied), 'session-prune-tombstones:');
     }
 }
 exports.InMemorySignalStore = InMemorySignalStore;

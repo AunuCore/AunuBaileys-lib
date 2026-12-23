@@ -28,7 +28,7 @@ import { parseInteropJid } from './interop.js'
 import { buildMessageProto, type ChatThemeInput, type ChatThemeWallpaperInput, type ContentInput } from './message-proto.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { SERVER_JID, attrOf, childOf, isCleanIdentifier, iterateChildren, unsupportedError } from './iq.js'
+import { SERVER_JID, attrOf, isCleanIdentifier, iterateChildren, unsupportedError } from './iq.js'
 
 // HB-1004 addenda 232/233: function verdicts and
 // catch-block classifications must survive a revoked
@@ -314,6 +314,8 @@ const CHAT_THEME_WALLPAPER_KEYS: ReadonlySet<string> = new Set([
 	'fileSha256'
 ])
 
+const CHATS_HOOK_KEYS: ReadonlySet<string> = new Set(['purgeChatSecrets'])
+
 const rejectUnknownThemeKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
 	let keys: string[]
 	try {
@@ -558,6 +560,13 @@ export class ChatsService implements DomainService {
 			if (!isRecordValue(hooks)) {
 				throw new KernelError('service/invalid-request', 'ChatsService hooks must be an object', {})
 			}
+
+			// HB-729 addendum 56 (fix1761): a typo'd hook key
+			// ('purgeChatSecret') constructed cleanly and the
+			// purge silently never ran, leaving a cleared
+			// chat's secrets on disk. Unknown hook keys refuse,
+			// like the sibling closed-key surfaces.
+			rejectUnknownThemeKeys(hooks as Record<string, unknown>, CHATS_HOOK_KEYS, 'ChatsService hooks')
 
 			let purgeSlot: unknown
 			try {
@@ -1602,7 +1611,13 @@ const decodeTcTokenEntry = (raw: string | undefined, nowSeconds: number): Stored
 
 	const entry: StoredTcTokenEntry = {}
 	const token = parsed['token']
-	if (typeof token === 'string' && token.length > 0) {
+	// HB-1069 addendum 24 (fix1789): a token that is not
+	// decodable base64 within the byte cap reads as absent,
+	// like every other malformed field here — kept verbatim,
+	// a corrupt youngest entry won the cross-form merge,
+	// failed to decode at read, and the clear path blanked
+	// the valid older entry on the other form.
+	if (typeof token === 'string' && token.length > 0 && base64ToBytes(token) !== undefined) {
 		entry.token = token
 	}
 
@@ -1708,7 +1723,12 @@ export class TcTokenManager {
 	// re-apply) until the index names every peer whose
 	// update landed.
 	private indexWriteGeneration = 0
-	private readonly indexWriteIntents: { generation: number; storageJid: string; removeForms: readonly string[] }[] = []
+	// HB-1069 addendum 22 (fix1746): an intent carries
+	// whether a repair already replayed it (repair-born
+	// intents are born replayed) — an unmarked repair
+	// intent replayed itself on every late settlement,
+	// chaining index writes without any new external write.
+	private readonly indexWriteIntents: { generation: number; storageJid: string; removeForms: readonly string[]; replayed: boolean }[] = []
 	// HB-1069 addendum 2: the read-modify-write cycles
 	// (entry store, expiry clear, index update) serialize
 	// per peer and on one index chain — concurrent stores
@@ -1757,6 +1777,23 @@ export class TcTokenManager {
 		if (touched.size === 0 && new Set(this.peerLocks.values()).size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
 			throw new KernelError('service/send-failed', 'too many tc-token peers already have work in flight', {
 				limit: MAX_TC_TOKEN_IN_FLIGHT_PEERS
+			})
+		}
+
+		// HB-1069 addendum 25 (fix1826): the depth cap is
+		// judged on the summed depth BEFORE any chain is
+		// mutated — marking mergedInto first and then
+		// refusing leaked both old chains in peerLocks with
+		// frozen depth, corrupting the cap accounting for
+		// the peer permanently.
+		let summedDepth = 0
+		for (const old of touched) {
+			summedDepth += old.depth
+		}
+
+		if (summedDepth >= MAX_TC_TOKEN_PEER_QUEUE_DEPTH) {
+			throw new KernelError('service/send-failed', 'too many tc-token operations already queued for this peer', {
+				limit: MAX_TC_TOKEN_PEER_QUEUE_DEPTH
 			})
 		}
 
@@ -2371,7 +2408,7 @@ export class TcTokenManager {
 		return this.withIndexLock(() => this.updateIndexLocked(storageJid, removeForms))
 	}
 
-	private async updateIndexLocked(storageJid: string, removeForms: readonly string[] = []): Promise<void> {
+	private async updateIndexLocked(storageJid: string, removeForms: readonly string[] = [], isRepair = false): Promise<void> {
 		let index: string[] = []
 		// HB-1069 addendum 4: a failed index read refuses
 		// the index write — flattening it into an empty
@@ -2462,7 +2499,7 @@ export class TcTokenManager {
 		// frees the chains for other peers (fix1309).
 		this.indexWriteGeneration += 1
 		const generation = this.indexWriteGeneration
-		this.indexWriteIntents.push({ generation, storageJid, removeForms: [...removeForms] })
+		this.indexWriteIntents.push({ generation, storageJid, removeForms: [...removeForms], replayed: isRepair })
 		if (this.indexWriteIntents.length > 64) {
 			this.indexWriteIntents.splice(0, this.indexWriteIntents.length - 64)
 		}
@@ -2504,14 +2541,25 @@ export class TcTokenManager {
 			return
 		}
 
-		const intents = this.indexWriteIntents.filter((intent) => intent.generation > generation)
+		// HB-1069 addendum 22 (fix1746): only intents no
+		// repair has replayed yet are replay targets, and
+		// they are marked synchronously here so a second
+		// stale settlement cannot replay them again — the
+		// repair's own writes settling late used to replay
+		// the repair intent itself, chaining forever while
+		// store latency exceeded the bound.
+		const intents = this.indexWriteIntents.filter((intent) => intent.generation > generation && !intent.replayed)
 		if (intents.length === 0) {
 			return
 		}
 
+		for (const intent of intents) {
+			intent.replayed = true
+		}
+
 		void this.withIndexLock(async () => {
 			for (const intent of intents) {
-				await this.updateIndexLocked(intent.storageJid, intent.removeForms)
+				await this.updateIndexLocked(intent.storageJid, intent.removeForms, true)
 			}
 		}).catch(() => undefined)
 	}
@@ -2644,14 +2692,50 @@ export class TcTokenManager {
 	}
 
 	private async storeFromResultForms(result: BinaryNode, forms: readonly string[]): Promise<boolean> {
-		const tokensNode = childOf(result, 'tokens')
-		if (tokensNode === undefined) {
+		// HB-609 addendum 152 (fix1759): only the FIRST
+		// <tokens> container was scanned — an empty or junk
+		// first container shadowed the live token in the
+		// second, and the attempt marker then suppressed
+		// re-query. Every container is scanned in order
+		// under the one shared examined budget below (the
+		// result scan itself keeps childOf's examined cap).
+		const tokenEntries: { tag: string; node: BinaryNode }[] = []
+		let resultExamined = 0
+		let tokensExamined = 0
+		for (const { tag, node: container } of iterateChildren(result)) {
+			resultExamined += 1
+			if (resultExamined > 8192 || tokensExamined > MAX_TC_TOKEN_NODES_EXAMINED) {
+				break
+			}
+
+			if (tag !== 'tokens') {
+				continue
+			}
+
+			for (const entry of iterateChildren(container)) {
+				tokensExamined += 1
+				if (tokensExamined > MAX_TC_TOKEN_NODES_EXAMINED) {
+					break
+				}
+
+				tokenEntries.push(entry)
+			}
+		}
+
+		if (tokenEntries.length === 0) {
 			return false
 		}
 
 		let stored = false
 		let examined = 0
-		for (const { tag, node: tokenNode } of iterateChildren(tokensNode)) {
+		// HB-1069 addendum 23 (fix1747): repeated nodes in
+		// one result paid full form resolution and a full
+		// entry+index write cycle each — resolution is
+		// memoised per node jid for this call and an
+		// identical (timestamp, bytes) token stores once.
+		const formsByNodeJid = new Map<string, Promise<string[]>>()
+		const seenTokens = new Set<string>()
+		for (const { tag, node: tokenNode } of tokenEntries) {
 			examined += 1
 			if (examined > MAX_TC_TOKEN_NODES_EXAMINED) {
 				break
@@ -2692,9 +2776,15 @@ export class TcTokenManager {
 				// naming the peer in either linked form
 				// binds, not only the form the resolver
 				// answers today.
+				let nodeForms = canonicalNodeJid === undefined ? undefined : formsByNodeJid.get(canonicalNodeJid)
+				if (canonicalNodeJid !== undefined && nodeForms === undefined) {
+					nodeForms = this.storageFormsOf(canonicalNodeJid)
+					formsByNodeJid.set(canonicalNodeJid, nodeForms)
+				}
+
 				if (
 					canonicalNodeJid === undefined ||
-					!(await this.storageFormsOf(canonicalNodeJid)).some((form) => forms.includes(form))
+					!(await (nodeForms as Promise<string[]>)).some((form) => forms.includes(form))
 				) {
 					continue
 				}
@@ -2716,6 +2806,13 @@ export class TcTokenManager {
 				continue
 			}
 
+			const encodedToken = bytesToBase64(bytes)
+			const tokenKey = `${timestamp}:${encodedToken}`
+			if (seenTokens.has(tokenKey)) {
+				continue
+			}
+
+			seenTokens.add(tokenKey)
 			// HB-1069 addendum 2: the newer-wins check and
 			// the write are one critical section per peer —
 			// a concurrent older store used to pass the
@@ -2733,6 +2830,52 @@ export class TcTokenManager {
 				const { merged: existing, storedForms } = await this.readMergedEntry(forms, true)
 				if (existing?.timestamp !== undefined && existing.timestamp > timestamp) {
 					return false
+				}
+
+				// HB-1069 addendum 23 (fix1747): the identical
+				// token at the identical timestamp is already
+				// stored — the newer-wins gate let equal
+				// timestamps through, rewriting entry+index
+				// for no state change.
+				if (
+					existing?.token === encodedToken &&
+					existing.timestamp === timestamp &&
+					(existing.senderTimestamp ?? 0) >= timestamp
+				) {
+					// The entry standing does not prove the index
+					// names this peer: an earlier store of this
+					// same token can have written the entry and
+					// then refused on the index read (addendum 4),
+					// and answering true here orphaned the peer
+					// from the sweep forever. Heal a missing index
+					// entry; a present one costs no write.
+					const primary = forms[0] as string
+					let rawIndex: unknown
+					try {
+						rawIndex = await this.boundedStore(() => this.storeGet(this.storageKey(TC_TOKEN_INDEX_KEY)))
+					} catch (error) {
+						if (isKernelError(error)) {
+							throw error
+						}
+
+						throw new KernelError('service/send-failed', 'the tc-token index could not be read', {})
+					}
+
+					let indexed = false
+					try {
+						if (typeof rawIndex === 'string' && rawIndex.length > 0 && rawIndex.length <= 1_048_576) {
+							const parsed: unknown = JSON.parse(rawIndex)
+							indexed = isArrayValue(parsed) && (parsed as unknown[]).some((entry) => entry === primary)
+						}
+					} catch {
+						indexed = false
+					}
+
+					if (!indexed) {
+						await this.updateIndex(primary)
+					}
+
+					return true
 				}
 
 				// HB-1069 addendum 11 (fix1439):

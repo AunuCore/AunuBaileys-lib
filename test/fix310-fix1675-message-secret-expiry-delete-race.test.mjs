@@ -48,10 +48,11 @@ test('fix1675: an expired load completing before the fresh save keeps the fresh 
 test('fix1675: the expiry delete does not remove a fresh re-save landed during the load', async () => {
 	const store = new GatedStore()
 	const auth = makeAuthStateFromStore(store)
-	await auth.signalStore.saveMessageSecret('chatA', 'msg1', secretOld, 1000)
-	const keys = await store.list('')
-	store.gateKey = keys.find((k) => k.includes('message-secret:chatA:msg1'))
-	assert.ok(store.gateKey !== undefined)
+	// fix1800: a past-expiry save no longer stores a corpse,
+	// so the expired record this race judges is seeded
+	// straight into the backend (a pre-fix/foreign record).
+	store.gateKey = 'default:message-secret:chatA:msg1'
+	await store.set(store.gateKey, `1000.${Buffer.from(secretOld).toString('base64')}`)
 
 	const loadPromise = auth.signalStore.loadMessageSecret('chatA', 'msg1')
 	for (let i = 0; i < 1000 && !store.gated; i += 1) await new Promise((resolve) => setImmediate(resolve))

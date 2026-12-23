@@ -673,16 +673,19 @@ test('HB-765: reactToMessage rejects an empty or non-string messageId and a non-
 
 test('SWEEP session: TransportCipher rejects a null or non-object initialCounters with a structured SessionError', () => {
 	const key = new Uint8Array(32).fill(7)
+	// Batch 3.1.1 amendment (fix1782): equal send/receive keys are
+	// refused, so the fixture keys differ per direction.
+	const other = new Uint8Array(32).fill(8)
 	for (const bad of [null, 123, 'counters']) {
 		assert.throws(
-			() => new TransportCipher(key, key, bad),
+			() => new TransportCipher(key, other, bad),
 			(err) => err.name === 'SessionError' && err.code === 'session/bad-counter' && !(err instanceof TypeError)
 		)
 	}
 
 	// Control: valid counters construct and round-trip.
-	const send = new TransportCipher(key, key, { send: 0, receive: 0 })
-	const recv = new TransportCipher(key, key, { send: 0, receive: 0 })
+	const send = new TransportCipher(key, other, { send: 0, receive: 0 })
+	const recv = new TransportCipher(other, key, { send: 0, receive: 0 })
 	const sealed = send.encrypt(new TextEncoder().encode('ping'))
 	assert.equal(new TextDecoder().decode(recv.decrypt(sealed)), 'ping')
 })

@@ -445,6 +445,16 @@ export interface GroupMetadata {
 	/** HB-1078: the owner's PN / username forms (`creator_pn` / `creator_username`), when stated. */
 	ownerPn?: string
 	ownerUsername?: string
+	/**
+	 * HB-897 addendum 21 (fix1754): present (true) only when
+	 * the roster read was truncated by the examined budget
+	 * or the storage cap, so `participants` is a partial
+	 * roster — a junk prefix ahead of the participants used
+	 * to answer participants=[] size=0 indistinguishable
+	 * from a genuinely empty group. Absent means the roster
+	 * is the whole stated roster.
+	 */
+	rosterTruncated?: boolean
 }
 
 export interface ParticipantOutcome {
@@ -990,7 +1000,27 @@ export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: {
 				throw new KernelError(errorCode, 'approval request entry attributes could not be read', {})
 			}
 
+			// HB-982 addendum 204 (fix1760): the jid is the
+			// record's identity, not an optional attribute —
+			// read it directly, ahead of the budgeted
+			// enumeration, under the same value judgement, so
+			// attribute order (64 valid attrs, or 512 blank
+			// ones, ahead of the jid) cannot drop the
+			// requester the server stated. The caps below
+			// then bound only the optional attributes; the
+			// enumeration skips the jid it already copied.
 			try {
+				const jidValue: unknown = attrsRecord['jid']
+				if (
+					typeof jidValue === 'string' &&
+					jidValue.length <= MAX_APPROVAL_ATTR_VALUE_CHARS &&
+					!hasLoneSurrogate(jidValue) &&
+					!DISPLAY_TEXT_FORBIDDEN.test(jidValue) &&
+					jidValue.trim().length > 0
+				) {
+					record['jid'] = jidValue
+				}
+
 				for (const name in attrsRecord) {
 					attrsExamined += 1
 					if (attrsExamined > MAX_APPROVAL_ATTRS_PER_ENTRY * 8 || copied >= MAX_APPROVAL_ATTRS_PER_ENTRY) {
@@ -1010,7 +1040,7 @@ export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: {
 					// the request vanished silently. The
 					// key never lands, so it is skipped
 					// before the copy.
-					if (name === '__proto__') {
+					if (name === '__proto__' || name === 'jid') {
 						continue
 					}
 
@@ -1543,7 +1573,12 @@ const parseGroupEncryptionKey = (node: BinaryNode | undefined): GroupEncryptionK
  * usable; the scan of any one candidate's children is
  * bounded like every other wire scan in this parser.
  */
-const MAX_FIELD_CANDIDATE_CHILDREN = 1024
+// HB-982 addendum 207 (fix1788): no raw candidate cap —
+// the usable judgement runs during the scan below and
+// stops at the first usable candidate, so the shared
+// examined budget is the only bound; collecting the first
+// 1024 raw candidates first let blank candidates shadow a
+// usable one at position 1025.
 
 /**
  * HB-982 addendum 149: the inner scan of one field
@@ -1558,8 +1593,12 @@ interface FieldScanBudget {
 	remaining: number
 }
 
-const fieldChildrenNamed = (node: BinaryNode, tag: string, budget: FieldScanBudget): BinaryNode[] => {
-	const children: BinaryNode[] = []
+const firstUsableFieldChild = <T>(
+	node: BinaryNode,
+	tag: string,
+	budget: FieldScanBudget,
+	judge: (child: BinaryNode) => T | undefined
+): T | undefined => {
 	for (const entry of iterateChildren(node)) {
 		budget.remaining -= 1
 		if (budget.remaining < 0) {
@@ -1567,49 +1606,28 @@ const fieldChildrenNamed = (node: BinaryNode, tag: string, budget: FieldScanBudg
 		}
 
 		if (entry.tag === tag) {
-			children.push(entry.node)
-			if (children.length >= MAX_FIELD_CANDIDATE_CHILDREN) {
-				break
+			const usable = judge(entry.node)
+			if (usable !== undefined) {
+				return usable
 			}
-		}
-	}
-
-	return children
-}
-
-/** The first usable (non-blank) body text a description candidate states, if any. */
-const usableDescriptionBodyOf = (descNode: BinaryNode, budget: FieldScanBudget): string | undefined => {
-	for (const body of fieldChildrenNamed(descNode, 'body', budget)) {
-		const text = nonBlankText(textOf(body))
-		if (text !== undefined) {
-			return text
 		}
 	}
 
 	return undefined
 }
 
+/** The first usable (non-blank) body text a description candidate states, if any. */
+const usableDescriptionBodyOf = (descNode: BinaryNode, budget: FieldScanBudget): string | undefined =>
+	firstUsableFieldChild(descNode, 'body', budget, (body) => nonBlankText(textOf(body)))
+
 /** The key material an encryption_keys candidate states: the first usable group key, plus the first usable membership form key beside it. */
 const usableEncryptionKeysOf = (node: BinaryNode, budget: FieldScanBudget): GroupEncryptionKeys | undefined => {
-	let groupEncryptionKey: GroupEncryptionKeyMaterial | undefined
-	for (const child of fieldChildrenNamed(node, 'group_encryption_key', budget)) {
-		groupEncryptionKey = parseGroupEncryptionKey(child)
-		if (groupEncryptionKey !== undefined) {
-			break
-		}
-	}
-
+	const groupEncryptionKey = firstUsableFieldChild(node, 'group_encryption_key', budget, parseGroupEncryptionKey)
 	if (groupEncryptionKey === undefined) {
 		return undefined
 	}
 
-	let membershipFormKey: GroupEncryptionKeyMaterial | undefined
-	for (const child of fieldChildrenNamed(node, 'membership_form_key', budget)) {
-		membershipFormKey = parseGroupEncryptionKey(child)
-		if (membershipFormKey !== undefined) {
-			break
-		}
-	}
+	const membershipFormKey = firstUsableFieldChild(node, 'membership_form_key', budget, parseGroupEncryptionKey)
 
 	return {
 		groupEncryptionKey,
@@ -2319,6 +2337,14 @@ export const parseGroupNodeWithTruncation = (
 		rosterTruncated = true
 	}
 
+	// fix1754: surface the truncation on the record itself
+	// (only when truncated), so every return path — single
+	// read, bulk, emit — carries the partial-roster signal
+	// the cache withholding already acted on.
+	if (rosterTruncated) {
+		metadata.rosterTruncated = true
+	}
+
 	return { metadata, rosterTruncated }
 }
 
@@ -2572,6 +2598,12 @@ export class GroupsService implements DomainService {
 	private metadataCacheBytesTotal = 0
 	private readonly metadataCacheBytes: number
 	private readonly metadataInFlight = new Map<string, Promise<GroupMetadata>>()
+	// HB-795 addendum 128 (fix1787): flights actually
+	// running, not distinct ids in the map — repeated
+	// fresh fetches for one id each departed as a new
+	// query while the map stayed size 1, bypassing the
+	// in-flight cap entirely.
+	private metadataFlightsRunning = 0
 	/** HB-795: identity of the newest fetch per key; only that fetch may write the cache. */
 	private readonly metadataFetchTicket = new Map<string, object>()
 	/**
@@ -4003,13 +4035,18 @@ export class GroupsService implements DomainService {
 
 		// HB-795 addendum 59: a new distinct id above the
 		// written in-flight cap refuses structurally
-		// instead of departing.
-		if (!this.metadataInFlight.has(key) && this.metadataInFlight.size >= MAX_METADATA_IN_FLIGHT) {
+		// instead of departing. HB-795 addendum 128
+		// (fix1787): the cap counts flights running, so a
+		// fresh fetch replacing its own id's flight is
+		// admitted only while the total stays under it.
+		if (this.metadataFlightsRunning >= MAX_METADATA_IN_FLIGHT) {
 			throw new KernelError('service/invalid-request', 'too many group metadata fetches are already in flight', {
-				inFlight: this.metadataInFlight.size,
+				inFlight: this.metadataFlightsRunning,
 				limit: MAX_METADATA_IN_FLIGHT
 			})
 		}
+
+		this.metadataFlightsRunning += 1
 
 		// HB-795: only the newest fetch for a key may write the cache.
 		// A fetch that resolves after a fresher one started keeps its
@@ -4050,10 +4087,12 @@ export class GroupsService implements DomainService {
 
 		void fetch.then(
 			() => {
+				this.metadataFlightsRunning -= 1
 				if (this.metadataInFlight.get(key) === fetch) this.metadataInFlight.delete(key)
 				if (this.metadataFetchTicket.get(key) === ticket) this.metadataFetchTicket.delete(key)
 			},
 			() => {
+				this.metadataFlightsRunning -= 1
 				if (this.metadataInFlight.get(key) === fetch) this.metadataInFlight.delete(key)
 				if (this.metadataFetchTicket.get(key) === ticket) this.metadataFetchTicket.delete(key)
 			}
@@ -5915,6 +5954,12 @@ export class GroupsService implements DomainService {
 		// re-caches only when the combined roster is whole.
 		const rosterTruncatedById = new Map<string, boolean>()
 		let participantBudget = MAX_TOTAL_PARTICIPANTS
+		// HB-982 addendum 213 (fix1824): the examined budget
+		// spans every candidate container — it used to reset
+		// per container, so N junk containers forced
+		// N x (MAX_PARTICIPATING_EXAMINE + 1) reads in one
+		// answer while every other budget was already shared.
+		let groupsExamined = 0
 		let groupsParsed = 0
 		let sawGroupElement = false
 		let lastCandidateComplete = false
@@ -5952,7 +5997,6 @@ export class GroupsService implements DomainService {
 			// parsed groups — capping the raw scan first let 2048
 			// malformed entries shadow a valid group behind them. A
 			// separate examined budget bounds the scan.
-			let groupsExamined = 0
 			let candidateComplete = true
 			for (const { tag: groupTag, node: groupNode } of iterateChildren(groupsNode)) {
 				// HB-982 addendum 108: junk-tag children

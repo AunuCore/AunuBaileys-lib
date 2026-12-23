@@ -418,8 +418,11 @@ test('HB-975 add. 4: intro string and frame null fail structured; cipher counter
 	assert.throws(() => buildStreamIntro('abc'), isCode('bad-routing-info'))
 	assert.throws(() => frameMessage(null), isCode('bad-frame'))
 	const key = Buffer.alloc(32, 7)
-	const sender = new TransportCipher(key, key)
-	const peer = new TransportCipher(key, key)
+	// Batch 3.1.1 amendment (fix1782): equal send/receive keys are
+	// refused, so the fixture keys differ per direction.
+	const other = Buffer.alloc(32, 8)
+	const sender = new TransportCipher(key, other)
+	const peer = new TransportCipher(other, key)
 	const a = sender.encrypt(new Uint8Array([1]))
 	assert.throws(() => sender.encrypt(null), isCode('bad-frame'))
 	const b = sender.encrypt(new Uint8Array([2]))

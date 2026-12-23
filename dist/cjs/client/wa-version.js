@@ -779,6 +779,28 @@ exports.fetchLatestWaVersion = fetchLatestWaVersion;
  * what makes the connect path total: resolution always yields at
  * least the bundled version, even fully offline on first run.
  */
+// fix1781: the one path that still needs a direct fetch (the store
+// resolved without consulting the port) races the same bound the
+// store applies to port calls, so a never-settling port degrades
+// to the floor instead of parking resolve() forever.
+const boundedFetchLatest = async (fetchLatest) => {
+    let timer;
+    try {
+        return await Promise.race([
+            (0, thenable_js_1.adoptThenable)(fetchLatest()),
+            new Promise((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new errors_js_1.SessionError('version-fetch-timeout', 'the version fetch did not settle within its bound'));
+                }, version_store_js_1.VERSION_PORT_TIMEOUT_MS);
+            })
+        ]);
+    }
+    finally {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+        }
+    }
+};
 const createConnectVersionResolver = (options = {}) => {
     if (options !== undefined && (options === null || typeof options !== 'object' || isArrayValue(options))) {
         throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver options must be an object when supplied');
@@ -858,9 +880,15 @@ const createConnectVersionResolver = (options = {}) => {
     // bundled floor stands in, so the store resolves to the
     // newer of remembered and bundled, and the adoption gate
     // below judges the remembered side.
+    // fix1781 (HB-1000 addendum 12): remember the gated verdict of
+    // the fetch the store already bounded, so the implausible-
+    // memory branch below never calls the raw port a second time
+    // outside that bound.
+    let lastFetchedVerdict;
     const fetchLatest = async () => {
         const fetched = await fetchLatestRaw();
-        return isPlausibleWaVersion(fetched) ? fetched : [...exports.BUNDLED_WA_VERSION];
+        lastFetchedVerdict = isPlausibleWaVersion(fetched) ? [...fetched] : [...exports.BUNDLED_WA_VERSION];
+        return [...lastFetchedVerdict];
     };
     const store = (0, version_store_js_1.createVersionStore)({ storage, fetchLatest });
     // HB-872 addendum 1: the remembered floor. A store failure
@@ -915,7 +943,7 @@ const createConnectVersionResolver = (options = {}) => {
                     // and only its absence degrades to
                     // the bundled floor.
                     try {
-                        const fetched = await fetchLatest();
+                        const fetched = lastFetchedVerdict !== undefined ? [...lastFetchedVerdict] : await boundedFetchLatest(fetchLatest);
                         if (isPlausibleWaVersion(fetched) && (0, version_store_js_1.compareVersions)(fetched, standing) > 0) {
                             standing = [...fetched];
                         }

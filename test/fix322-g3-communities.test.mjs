@@ -316,7 +316,9 @@ test('HB-982 add. 108: approval attrs are enumerated under a budget, not materia
 	const port = new FakePort(() => iqResult([node('membership_approval_requests', {}, [node('membership_approval_request', attrs)])]))
 	const records = await new CommunitiesService(port).communityRequestParticipantsList('111@g.us')
 	assert.equal(records.length, 1)
-	assert.equal(Object.keys(records[0]).length, 64)
+	// Batch 3.1.1 amendment (fix1760): jid ahead of the cap,
+	// so jid + 64 budgeted optional attrs.
+	assert.equal(Object.keys(records[0]).length, 65)
 	assert.ok(reads <= 100, `only the examined prefix was read, got ${reads} value reads`)
 })
 

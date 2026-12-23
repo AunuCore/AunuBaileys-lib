@@ -502,7 +502,18 @@ export class ViewOnceDownloader {
 		}
 
 		this.recentMessages = recentMessages ?? new RecentMessageStore()
-		this.getMessage = getMessage
+		// HB-775 addendum 19 (fix1828): bind getMessage to the
+		// options object that carried it — a method resolver
+		// reading its store/state off `this` otherwise read
+		// this downloader and its audit state never moved.
+		let boundGetMessage: ViewOnceDownloaderOptions['getMessage']
+		try {
+			boundGetMessage = getMessage === undefined ? undefined : getMessage.bind(options)
+		} catch {
+			fail('view-once-invalid-options', 'ViewOnceDownloader getMessage could not be bound to its options')
+		}
+
+		this.getMessage = boundGetMessage
 	}
 
 	/**
@@ -628,7 +639,35 @@ export class ViewOnceDownloader {
 			// budget keeps a lying iterator bounded. Entries
 			// without a string identity keep their per-entry
 			// verdict below and count individually.
-			const seenRecovered = new Set<string>()
+			// HB-795 addendum 130 (fix1793): identity -> the kept
+			// copy's slot and whether it is usable. First-wins
+			// dedupe dropped a complete second copy behind an
+			// incomplete first one before usefulness was judged,
+			// so the store held the unusable copy. A later usable
+			// copy now completes the kept slot in place; the
+			// unique cap and remembered count stay one per id.
+			const seenRecovered = new Map<string, { index: number; usable: boolean }>()
+			const copyUsable = (entry: unknown): boolean => {
+				if (hasUsableMediaCredentials(entry)) {
+					return true
+				}
+
+				// A deviceSentMessage-wrapped copy is judged on
+				// the record the remember loop unwraps it to.
+				try {
+					const content = isRecord(entry) ? entry.content : undefined
+					if (isRecord(content) && 'deviceSentMessage' in content) {
+						const unwrapped = unwrapMessageRecord(content)
+						if (unwrapped.envelopes.includes('deviceSentMessage')) {
+							return hasUsableMediaCredentials({ ...(entry as StoredMessage), content: unwrapped.record as StoredMessage['content'] })
+						}
+					}
+				} catch {
+					return false
+				}
+
+				return false
+			}
 			let examinedRecovered = 0
 			try {
 				// HB-676 addendum 111: the batch length is
@@ -663,8 +702,16 @@ export class ViewOnceDownloader {
 						isRecord(candidate) && typeof candidate.chatId === 'string' && typeof candidate.id === 'string'
 							? `${candidate.chatId}\n${candidate.id}`
 							: undefined
-					if (identity !== undefined && seenRecovered.has(identity)) {
-						continue
+					if (identity !== undefined) {
+						const kept = seenRecovered.get(identity)
+						if (kept !== undefined) {
+							if (!kept.usable && copyUsable(candidate)) {
+								list[kept.index] = candidate
+								kept.usable = true
+							}
+
+							continue
+						}
 					}
 
 					if (list.length >= MAX_PLACEHOLDER_RESEND_BATCH) {
@@ -675,7 +722,7 @@ export class ViewOnceDownloader {
 					}
 
 					if (identity !== undefined) {
-						seenRecovered.add(identity)
+						seenRecovered.set(identity, { index: list.length, usable: copyUsable(candidate) })
 					}
 
 					list.push(candidate)
@@ -2083,7 +2130,16 @@ export class RecentMessageStore {
 		this.capacity = capacity
 		this.maxBytes = maxBytes
 		this.ttlMs = ttlMs
-		this.now = nowInput ?? Date.now
+		// HB-775 addendum 20 (fix1829): bind the clock to the
+		// options object that carried it, as getMessage above.
+		let boundNow: () => number = Date.now
+		try {
+			boundNow = nowInput === undefined ? Date.now : nowInput.bind(options)
+		} catch {
+			fail('recent-store-invalid-options', 'RecentMessageStore now could not be bound to its options')
+		}
+
+		this.now = boundNow
 	}
 
 	/**

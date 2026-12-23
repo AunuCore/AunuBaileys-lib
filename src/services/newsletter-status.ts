@@ -243,12 +243,31 @@ export interface NewsletterStatusReactionInput {
  * server_id, a <reaction code> child — or edit="7" with an empty
  * <reaction> child when the reaction is being removed.
  */
+const NEWSLETTER_STATUS_REACTION_KEYS: ReadonlySet<string> = new Set(['jid', 'serverId', 'reaction'])
+/** Identifier cap for a status server id, the shared clean-identifier bound. */
+const MAX_NEWSLETTER_STATUS_SERVER_ID_LENGTH = 256
+/** Display-text cap for a reaction code, the newsletter reaction bound. */
+const MAX_NEWSLETTER_STATUS_REACTION_LENGTH = 4096
+
 export const buildNewsletterStatusReactionNode = (input: NewsletterStatusReactionInput): BinaryNode => {
 	const record = reqRecord(input, 'newsletter status reaction input')
+	// HB-729 addendum 54 (fix1751): a typo'd key ('reactionn')
+	// was dropped silently and the builder produced a
+	// REMOVAL node — the caller's set-reaction intent
+	// inverted into a delete with no verdict. Unknown keys
+	// refuse, like the channel-status publish builder.
+	rejectUnknownChannelStatusKeys(record, NEWSLETTER_STATUS_REACTION_KEYS, 'newsletter status reaction input')
 	const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'))
 	const serverId = reqString(hostRead(() => record['serverId'], 'invalid-input'), 'newsletter status serverId')
+	if (serverId.length > MAX_NEWSLETTER_STATUS_SERVER_ID_LENGTH) {
+		fail('invalid-input', 'newsletter status serverId must be within the identifier length cap', { what: 'serverId' })
+	}
+
 	const reactionRaw = hostRead(() => record['reaction'], 'invalid-input')
 	const reaction = reactionRaw !== undefined ? reqString(reactionRaw, 'newsletter status reaction') : undefined
+	if (reaction !== undefined && reaction.length > MAX_NEWSLETTER_STATUS_REACTION_LENGTH) {
+		fail('invalid-input', 'newsletter status reaction must be within the display length cap', { what: 'reaction' })
+	}
 	return {
 		tag: 'message',
 		attrs: {

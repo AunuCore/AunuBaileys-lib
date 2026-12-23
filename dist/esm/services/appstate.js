@@ -219,6 +219,12 @@ const MAX_PATCHES_PER_FETCH = 1024;
 const MAX_MUTATIONS_PER_PATCH = 1024;
 const MAX_FETCH_ROUNDS = 8;
 const MAX_SYNC_PAYLOAD_BYTES = 8 * 1024 * 1024;
+// fix1748 (HB-1035 addendum 63): one fetchCollections downloads at
+// most one snapshot blob per collection slot in total bytes —
+// duplicate candidates naming the same blob resolve from the
+// per-fetch cache below instead of re-downloading per candidate
+// and per snapshot-retry round.
+const MAX_FETCH_SNAPSHOT_DOWNLOAD_BYTES = MAX_COLLECTIONS * MAX_SYNC_PAYLOAD_BYTES;
 const VALUE_MAC_BYTES = 32;
 /** HB-1035 addendum 14: structured resync refusal — the collection adopts nothing. */
 const syncFailed = (collection, reason) => new KernelError('service/app-state-sync-failed', `app-state resync for collection ${collection} failed verification: ${reason}`, {
@@ -1004,6 +1010,7 @@ export class AppStatePatcher {
             }
         };
         const results = new Map();
+        const snapshotDownloads = { blobs: new Map(), downloadedBytes: 0 };
         const failed = [];
         // Per collection: rounds still owed (has_more_patches)
         // and whether the snapshot retry is already spent.
@@ -1091,7 +1098,7 @@ export class AppStatePatcher {
                 for (const candidate of tryList) {
                     entry = candidate;
                     try {
-                        outcome = await this.applyFetchedCollection(name, candidate);
+                        outcome = await this.applyFetchedCollection(name, candidate, snapshotDownloads);
                         break;
                     }
                     catch (error) {
@@ -1278,13 +1285,32 @@ export class AppStatePatcher {
      * the fold — the generation moved, and adopting into
      * a disposed patcher would resurrect cleared state.
      */
-    async resolveSnapshotBytes(collection, snapshotBytes, generation) {
+    async resolveSnapshotBytes(collection, snapshotBytes, generation, cache) {
         const ref = parseExternalSnapshotRef(readSyncFields(snapshotBytes, collection, 'sync snapshot'), collection);
         if (ref === undefined) {
             return snapshotBytes;
         }
         if (this.downloadSnapshotMedia === undefined) {
             throw syncFailed(collection, 'the snapshot is an external blob reference but no media downloader is wired');
+        }
+        // fix1748: the same blob (one fileSha256) resolves from the
+        // per-fetch cache — duplicate candidates and the retry round
+        // fold the cached bytes instead of downloading again. The
+        // size judgement still runs against this reference.
+        const cacheKey = Buffer.from(ref.fileSha256).toString('base64');
+        const cached = cache.blobs.get(cacheKey);
+        if (cached !== undefined) {
+            if (generation !== this.generation) {
+                throw syncFailed(collection, 'the external snapshot download settled after dispose');
+            }
+            if (ref.fileSizeBytes !== undefined && cached.length !== ref.fileSizeBytes) {
+                throw syncFailed(collection, 'the external snapshot blob size does not match its reference');
+            }
+            return new Uint8Array(cached);
+        }
+        if (ref.fileSizeBytes !== undefined &&
+            cache.downloadedBytes + ref.fileSizeBytes > MAX_FETCH_SNAPSHOT_DOWNLOAD_BYTES) {
+            throw syncFailed(collection, 'the fetch snapshot download budget is spent');
         }
         let downloaded;
         // fix1310: the download races its bound and dispose —
@@ -1337,9 +1363,14 @@ export class AppStatePatcher {
         if (ref.fileSizeBytes !== undefined && downloaded.length !== ref.fileSizeBytes) {
             throw syncFailed(collection, 'the external snapshot blob size does not match its reference');
         }
+        cache.downloadedBytes += downloaded.length;
+        if (cache.downloadedBytes > MAX_FETCH_SNAPSHOT_DOWNLOAD_BYTES) {
+            throw syncFailed(collection, 'the fetch snapshot download budget is spent');
+        }
+        cache.blobs.set(cacheKey, new Uint8Array(downloaded));
         return new Uint8Array(downloaded);
     }
-    async applyFetchedCollection(collection, entry) {
+    async applyFetchedCollection(collection, entry, snapshotDownloads) {
         if (childOf(entry, 'error') !== undefined) {
             throw syncFailed(collection, 'the server answered the collection with an error');
         }
@@ -1360,7 +1391,7 @@ export class AppStatePatcher {
             // resolves to its downloaded SyncdSnapshot
             // bytes first; the fold judges those, never the
             // reference.
-            const resolvedSnapshot = await this.resolveSnapshotBytes(collection, snapshotBytes, this.generation);
+            const resolvedSnapshot = await this.resolveSnapshotBytes(collection, snapshotBytes, this.generation, snapshotDownloads);
             const folded = this.foldSnapshot(collection, resolvedSnapshot);
             // HB-593 addendum 7: adoption is monotonic. A
             // snapshot older than live state refuses instead

@@ -255,8 +255,27 @@ export class BoundedMap<K, V> {
 		// clock jump must not stretch or kill a live entry. An
 		// injected clock is still honoured as the host's own
 		// time source.
-		this.now = now ?? (() => performance.now())
-		this.onEvict = onEvict
+		// HB-775 addendum 5 (fix1798): the callbacks are
+		// bound to the options object they were read from.
+		// Stored bare, this.now()/this.onEvict() ran them
+		// with the map as this — a method-style options
+		// object (its state can only live dynamically on
+		// the closed key set) accumulated its clock/hook
+		// state on the map, where the host could never
+		// read it, and a shared options object never saw
+		// it move. Binding keeps the snapshot of the
+		// validated functions; only their owner is pinned.
+		try {
+			this.now = now === undefined ? () => performance.now() : now.bind(options)
+		} catch {
+			throw new ConfigError('invalid-clock', 'BoundedMap now could not be bound to its options')
+		}
+
+		try {
+			this.onEvict = onEvict === undefined ? undefined : onEvict.bind(options)
+		} catch {
+			throw new ConfigError('invalid-eviction-hook', 'BoundedMap onEvict could not be bound to its options')
+		}
 	}
 
 	get size(): number {

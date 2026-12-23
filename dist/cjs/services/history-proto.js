@@ -13,7 +13,7 @@
 // parser (parseMessageProto), so a history message carries exactly
 // the content shapes the live receive path produces.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.decodeHistorySync = exports.historyKeyToMessageKey = exports.HISTORY_SYNC_TYPES = void 0;
+exports.decodeHistorySync = exports.historyKeyToMessageKey = exports.MAX_HISTORY_DOCUMENT_OBJECTS = exports.HISTORY_SYNC_TYPES = void 0;
 const errors_js_1 = require("../kernel/errors.js");
 const proto_js_1 = require("../kernel/session/proto.js");
 const message_proto_js_1 = require("./message-proto.js");
@@ -43,6 +43,25 @@ const MAX_EPHEMERAL_EXPIRATION_SEC = 31_622_400;
 const MAX_PROGRESS = 100;
 /** Largest chunk order accepted: bounds a hostile chunk index the same way other wire counts are bounded. */
 const MAX_CHUNK_ORDER = 1_000_000;
+/**
+ * HB-982 addendum 203 (fix1749): total records one document
+ * may carry — conversations, their messages, status
+ * messages, pushnames, mappings and past-participant
+ * records together. The per-level field caps multiplied
+ * (1024 conversations x 1024 messages) with no total, so a
+ * sub-megabyte compressed blob retained over a million
+ * message objects; past this written total the document is
+ * refused whole, never trimmed silently.
+ */
+exports.MAX_HISTORY_DOCUMENT_OBJECTS = 100_000;
+const chargeHistoryObjects = (budget, count) => {
+    budget.remaining -= count;
+    if (budget.remaining < 0) {
+        fail('invalid-history-sync', 'a history-sync document carries more records than the written total', {
+            limit: exports.MAX_HISTORY_DOCUMENT_OBJECTS
+        });
+    }
+};
 // ---- field helpers (wire-type guarded) --------------------------------------
 const fBytes = (fields, field) => fields.find((entry) => entry.field === field)?.bytes;
 const fAllBytes = (fields, field) => fields.filter((entry) => entry.field === field && entry.bytes !== undefined).map((entry) => entry.bytes);
@@ -144,11 +163,13 @@ const decodeWebMessageInfo = (bytes) => {
     }
     return out;
 };
-const decodeConversation = (bytes) => {
+const decodeConversation = (bytes, budget) => {
     const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const messageEntries = fAllBytes(fields, 2);
+    chargeHistoryObjects(budget, messageEntries.length);
     const conversation = {
         id: fString(fields, 1) ?? '',
-        messages: fAllBytes(fields, 2).map((entryBytes) => {
+        messages: messageEntries.map((entryBytes) => {
             const entryFields = (0, proto_js_1.readProtoFields)(entryBytes);
             const entry = {};
             const messageBytes = fBytes(entryFields, 1);
@@ -191,6 +212,7 @@ const decodeConversation = (bytes) => {
         conversation.archived = archived;
     }
     const participantRecords = fAllBytes(fields, 20);
+    chargeHistoryObjects(budget, participantRecords.length);
     if (participantRecords.length > 0) {
         conversation.participantRecords = participantRecords;
     }
@@ -237,10 +259,17 @@ const decodeHistorySync = (bytes) => {
         });
     }
     const fields = (0, proto_js_1.readProtoFields)(bytes);
+    const budget = { remaining: exports.MAX_HISTORY_DOCUMENT_OBJECTS };
+    const conversationEntries = fAllBytes(fields, 2);
+    const statusEntries = fAllBytes(fields, 3);
+    const pushnameEntries = fAllBytes(fields, 7);
+    const pastParticipantEntries = fAllBytes(fields, 12);
+    const mappingEntries = fAllBytes(fields, 15);
+    chargeHistoryObjects(budget, conversationEntries.length + statusEntries.length + pushnameEntries.length + pastParticipantEntries.length + mappingEntries.length);
     const document = {
-        conversations: fAllBytes(fields, 2).map((entry) => decodeConversation(entry)),
-        statusV3Messages: fAllBytes(fields, 3).map((entry) => decodeWebMessageInfo(entry)),
-        pushnames: fAllBytes(fields, 7).map((entry) => {
+        conversations: conversationEntries.map((entry) => decodeConversation(entry, budget)),
+        statusV3Messages: statusEntries.map((entry) => decodeWebMessageInfo(entry)),
+        pushnames: pushnameEntries.map((entry) => {
             const entryFields = (0, proto_js_1.readProtoFields)(entry);
             const pushname = { id: fString(entryFields, 1) ?? '' };
             const name = fString(entryFields, 2);
@@ -249,8 +278,8 @@ const decodeHistorySync = (bytes) => {
             }
             return pushname;
         }),
-        pastParticipants: fAllBytes(fields, 12),
-        phoneNumberToLidMappings: fAllBytes(fields, 15).map((entry) => {
+        pastParticipants: pastParticipantEntries,
+        phoneNumberToLidMappings: mappingEntries.map((entry) => {
             const entryFields = (0, proto_js_1.readProtoFields)(entry);
             return {
                 pnJid: fString(entryFields, 1) ?? '',

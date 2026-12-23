@@ -350,9 +350,12 @@ export class SessionWatchdogService {
                 received: typeof now
             });
         }
-        this.isConnected = isLiveFunction(isConnected) ? isConnected : () => true;
-        this.isHealthy = isLiveFunction(isHealthy) ? isHealthy : () => true;
-        this.nowFn = isLiveFunction(now) ? now : Date.now;
+        // fix1813 (HB-775 addendum 13): method probes/clock run with
+        // the host options as `this` — unbound, they threw or counted
+        // on the watchdog and every check degraded to 'unknown'.
+        this.isConnected = isLiveFunction(isConnected) ? () => isConnected.call(options) : () => true;
+        this.isHealthy = isLiveFunction(isHealthy) ? () => isHealthy.call(options) : () => true;
+        this.nowFn = isLiveFunction(now) ? () => now.call(options) : Date.now;
         // The episode clock starts at construction: a session that has
         // never carried traffic is quiet from the moment the watchdog
         // begins watching it, not from some earlier epoch. A

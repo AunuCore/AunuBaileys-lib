@@ -10,6 +10,17 @@ export declare const HISTORY_SYNC_TYPES: {
     readonly ON_DEMAND: 6;
     readonly RECENT_CONVERSATIONS_ON_DEMAND: 9;
 };
+/**
+ * HB-982 addendum 203 (fix1749): total records one document
+ * may carry — conversations, their messages, status
+ * messages, pushnames, mappings and past-participant
+ * records together. The per-level field caps multiplied
+ * (1024 conversations x 1024 messages) with no total, so a
+ * sub-megabyte compressed blob retained over a million
+ * message objects; past this written total the document is
+ * refused whole, never trimmed silently.
+ */
+export declare const MAX_HISTORY_DOCUMENT_OBJECTS = 100000;
 /** A decoded message key (recorded layout: remoteJid = 1, fromMe = 2, id = 3, participant = 4). */
 export interface HistoryMessageKey {
     remoteJid: string;

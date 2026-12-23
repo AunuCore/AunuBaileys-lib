@@ -26,7 +26,7 @@
 import { createHash } from 'node:crypto'
 
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
-import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { computeMediaEncSha256, normalizeServerIssuedDirectPath, type UploadResult } from './media.js'
 import { jpegFrameDimensions } from './media-inspect.js'
@@ -155,6 +155,62 @@ const hostRead = <T>(read: () => T, what: string): T => {
 		}
 
 		return fail('invalid-request', `${what} could not be read (an accessor threw)`)
+	}
+}
+
+/**
+ * HB-729 addendum 57 (fix1763): a typo'd key on the pack
+ * request, ports, or a sticker source (`captin`, `thumbail`,
+ * `emojies`, `portTimeout`) was silently dropped and the pack
+ * built and uploaded without the facet the host named — keys
+ * outside the recorded set refuse before the first upload,
+ * the sibling sticker surfaces' closed-keys discipline.
+ */
+const rejectUnknownPackKeys = (record: Record<string, unknown>, known: ReadonlySet<string>, what: string): void => {
+	let keys: string[]
+	try {
+		keys = Object.keys(record)
+	} catch {
+		return fail('invalid-request', `${what} could not be read`)
+	}
+
+	for (const key of keys) {
+		if (!known.has(key)) {
+			const echoedKey = sliceWellFormed(key, 512)
+			return fail('invalid-request', `${what} received an unrecognised key: ${echoedKey}`, { key: echoedKey })
+		}
+	}
+}
+
+const STICKER_PACK_REQUEST_KEYS: ReadonlySet<string> = new Set([
+	'name',
+	'publisher',
+	'stickerPackId',
+	'packDescription',
+	'caption',
+	'stickers',
+	'cover'
+])
+const STICKER_PACK_PORT_KEYS: ReadonlySet<string> = new Set(['upload', 'convert', 'thumbnail', 'nowSeconds', 'portTimeoutMs'])
+const STICKER_PACK_SOURCE_KEYS: ReadonlySet<string> = new Set(['bytes', 'emojis'])
+
+/**
+ * HB-775 addendum 3 (fix1792): bind a live host port to the
+ * ports object that carried it — a method port using `this`
+ * otherwise received undefined (convert/thumbnail) or the
+ * wrong owner and its failure was swallowed as a skipped
+ * sticker. A dead (revoked) port passes through unbound so
+ * the existing liveness verdicts keep their codes.
+ */
+const bindPackPort = <T>(port: T, owner: StickerPackBuildPorts): T => {
+	if (!isLiveFunction(port)) {
+		return port
+	}
+
+	try {
+		return (port as (...args: never[]) => unknown).bind(owner) as T
+	} catch {
+		return fail('invalid-request', 'stickerPack ports could not be bound to their owner')
 	}
 }
 
@@ -506,21 +562,36 @@ const snapshotPackEmojis = (value: unknown, what: string): string[] | undefined 
 		return fail('invalid-request', `${what} must be an array of strings`)
 	}
 
-	const pinnedLength = value.length
+	const pinnedLength: unknown = value.length
+	// HB-982 addendum 208 (fix1794): the examined budget binds
+	// before the walk, as on the sibling mention/emoji
+	// snapshots — 50000 copies of one emoji passed the distinct
+	// cap and materialised whole into the uploaded pack input.
+	if (
+		!Number.isSafeInteger(pinnedLength) ||
+		(pinnedLength as number) < 0 ||
+		(pinnedLength as number) > MAX_PACK_STICKER_EMOJIS * 64
+	) {
+		return fail('invalid-request', `${what} carries at most ${MAX_PACK_STICKER_EMOJIS * 64} examined entries`)
+	}
+
 	const snapshot: string[] = []
 	const seen = new Set<string>()
-	for (let index = 0; index < pinnedLength; index += 1) {
+	for (let index = 0; index < (pinnedLength as number); index += 1) {
 		const emoji: unknown = value[index]
 		if (typeof emoji !== 'string' || hasLoneSurrogate(emoji)) {
 			return fail('invalid-request', `${what} entries must be well-formed strings`)
 		}
 
-		snapshot.push(emoji)
+		// Dedupe during the walk (first-wins): the snapshot
+		// carries unique emojis only.
 		if (!seen.has(emoji)) {
 			seen.add(emoji)
 			if (seen.size > MAX_PACK_STICKER_EMOJIS) {
 				return fail('invalid-request', `${what} carries at most ${MAX_PACK_STICKER_EMOJIS} distinct emojis`)
 			}
+
+			snapshot.push(emoji)
 		}
 	}
 
@@ -720,6 +791,11 @@ export const buildStickerPack = async (
 		return fail('invalid-request', 'buildStickerPack requires a request object')
 	}
 
+	rejectUnknownPackKeys(request as unknown as Record<string, unknown>, STICKER_PACK_REQUEST_KEYS, 'stickerPack request')
+	if (ports && typeof ports === 'object') {
+		rejectUnknownPackKeys(ports as unknown as Record<string, unknown>, STICKER_PACK_PORT_KEYS, 'stickerPack ports')
+	}
+
 	// HB-1004 addendum 350: the port and request fields are
 	// snapshotted under guard and the upload method pinned
 	// once — a revoked ports object threw raw out of the
@@ -736,9 +812,9 @@ export const buildStickerPack = async (
 	}
 
 	const pinnedUpload = uploadMedia as StickerPackUploadPort['uploadMedia']
-	const convertPort = hostRead(() => ports.convert, 'stickerPack ports')
-	const thumbnailPort = hostRead(() => ports.thumbnail, 'stickerPack ports')
-	const nowSecondsPort = hostRead(() => ports.nowSeconds, 'stickerPack ports')
+	const convertPort = bindPackPort(hostRead(() => ports.convert, 'stickerPack ports'), ports)
+	const thumbnailPort = bindPackPort(hostRead(() => ports.thumbnail, 'stickerPack ports'), ports)
+	const nowSecondsPort = bindPackPort(hostRead(() => ports.nowSeconds, 'stickerPack ports'), ports)
 	const timeoutMs = sanitizePortTimeoutMs(hostRead(() => ports.portTimeoutMs, 'stickerPack ports'))
 	const name = reqPackText(hostRead(() => request.name, 'stickerPack request'), 'stickerPack.name')
 	const publisher = reqPackText(hostRead(() => request.publisher, 'stickerPack request'), 'stickerPack.publisher')
@@ -801,6 +877,10 @@ export const buildStickerPack = async (
 		let sourceEmojis: string[] | undefined
 		try {
 			const source: unknown = (stickersInput as unknown[])[index]
+			if (source !== null && typeof source === 'object' && !isArrayValue(source)) {
+				rejectUnknownPackKeys(source as Record<string, unknown>, STICKER_PACK_SOURCE_KEYS, 'stickerPack.stickers[]')
+			}
+
 			sourceBytes = (source as StickerPackStickerSource | null | undefined)?.bytes
 			// HB-1043 addendum 51: emojis snapshot under
 			// the encoder domain with the source — a
@@ -894,8 +974,15 @@ export const buildStickerPack = async (
 				// fix1417 (HB-795 addendum 86): dedupe by fileName
 				// first-wins, matching the wire encoder, so the ZIP
 				// never carries two entries under one name.
-				if (!prepared.some((kept) => kept.fileName === entry.fileName)) {
+				// HB-795 addendum 134 (fix1831): the duplicate
+				// completes facets the kept entry left undeclared
+				// (emojis) before it is dropped — a sparse first
+				// copy used to shadow the second copy's emojis.
+				const kept = prepared.find((candidate) => candidate.fileName === entry.fileName)
+				if (kept === undefined) {
 					prepared.push(entry)
+				} else if (kept.emojis === undefined && entry.emojis !== undefined) {
+					kept.emojis = entry.emojis
 				}
 			}
 		}

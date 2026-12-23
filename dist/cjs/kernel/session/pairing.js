@@ -242,7 +242,9 @@ class PairingMachine {
                 // wall clock, exactly like a non-finite reading.
                 let value;
                 try {
-                    value = hostNow();
+                    // fix1814 (HB-775 addendum 14): a method clock runs
+                    // with the host options as `this`.
+                    value = hostNow.call(options);
                 }
                 catch {
                     return Date.now();
@@ -452,7 +454,7 @@ class PairingMachine {
      * pairingState listener has already switched the machine back
      * to the scan channel (HB-609 addendum 120).
      */
-    chargeChallengeReissue(kind) {
+    chargeChallengeReissue(kind, observedNow) {
         // HB-1028 addendum 4: the kind domain is enforced at
         // runtime, not only in the type — every value other
         // than 'qr' used to fall into the code channel, so a
@@ -466,8 +468,11 @@ class PairingMachine {
         // only observed at prune points — dispatch pruned,
         // this direct charge did not, so a charge landing
         // after the shift still met the spent budget the
-        // window had already refunded.
-        this.pruneWindow();
+        // window had already refunded. fix1779 (HB-676 addendum
+        // 162): a caller that already snapshotted the clock passes
+        // it in — a second host-clock read here let a reentrant
+        // clock close the machine mid-dispatch.
+        this.pruneWindow(observedNow);
         const isQr = kind === 'qr';
         if (isQr ? !this._qrIssued : !this._codeIssued) {
             if (isQr) {
@@ -576,7 +581,7 @@ class PairingMachine {
         // attempt issues its first challenge (the handshake-done edges
         // below) and clear with the attempt window on reset/validation.
         if (event === 'challenge-reissued') {
-            this.chargeChallengeReissue(transition.from === 'awaiting-scan' ? 'qr' : 'code');
+            this.chargeChallengeReissue(transition.from === 'awaiting-scan' ? 'qr' : 'code', observedNow);
         }
         // HB-942: a fresh attempt re-arms BOTH reissue counters on
         // EITHER handshake-done edge. Resetting only the entered

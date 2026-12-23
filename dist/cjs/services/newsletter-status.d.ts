@@ -24,12 +24,6 @@ export interface NewsletterStatusReactionInput {
     /** Reaction code; omit to remove an existing reaction. */
     reaction?: string;
 }
-/**
- * Build a status reaction node in the exact newsletter reaction
- * pattern this tree records (see the header): type="reaction",
- * server_id, a <reaction code> child — or edit="7" with an empty
- * <reaction> child when the reaction is being removed.
- */
 export declare const buildNewsletterStatusReactionNode: (input: NewsletterStatusReactionInput) => BinaryNode;
 export interface NewsletterStatusRevokeInput {
     jid: string;

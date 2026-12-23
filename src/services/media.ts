@@ -1404,7 +1404,18 @@ export class MediaService implements DomainService {
 			})
 		}
 
-		this.fetchFn = fetchOption ?? defaultFetch
+		// HB-775 addendum 18 (fix1827): bind the host ports to
+		// the options object that carried them — a method port
+		// keeping state on `this` otherwise wrote onto this
+		// service, where the host could never read it back.
+		let boundFetch: MediaFetch
+		try {
+			boundFetch = fetchOption === undefined ? defaultFetch : fetchOption.bind(options)
+		} catch {
+			throw new KernelError('service/invalid-request', 'MediaService fetch could not be bound to its options', {})
+		}
+
+		this.fetchFn = boundFetch
 		// The injected clock is validated like every other injected
 		// function in this batch (HB-676 addendum 1): a non-function
 		// `now` would otherwise escape refreshMediaConn/uploadMedia
@@ -1418,7 +1429,14 @@ export class MediaService implements DomainService {
 			})
 		}
 
-		this.now = nowOption ?? Date.now
+		let boundNow: () => number
+		try {
+			boundNow = nowOption === undefined ? Date.now : nowOption.bind(options)
+		} catch {
+			throw new KernelError('service/invalid-request', 'MediaService now could not be bound to its options', {})
+		}
+
+		this.now = boundNow
 		const configuredCap = maxDownloadBytesOption
 		// An invalid cap is a host misconfiguration of a security
 		// bound: it is rejected with the same structured discipline
@@ -1514,7 +1532,8 @@ export class MediaService implements DomainService {
 	 */
 	private async fetchWithTimeout(
 		url: string,
-		init: { method: string; headers?: Record<string, string>; body?: Uint8Array }
+		init: { method: string; headers?: Record<string, string>; body?: Uint8Array },
+		callerAllowedHosts?: ReadonlySet<string>
 	): Promise<TimedFetch> {
 		const controller = new AbortController()
 		const timer = setTimeout(() => {
@@ -1648,9 +1667,9 @@ export class MediaService implements DomainService {
 
 				let redirect: ReturnType<MediaService['redirectTarget']>
 				try {
-					redirect = this.redirectTarget(response, currentUrl, currentInit, hop)
+					redirect = this.redirectTarget(response, currentUrl, currentInit, hop, callerAllowedHosts)
 					if (redirect === undefined) {
-						const finalUrl = this.assertFinalUrlAllowed(response, currentUrl)
+						const finalUrl = this.assertFinalUrlAllowed(response, currentUrl, callerAllowedHosts)
 						// HB-876 addendum 4: when the fetch reports
 						// no response.url, the serving host is still
 						// known — it is the host of the last explicit
@@ -1694,17 +1713,24 @@ export class MediaService implements DomainService {
 	 * separate allowlist pass, so a redirect between two advertised
 	 * hosts is the same trust the initial fetch already had).
 	 */
-	private isMediaRedirectHost(hostname: string): boolean {
+	private isMediaRedirectHost(hostname: string, callerAllowedHosts?: ReadonlySet<string>): boolean {
 		// HB-878 addendum 25: a custom upload host is a host
 		// this service already fetches uploads from — its
 		// redirect to itself (or between two configured
 		// custom hosts) carries the same trust as the
 		// initial fetch, yet it was refused and the upload
 		// fell through to the media_conn hosts.
+		// HB-878 addendum 36 (fix1762): a host the caller allowed
+		// for this download (allowedMediaHosts) carries the same
+		// trust on a redirect hop as on the first fetch — the
+		// per-request set was never threaded into this judgement,
+		// so a same-host (or second allowed-host) 302 was refused
+		// although the fetch it redirected from was lawful.
 		return (
 			isAllowedMediaHost(hostname) ||
 			dedupHostnames(this.cachedConn).includes(hostname.toLowerCase()) ||
-			this.customUploadHosts.includes(hostname.toLowerCase())
+			this.customUploadHosts.includes(hostname.toLowerCase()) ||
+			(callerAllowedHosts?.has(hostname.toLowerCase()) ?? false)
 		)
 	}
 
@@ -1724,7 +1750,8 @@ export class MediaService implements DomainService {
 		response: MediaFetchResponse,
 		currentUrl: string,
 		init: { method: string; headers?: Record<string, string>; body?: Uint8Array },
-		hop: number
+		hop: number,
+		callerAllowedHosts?: ReadonlySet<string>
 	): { url: string; init: { method: string; headers?: Record<string, string>; body?: Uint8Array } } | undefined {
 		// HB-1004 addendum 45: snapshot the status once — re-reading
 		// it for the 307/308 replay decision let a getter answer
@@ -1789,7 +1816,7 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/download-failed', 'media fetch redirect location exceeded the locator cap', {})
 		}
 
-		if (target.protocol !== 'https:' || !this.isMediaRedirectHost(target.hostname)) {
+		if (target.protocol !== 'https:' || !this.isMediaRedirectHost(target.hostname, callerAllowedHosts)) {
 			throw new KernelError('service/download-failed', 'media fetch redirect points outside the media host allowlist', {
 				host: target.hostname
 			})
@@ -1860,7 +1887,7 @@ export class MediaService implements DomainService {
 	 * the bytes came from somewhere the allowlist never approved,
 	 * and the response is refused like a bad hop.
 	 */
-	private assertFinalUrlAllowed(response: MediaFetchResponse, requestUrl: string): string | undefined {
+	private assertFinalUrlAllowed(response: MediaFetchResponse, requestUrl: string, callerAllowedHosts?: ReadonlySet<string>): string | undefined {
 		// HB-1004 addendum 45: read response.url exactly once and
 		// hand the snapshot to the caller — the download cap is
 		// charged against this same value, so a getter flipping
@@ -1955,7 +1982,7 @@ export class MediaService implements DomainService {
 			return finalUrl
 		}
 
-		if (!this.isMediaRedirectHost(parsed.hostname)) {
+		if (!this.isMediaRedirectHost(parsed.hostname, callerAllowedHosts)) {
 			throw new KernelError('service/download-failed', 'media fetch landed on a host outside the media host allowlist', {
 				host: parsed.hostname
 			})
@@ -2237,6 +2264,12 @@ export class MediaService implements DomainService {
 		let hosts: { hostname: string; maxContentLengthBytes?: number }[] = []
 		let sawAuth = false
 		let candidatesExamined = 0
+		// HB-982 addendum 209 (fix1795): one examined budget for
+		// the whole refresh — candidates and the hosts scanned
+		// under each. Resetting the host budget per candidate
+		// multiplied the scan (8192 candidates x 8192 hosts);
+		// host reads now spend from this same counter.
+		let examinedTotal = 0
 		for (const { tag: connTag, node: candidate } of iterateChildren(result)) {
 			// HB-982 addendum 101: the examined budget counts
 			// every child walked, matching or not — counting
@@ -2244,7 +2277,8 @@ export class MediaService implements DomainService {
 			// with non-matching children be scanned whole
 			// before the valid candidate was reached.
 			candidatesExamined += 1
-			if (candidatesExamined > MAX_MEDIA_HOST_EXAMINE) {
+			examinedTotal += 1
+			if (candidatesExamined > MAX_MEDIA_HOST_EXAMINE || examinedTotal > MAX_MEDIA_HOST_EXAMINE) {
 				break
 			}
 
@@ -2276,32 +2310,61 @@ export class MediaService implements DomainService {
 			// shadow the one usable host behind them. A separate
 			// examined budget bounds the scan.
 			const candidateHosts: { hostname: string; maxContentLengthBytes?: number }[] = []
-			const seenHosts = new Set<string>()
-			let hostsExamined = 0
+			const seenHosts = new Map<string, { hostname: string; maxContentLengthBytes?: number }>()
 			for (const { tag: hostTag, node: entry } of iterateChildren(candidate)) {
 				// HB-982 addendum 101: every child walked
 				// spends the host examined budget, as on the
 				// candidate scan above.
-				hostsExamined += 1
-				if (hostsExamined > MAX_MEDIA_HOST_EXAMINE || candidateHosts.length >= MAX_MEDIA_HOSTS) {
-					break
+				examinedTotal += 1
+				if (examinedTotal > MAX_MEDIA_HOST_EXAMINE || candidateHosts.length >= MAX_MEDIA_HOSTS) {
+					// HB-795 addendum 133 (fix1830): the host cap
+					// stops NEW hosts, but a duplicate already
+					// listed may still complete its limit below
+					// while budget remains.
+					if (examinedTotal > MAX_MEDIA_HOST_EXAMINE) {
+						break
+					}
 				}
 
 				if (hostTag !== 'host') {
 					continue
 				}
 				const hostname = plainHostnameOrUndefined(attrOf(entry, 'hostname') ?? '')
-				if (hostname === undefined || seenHosts.has(hostname)) {
+				if (hostname === undefined) {
 					continue
 				}
-				seenHosts.add(hostname)
 				const maxContentLengthBytes = attrOf(entry, 'maxContentLengthBytes')
-				candidateHosts.push({
+				const advertisedLimit =
+					maxContentLengthBytes !== undefined ? sanitizeInt(maxContentLengthBytes, 0) : undefined
+				const kept = seenHosts.get(hostname)
+				if (kept !== undefined) {
+					// HB-795 addendum 133 (fix1830): a duplicate
+					// advertisement completes the limit the first
+					// entry left unstated (the smallest advertised
+					// limit wins) instead of being dropped whole —
+					// the sparse first entry used to shadow the
+					// limit, so an oversize upload was fetched to
+					// a host that had advertised it would refuse.
+					if (
+						advertisedLimit !== undefined &&
+						advertisedLimit > 0 &&
+						(kept.maxContentLengthBytes === undefined ||
+							kept.maxContentLengthBytes <= 0 ||
+							advertisedLimit < kept.maxContentLengthBytes)
+					) {
+						kept.maxContentLengthBytes = advertisedLimit
+					}
+					continue
+				}
+				if (candidateHosts.length >= MAX_MEDIA_HOSTS) {
+					continue
+				}
+				const hostEntry: { hostname: string; maxContentLengthBytes?: number } = {
 					hostname,
-					...(maxContentLengthBytes !== undefined
-						? { maxContentLengthBytes: sanitizeInt(maxContentLengthBytes, 0) }
-						: {})
-				})
+					...(advertisedLimit !== undefined ? { maxContentLengthBytes: advertisedLimit } : {})
+				}
+				seenHosts.set(hostname, hostEntry)
+				candidateHosts.push(hostEntry)
 			}
 
 			if (candidateHosts.length === 0) {
@@ -3076,12 +3139,12 @@ export class MediaService implements DomainService {
 		if (!directPathUsable) {
 			// A caller-supplied url names one exact location: it stays a
 			// single attempt (documented boundary, run-1461 O1).
-			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation)
+			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation, allowedDownloadHosts)
 		} else if (request.mediaHost !== undefined) {
 			// An explicitly named host is likewise a single attempt;
 			// resolveDownloadUrl applies the allowlist (folding an
 			// unlisted host back to the default).
-			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation)
+			downloaded = await this.fetchDownloadSingleAttempt(request, this.resolveDownloadUrl(request, allowedDownloadHosts), generation, allowedDownloadHosts)
 		} else {
 			downloaded = await this.downloadWithFailover(request, generation, allowedDownloadHosts)
 		}
@@ -3107,9 +3170,9 @@ export class MediaService implements DomainService {
 	 * the caller's cap is terminal: no refresh may exceed it. A
 	 * failed refresh keeps the original verdict.
 	 */
-	private async fetchDownloadSingleAttempt(request: DownloadRequest, url: string, generation: number): Promise<Uint8Array> {
+	private async fetchDownloadSingleAttempt(request: DownloadRequest, url: string, generation: number, callerAllowedHosts?: ReadonlySet<string>): Promise<Uint8Array> {
 		try {
-			return await this.fetchDownload(request, url, generation)
+			return await this.fetchDownload(request, url, generation, callerAllowedHosts)
 		} catch (error) {
 			const verdictLimit = mediaTooLargeLimit(error)
 			if (
@@ -3139,13 +3202,13 @@ export class MediaService implements DomainService {
 			// HB-698 addendum 35: nor from a stale generation
 			// revived by a restart during the first fetch.
 			this.assertNotDisposed(generation)
-			return this.fetchDownload(request, url, generation)
+			return this.fetchDownload(request, url, generation, callerAllowedHosts)
 		}
 	}
 
 	/** One download against one resolved url, resuming a truncated body from the last received byte (D-1710-A). */
-	private async fetchDownload(request: DownloadRequest, url: string, generation: number): Promise<Uint8Array> {
-		const { bytes: blob, untrustedTotal } = await this.fetchDownloadBytes(url, generation)
+	private async fetchDownload(request: DownloadRequest, url: string, generation: number, callerAllowedHosts?: ReadonlySet<string>): Promise<Uint8Array> {
+		const { bytes: blob, untrustedTotal } = await this.fetchDownloadBytes(url, generation, callerAllowedHosts)
 		// HB-698 addendum 34: no decrypt-and-report from a
 		// service disposed while the blob was in flight.
 		// HB-698 addendum 35: the generation binds the check
@@ -3277,7 +3340,7 @@ export class MediaService implements DomainService {
 	 * codes — the cap is enforced across the whole resumed body,
 	 * not per segment.
 	 */
-	private async fetchDownloadBytes(url: string, generation: number): Promise<{ bytes: Uint8Array; untrustedTotal: boolean }> {
+	private async fetchDownloadBytes(url: string, generation: number, callerAllowedHosts?: ReadonlySet<string>): Promise<{ bytes: Uint8Array; untrustedTotal: boolean }> {
 		// HB-876: the cap follows the host this URL actually
 		// fetches from, not the first advertised host.
 		let fetchHostname: string | undefined
@@ -3339,10 +3402,14 @@ export class MediaService implements DomainService {
 			const offset = accumulated.length
 			let timed: TimedFetch
 			try {
-				timed = await this.fetchWithTimeout(url, {
-					method: 'GET',
-					...(offset > 0 ? { headers: { Range: `bytes=${offset}-` } } : {})
-				})
+				timed = await this.fetchWithTimeout(
+					url,
+					{
+						method: 'GET',
+						...(offset > 0 ? { headers: { Range: `bytes=${offset}-` } } : {})
+					},
+					callerAllowedHosts
+				)
 			} catch (error) {
 				if (isKernelError(error)) {
 					throw error
@@ -3941,9 +4008,25 @@ export class MediaService implements DomainService {
 		// like the url branch (https, allowlist or
 		// caller-allowed, no port/userinfo, pathname in
 		// agreement); an unjudged url names no candidate.
+		// HB-982 addendum 205 (fix1764): only the configured
+		// custom upload hosts keep the front-of-queue candidacy
+		// addendum 29 gave them. A pure caller-allowed host is a
+		// fetch permission for a named url, not a statement the
+		// blob lives there — queueing the whole allowed set
+		// ahead of the media_conn hosts let eight dead allowed
+		// hosts spend the entire attempt budget before the
+		// server-advertised host holding the blob was tried.
+		// Pure allowed hosts stay candidates, behind the
+		// media_conn hosts (mergeHosts below).
 		const extraHosts: string[] = []
+		const callerAllowedHosts: string[] = []
 		for (const host of allowedHosts) {
-			extraHosts.push(host === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : host)
+			const folded = host === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : host
+			if (this.customUploadHosts.includes(host)) {
+				extraHosts.push(folded)
+			} else {
+				callerAllowedHosts.push(folded)
+			}
 		}
 		if (typeof request.url === 'string' && request.url.length <= MAX_MEDIA_LOCATOR_LENGTH && !CONTROL_OR_SPACE.test(request.url)) {
 			let parsedUrl: URL | undefined
@@ -3967,7 +4050,7 @@ export class MediaService implements DomainService {
 				extraHosts.push(parsedUrl.hostname === PLACEHOLDER_MEDIA_HOST ? DEFAULT_MEDIA_HOST : parsedUrl.hostname)
 			}
 		}
-		const mergeHosts = (connHosts: string[]): string[] => [...new Set([...extraHosts, ...connHosts])]
+		const mergeHosts = (connHosts: string[]): string[] => [...new Set([...extraHosts, ...connHosts, ...callerAllowedHosts])]
 		let conn: MediaConnInfo | undefined
 		try {
 			conn = await this.refreshMediaConn(false)
@@ -4017,7 +4100,7 @@ export class MediaService implements DomainService {
 			attempts += 1
 			lastHost = host
 			try {
-				return await this.fetchDownload(request, `https://${host}${directPath}`, generation)
+				return await this.fetchDownload(request, `https://${host}${directPath}`, generation, allowedHosts)
 			} catch (error) {
 				// HB-876: an oversize verdict under a limit the
 				// tried host advertised for itself is a property

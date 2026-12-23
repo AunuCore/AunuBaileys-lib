@@ -32,9 +32,10 @@ test('HB-1034 add. 3: a reaction key with a whitespace chat parses with the chat
 		[1, '628 628222@s.whatsapp.net'],
 		[3, 'MSG1']
 	])
-	const parsed = parseMessageProto(bytes)
-	assert.equal(parsed.content.reaction.key.chat, '')
-	assert.equal(parsed.content.reaction.key.id, 'MSG1')
+	// Batch 3.1.1 amendment (fix1744): a key-bearing arm with an
+	// incomplete key refuses at parse instead of carrying the
+	// emptied ghost key — the malformed chat is never carried.
+	assert.throws(() => parseMessageProto(bytes), (error) => error?.code === 'content/unknown-shape')
 })
 
 test('HB-1034 add. 3: a reaction key with a bidi id parses with the id emptied', () => {
@@ -42,9 +43,9 @@ test('HB-1034 add. 3: a reaction key with a bidi id parses with the id emptied',
 		[1, PEER],
 		[3, `MS${BIDI}G1`]
 	])
-	const parsed = parseMessageProto(bytes)
-	assert.equal(parsed.content.reaction.key.id, '')
-	assert.equal(parsed.content.reaction.key.chat, PEER)
+	// Batch 3.1.1 amendment (fix1744): incomplete key refuses
+	// at parse; the bidi id is never carried.
+	assert.throws(() => parseMessageProto(bytes), (error) => error?.code === 'content/unknown-shape')
 })
 
 test('HB-1034 add. 3: a malformed participant is dropped, not carried', () => {
@@ -53,13 +54,15 @@ test('HB-1034 add. 3: a malformed participant is dropped, not carried', () => {
 		[3, 'MSG1'],
 		[4, '628\t628222@s.whatsapp.net']
 	])
-	const parsed = parseMessageProto(bytes)
 	// Batch 3.0.25 amendment (HB-1034 add. 2): a stated but
 	// malformed participant answers the empty participant
 	// every author gate refuses, instead of dropping into
 	// an absent participant the gates wave through — the
 	// malformed value itself is still never carried.
-	assert.equal(parsed.content.reaction.key.participant, '')
+	// Batch 3.1.1 amendment (fix1744): that empty participant
+	// makes the key incomplete, so the arm now refuses at
+	// parse outright.
+	assert.throws(() => parseMessageProto(bytes), (error) => error?.code === 'content/unknown-shape')
 })
 
 test('HB-1034 add. 3: encode refuses a malformed key chat', () => {

@@ -1990,15 +1990,18 @@ class ClientFacade {
         if (transportFactoryOption !== undefined && !isLiveFunction(transportFactoryOption)) {
             throw new ConfigError('bad-client-options', 'createClient transportFactory must be a function when supplied');
         }
+        // fix1816 (HB-775 addendum 16): a method factory runs with
+        // the host options as `this`, not the client.
         this.transportFactory =
-            transportFactoryOption ??
-                ((transportUrl) => new WsTransport({
+            transportFactoryOption !== undefined
+                ? (transportUrl) => transportFactoryOption.call(options, transportUrl)
+                : (transportUrl) => new WsTransport({
                     url: transportUrl,
                     headers: headersSnapshot,
                     keepAliveMs: this.keepAliveIntervalMs,
                     ...(this.connectTimeoutMs !== undefined ? { connectTimeoutMs: this.connectTimeoutMs } : {}),
                     ...(this.partialFrameTimeoutMs !== undefined ? { partialFrameTimeoutMs: this.partialFrameTimeoutMs } : {})
-                }));
+                });
         // HB-1004 addendum 248: a revoked or Proxy-wrapped view
         // takes the same structured refusal as a non-view — the
         // raw instanceof/Buffer.from pair escaped TypeError.
@@ -2020,7 +2023,9 @@ class ClientFacade {
         this.routingInfo =
             routingInfoOption !== undefined ? Buffer.from(bundleIntrinsicSubarray(routingInfoOption, 0, bundleByteLength(routingInfoOption))) : routingInfoOption;
         this.payloadOptions = snapshotClientPayloadOptions(payloadOptionsOption === undefined ? {} : payloadOptionsOption);
-        this.versionResolver = createConnectVersionResolver(fetchLatestVersionOption !== undefined ? { fetchLatest: fetchLatestVersionOption } : {});
+        this.versionResolver = createConnectVersionResolver(fetchLatestVersionOption !== undefined
+            ? { fetchLatest: () => fetchLatestVersionOption.call(options) }
+            : {});
         if (pairingModeOption !== undefined && pairingModeOption !== 'scan' && pairingModeOption !== 'code') {
             throw new ConfigError('bad-pairing-mode', `pairingMode must be "scan" or "code", got ${sliceWellFormed(safeStringify(pairingModeOption), 512)}`);
         }
@@ -3326,6 +3331,13 @@ class ClientFacade {
         const job = { phase: 'scheduled', promise, settle, timer: undefined };
         this.prewarmJob = job;
         this.events.emit('prewarm', { status: 'scheduled' });
+        // fix1778 (HB-496 addendum 4): a scheduled listener that
+        // re-entered prewarm() already replaced this job before its
+        // timer existed — arming it now would orphan a ref'd timer
+        // no cancel path owns. Only the still-active job arms.
+        if (this.prewarmJob !== job || job.phase !== 'scheduled') {
+            return promise;
+        }
         job.timer = setTimeout(() => {
             this.startPrewarmJob(job);
         }, this.prewarmDelayMs);

@@ -561,15 +561,6 @@ const strictGroupSize = (value) => {
     return parsed !== undefined && parsed <= MAX_GROUP_SIZE ? parsed : undefined;
 };
 /**
- * HB-609 addendum 63: the first child of a tag used to win
- * unconditionally, so a blank or broken first candidate
- * shadowed the valid field behind it (mirrors the group
- * parser). Candidate children of one field node are
- * tried in order until one is usable; the scan of any
- * one candidate's children is bounded.
- */
-const MAX_FIELD_CANDIDATE_CHILDREN = 1024;
-/**
  * HB-1004 addendum 322: the examined budget an exported
  * parser receives is caller input — its remaining field
  * was read and written unguarded, so a throwing getter,
@@ -612,32 +603,23 @@ const bindExaminedBudget = (examinedBudget, errorCode) => {
         }
     };
 };
-const fieldChildrenNamed = (node, tag, budget) => {
-    const children = [];
+const firstUsableFieldChild = (node, tag, budget, judge) => {
     for (const entry of iterateChildren(node)) {
         budget.remaining -= 1;
         if (budget.remaining < 0) {
             break;
         }
         if (entry.tag === tag) {
-            children.push(entry.node);
-            if (children.length >= MAX_FIELD_CANDIDATE_CHILDREN) {
-                break;
+            const usable = judge(entry.node);
+            if (usable !== undefined) {
+                return usable;
             }
-        }
-    }
-    return children;
-};
-/** The first usable (non-blank) body text a description candidate states, if any. */
-const usableDescriptionBodyOf = (descNode, budget) => {
-    for (const body of fieldChildrenNamed(descNode, 'body', budget)) {
-        const text = nonBlankText(textOf(body));
-        if (text !== undefined) {
-            return text;
         }
     }
     return undefined;
 };
+/** The first usable (non-blank) body text a description candidate states, if any. */
+const usableDescriptionBodyOf = (descNode, budget) => firstUsableFieldChild(descNode, 'body', budget, (body) => nonBlankText(textOf(body)));
 /** Parse one <community> node into metadata; throws a structured error when malformed. */
 /**
  * fix1325 (HB-897 addendum 15): the community parse
@@ -2225,7 +2207,12 @@ export class CommunitiesService {
                 // HB-982 addendum 108: junk-tag children
                 // spend the budget too.
                 linkedExamined += 1;
-                if (linkedExamined > MAX_COMMUNITY_EXAMINE || linkedGroups.length >= MAX_COMMUNITIES) {
+                // HB-795 addendum 132 (fix1823): the listing cap
+                // no longer breaks the scan — a duplicate behind
+                // a full listing still completes the sparse
+                // first copy (addendum 66) under this examined
+                // budget; only new ids are refused below.
+                if (linkedExamined > MAX_COMMUNITY_EXAMINE) {
                     break;
                 }
                 if (groupTag !== 'group') {
@@ -2248,6 +2235,9 @@ export class CommunitiesService {
                     continue;
                 }
                 linkedParsed += 1;
+                if (linkedGroups.length >= MAX_COMMUNITIES && !linkedById.has(linkedId)) {
+                    continue;
+                }
                 // HB-865 addendum 9: the community itself is
                 // not one of its own sub-groups — an entry
                 // naming the community returned it as its
@@ -2297,9 +2287,10 @@ export class CommunitiesService {
                 linkedById.set(linkedId, entry);
                 linkedGroups.push(entry);
             }
-            if (linkedGroups.length >= MAX_COMMUNITIES) {
-                break;
-            }
+            // HB-795 addendum 132 (fix1823): later containers
+            // are still scanned for duplicate completion
+            // after the listing fills; the examined budgets
+            // bound the walk.
         }
         if (!sawSubGroups) {
             throw new KernelError('communities/invalid-response', 'linked groups response carried no sub_groups node', {});

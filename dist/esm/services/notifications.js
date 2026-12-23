@@ -589,7 +589,18 @@ export class NotificationsService {
                 throw new KernelError('service/invalid-request', `NotificationsService options.${field} must be a function when provided`, { field });
             }
             if (callback !== undefined) {
-                Object.assign(snapshot, { [field]: callback });
+                // HB-775 addendum 2 (fix1790): bind to the
+                // options object — extracted unbound, a host
+                // method using `this` received undefined,
+                // threw, and the isolation catch swallowed
+                // the callback entirely (mirrors the port/bus
+                // binds above).
+                try {
+                    Object.assign(snapshot, { [field]: callback.bind(options) });
+                }
+                catch {
+                    throw new KernelError('service/invalid-request', `NotificationsService options.${field} could not be bound`, { field });
+                }
             }
         }
         this.options = snapshot;
@@ -1951,6 +1962,11 @@ export class NotificationsService {
         let cappingParseAttempts = 0;
         let reachoutEmitted = false;
         let cappingEmitted = false;
+        // HB-856 addendum 4 (fix1825): a reachout payload
+        // stating no is_active fact must not end the scan
+        // while a stated update may still follow — its
+        // inactive emit stands only as the fallback.
+        let sawFactLessReachout = false;
         // HB-856 addendum 2: a quota-less candidate
         // states no cap fact, so it must not end the
         // scan while a quota-bearing candidate may
@@ -1981,8 +1997,12 @@ export class NotificationsService {
                 if (reachoutParseAttempts > MAX_MEX_PARSE_ATTEMPTS) {
                     continue;
                 }
-                if (this.emitMexReachoutUpdate(update, generation)) {
+                const verdict = this.emitMexReachoutUpdate(update, generation);
+                if (verdict === 'stated') {
                     reachoutEmitted = true;
+                }
+                if (verdict === 'fact-less') {
+                    sawFactLessReachout = true;
                 }
                 continue;
             }
@@ -2007,6 +2027,9 @@ export class NotificationsService {
         if (sawQuotaLessCandidate && !cappingEmitted) {
             this.emitEvent('message-capping.update', {}, generation);
         }
+        if (sawFactLessReachout && !reachoutEmitted) {
+            this.emitEvent('reachout-timelock.update', { isActive: false, enforcementType: 'DEFAULT' }, generation);
+        }
     }
     /**
      * One capping update attempt: 'quota' when it emitted
@@ -2016,44 +2039,50 @@ export class NotificationsService {
      * undefined when the candidate is unusable.
      */
     /**
-     * One reachout-timelock push attempt: true when it
-     * emitted the parsed state. The payload sits under
-     * data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the same
-     * envelope the capping push uses; an unusable payload
-     * emits nothing (never a fabricated state).
+     * One reachout-timelock push attempt: 'stated' when it
+     * emitted a payload carrying an is_active fact,
+     * 'fact-less' when the payload parsed but stated no
+     * is_active boolean (the caller emits the inactive
+     * fallback only if no stated update wins, HB-856
+     * addendum 4), undefined when unusable. The payload
+     * sits under data[REACHOUT_TIMELOCK_NOTIFY_PATH] in the
+     * same envelope the capping push uses.
      */
     emitMexReachoutUpdate(update, generation) {
         const raw = textOf(update);
         if (!raw || raw.length > MAX_MEX_NOTIFICATION_CHARS) {
-            return false;
+            return undefined;
         }
         let parsed;
         try {
             parsed = JSON.parse(raw);
         }
         catch {
-            return false;
+            return undefined;
         }
         if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-            return false;
+            return undefined;
         }
         const data = parsed['data'];
         if (typeof data !== 'object' || data === null || Array.isArray(data)) {
-            return false;
+            return undefined;
         }
         const payload = data[REACHOUT_TIMELOCK_NOTIFY_PATH];
         if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-            return false;
+            return undefined;
+        }
+        if (typeof payload['is_active'] !== 'boolean') {
+            return 'fact-less';
         }
         let state;
         try {
             state = parseReachoutTimelockPayload(payload);
         }
         catch {
-            return false;
+            return undefined;
         }
         this.emitEvent('reachout-timelock.update', state, generation);
-        return true;
+        return 'stated';
     }
     emitMexCappingUpdate(update, generation) {
         const raw = textOf(update);

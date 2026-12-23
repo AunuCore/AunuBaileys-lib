@@ -105,7 +105,9 @@ test('fix1283 control: the decrypt-attempt cap still binds genuine decrypt failu
 		}
 	})
 	const h = makeSvc(signal)
-	const garbage = Array.from({ length: 16 }, () => enc('msg', new Uint8Array([9])))
+	// Distinct bodies: identical copies dedupe (fix1839) and
+	// spend only the examined budget, not the attempt cap.
+	const garbage = Array.from({ length: 16 }, (_v, i) => enc('msg', new Uint8Array([10 + i])))
 	await h.inject(msgStanza('C1', [...garbage, enc('msg', new Uint8Array([7]))]))
 	// 16 real decrypt attempts exhaust the attempt cap; the 17th
 	// candidate is not attempted. (decrypt-failed may stop the

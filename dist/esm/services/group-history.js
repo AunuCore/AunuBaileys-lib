@@ -198,6 +198,53 @@ const reqNowMs = (value) => {
     return value;
 };
 /**
+ * Unwrap the forward chain to the inner content, mirroring
+ * effectiveContentKindOf's bounded, guarded walk. An
+ * unreadable wrapper answers readable=false; a kind read
+ * that throws leaves the current layer judged.
+ */
+const unwrapForwardContent = (content) => {
+    let unwrapped = content;
+    for (let depth = 0; depth <= 32; depth += 1) {
+        let isArray = false;
+        try {
+            isArray = Array.isArray(unwrapped);
+        }
+        catch {
+            return { readable: false, unwrapped };
+        }
+        if (unwrapped === null || typeof unwrapped !== 'object' || isArray) {
+            break;
+        }
+        let layerKind;
+        try {
+            layerKind = contentKindOf(unwrapped);
+        }
+        catch {
+            break;
+        }
+        if (layerKind !== 'forward') {
+            break;
+        }
+        let next;
+        try {
+            const forward = unwrapped['forward'];
+            next =
+                forward !== null && typeof forward === 'object' && !Array.isArray(forward)
+                    ? forward['content']
+                    : undefined;
+        }
+        catch {
+            return { readable: false, unwrapped };
+        }
+        if (next === undefined) {
+            break;
+        }
+        unwrapped = next;
+    }
+    return { readable: true, unwrapped };
+};
+/**
  * Whether one candidate may share at all (HB-795
  * addendum 90): a post shape (add-on/protocol kinds
  * excluded, judged through forward layers), never
@@ -238,46 +285,10 @@ const isShareable = (candidate, nowMs) => {
     // slot read named the top level, where a forwarded
     // image has no 'image' slot, so forwarded view-once
     // media shared while direct view-once media did
-    // not. The unwrap mirrors effectiveContentKindOf's
-    // bounded, guarded walk; an unreadable wrapper
-    // leaves the top level judged, like the kind read.
-    let unwrapped = candidate.content;
-    for (let depth = 0; depth <= 32; depth += 1) {
-        let isArray = false;
-        try {
-            isArray = Array.isArray(unwrapped);
-        }
-        catch {
-            return false;
-        }
-        if (unwrapped === null || typeof unwrapped !== 'object' || isArray) {
-            break;
-        }
-        let layerKind;
-        try {
-            layerKind = contentKindOf(unwrapped);
-        }
-        catch {
-            break;
-        }
-        if (layerKind !== 'forward') {
-            break;
-        }
-        let next;
-        try {
-            const forward = unwrapped['forward'];
-            next =
-                forward !== null && typeof forward === 'object' && !Array.isArray(forward)
-                    ? forward['content']
-                    : undefined;
-        }
-        catch {
-            return false;
-        }
-        if (next === undefined) {
-            break;
-        }
-        unwrapped = next;
+    // not. An unreadable wrapper is not shareable.
+    const { readable, unwrapped } = unwrapForwardContent(candidate.content);
+    if (!readable) {
+        return false;
     }
     // HB-1004 addendum 387 (fix1637): this inner read ran
     // bare between guarded reads — a slot getter answering
@@ -409,12 +420,21 @@ export const buildPollAddOptionLists = (selected) => {
         if (kind !== 'pollCreation') {
             continue;
         }
-        // HB-1004 addendum 387 (fix1637): the bare inner read
-        // let a throwing pollCreation getter escape raw
-        // instead of skipping the poll.
+        // HB-795 addendum 129 (fix1791): the kind above
+        // unwraps the forward chain, so the pollCreation
+        // slot is read on the unwrapped inner content —
+        // the top level of a forwarded poll has no such
+        // slot and produced no list. HB-1004 addendum 387
+        // (fix1637): the bare inner read let a throwing
+        // pollCreation getter escape raw instead of
+        // skipping the poll.
+        const { readable, unwrapped } = unwrapForwardContent(candidate.content);
+        if (!readable) {
+            continue;
+        }
         let inner;
         try {
-            inner = candidate.content['pollCreation'];
+            inner = unwrapped['pollCreation'];
         }
         catch {
             continue;

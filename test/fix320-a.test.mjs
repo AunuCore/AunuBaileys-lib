@@ -432,7 +432,11 @@ test('HB-982 add. 24: Mex payloads are length-capped and approval attrs are budg
 	})
 	const listed = await communities.communityRequestParticipantsList('120363000000000000@g.us')
 	assert.equal(listed.length, 1)
-	assert.ok(Object.keys(listed[0]).length <= 64, `copied ${Object.keys(listed[0]).length} attrs`)
+	// Batch 3.1.1 amendment (fix1760): the jid is read ahead of
+	// the budgeted enumeration, so the cap bounds the 64
+	// optional attrs and the record carries jid + 64.
+	assert.ok(Object.keys(listed[0]).length <= 65, `copied ${Object.keys(listed[0]).length} attrs`)
+	assert.equal(listed[0].jid, '628111@s.whatsapp.net')
 })
 
 test('HB-1004 add. 74: a lying-length Proxy cannot bypass the 1024 participant cap', async () => {

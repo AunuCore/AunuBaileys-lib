@@ -234,15 +234,18 @@ const bundleRig = (replyHandler) => {
 test('HB-1056 addendum 1: a fetched bundle naming another account is never processed for the target slot', async () => {
 	// Control: the bound user's bundle establishes the session.
 	{
-		const { signal, port, service } = bundleRig(bundleReplyWith([bundleUserNode(B, 0xbb)]))
+		const { signal, port, service } = bundleRig(bundleReplyWith([bundleUserNode(B, 0x3b)]))
 		await service.send(B, { text: 'bound' }, { messageId: 'F324-B0' })
-		assert.deepEqual(signal.processed, [{ peerId: '628222.0', identityFill: 0xbb }], 'control: the bound bundle is processed')
+		// Batch 3.1.1 amendment (fix1770): identity fills are canonical
+		// points (bit 255 clear) — 0xbb repeated is non-canonical and
+		// the bundle parser now refuses it before binding is judged.
+		assert.deepEqual(signal.processed, [{ peerId: '628222.0', identityFill: 0x3b }], 'control: the bound bundle is processed')
 		assert.equal(port.messages().length, 1, 'control: the frame leaves')
 		service.dispose()
 	}
 	// Foreign-only reply: no session stands on a stranger's key.
 	{
-		const { signal, port, service } = bundleRig(bundleReplyWith([bundleUserNode('628999@s.whatsapp.net', 0xaa)]))
+		const { signal, port, service } = bundleRig(bundleReplyWith([bundleUserNode('628999@s.whatsapp.net', 0x2a)]))
 		await assert.rejects(
 			service.send(B, { text: 'foreign' }, { messageId: 'F324-B1' }),
 			(error) => error.code === 'messages/no-session'
@@ -254,7 +257,7 @@ test('HB-1056 addendum 1: a fetched bundle naming another account is never proce
 	// Bound user present but unparseable, foreign user valid: still no fall-through.
 	{
 		const { signal, port, service } = bundleRig(
-			bundleReplyWith([bundleUserNode(B, 0xbb, 9), bundleUserNode('628999@s.whatsapp.net', 0xaa)])
+			bundleReplyWith([bundleUserNode(B, 0x3b, 9), bundleUserNode('628999@s.whatsapp.net', 0x2a)])
 		)
 		await assert.rejects(
 			service.send(B, { text: 'malformed-bound' }, { messageId: 'F324-B2' }),
@@ -266,14 +269,14 @@ test('HB-1056 addendum 1: a fetched bundle naming another account is never proce
 	}
 	// Bare reply shape (no <user> entries): the reply itself carries the bundle.
 	{
-		const bare = bundleUserNode(B, 0xcc)
+		const bare = bundleUserNode(B, 0x4c)
 		const { signal, service } = bundleRig((node) => ({
 			tag: 'iq',
 			attrs: { id: node.attrs.id ?? 'q1', type: 'result', from: 's.whatsapp.net' },
 			content: bare.content
 		}))
 		await service.send(B, { text: 'bare' }, { messageId: 'F324-B3' })
-		assert.deepEqual(signal.processed, [{ peerId: '628222.0', identityFill: 0xcc }], 'the bare reply shape still establishes')
+		assert.deepEqual(signal.processed, [{ peerId: '628222.0', identityFill: 0x4c }], 'the bare reply shape still establishes')
 		service.dispose()
 	}
 })

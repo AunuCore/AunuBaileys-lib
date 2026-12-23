@@ -87,13 +87,16 @@ test('HB-1004 add.330: peerIdentityKey and the finish result are copies', () => 
 
 test('HB-974 add.69: a null initial counter is refused, not coerced to 0', () => {
 	const key = Buffer.alloc(32, 7)
+	// Batch 3.1.1 amendment (fix1782): equal send/receive keys are
+	// refused, so the fixture keys differ per direction.
+	const other = Buffer.alloc(32, 8)
 	const isBadCounter = (err) => err?.code === 'session/bad-counter'
-	assert.throws(() => new TransportCipher(key, key, { send: null }), isBadCounter)
-	assert.throws(() => new TransportCipher(key, key, { receive: null }), isBadCounter)
-	assert.throws(() => new TransportCipher(key, key, { send: '0' }), isBadCounter, 'control: a string counter already refused')
+	assert.throws(() => new TransportCipher(key, other, { send: null }), isBadCounter)
+	assert.throws(() => new TransportCipher(key, other, { receive: null }), isBadCounter)
+	assert.throws(() => new TransportCipher(key, other, { send: '0' }), isBadCounter, 'control: a string counter already refused')
 	// Controls: omitted and explicit-zero counters construct,
 	// and explicit 0 encrypts exactly like the default.
-	const defaulted = new TransportCipher(key, key)
-	const explicit = new TransportCipher(key, key, { send: 0, receive: 0 })
+	const defaulted = new TransportCipher(key, other)
+	const explicit = new TransportCipher(key, other, { send: 0, receive: 0 })
 	assert.deepEqual([...defaulted.encrypt(Buffer.from('frame'))], [...explicit.encrypt(Buffer.from('frame'))])
 })

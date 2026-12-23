@@ -134,7 +134,16 @@ const deviceIndexOf = (jid) => {
 };
 const isDigitChatAddress = (value) => {
     const interop = parseInteropJid(value);
-    if (interop !== undefined) {
+    // HB-746 addendum 5 (fix1773): the interop arm binds its
+    // server like the send path's — an interop-shaped user
+    // part on a channel/group/ghost domain is judged by that
+    // domain's own arm below, never waved through here.
+    if (interop !== undefined &&
+        (interop.server === 'interop' ||
+            interop.server === 's.whatsapp.net' ||
+            interop.server === 'hosted' ||
+            interop.server === 'lid' ||
+            interop.server === 'hosted.lid')) {
         return isNonZeroDigitSegment(interop.user);
     }
     const parsed = parseJid(value);
@@ -342,7 +351,10 @@ const canonicalDeviceJid = (entry) => {
     // hosted form and its plain form validated and
     // distributed twice.
     const server = parsed.server === 'hosted' ? 's.whatsapp.net' : parsed.server === 'hosted.lid' ? 'lid' : parsed.server;
-    return parsed.device === undefined ? `${user}@${server}` : `${user}:${parsed.device}@${server}`;
+    // HB-858 addendum 29 (fix1811): device 0 is the bare
+    // primary spelling — keeping an explicit :0 validated
+    // the same primary device twice in one list.
+    return parsed.device === undefined || parsed.device === 0 ? `${user}@${server}` : `${user}:${parsed.device}@${server}`;
 };
 /**
  * HB-858 addendum 12: the canonical spelling of one broadcast

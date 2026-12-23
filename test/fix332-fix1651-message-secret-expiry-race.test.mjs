@@ -76,7 +76,10 @@ test('a fresh save landing under a gated expired read survives the expiry delete
 	const backend = makeBackend()
 	const auth = makeAuthStateFromStore(backend)
 	try {
-		await auth.signalStore.saveMessageSecret('chat1', 'msg1', secretOld, 1)
+		// fix1800: a past-expiry save no longer stores a corpse,
+		// so the expired record this race judges is seeded
+		// straight into the backend (a pre-fix/foreign record).
+		backend.map.set(KEY, `1.${Buffer.from(secretOld).toString('base64')}`)
 		backend.armGate(KEY)
 		const loadPromise = auth.signalStore.loadMessageSecret('chat1', 'msg1')
 		await auth.signalStore.saveMessageSecret('chat1', 'msg1', secretNew, Date.now() + 60_000)

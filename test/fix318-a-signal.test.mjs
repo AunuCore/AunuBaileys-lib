@@ -336,7 +336,11 @@ test('HB-1015 add. 3: clearAll isolates foreign over-cap/NUL keys and still dele
 	const auth2 = makeAuthStateFromStore({
 		get: async (key) => clean.get(key),
 		set: async () => undefined,
-		delete: async (key) => clean.delete(key),
+		// Batch 3.1.1 amendment (fix1833): void delete ack, not
+		// Map.delete's false for an absent singleton slot.
+		delete: async (key) => {
+			clean.delete(key)
+		},
 		list: async () => [...clean.keys()]
 	})
 	await auth2.clearAll()

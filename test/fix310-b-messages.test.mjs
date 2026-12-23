@@ -372,6 +372,11 @@ test('HB-549 add. 11: a group bundle keyed by the member\u2019s LID form is foun
 	signal.noSessionPeers.add(`${B_ID}.1`)
 	signal.noSessionPeers.add(`lid-${B_LID_ID}.0`)
 	signal.noSessionPeers.add(`${B_LID_ID}.0`)
+	// Batch 3.1.1 amendment (fix1775): the alternate form's
+	// legacy slots joined the walk — mark them sessionless
+	// too so the bundle lookup stays what is pinned.
+	signal.noSessionPeers.add(`lid-${B_LID_ID}.1`)
+	signal.noSessionPeers.add(`${B_LID_ID}.1`)
 	await service.send(GROUP, { text: 'grup' }, { groupMembers: [B_JID], groupPeerBundles: { [B_LID_ID]: { registrationId: 7 } } })
 	assert.deepEqual(signal.bundlePeerIds, [`${B_ID}.0`], 'the alternate-keyed bundle was consumed for the canonical peer')
 	assert.ok(port.messagesTo(B_JID).length >= 1, 'the distribution left')

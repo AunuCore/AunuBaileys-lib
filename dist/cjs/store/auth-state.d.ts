@@ -202,10 +202,15 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     private refreshStamp;
     /**
      * HB-2026-1112-14 add. 3: sweep temp files orphaned by crashed
-     * writes. A temp is removed ONLY when its writer pid is dead
+     * writes. A temp is removed when its writer pid is dead
      * AND its mtime is older than TEMP_STALE_MS — the AND rule can
      * never delete a live writer's temp (add. 2's indiscriminate
-     * sweep broke a live writer's rename). Best-effort and never
+     * sweep broke a live writer's rename). HB-755 addendum 10
+     * (fix1742): past the absolute age bound a temp is swept
+     * whatever pid it names — a crashed writer's pid reused by
+     * a live process otherwise kept a full copy of key
+     * material on disk forever, the same pid-reuse reasoning
+     * as the lock's absolute steal bound. Best-effort and never
      * throwing: a missing directory or a failed stat/unlink must not
      * fail the load that triggered the sweep.
      */
@@ -329,6 +334,7 @@ export declare class SqlKeyValueStore implements AuthKeyValueStore {
     constructor(client: SqlAuthClient, dialect: SqlDialect, table?: string, backendTimeoutMs?: number);
     private placeholder;
     private checkDialectKey;
+    private executeJudged;
     private ensureTable;
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;

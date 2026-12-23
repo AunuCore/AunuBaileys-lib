@@ -184,5 +184,12 @@ test('HB-788 add. 1: a retired sender-key-id eviction in the memory store is cou
 	assert.equal(await store.loadRetiredSenderKeyIds('g0'), undefined, 'the oldest state key must be evicted')
 	assert.deepEqual(await store.loadRetiredSenderKeyIds('g1000'), [1000])
 	assert.equal(store.evictionCounts().senderKey, 1, 'the eviction must be counted under senderKey')
-	assert.deepEqual(evicted, [{ kind: 'senderKey', key: 'g0' }], 'the hook must be called with the evicted key')
+	// Fixture amended for fix1757 (HB-788 addendum 2):
+	// collections sharing an eviction kind prefix their
+	// event keys with the collection name, exactly like
+	// the auth-state adapter, so a retired-id eviction is
+	// distinguishable from a sender-key state eviction —
+	// the expected key is now 'retired-sender-key-ids:g0',
+	// not the bare 'g0' this fixture originally asserted.
+	assert.deepEqual(evicted, [{ kind: 'senderKey', key: 'retired-sender-key-ids:g0' }], 'the hook must be called with the evicted key')
 })

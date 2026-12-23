@@ -41,7 +41,7 @@
 import { safeStringify, SessionError } from '../kernel/errors.js';
 import { sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable, settleThenable } from '../kernel/thenable.js';
-import { compareVersions, createVersionStore } from '../services/version-store.js';
+import { compareVersions, createVersionStore, VERSION_PORT_TIMEOUT_MS } from '../services/version-store.js';
 /**
  * The bundled floor version: the newest wire version verified when
  * this build was cut — [2,3000,1056665813], the version the Tenka V2
@@ -773,6 +773,28 @@ export const fetchLatestWaVersion = async (options = {}) => {
  * what makes the connect path total: resolution always yields at
  * least the bundled version, even fully offline on first run.
  */
+// fix1781: the one path that still needs a direct fetch (the store
+// resolved without consulting the port) races the same bound the
+// store applies to port calls, so a never-settling port degrades
+// to the floor instead of parking resolve() forever.
+const boundedFetchLatest = async (fetchLatest) => {
+    let timer;
+    try {
+        return await Promise.race([
+            adoptThenable(fetchLatest()),
+            new Promise((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new SessionError('version-fetch-timeout', 'the version fetch did not settle within its bound'));
+                }, VERSION_PORT_TIMEOUT_MS);
+            })
+        ]);
+    }
+    finally {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+        }
+    }
+};
 export const createConnectVersionResolver = (options = {}) => {
     if (options !== undefined && (options === null || typeof options !== 'object' || isArrayValue(options))) {
         throw new SessionError('bad-version-options', 'connect version resolver options must be an object when supplied');
@@ -852,9 +874,15 @@ export const createConnectVersionResolver = (options = {}) => {
     // bundled floor stands in, so the store resolves to the
     // newer of remembered and bundled, and the adoption gate
     // below judges the remembered side.
+    // fix1781 (HB-1000 addendum 12): remember the gated verdict of
+    // the fetch the store already bounded, so the implausible-
+    // memory branch below never calls the raw port a second time
+    // outside that bound.
+    let lastFetchedVerdict;
     const fetchLatest = async () => {
         const fetched = await fetchLatestRaw();
-        return isPlausibleWaVersion(fetched) ? fetched : [...BUNDLED_WA_VERSION];
+        lastFetchedVerdict = isPlausibleWaVersion(fetched) ? [...fetched] : [...BUNDLED_WA_VERSION];
+        return [...lastFetchedVerdict];
     };
     const store = createVersionStore({ storage, fetchLatest });
     // HB-872 addendum 1: the remembered floor. A store failure
@@ -909,7 +937,7 @@ export const createConnectVersionResolver = (options = {}) => {
                     // and only its absence degrades to
                     // the bundled floor.
                     try {
-                        const fetched = await fetchLatest();
+                        const fetched = lastFetchedVerdict !== undefined ? [...lastFetchedVerdict] : await boundedFetchLatest(fetchLatest);
                         if (isPlausibleWaVersion(fetched) && compareVersions(fetched, standing) > 0) {
                             standing = [...fetched];
                         }

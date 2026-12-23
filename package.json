@@ -84,6 +84,16 @@
 				"types": "./dist/cjs/signal/index.d.cts"
 			}
 		},
+		"./store": {
+			"import": {
+				"default": "./dist/esm/store/index.js",
+				"types": "./dist/esm/store/index.d.ts"
+			},
+			"require": {
+				"default": "./dist/cjs/store/index.js",
+				"types": "./dist/cjs/store/index.d.cts"
+			}
+		},
 		"./transport": {
 			"import": {
 				"default": "./dist/esm/kernel/transport/index.js",
@@ -123,5 +133,5 @@
 	},
 	"type": "module",
 	"types": "./dist/esm/index.d.ts",
-	"version": "3.1.0"
+	"version": "3.1.1"
 }

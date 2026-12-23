@@ -329,6 +329,10 @@ test('HB-549 addendum 17: group distribution falls back to the alternate-form sl
 	rig.signal.noSessionSlots.add('628111.1')
 	rig.signal.noSessionSlots.add('628111')
 	rig.signal.noSessionSlots.add('777111')
+	// fix1775: the alternate form's legacy slot is walked
+	// before its per-device slot — mark it sessionless too so
+	// this test still exercises the per-device fallback.
+	rig.signal.noSessionSlots.add('lid-777111.1')
 	const sent = await rig.service.send(GROUP, { text: 'x' }, { messageId: 'F325-G1', groupMembers: [PEER] })
 	assert.ok(sent.id, 'the group send resolves through the alternate slot')
 	assert.ok(rig.signal.encryptSlots.includes('lid-777111.0'), 'the alternate slot was encrypted for')

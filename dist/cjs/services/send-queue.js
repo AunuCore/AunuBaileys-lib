@@ -159,7 +159,16 @@ const deviceIndexOf = (jid) => {
 };
 const isDigitChatAddress = (value) => {
     const interop = (0, interop_js_1.parseInteropJid)(value);
-    if (interop !== undefined) {
+    // HB-746 addendum 5 (fix1773): the interop arm binds its
+    // server like the send path's — an interop-shaped user
+    // part on a channel/group/ghost domain is judged by that
+    // domain's own arm below, never waved through here.
+    if (interop !== undefined &&
+        (interop.server === 'interop' ||
+            interop.server === 's.whatsapp.net' ||
+            interop.server === 'hosted' ||
+            interop.server === 'lid' ||
+            interop.server === 'hosted.lid')) {
         return isNonZeroDigitSegment(interop.user);
     }
     const parsed = (0, jid_js_1.parseJid)(value);
@@ -491,7 +500,13 @@ class SendQueue {
         if (canonicalizeChatIdOption !== undefined && !isLiveFunction(canonicalizeChatIdOption)) {
             fail('send-queue-invalid-options', 'canonicalizeChatId must be a function when supplied', { canonicalizeChatId: typeof canonicalizeChatIdOption });
         }
-        this.canonicalizeChatId = canonicalizeChatIdOption;
+        // HB-775 addendum 9 (fix1807): bind the host callbacks
+        // to their options object — snapshotted bare, a
+        // method-style canonicalizer/clock/wait ran with this
+        // queue as `this` and its state accumulated where the
+        // host cannot read it.
+        this.canonicalizeChatId =
+            canonicalizeChatIdOption === undefined ? undefined : canonicalizeChatIdOption.bind(options);
         this.portTimeoutMs = sanitizePortTimeout(portTimeoutMsOption);
         // The injected clock/wait are validated like the port (HB-676):
         // a non-function now/sleep used to pass construction and then
@@ -510,8 +525,8 @@ class SendQueue {
         // this queue exists to enforce. An injected now is
         // honoured as the host's own monotonic source; the
         // default is performance.now().
-        this.now = nowOption ?? (() => performance.now());
-        this.sleep = sleepOption;
+        this.now = nowOption === undefined ? () => performance.now() : nowOption.bind(options);
+        this.sleep = sleepOption === undefined ? undefined : sleepOption.bind(options);
         this.disposedSignal = new Promise((resolve) => {
             this.resolveDisposed = resolve;
         });
@@ -718,7 +733,20 @@ class SendQueue {
         // HB-676 addendum 53: adopt the port result so a
         // then() returning a rejected promise cannot
         // orphan that rejection.
-        const portPromise = (0, thenable_js_1.adoptThenable)(this.port(entry.chatId, entry.content));
+        // HB-615 addendum 2 (fix1750): a port that throws
+        // synchronously never produced the promise the byte
+        // release rides, so the entry's retained bytes leaked
+        // permanently and the queue wedged full. The sync
+        // throw becomes the rejected promise the release
+        // handler below settles on, exactly like an async
+        // rejection.
+        let portPromise;
+        try {
+            portPromise = (0, thenable_js_1.adoptThenable)(this.port(entry.chatId, entry.content));
+        }
+        catch (error) {
+            portPromise = Promise.reject(error);
+        }
         // fix1298: the entry's snapshot stays retained
         // while the port call runs — past its timeout
         // verdict too, as a zombie — so the byte release

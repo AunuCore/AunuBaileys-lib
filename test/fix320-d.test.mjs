@@ -367,7 +367,8 @@ test('HB-1004 add. 83: shadow length/byteLength cannot pass noise or pairing gat
 	const key32 = new Uint8Array(32).fill(1)
 	assert.throws(() => new TransportCipher(shadowBytes(5, 32), key32), hasCode('session/bad-counter'))
 	assert.throws(() => new TransportCipher(key32, shadowBytes(5, 32)), hasCode('session/bad-counter'))
-	const cipher = new TransportCipher(key32, key32)
+	// Batch 3.1.1 amendment (fix1782): equal direction keys refuse.
+	const cipher = new TransportCipher(key32, new Uint8Array(32).fill(2))
 	assert.ok(cipher.encrypt(new Uint8Array([1])).length > 0)
 
 	const framed = frameMessage(shadowBytes(4, 0))

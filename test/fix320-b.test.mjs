@@ -373,19 +373,23 @@ test('HB-982 add. 26: backend key-list enumeration is capped at every funnel', a
 	assert.ok(counter.reads <= 1_000_001, `element reads ${counter.reads}`)
 
 	const sqlCounter = { reads: 0 }
+	// Batch 3.1.1 amendment (fix1799): duplicate rows dedupe
+	// before the cap, so the flood must be unique keys.
+	let sqlSeq = 0
 	const sql = new SqlKeyValueStore(
-		{ execute: async () => {}, query: async () => countedList(() => ({ k: 'default:session:x', v: 'y' }), sqlCounter) },
+		{ execute: async () => {}, query: async () => countedList(() => ({ k: `default:session:x${sqlSeq++}`, v: 'y' }), sqlCounter) },
 		'sqlite'
 	)
 	await assert.rejects(() => sql.list('default:session:'), hasCode('auth-state/corrupt-record'))
 	assert.ok(sqlCounter.reads <= 50_001, `row reads ${sqlCounter.reads}`)
 
 	const mongoCounter = { reads: 0 }
+	let mongoSeq = 0
 	const mongo = new MongoKeyValueStore({
 		findOne: async () => null,
 		updateOne: async () => {},
 		deleteOne: async () => {},
-		find: () => ({ toArray: async () => countedList(() => ({ _id: 'session:x', value: 'y' }), mongoCounter) })
+		find: () => ({ toArray: async () => countedList(() => ({ _id: `session:x${mongoSeq++}`, value: 'y' }), mongoCounter) })
 	})
 	await assert.rejects(() => mongo.list('session:'), hasCode('auth-state/corrupt-record'))
 	assert.ok(mongoCounter.reads <= 50_001, `doc reads ${mongoCounter.reads}`)
