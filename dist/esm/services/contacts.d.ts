@@ -27,6 +27,14 @@ export declare class ContactsService implements DomainService {
     private readonly iq;
     private readonly patcher;
     /**
+     * HB-1004 addendum 384 (fix1634): the patcher applyPatch
+     * slot, snapshotted and bound at construction — the slot
+     * was judged once and then read live per patch, so a
+     * flipping getter handed every app-state spec to a
+     * function that was never judged.
+     */
+    private readonly applyPatchBound;
+    /**
      * HB-631 addendum 6: the disposed latch — dispose()
      * was a no-op, so every query, patch and emit still
      * departed from a disposed service, and the patcher
@@ -36,8 +44,25 @@ export declare class ContactsService implements DomainService {
      * the host's lifecycle (the chats shape).
      */
     private disposedFlag;
+    /**
+     * HB-631 addendum 27 (fix1502): the lifecycle epoch,
+     * the chats addendum 14 shape. The latch alone cannot
+     * tell a call that began before a dispose -> start
+     * cycle from one that began after it — the latch is
+     * clear again in the new lifecycle, so a pre-dispose
+     * mutator still in flight published its emit into
+     * the new lifecycle, regressing the host store to
+     * pre-dispose values (a stale block landing after
+     * the new lifecycle's unblock). Mutators pin the
+     * epoch at their head; dispose and a revive start
+     * move it.
+     */
+    private lifecycleEpoch;
     private readonly ownsPatcher;
     private assertLive;
+    private epochCurrent;
+    /** Refuse a patch that would depart from a dead lifecycle epoch. */
+    private assertEpoch;
     /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted
      * and bound at construction (the addendum 187 shape) —

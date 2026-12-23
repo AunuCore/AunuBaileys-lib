@@ -16,7 +16,7 @@
 // visited set stops wrapper cycles, so hostile or corrupt message
 // graphs terminate with an 'unavailable' verdict instead of hanging.
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
-import { isValidMediaDirectPathWithQuery, isValidMediaDownloadUrl } from './media.js';
+import { isValidMediaDownloadUrl, normalizeServerIssuedDirectPath } from './media.js';
 import { oggOpusDurationSamples } from './ogg-opus.js';
 const MAX_UNWRAP_DEPTH = 16;
 /** Largest fileLength the verdict carries: the downloader's 1 GiB ceiling (HB-974 addendum 29). */
@@ -654,7 +654,13 @@ const extractMedia = (record, mediaType) => {
     // companion locator is what a host hands the downloader —
     // the downloader gives directPath absolute priority, and an
     // invalid one riding along would shadow a valid url.
-    const directPath = isValidMediaDirectPathWithQuery(directPathInput) ? directPathInput : undefined; // fix1416 (HB-878 addendum 31)
+    // HB-878 addendum 32 (fix1672): the mirror judges the
+    // server-issued domain the download gate widened to in
+    // fix1508 — the WithQuery predicate refused the genuine
+    // base64-query and full-URL locators, so media the
+    // downloader accepts read as missing-media-location. The
+    // normalised form is what the verdict carries.
+    const directPath = normalizeServerIssuedDirectPath(directPathInput);
     if (directPath !== undefined) {
         media.directPath = directPath;
     }
@@ -665,6 +671,11 @@ const extractMedia = (record, mediaType) => {
     // the downloader (or a proto) carried two different
     // blobs' addresses. The directPath is the locator the
     // downloader prefers, so the disagreeing url is dropped.
+    // HB-878 addendum 32 (fix1672): agreement compares the
+    // normalised directPath's pathname — the raw comparison
+    // could never match a query-carrying directPath against
+    // a url pathname, so every agreeing query pair lost
+    // its url.
     if (url !== undefined && directPath !== undefined) {
         let pathname;
         try {
@@ -673,7 +684,8 @@ const extractMedia = (record, mediaType) => {
         catch {
             pathname = undefined;
         }
-        if (pathname !== directPath) {
+        const directPathname = directPath.includes('?') ? directPath.slice(0, directPath.indexOf('?')) : directPath;
+        if (pathname !== directPathname) {
             url = undefined;
         }
     }
@@ -1453,12 +1465,84 @@ const mp3FrameHeaderAt = (bytes, offset) => {
     if (length < 4) {
         return undefined;
     }
-    return { length, samples, sampleRate };
+    // HB-1073 addendum 26 (fix1696): the Xing/Info magic
+    // sits after the header, the optional CRC-16 (the
+    // protection bit clear) and the side information —
+    // 32 bytes for MPEG-1 stereo, 17 for MPEG-1 mono or
+    // MPEG-2/2.5 stereo, 9 for MPEG-2/2.5 mono. The
+    // channel mode is header bits 7-6 (3 = mono).
+    const channelMode = (header >>> 6) & 0x03;
+    const sideInfoBytes = versionBits === 3 ? (channelMode === 3 ? 17 : 32) : channelMode === 3 ? 9 : 17;
+    const xingOffset = 4 + (((header >>> 16) & 0x01) === 0 ? 2 : 0) + sideInfoBytes;
+    return { length, samples, sampleRate, xingOffset };
 };
 /** One complete MP3 frame at `offset`; undefined when the header does not judge or the body runs past EOF. */
 const mp3FrameAt = (bytes, offset) => {
     const frame = mp3FrameHeaderAt(bytes, offset);
     return frame !== undefined && offset + frame.length <= bytes.length ? frame : undefined;
+};
+/**
+ * HB-1073 addendum 26 (fix1696): the VBR header judgement
+ * on the first confirmed frame. A Xing/Info frame (or a
+ * VBRI frame, magic at the fixed offset 36) carries the
+ * seek table and encoder facts, not audio samples — the
+ * walk counted its 1152 samples as audio, overstating
+ * the duration by one frame and pushing the whole-second
+ * stamp a second high at the boundary, which then
+ * refused the caller's true explicit seconds. The frame
+ * still confirms the chain; only its samples are
+ * excluded. A LAME tag behind the Xing fields also
+ * states the encoder delay and end padding in samples —
+ * silent samples the frame walk cannot see — so they
+ * leave the duration too when the tag reads whole
+ * inside the frame.
+ */
+const mp3VbrHeaderAt = (bytes, offset, frame) => {
+    const magicAt = (at, magic) => {
+        if (at + 4 > offset + frame.length || at + 4 > bytes.length) {
+            return false;
+        }
+        for (let i = 0; i < 4; i += 1) {
+            if (bytes[at + i] !== magic.charCodeAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (magicAt(offset + 36, 'VBRI')) {
+        return { headerFrame: true, silentSamples: 0 };
+    }
+    const xingAt = offset + frame.xingOffset;
+    if (!magicAt(xingAt, 'Xing') && !magicAt(xingAt, 'Info')) {
+        return { headerFrame: false, silentSamples: 0 };
+    }
+    let silentSamples = 0;
+    // Xing fields: flags, then the flagged frames/bytes
+    // counts, the 100-byte seek table and the quality
+    // indicator; the LAME tag follows, its delay/padding
+    // packed at tag bytes 21-23 (12 bits each).
+    if (xingAt + 8 <= offset + frame.length) {
+        const flags = readU32BE(bytes, xingAt + 4);
+        let lameAt = xingAt + 8;
+        if ((flags & 0x01) !== 0) {
+            lameAt += 4;
+        }
+        if ((flags & 0x02) !== 0) {
+            lameAt += 4;
+        }
+        if ((flags & 0x04) !== 0) {
+            lameAt += 100;
+        }
+        if ((flags & 0x08) !== 0) {
+            lameAt += 4;
+        }
+        if (magicAt(lameAt, 'LAME') && lameAt + 24 <= offset + frame.length) {
+            const delay = (bytes[lameAt + 21] << 4) | (bytes[lameAt + 22] >> 4);
+            const padding = ((bytes[lameAt + 22] & 0x0f) << 8) | bytes[lameAt + 23];
+            silentSamples = delay + padding;
+        }
+    }
+    return { headerFrame: true, silentSamples };
 };
 /** A judged MP3 header at `offset` whose body is truncated by EOF (HB-1073 addendum 15). */
 const mp3TruncatedFrameAt = (bytes, offset) => {
@@ -1511,6 +1595,11 @@ const computeMp3DurationSeconds = (bytes) => {
     let durationSeconds = 0;
     let frames = 0;
     let cursor = offset;
+    // HB-1073 addendum 26 (fix1696): the VBR header
+    // judgement applies to the first confirmed frame
+    // alone — a Xing-shaped payload deeper in the
+    // stream is audio the encoder wrote, not a header.
+    const vbrHeader = mp3VbrHeaderAt(bytes, cursor, first);
     while (cursor + 4 <= bytes.length) {
         const frame = mp3FrameAt(bytes, cursor);
         if (frame === undefined) {
@@ -1568,8 +1657,17 @@ const computeMp3DurationSeconds = (bytes) => {
         if (frames > MAX_MP3_FRAMES_EXAMINED) {
             return undefined;
         }
-        durationSeconds += frame.samples / frame.sampleRate;
+        // HB-1073 addendum 26 (fix1696): the VBR header
+        // frame confirms the chain but contributes no
+        // audio samples; its LAME delay/padding samples
+        // are silent and leave the total at the end.
+        if (!(frames === 1 && vbrHeader.headerFrame)) {
+            durationSeconds += frame.samples / frame.sampleRate;
+        }
         cursor += frame.length;
+    }
+    if (vbrHeader.silentSamples > 0) {
+        durationSeconds -= vbrHeader.silentSamples / first.sampleRate;
     }
     // HB-1073 addendum 2: one frame is not a duration —
     // a lone valid-looking header inside non-MP3 bytes
@@ -1723,6 +1821,133 @@ export const computeVideoMetadata = (input) => {
  * duration for audio shapes, duration + dimensions
  * for MP4 video. Empty when nothing computes.
  */
+/**
+ * HB-1073 addendum 27 (fix1698): the dimensions a JPEG
+ * start-of-frame segment proves — SOI, then
+ * length-prefixed marker segments until a start-of-frame
+ * segment names the frame size (precision, height,
+ * width). The image builder judged only the WebP canvas
+ * on the premise that the tree computed no JPEG
+ * dimensions; the sticker-pack thumbnail probe had
+ * already landed this SOF walk in-tree, so a JPEG claim
+ * the held bytes refuted stamped verbatim. Bytes
+ * proving no readable frame header answer undefined
+ * and leave caller claims standing. The segment walk
+ * is bounded by the segment count and by each
+ * segment's own length, so a hostile marker chain
+ * terminates.
+ */
+export const jpegFrameDimensions = (input) => {
+    try {
+        const bytes = metadataBytes(input);
+        if (bytes === undefined || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+            return undefined;
+        }
+        let at = 2;
+        let segments = 0;
+        while (at + 1 < bytes.length) {
+            segments += 1;
+            if (segments > 1024 || bytes[at] !== 0xff) {
+                return undefined;
+            }
+            let markerAt = at + 1;
+            while (markerAt < bytes.length && bytes[markerAt] === 0xff) {
+                markerAt += 1;
+            }
+            if (markerAt >= bytes.length) {
+                return undefined;
+            }
+            const marker = bytes[markerAt];
+            // EOI or start-of-scan before any SOF: no frame
+            // header was readable.
+            if (marker === 0xd9 || marker === 0xda) {
+                return undefined;
+            }
+            // Standalone markers carry no length.
+            if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+                at = markerAt + 1;
+                continue;
+            }
+            if (markerAt + 2 >= bytes.length) {
+                return undefined;
+            }
+            const segmentLength = (bytes[markerAt + 1] << 8) | bytes[markerAt + 2];
+            if (segmentLength < 2 || markerAt + 1 + segmentLength > bytes.length) {
+                return undefined;
+            }
+            // Start-of-frame markers (all but DHT, JPG, DAC).
+            if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+                if (segmentLength < 7) {
+                    return undefined;
+                }
+                const height = (bytes[markerAt + 4] << 8) | bytes[markerAt + 5];
+                const width = (bytes[markerAt + 6] << 8) | bytes[markerAt + 7];
+                return height > 0 && width > 0 ? { width, height } : undefined;
+            }
+            at = markerAt + 1 + segmentLength;
+        }
+        return undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
+/**
+ * HB-957 addendum 8 (fix1699): the container the held
+ * bytes prove, with the base mimetypes that name it.
+ * Only proof-grade signatures answer — the image
+ * magics and the JPEG frame walk, the MP4 ftyp box,
+ * the Ogg capture pattern, the AMR headers, and an
+ * MP3 stream whose frame walk computes a duration.
+ * Bytes proving no container answer undefined and
+ * leave the caller's mimetype claim standing, exactly
+ * as uncomputable dimensions do.
+ */
+export const sniffMediaContainer = (input) => {
+    try {
+        const bytes = metadataBytes(input);
+        if (bytes === undefined) {
+            return undefined;
+        }
+        const startsWith = (magic, offset = 0) => bytes.length >= offset + magic.length && magic.every((byte, index) => bytes[offset + index] === byte);
+        if (startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+            return { container: 'png', mimetypes: ['image/png'] };
+        }
+        if (startsWith([0x52, 0x49, 0x46, 0x46]) && startsWith([0x57, 0x45, 0x42, 0x50], 8)) {
+            return { container: 'webp', mimetypes: ['image/webp'] };
+        }
+        if (jpegFrameDimensions(bytes) !== undefined) {
+            return { container: 'jpeg', mimetypes: ['image/jpeg'] };
+        }
+        if (startsWith([0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a])) {
+            return { container: 'amr-wb', mimetypes: ['audio/amr-wb'] };
+        }
+        if (startsWith([0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a])) {
+            return { container: 'amr', mimetypes: ['audio/amr'] };
+        }
+        if (startsWith([0x4f, 0x67, 0x67, 0x53])) {
+            return { container: 'ogg', mimetypes: ['audio/ogg'] };
+        }
+        // MP4/M4A: a well-formed ftyp box at the head;
+        // the M4A brands name the audio form.
+        if (bytes.length >= 16 && fourCCBE(bytes, 4) === 'ftyp') {
+            const boxSize = readU32BE(bytes, 0);
+            if (boxSize >= 16 && boxSize <= bytes.length) {
+                const brand = fourCCBE(bytes, 8);
+                return brand.startsWith('M4A')
+                    ? { container: 'm4a', mimetypes: ['audio/mp4', 'audio/x-m4a'] }
+                    : { container: 'mp4', mimetypes: ['video/mp4'] };
+            }
+        }
+        if (computeMp3DurationSeconds(bytes) !== undefined) {
+            return { container: 'mp3', mimetypes: ['audio/mpeg', 'audio/mp3'] };
+        }
+        return undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
 export const computeMediaMetadata = (input) => {
     try {
         const bytes = metadataBytes(input);

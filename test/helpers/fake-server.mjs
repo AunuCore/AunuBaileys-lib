@@ -183,6 +183,13 @@ export const startFakeServer = async (options = {}) => {
 
 				socket.send(frameMessage(cipher.encrypt(encodeNode(node))))
 			},
+			sendRaw(bytes) {
+				if (socket.readyState !== 1) {
+					throw new Error('rig connection is not open')
+				}
+
+				socket.send(bytes)
+			},
 			close() {
 				socket.close()
 			}
@@ -294,6 +301,17 @@ export const startFakeServer = async (options = {}) => {
 
 			for (const connection of open) {
 				connection.sendNode(node)
+			}
+		},
+		/** Push raw bytes to every open connection as one WS message. */
+		sendRaw(bytes) {
+			const open = connections.filter((connection) => !connection.closed)
+			if (open.length === 0) {
+				throw new Error('rig has no open connection to send to')
+			}
+
+			for (const connection of open) {
+				connection.sendRaw(bytes)
 			}
 		},
 		async close() {

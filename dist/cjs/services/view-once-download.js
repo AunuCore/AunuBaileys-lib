@@ -1210,7 +1210,14 @@ class ViewOnceDownloader {
         // forwarded, so an invalid directPath cannot shadow a
         // valid url through the downloader's directPath priority.
         let hasUrl = (0, media_js_1.isValidMediaDownloadUrl)(urlInput);
-        const hasDirectPath = (0, media_js_1.isValidMediaDirectPathWithQuery)(directPathInput); // fix1416 (HB-878 addendum 31)
+        // HB-878 addendum 32 (fix1672): the gate judges the
+        // server-issued domain fix1508 widened the download
+        // gate to — the WithQuery predicate refused the
+        // genuine base64-query locator before the download
+        // port was ever called. The normalised form is what
+        // the request forwards.
+        const normalizedDirectPath = (0, media_js_1.normalizeServerIssuedDirectPath)(directPathInput);
+        const hasDirectPath = normalizedDirectPath !== undefined;
         // HB-878 addendum 17: the two locators name ONE blob —
         // a url whose pathname disagrees with the directPath
         // used to ride to the download port beside it, so a
@@ -1219,6 +1226,10 @@ class ViewOnceDownloader {
         // the locator the downloader prefers, so the
         // disagreeing url is dropped (the addendum 11
         // discipline the inspector already applies).
+        // HB-878 addendum 32 (fix1672): agreement compares
+        // the normalised directPath's pathname — the raw
+        // comparison could never match a query-carrying
+        // directPath against a url pathname.
         if (hasUrl && hasDirectPath) {
             let pathname;
             try {
@@ -1227,7 +1238,10 @@ class ViewOnceDownloader {
             catch {
                 pathname = undefined;
             }
-            if (pathname !== directPathInput) {
+            const directPathname = normalizedDirectPath.includes('?')
+                ? normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?'))
+                : normalizedDirectPath;
+            if (pathname !== directPathname) {
                 hasUrl = false;
             }
         }
@@ -1249,7 +1263,7 @@ class ViewOnceDownloader {
             ...(isBytes(fileSha256) && trueByteLength(fileSha256) === 32 ? { fileSha256 } : {}),
             ...(isBytes(fileEncSha256) && trueByteLength(fileEncSha256) === 32 ? { fileEncSha256 } : {}),
             ...(hasUrl ? { url: urlInput } : {}),
-            ...(hasDirectPath ? { directPath: directPathInput } : {})
+            ...(hasDirectPath ? { directPath: normalizedDirectPath } : {})
         };
         // HB-823: a structured port failure keeps its own code; a
         // raw rejection is wrapped — a port failure must not escape
@@ -1394,12 +1408,16 @@ const snapshotMediaCredentials = (mediaInput) => {
     const directPath = read('directPath');
     const caption = read('caption');
     const hashUsable = (value) => value === undefined || (isBytes(value) && trueByteLength(value) === 32);
+    // HB-878 addendum 32 (fix1672): the credential verdicts
+    // judge the server-issued domain too — a stored
+    // base64-query locator read as uncredentialed while the
+    // downloader would have accepted it.
     const usable = ((isBytes(mediaKey) &&
         trueByteLength(mediaKey) === 32 &&
         hashUsable(fileSha256) &&
         hashUsable(fileEncSha256)) ||
         isPlaintextHashPair(fileSha256, fileEncSha256)) &&
-        ((0, media_js_1.isValidMediaDownloadUrl)(url) || (0, media_js_1.isValidMediaDirectPathWithQuery)(directPath));
+        ((0, media_js_1.isValidMediaDownloadUrl)(url) || (0, media_js_1.isValidServerIssuedDirectPath)(directPath));
     return { mediaKey, fileSha256, fileEncSha256, url, directPath, caption, usable };
 };
 const hasUsableMediaCredentialsInContent = (content, envelopeMarked = false) => {
@@ -1527,7 +1545,7 @@ const isRefetchNonRegressive = (original, refetched) => {
             return {
                 key: (isBytes(snapshot.mediaKey) && trueByteLength(snapshot.mediaKey) === 32) ||
                     isPlaintextHashPair(snapshot.fileSha256, snapshot.fileEncSha256),
-                locator: (0, media_js_1.isValidMediaDownloadUrl)(snapshot.url) || (0, media_js_1.isValidMediaDirectPathWithQuery)(snapshot.directPath)
+                locator: (0, media_js_1.isValidMediaDownloadUrl)(snapshot.url) || (0, media_js_1.isValidServerIssuedDirectPath)(snapshot.directPath)
             };
         }
         catch {
@@ -1975,21 +1993,45 @@ class RecentMessageStore {
         if (entry === undefined) {
             return undefined;
         }
+        const nowMs = this.clockNow();
+        // HB-631 addendum 28 (fix1510): the clock is host
+        // code — it can reenter dispose/clear/remember
+        // before answering. Acting on the pre-clock
+        // snapshot resurrected an entry dispose meant to
+        // destroy, overwrote a replacement remembered
+        // during the reading, or dropped that fresh
+        // replacement under the stale entry's expiry
+        // verdict. The expiry verdict below judges the
+        // snapshot against this reading, but every
+        // action on the map — the drop, the recency
+        // refresh — applies only to the entry the map
+        // holds NOW: a disposed store holds nothing, a
+        // cleared slot stays empty, and a replacement
+        // survives a verdict that was never its own.
+        if (this.disposed) {
+            return undefined;
+        }
         // HB-974 addendum 49: a negative age (the entry
         // was stamped ahead of the recovered clock) is
         // stale, not fresh — it used to satisfy the TTL
         // test until the stamp's own year arrived,
         // retaining view-once credentials for decades.
-        const ageMs = this.clockNow() - entry.storedAt;
+        const ageMs = nowMs - entry.storedAt;
         if (ageMs < 0 || ageMs > this.ttlMs) {
-            this.dropEntry(key);
+            if (this.entries.get(key) === entry) {
+                this.dropEntry(key);
+            }
+            return undefined;
+        }
+        const current = this.entries.get(key);
+        if (current === undefined) {
             return undefined;
         }
         this.entries.delete(key);
-        this.entries.set(key, entry);
+        this.entries.set(key, current);
         // HB-1004 addendum 8: hand out a copy, so a consumer's
         // mutation cannot poison the stored recovery copy.
-        return copyMessageData(entry.message);
+        return copyMessageData(current.message);
     }
     get size() {
         return this.entries.size;
@@ -2091,11 +2133,20 @@ const extractViewOnceFromRawMessage = (rawBytes, base) => {
     // layer's code, instead of this extract yielding
     // undefined for an unusable base like every other
     // unusable input here.
+    // HB-1018 addendum 125: the identity length caps join
+    // the same verdict — an over-cap id/chatId recovered
+    // here was refused by the store's remember, so the
+    // credential recovery this extract exists for was
+    // silently lost while the direct download still
+    // resolved. The caps mirror the store's (id ≤1024,
+    // chat ≤256).
     if (typeof baseId !== 'string' ||
         baseId.length === 0 ||
+        baseId.length > 1024 ||
         CONTROL_OR_SPACE.test(baseId) ||
         typeof baseChatId !== 'string' ||
         baseChatId.length === 0 ||
+        baseChatId.length > 256 ||
         CONTROL_OR_SPACE.test(baseChatId)) {
         return undefined;
     }

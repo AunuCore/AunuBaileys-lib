@@ -296,18 +296,24 @@ test('HB-609 add.1: recovery re-arms at the next threshold multiple and the conv
 	await waitFor(() => events.upserts.some((m) => m.id === 'OK-2'), 'genuine first message on the new chain commits')
 
 	// Failures 1-3: recovery attempt at the threshold aborts (bundle).
+	// fix1758 amendment: FAIL-1 and FAIL-2 each attempt their
+	// below-threshold bundled retry receipt first, and each
+	// aborted bundle build surfaces on session-reset-failed —
+	// so three aborted attempts, still no reset, no receipt.
 	for (const id of ['FAIL-1', 'FAIL-2', 'FAIL-3']) {
 		port.inject(await stanzaFromB(b, `pesan ${id}`, id, true))
 	}
 
-	await waitFor(() => events.resetFailed.length === 1, 'first attempt aborted')
-	// Failures 4-5: no recovery attempt between multiples.
+	await waitFor(() => events.resetFailed.length === 3, 'below-threshold receipt attempts and the threshold attempt all aborted on the bundle')
+	// Failures 4-5: no recovery attempt between multiples, but
+	// each still attempts its fix1758 receipt and aborts.
 	port.inject(await stanzaFromB(b, 'pesan FAIL-4', 'FAIL-4', true))
 	port.inject(await stanzaFromB(b, 'pesan FAIL-5', 'FAIL-5', true))
 	await waitFor(() => events.decryptFailures.length === 5, 'five failures counted')
 	await settle()
 	assert.equal(rig.resets(), 0, 'still no reset before the next multiple')
-	assert.equal(port.retryReceipts().length, 0, 'still no receipt before the next multiple')
+	assert.equal(port.retryReceipts().length, 0, 'still no receipt while the bundle cannot be built')
+	assert.equal(events.resetFailed.length, 5, 'one aborted-attempt event per lost message (fix1758)')
 
 	// The bundle heals; failure 6 is the next multiple of the
 	// threshold, so recovery runs again — this time to completion.
@@ -316,7 +322,7 @@ test('HB-609 add.1: recovery re-arms at the next threshold multiple and the conv
 	await waitFor(() => port.retryReceipts().length === 1, 'recovery retry receipt at the second arming')
 	await settle()
 	assert.equal(rig.resets(), 1, 'exactly one reset, at the re-armed attempt')
-	assert.equal(events.resetFailed.length, 1, 'no second reset-failed event')
+	assert.equal(events.resetFailed.length, 5, 'no further reset-failed event once the bundle heals (fix1758: five aborted attempts preceded it)')
 	const receipt = port.retryReceipts()[0]
 	assert.equal(receipt.attrs.id, 'FAIL-6')
 	assert.ok(Array.isArray(receipt.content), 'the re-armed receipt carries session material, not a bare receipt')

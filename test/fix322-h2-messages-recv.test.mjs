@@ -463,13 +463,19 @@ test('HB-609 add. 71: a reset-aborted recovery does not burn the retry stamp', a
 	}
 
 	await waitFor(() => events.sessionResetFailed.length === 1, 'the aborted recovery surfaced')
-	assert.equal(retryReceipts(port).length, 0, 'no receipt left the aborted attempt')
+	// fix1758 amendment: the two below-threshold failures drew
+	// their bundled receipts (stamps 1, 2); the aborted threshold
+	// attempt itself still issued none and burned no stamp.
+	assert.equal(retryReceipts(port).length, 2, 'only the below-threshold receipts left; none from the aborted attempt (fix1758)')
+	assert.deepEqual(retryReceipts(port).map((n) => stampOf(n)), ['1', '2'])
 	for (let i = 0; i < 3; i++) {
 		port.inject(msgNode(B_JID, 'STAMP-1'))
 	}
 
-	await waitFor(() => retryReceipts(port).length === 1, 'the retried recovery receipt left')
-	assert.equal(stampOf(retryReceipts(port)[0]), '1', 'the first issued receipt carries count 1, not 2')
+	await waitFor(() => retryReceipts(port).length === 5, 'the retried recovery receipt left')
+	// fix1758 amendment: stamps stay contiguous 1..5 — the
+	// aborted attempt left no gap in the series.
+	assert.deepEqual(retryReceipts(port).map((n) => stampOf(n)), ['1', '2', '3', '4', '5'], 'no stamp burned by the aborted attempt (fix1758)')
 	service.dispose()
 })
 
@@ -531,8 +537,9 @@ test('HB-609 add. 72: a decrypt via the alternate slot ends the canonical stamp 
 	const store = new FlakyStore()
 	const { signal, port, events, service } = makeService({ store })
 	port.identity.link(B_JID, B_LID)
-	// Phase 1: canonical-slot failures escalate; the recovery
-	// receipt stamps count 1 under the canonical slot.
+	// Phase 1: canonical-slot failures escalate. fix1758
+	// amendment: each failure draws a receipt, so the
+	// escalation receipt is the third (stamp 3).
 	signal.decryptBehavior = () => {
 		throw new SignalError('decrypt-failed', 'stub failure')
 	}
@@ -540,8 +547,8 @@ test('HB-609 add. 72: a decrypt via the alternate slot ends the canonical stamp 
 		port.inject(msgNode(B_JID, 'ALT-1'))
 	}
 
-	await waitFor(() => retryReceipts(port).length === 1, 'the escalation receipt left')
-	assert.equal(stampOf(retryReceipts(port)[0]), '1')
+	await waitFor(() => retryReceipts(port).length === 3, 'the escalation receipt left')
+	assert.equal(stampOf(retryReceipts(port)[2]), '3')
 	// Phase 2: the canonical slot is state-absent, the alternate
 	// (raw LID) slot decrypts — but the commit throws, so the
 	// message stays uncommitted with a recoverable record.
@@ -564,8 +571,8 @@ test('HB-609 add. 72: a decrypt via the alternate slot ends the canonical stamp 
 		throw new SignalError('replayed-message', 'stub: ratchet key already consumed')
 	}
 	port.inject(msgNode(B_JID, 'ALT-1'))
-	await waitFor(() => retryReceipts(port).length === 2, 'the replay recovery receipt left')
-	assert.equal(stampOf(retryReceipts(port)[1]), '1', 'the series restarted at 1 after the alternate-slot success')
+	await waitFor(() => retryReceipts(port).length === 4, 'the replay recovery receipt left')
+	assert.equal(stampOf(retryReceipts(port)[3]), '1', 'the series restarted at 1 after the alternate-slot success')
 	service.dispose()
 })
 

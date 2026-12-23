@@ -308,6 +308,14 @@ class ContactsService {
     iq;
     patcher;
     /**
+     * HB-1004 addendum 384 (fix1634): the patcher applyPatch
+     * slot, snapshotted and bound at construction — the slot
+     * was judged once and then read live per patch, so a
+     * flipping getter handed every app-state spec to a
+     * function that was never judged.
+     */
+    applyPatchBound;
+    /**
      * HB-631 addendum 6: the disposed latch — dispose()
      * was a no-op, so every query, patch and emit still
      * departed from a disposed service, and the patcher
@@ -317,9 +325,32 @@ class ContactsService {
      * the host's lifecycle (the chats shape).
      */
     disposedFlag = false;
+    /**
+     * HB-631 addendum 27 (fix1502): the lifecycle epoch,
+     * the chats addendum 14 shape. The latch alone cannot
+     * tell a call that began before a dispose -> start
+     * cycle from one that began after it — the latch is
+     * clear again in the new lifecycle, so a pre-dispose
+     * mutator still in flight published its emit into
+     * the new lifecycle, regressing the host store to
+     * pre-dispose values (a stale block landing after
+     * the new lifecycle's unblock). Mutators pin the
+     * epoch at their head; dispose and a revive start
+     * move it.
+     */
+    lifecycleEpoch = 0;
     ownsPatcher;
     assertLive() {
         if (this.disposedFlag) {
+            throw new errors_js_1.KernelError('service/disposed', 'the contacts service was disposed', {});
+        }
+    }
+    epochCurrent(epochAtSend) {
+        return this.lifecycleEpoch === epochAtSend;
+    }
+    /** Refuse a patch that would depart from a dead lifecycle epoch. */
+    assertEpoch(epochAtSend) {
+        if (!this.epochCurrent(epochAtSend)) {
             throw new errors_js_1.KernelError('service/disposed', 'the contacts service was disposed', {});
         }
     }
@@ -399,6 +430,7 @@ class ContactsService {
             }
             this.busEmit = emitSlot.bind(bus);
         }
+        let judgedApplyPatch;
         if (patcher !== undefined) {
             if (typeof patcher !== 'object' || patcher === null || isArrayValue(patcher)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {});
@@ -413,15 +445,31 @@ class ContactsService {
             if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher must be an app-state patcher with an applyPatch() method', {});
             }
+            try {
+                judgedApplyPatch = applyPatchSlot.bind(patcher);
+            }
+            catch {
+                throw new errors_js_1.KernelError('service/invalid-request', 'ContactsService patcher.applyPatch could not be bound', {});
+            }
         }
         this.ownsPatcher = patcher === undefined;
         this.patcher = patcher ?? new appstate_js_1.AppStatePatcher(port);
+        this.applyPatchBound = judgedApplyPatch ?? this.patcher.applyPatch.bind(this.patcher);
     }
     start() {
+        // HB-631 addendum 27 (fix1502): only a revive moves
+        // the epoch — a redundant start on a live service
+        // must not kill in-flight calls with a disposed
+        // verdict.
+        if (!this.disposedFlag) {
+            return;
+        }
         this.disposedFlag = false;
+        this.lifecycleEpoch += 1;
     }
     dispose() {
         this.disposedFlag = true;
+        this.lifecycleEpoch += 1;
         if (this.ownsPatcher) {
             try {
                 this.patcher.dispose();
@@ -443,11 +491,14 @@ class ContactsService {
      * passes through, anything else is the app-state
      * provider verdict.
      */
-    async applyPatch(spec) {
+    async applyPatch(spec, epochAtSend) {
         this.assertLive();
+        // HB-631 addendum 27 (fix1502): a patch departs
+        // only under the epoch its call pinned.
+        this.assertEpoch(epochAtSend);
         let result;
         try {
-            result = this.patcher.applyPatch(spec);
+            result = this.applyPatchBound(spec);
         }
         catch (error) {
             if (isKernelError(error)) {
@@ -465,11 +516,15 @@ class ContactsService {
      * fail a call whose query or patch already landed
      * (the group-service shape).
      */
-    emitEvent(event, payload) {
+    emitEvent(event, payload, epochAtSend) {
         // HB-631 addendum 6: no emit leaves a disposed
         // service, including a call still in flight when
-        // dispose() lands.
-        if (this.disposedFlag || this.busEmit === undefined) {
+        // dispose() lands. Addendum 27 (fix1502): nor
+        // into a lifecycle that replaced the call's own —
+        // a patch or query that landed before a
+        // dispose -> start cycle keeps its result for
+        // its caller but announces nothing there.
+        if (this.disposedFlag || !this.epochCurrent(epochAtSend) || this.busEmit === undefined) {
             return;
         }
         try {
@@ -1115,6 +1170,10 @@ class ContactsService {
     }
     async fetchBlocklist() {
         this.assertLive();
+        // HB-631 addendum 27 (fix1502): pin the lifecycle
+        // epoch — the emit below publishes only while it
+        // stands.
+        const epochAtSend = this.lifecycleEpoch;
         const result = await this.iq.queryIq({ to: iq_js_1.SERVER_JID, xmlns: 'blocklist', type: 'get' });
         const listNode = (0, iq_js_1.childOf)(result, 'list');
         if (!listNode) {
@@ -1176,11 +1235,15 @@ class ContactsService {
         // share one array instance, so a synchronous listener
         // mutating the payload rewrote the caller's result.
         // The emit carries its own copy.
-        this.emitEvent('blocklist.set', { blocklist: [...blocklist] });
+        this.emitEvent('blocklist.set', { blocklist: [...blocklist] }, epochAtSend);
         return blocklist;
     }
     async updateBlockStatus(jid, action) {
         this.assertLive();
+        // HB-631 addendum 27 (fix1502): pin the lifecycle
+        // epoch — the emit below publishes only while it
+        // stands.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-934: a non-string or empty jid was dropped by the
         // encoder, so the iq departed without a `jid` attr, the call
         // resolved as a silent success, and the blocklist.update
@@ -1219,10 +1282,14 @@ class ContactsService {
             type: 'set',
             child: { tag: 'item', attrs: { action, jid: canonicalJid } }
         });
-        this.emitEvent('blocklist.update', { blocklist: [canonicalJid], action });
+        this.emitEvent('blocklist.update', { blocklist: [canonicalJid], action }, epochAtSend);
     }
     async addOrEditContact(jid, contact) {
         this.assertLive();
+        // HB-631 addendum 27 (fix1502): pin the lifecycle
+        // epoch — the patch and emit below depart only
+        // while it stands.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-729 addendum 17: an unrecognised contact key
         // (a typo'd 'fristName') was dropped while the
         // recognised fields patched and the call resolved
@@ -1306,13 +1373,17 @@ class ContactsService {
             operation: 'SET',
             actionField: appstate_js_1.SYNC_ACTION_FIELD.contact,
             actionInner: writer.finish()
-        });
+        }, epochAtSend);
         this.emitEvent('contacts.upsert', {
             contacts: [{ jid: contactJid, name: fullName, ...(firstName ? { firstName } : {}) }]
-        });
+        }, epochAtSend);
     }
     async removeContact(jid) {
         this.assertLive();
+        // HB-631 addendum 27 (fix1502): pin the lifecycle
+        // epoch — the patch below departs only while it
+        // stands.
+        const epochAtSend = this.lifecycleEpoch;
         // HB-935: a non-string jid rode verbatim into the patch
         // index (["contact", 42]) and the REMOVE resolved as a
         // silent success against an index naming no contact.
@@ -1336,7 +1407,7 @@ class ContactsService {
             operation: 'REMOVE',
             actionField: appstate_js_1.SYNC_ACTION_FIELD.contact,
             actionInner: new Uint8Array(0)
-        });
+        }, epochAtSend);
     }
 }
 exports.ContactsService = ContactsService;

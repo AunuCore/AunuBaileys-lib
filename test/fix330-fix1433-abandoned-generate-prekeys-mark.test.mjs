@@ -5,6 +5,9 @@
 // the one persist site without the addendum 3/6 abandonment
 // checkpoint. The mark advance+persist is now guarded; the
 // stored records stay unpublished inventory.
+// HB-1059 addendum 16 (fix1716) stops the mint itself at
+// the checkpoint: records past the abandonment are never
+// minted (asserted below).
 // Fully offline.
 
 import assert from 'node:assert/strict'
@@ -47,7 +50,12 @@ test('HB-1059 add. 11: an abandoned generatePreKeys persists no published mark',
 	await sleep(1800)
 
 	const ids = await store.preKeyIds()
-	assert.ok(ids.includes(500) && ids.includes(501), 'the minted records stay stored as unpublished inventory')
+	// HB-1059 addendum 16 (fix1716): the abandonment
+	// checkpoint stops the mint before the next record —
+	// 500 (saved before the checkpoint) stays unpublished
+	// inventory; 501 is never minted past the abandonment.
+	assert.ok(ids.includes(500), 'the record saved before the checkpoint stays stored as unpublished inventory')
+	assert.ok(!ids.includes(501), 'no record is minted past the abandonment checkpoint')
 	assert.equal(await store.loadPreKeyHighWater(), undefined, 'no published mark was persisted for ids the caller never received')
 })
 

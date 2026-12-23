@@ -129,15 +129,17 @@ test('HB-609 add. 69: threshold recovery stamps rise per message and cap at the 
 			}
 		}
 	})
-	// Six failures of one message: recovery fires at failures 3 and
-	// 6; the stamps are the per-message receipt counts 1 and 2, not
-	// the failure counts 3 and 6.
+	// Six failures of one message. fix1758 amendment: every
+	// diverged-chain failure draws a receipt (below threshold,
+	// at the threshold recovery, and between multiples), so the
+	// stamps run 1..5 and the sixth failure meets the shared
+	// per-message cap instead of issuing a sixth receipt.
 	for (let i = 0; i < 6; i++) {
 		s.port.inject(encNode('S2'))
 		await settle()
 	}
 
-	assert.deepEqual(retryStamps(s.port), ['1', '2'], 'recovery receipts stamp per-message counts')
+	assert.deepEqual(retryStamps(s.port), ['1', '2', '3', '4', '5'], 'receipts stamp per-message counts up to the cap (fix1758)')
 	s.service.dispose()
 })
 

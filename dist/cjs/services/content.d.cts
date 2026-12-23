@@ -98,13 +98,6 @@ export declare const buildMemberLabelMetaNode: (content: ContentInput) => Binary
 export declare const buildStatusMentionMetaNode: (group: boolean) => BinaryNode;
 /** The group-status stanza meta (HB-795 addendum 87): <meta is_group_status="true"/>, carried by wrapped posts and unwrapped add-ons alike. */
 export declare const buildGroupStatusMetaNode: () => BinaryNode;
-/**
- * The mentioned-users meta the status relay carries
- * (HB-1082): <meta><mentioned_users><to jid/>…</…></meta>
- * naming the explicitly mentioned users and groups.
- * Bounded and address-validated like every send gate:
- * a mention names a user or group chat address.
- */
 export declare const buildStatusMentionedUsersNode: (mentions: readonly string[]) => BinaryNode;
 /**
  * The one shared builder. Biz-required kinds (and any kind under the

@@ -309,13 +309,16 @@ test('HB-609 add. 108 (item 149): the structured mac-failed code counts on the M
 		const [third] = s.port.inject(encNode('B1-149-2'))
 		await third
 		await sleep(80)
-		assert.equal(retryReceipts(s.port).length, 0, 'the mixed run does not escalate')
+		// fix1758 amendment: the two MAC failures drew their
+		// below-threshold bundled receipts; the mixed run still
+		// does not escalate or reset (that core is unchanged).
+		assert.equal(retryReceipts(s.port).length, 2, 'below-threshold MAC receipts only; the mixed run does not escalate (fix1758)')
 		// The third MAC failure completes the MAC run
 		// and draws the recovery receipt.
 		mode = 'mac'
 		const [fourth] = s.port.inject(encNode('B1-149-3'))
 		await fourth
-		await waitFor(() => retryReceipts(s.port).length >= 1, 'the MAC run draws the recovery receipt')
+		await waitFor(() => retryReceipts(s.port).length >= 3, 'the MAC run draws the recovery receipt')
 	} finally {
 		s.service.dispose()
 	}

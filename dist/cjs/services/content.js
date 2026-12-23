@@ -384,7 +384,29 @@ const withGroupStatusMeta = (metaNode) => metaNode === undefined
  * naming the explicitly mentioned users and groups.
  * Bounded and address-validated like every send gate:
  * a mention names a user or group chat address.
+ *
+ * HB-858 addendum 28 (fix1682): the send-gate parity is
+ * the digit binding, not the address class alone — the
+ * class-only check admitted the ghost spellings the send
+ * gate refuses (user 0, digit segments past the
+ * significant-digit cap, devices past the keyable range,
+ * three-segment and device-suffixed groups), and the
+ * verbatim dedupe split one account stated hosted and
+ * plain into two targets. A mention now binds like a
+ * send target (non-zero capped segments, a keyable user
+ * device, a group of at most two segments on device 0,
+ * the caller-string entry cap), dedupes on the folded
+ * canonical identity, and emits the first canonical
+ * spelling.
  */
+const MAX_STATUS_MENTION_ENTRY_LENGTH = 256;
+const canonicalMentionSegment = (segment) => {
+    if (!/^\d+$/.test(segment)) {
+        return undefined;
+    }
+    const canonical = segment.replace(/^0+(?=\d)/, '');
+    return /^(?:0|[1-9][0-9]{0,31})$/.test(canonical) && canonical !== '0' ? canonical : undefined;
+};
 const buildStatusMentionedUsersNode = (mentions) => {
     if (!isArrayValue(mentions) || mentions.length === 0 || mentions.length > 256) {
         throw new errors_js_1.KernelError('content/invalid-status-mention', 'a status mention needs 1..256 mentioned addresses', {});
@@ -393,14 +415,26 @@ const buildStatusMentionedUsersNode = (mentions) => {
     const targets = [];
     for (const mention of mentions) {
         const kind = typeof mention === 'string' ? (0, identity_js_1.classifyAddress)(mention) : 'other';
+        const parsed = typeof mention === 'string' ? (0, jid_js_1.parseJid)(mention) : undefined;
         if (typeof mention !== 'string' ||
-            (0, jid_js_1.parseJid)(mention) === undefined ||
+            mention.length > MAX_STATUS_MENTION_ENTRY_LENGTH ||
+            parsed === undefined ||
             (kind !== 'user-pn' && kind !== 'user-lid' && kind !== 'group')) {
             throw new errors_js_1.KernelError('content/invalid-status-mention', 'every status mention must name a user or group address', {});
         }
-        if (!seen.has(mention)) {
-            seen.add(mention);
-            targets.push({ tag: 'to', attrs: { jid: mention }, content: [] });
+        const segments = parsed.user.split('-');
+        const canonicalSegments = segments.map(canonicalMentionSegment);
+        const device = parsed.device ?? 0;
+        if (canonicalSegments.some((segment) => segment === undefined) ||
+            (kind === 'group' ? segments.length > 2 || device !== 0 : segments.length !== 1 || device > 255)) {
+            throw new errors_js_1.KernelError('content/invalid-status-mention', 'every status mention must name a user or group address', {});
+        }
+        const canonicalUser = canonicalSegments.join('-');
+        const dedupeKey = `${canonicalUser}@${(0, identity_js_1.foldedUserServer)(parsed.server)}`;
+        if (!seen.has(dedupeKey)) {
+            seen.add(dedupeKey);
+            const spelling = `${canonicalUser}${device > 0 ? `:${device}` : ''}@${parsed.server}`;
+            targets.push({ tag: 'to', attrs: { jid: spelling }, content: [] });
         }
     }
     return { tag: tokens_js_1.STATUS_MENTION_META_TAG, attrs: {}, content: [{ tag: tokens_js_1.STATUS_MENTIONED_USERS_TAG, attrs: {}, content: targets }] };
@@ -557,6 +591,17 @@ const buildOutgoing = (content, options = {}) => {
     // the direct card owes. Judging the raw 'forward' kind
     // shipped it without either.
     const kind = (0, exports.effectiveContentKindOf)(effective);
+    if (kind === 'memberLabel') {
+        // HB-1052 addendum 3 (fix1586): pin the memberLabel
+        // build's content before the encode — the meta
+        // companion below used to re-read the caller's
+        // label after buildMessageProto read it, so a
+        // swapping getter shipped a proto installing one
+        // label beside a meta deleting it. The encode, the
+        // meta and the reported effectiveContent now all
+        // read this one snapshot.
+        effective = (0, exports.snapshotPlainValue)(effective);
+    }
     const requiresBiz = BIZ_REQUIRED_KINDS_INTERNAL.has(kind) || secureMetaServiceLabel === true;
     let secret = suppliedSecret;
     if (secret !== undefined) {

@@ -28,7 +28,8 @@ import { createHash } from 'node:crypto'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
-import { computeMediaEncSha256, isValidMediaDirectPath, type UploadResult } from './media.js'
+import { computeMediaEncSha256, normalizeServerIssuedDirectPath, type UploadResult } from './media.js'
+import { jpegFrameDimensions } from './media-inspect.js'
 import { generateMessageId } from './messages.js'
 import type { StickerPackInput } from './message-proto.js'
 import { isWebPBuffer, webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
@@ -650,7 +651,12 @@ const verifyUploadDescriptor = (
 	const mediaKey = reqUploadBytes(mediaKeyRaw, `${what}.mediaKey`)
 	const fileSha256 = reqUploadBytes(fileSha256Raw, `${what}.fileSha256`)
 	const fileEncSha256 = reqUploadBytes(fileEncSha256Raw, `${what}.fileEncSha256`)
-	if (!isValidMediaDirectPath(directPathRaw)) {
+	// HB-878 addendum 34 (fix1674): the descriptor directPath
+	// is a server-issued locator — the plain predicate
+	// refused its auth query after the upload had landed.
+	// The normalised form is what the pack stamps.
+	const normalizedDirectPath = normalizeServerIssuedDirectPath(directPathRaw)
+	if (normalizedDirectPath === undefined) {
 		return fail('invalid-upload', `${what}.directPath is not a valid media direct path`)
 	}
 
@@ -662,7 +668,7 @@ const verifyUploadDescriptor = (
 		return fail('invalid-upload', `${what}.fileEncSha256 does not match the uploaded bytes under its media key`)
 	}
 
-	return { directPath: directPathRaw, mediaKey, fileSha256, fileEncSha256 }
+	return { directPath: normalizedDirectPath, mediaKey, fileSha256, fileEncSha256 }
 }
 
 /** Encoder pixel domain ceiling (HB-1022 addendum 1): a dimension past uint32 truncates mod 2^32 in a conformant parser. */
@@ -691,72 +697,12 @@ const reqThumbnailDimension = (value: unknown, what: string): number => {
  * answer undefined and the thumbnail facets stay
  * absent (the non-fatal thumbnail shape).
  */
-const thumbnailHeaderDimensions = (bytes: Uint8Array): { width: number; height: number } | undefined => {
-	const canvas = webpCanvasSize(bytes)
-	if (canvas !== undefined) {
-		return canvas
-	}
-
-	// JPEG: SOI, then length-prefixed marker segments
-	// until a start-of-frame segment names the frame
-	// size (precision, height, width).
-	if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-		return undefined
-	}
-
-	let at = 2
-	while (at + 1 < bytes.length) {
-		if (bytes[at] !== 0xff) {
-			return undefined
-		}
-
-		let markerAt = at + 1
-		while (markerAt < bytes.length && bytes[markerAt] === 0xff) {
-			markerAt += 1
-		}
-
-		if (markerAt >= bytes.length) {
-			return undefined
-		}
-
-		const marker = bytes[markerAt] as number
-		// EOI or start-of-scan before any SOF: no frame
-		// header was readable.
-		if (marker === 0xd9 || marker === 0xda) {
-			return undefined
-		}
-
-		// Standalone markers carry no length.
-		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-			at = markerAt + 1
-			continue
-		}
-
-		if (markerAt + 2 >= bytes.length) {
-			return undefined
-		}
-
-		const segmentLength = ((bytes[markerAt + 1] as number) << 8) | (bytes[markerAt + 2] as number)
-		if (segmentLength < 2 || markerAt + 1 + segmentLength > bytes.length) {
-			return undefined
-		}
-
-		// Start-of-frame markers (all but DHT, JPG, DAC).
-		if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-			if (segmentLength < 7) {
-				return undefined
-			}
-
-			const height = ((bytes[markerAt + 4] as number) << 8) | (bytes[markerAt + 5] as number)
-			const width = ((bytes[markerAt + 6] as number) << 8) | (bytes[markerAt + 7] as number)
-			return height > 0 && width > 0 ? { width, height } : undefined
-		}
-
-		at = markerAt + 1 + segmentLength
-	}
-
-	return undefined
-}
+const thumbnailHeaderDimensions = (bytes: Uint8Array): { width: number; height: number } | undefined =>
+	// HB-1073 addendum 27 (fix1698): the JPEG SOF walk
+	// lives in media-inspect now, shared with the image
+	// builder's dimension judgement — one parser, one
+	// verdict for the same bytes.
+	webpCanvasSize(bytes) ?? jpegFrameDimensions(bytes)
 
 /**
  * Build and upload a sticker pack, returning the content

@@ -7,6 +7,13 @@ export declare const GROUP_HISTORY_WINDOW_MS: number;
 export declare const GROUP_HISTORY_MAX_PINNED = 1;
 /** Local bound on a decompressed history payload (invariant A). */
 export declare const GROUP_HISTORY_MAX_PLAIN_BYTES: number;
+/** HB-982 addendum 186 (fix1544): candidates one selection examines — the host array is snapshotted under this bound, never materialised whole for a 100-message result. */
+export declare const GROUP_HISTORY_MAX_CANDIDATES_EXAMINED = 16384;
+/** HB-1004 addendum 359 (fix1545): linked alternates one retry verdict enumerates. */
+export declare const GROUP_HISTORY_MAX_ALTERNATES_EXAMINED = 64;
+/** HB-982 addendum 187 (fix1546): poll options one add-option list carries (the content catalog's poll bound) and the longest poll name/option text it surfaces. */
+export declare const GROUP_HISTORY_MAX_POLL_OPTIONS = 64;
+export declare const GROUP_HISTORY_MAX_POLL_TEXT_LENGTH = 1024;
 /** One message offered to the history selection. */
 export interface GroupHistoryCandidate {
     id: string;

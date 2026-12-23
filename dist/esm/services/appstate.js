@@ -32,7 +32,7 @@
 // verification debt; the MAC chain (index/value/snapshot/patch) follows
 // the recorded construction facts exactly.
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
-import { classifyAddress } from '../identity/identity.js';
+import { classifyAddress, foldedUserServer } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
 import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
@@ -1899,7 +1899,36 @@ export class AppStatePatcher {
     }
     async applyPatchOnce(spec, generation) {
         const { node, nextState, base, fold } = this.computePatch(spec);
-        const result = await adoptThenable(this.queryPort(node));
+        // HB-631 addendum 35 (fix1689): the apply query
+        // races dispose like the snapshot download
+        // (fix1310) — a query port that never settles
+        // parked this patch (and its collection queue
+        // behind it) past dispose, and the generation
+        // check below only spoke after the query
+        // answered. The race settles the caller with
+        // the disposed verdict; its handlers consume
+        // the query's late settlement, and the check
+        // below still refuses the commit.
+        let onDispose;
+        let result;
+        try {
+            result = await Promise.race([
+                adoptThenable(this.queryPort(node)),
+                new Promise((_resolve, reject) => {
+                    onDispose = () => {
+                        reject(new KernelError('service/disposed', 'the app-state patcher was disposed during a patch send', {
+                            collection: spec.collection
+                        }));
+                    };
+                    this.disposeWaiters.add(onDispose);
+                })
+            ]);
+        }
+        finally {
+            if (onDispose !== undefined) {
+                this.disposeWaiters.delete(onDispose);
+            }
+        }
         // HB-631 addendum 3: a dispose landing during the
         // query cleared every state and bumped the
         // generation — the accepted patch must not
@@ -2143,7 +2172,14 @@ export const validateBroadcastListRecord = (input) => {
         if (typeof entry !== 'string' || (kind !== 'user-pn' && kind !== 'user-lid') || parsed === undefined || !isBroadcastListDigitSegment(parsed.user)) {
             return broadcastListFail('every broadcast-list participant must be a user address', { index });
         }
-        const canonical = `${parsed.user.replace(/^0+(?=\d)/, '')}@${parsed.server}`;
+        // HB-795 addendum 104 (fix1482): the member
+        // canonical kept the server verbatim, so one
+        // participant stated plain and hosted passed
+        // the dedupe as two members of the validated
+        // record. The member folds hosted into its
+        // plain class before the dedupe, like every
+        // other canonical user spelling.
+        const canonical = `${parsed.user.replace(/^0+(?=\d)/, '')}@${foldedUserServer(parsed.server)}`;
         if (!seen.has(canonical)) {
             seen.add(canonical);
             members.push(canonical);

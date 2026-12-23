@@ -462,6 +462,14 @@ export class ChatsService implements DomainService {
 	 */
 	private lifecycleEpoch = 0
 	private readonly ownsPatcher: boolean
+	// HB-631 addendum 35 (fix1689): dispose waiters for
+	// in-flight applies — each apply registers one and
+	// removes it as its race settles; dispose() fires
+	// and clears the set so a parked apply settles with
+	// the disposed verdict instead of outliving the
+	// service until the patcher query answers (the
+	// presence sendDisposeWaiters shape).
+	private readonly applyDisposeWaiters = new Set<() => void>()
 
 	private assertLive(): void {
 		if (this.disposedFlag) {
@@ -627,6 +635,16 @@ export class ChatsService implements DomainService {
 	dispose(): void {
 		this.disposedFlag = true
 		this.lifecycleEpoch += 1
+		// HB-631 addendum 35 (fix1689): an apply parked on
+		// the patcher settles now with the disposed
+		// verdict — the epoch checks alone only spoke
+		// after the query settled, so a query that never
+		// settles parked the caller past dispose.
+		for (const settle of this.applyDisposeWaiters) {
+			settle()
+		}
+
+		this.applyDisposeWaiters.clear()
 		if (this.ownsPatcher) {
 			try {
 				this.patcher.dispose()
@@ -661,7 +679,30 @@ export class ChatsService implements DomainService {
 			throw new KernelError('service/app-state-provider-failed', 'the app-state patcher threw when a patch was applied', {})
 		}
 
-		await adoptThenable(result)
+		// HB-631 addendum 35 (fix1689): the apply await
+		// races dispose — a patcher query that never
+		// settles used to park this caller (and every
+		// multi-key call behind it) past dispose with no
+		// verdict. The patcher's own generation check
+		// still refuses the commit when the query lands
+		// late; the race only settles the caller, and
+		// its handlers consume the late settlement.
+		let onDisposed: (() => void) | undefined
+		try {
+			await Promise.race([
+				adoptThenable(result),
+				new Promise<never>((_resolve, reject) => {
+					onDisposed = () => {
+						reject(new KernelError('service/disposed', 'the chats service was disposed', {}))
+					}
+					this.applyDisposeWaiters.add(onDisposed)
+				})
+			])
+		} finally {
+			if (onDisposed !== undefined) {
+				this.applyDisposeWaiters.delete(onDisposed)
+			}
+		}
 	}
 
 	/**
@@ -1418,6 +1459,8 @@ export interface TcTokenManagerDeps {
 	storeTimeoutMs?: number
 	/** Bound for one resolver call (ms); a resolver that never settles falls back to the JID itself instead of hanging the read/issuance path (HB-1069 addendum 17, fix1548). */
 	resolverTimeoutMs?: number
+	/** Bound for one issuance query call (ms); a query that never settles refuses structured instead of parking the single-flight entry forever (HB-1069 addendum 20, fix1688). */
+	queryTimeoutMs?: number
 }
 
 const TC_TOKEN_BOT_PHONE = /^1313555\d{4}$|^131655500\d{2}$/
@@ -1609,6 +1652,21 @@ const bytesToBase64 = (bytes: Uint8Array): string => {
 }
 
 /**
+ * HB-1069 addendum 21 (fix1735): one lock chain per peer
+ * equivalence class — every linked form of the peer maps
+ * to the same chain object, whose tail, form union and
+ * queue depth are the class's single serialisation point.
+ * mergedInto forwards a superseded chain's depth
+ * accounting to the chain that absorbed it.
+ */
+interface TcTokenPeerLockChain {
+	tail: Promise<void>
+	forms: Set<string>
+	depth: number
+	mergedInto: TcTokenPeerLockChain | undefined
+}
+
+/**
  * HB-1069: the trusted-contact token manager — issuance and
  * read over the 'tctoken' namespace. The send-path attachment
  * itself lives with the message/presence senders, which call
@@ -1624,20 +1682,47 @@ export class TcTokenManager {
 	private readonly issueToLid: boolean
 	private readonly storeTimeoutMs: number
 	private readonly resolverTimeoutMs: number
+	private readonly queryTimeoutMs: number
 	private readonly inFlight = new Map<string, Promise<boolean>>()
+	// HB-1069 addendum 19 (fix1686): store writes land in
+	// enqueue order per storage key. The fix1309 bound
+	// freed the peer/index chains at the caller's verdict
+	// while the abandoned set was still in flight, and
+	// that set carried a read-modify-write snapshot — it
+	// landed after a newer write and overwrote it (a
+	// regressed token, an index missing the peer a later
+	// update had added). Each key's chain carries its
+	// writes to settlement in order; the caller's verdict
+	// still races storeTimeoutMs, and a write-path read
+	// waits (bounded) for the key's chain before judging
+	// the stored value, so no snapshot is computed from
+	// a value a pending write is about to replace.
+	private readonly storeWriteChains = new Map<string, Promise<void>>()
+	// HB-1069 addendum 19 (fix1686): the index key takes
+	// the repair shape instead of the chain — the
+	// fix1309 doctrine frees other peers from a hung
+	// index write, so a later update proceeds from the
+	// landed index and the hung write, if it ever
+	// lands, is stale by generation: its settlement
+	// replays the intents newer than it (re-read,
+	// re-apply) until the index names every peer whose
+	// update landed.
+	private indexWriteGeneration = 0
+	private readonly indexWriteIntents: { generation: number; storageJid: string; removeForms: readonly string[] }[] = []
 	// HB-1069 addendum 2: the read-modify-write cycles
 	// (entry store, expiry clear, index update) serialize
 	// per peer and on one index chain — concurrent stores
 	// used to lose index entries and let an older token
 	// overwrite a newer one.
-	private readonly peerLocks = new Map<string, Promise<void>>()
+	private readonly peerLocks = new Map<string, TcTokenPeerLockChain>()
 	// fix1347 (HB-1069 addendum 9): depth of each peer's
 	// lock chain, the running head included. The peer-count
 	// cap alone left one peer's chain unbounded — a store
 	// operation that never settles parked every later
 	// same-peer call as a retained promise node with no
-	// structured refusal.
-	private readonly peerLockDepths = new Map<string, number>()
+	// structured refusal. HB-1069 addendum 21 (fix1735):
+	// the depth rides the chain object itself — keyed by
+	// form, it split one peer's queue across form keys.
 	private indexLock: Promise<void> = Promise.resolve()
 
 	// HB-1069 addendum 14 (fix1481): the peer lock keys on
@@ -1647,50 +1732,100 @@ export class TcTokenManager {
 	// peer missed the first call's lock (and its in-flight
 	// issuance) and ran beside it. The chain registers
 	// under every form, so a later call naming any one
-	// form serialises behind it; the depth counter rides
-	// the chain's first form.
+	// form serialises behind it.
+	// HB-1069 addendum 21 (fix1735): registration kept
+	// only the caller's forms, so with asymmetric link
+	// knowledge a second caller overwrote one form's
+	// chain and a third caller queued as a sibling of
+	// the first chain — concurrent inside the same
+	// read-modify-write section — and the depth cap
+	// split across form keys. One chain per equivalence
+	// class now: a call merges every chain its forms
+	// touch (the merged chain waits on all their tails,
+	// inherits their union of forms and their summed
+	// depth) and repoints every form of the class at
+	// itself, so no later caller can find a stale tail.
 	private async withPeerLock<T>(forms: readonly string[], run: () => Promise<T>): Promise<T> {
-		const lockKey = forms.find((form) => this.peerLocks.has(form)) ?? (forms[0] as string)
-		if (!this.peerLocks.has(lockKey) && new Set(this.peerLocks.values()).size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
+		const touched = new Set<TcTokenPeerLockChain>()
+		for (const form of forms) {
+			const chain = this.peerLocks.get(form)
+			if (chain !== undefined) {
+				touched.add(chain)
+			}
+		}
+
+		if (touched.size === 0 && new Set(this.peerLocks.values()).size >= MAX_TC_TOKEN_IN_FLIGHT_PEERS) {
 			throw new KernelError('service/send-failed', 'too many tc-token peers already have work in flight', {
 				limit: MAX_TC_TOKEN_IN_FLIGHT_PEERS
 			})
 		}
 
-		const depth = this.peerLockDepths.get(lockKey) ?? 0
-		if (depth >= MAX_TC_TOKEN_PEER_QUEUE_DEPTH) {
+		let chain: TcTokenPeerLockChain
+		if (touched.size === 1) {
+			chain = [...touched][0] as TcTokenPeerLockChain
+		} else {
+			chain = {
+				tail: Promise.resolve(),
+				forms: new Set(forms),
+				depth: 0,
+				mergedInto: undefined
+			}
+			if (touched.size > 1) {
+				const tails: Promise<void>[] = []
+				for (const old of touched) {
+					for (const form of old.forms) {
+						chain.forms.add(form)
+					}
+
+					chain.depth += old.depth
+					tails.push(old.tail)
+					old.mergedInto = chain
+				}
+
+				chain.tail = Promise.all(tails).then(
+					() => undefined,
+					() => undefined
+				)
+			}
+		}
+
+		if (chain.depth >= MAX_TC_TOKEN_PEER_QUEUE_DEPTH) {
 			throw new KernelError('service/send-failed', 'too many tc-token operations already queued for this peer', {
 				limit: MAX_TC_TOKEN_PEER_QUEUE_DEPTH
 			})
 		}
 
-		this.peerLockDepths.set(lockKey, depth + 1)
-		const previous = this.peerLocks.get(lockKey) ?? Promise.resolve()
-		const settled = previous.then(
+		chain.depth += 1
+		for (const form of forms) {
+			chain.forms.add(form)
+		}
+
+		const settled = chain.tail.then(
 			() => run(),
 			() => run()
 		)
-		const tracked = settled.then(
+		chain.tail = settled.then(
 			() => undefined,
 			() => undefined
 		)
-		for (const form of forms) {
-			this.peerLocks.set(form, tracked)
+		for (const form of chain.forms) {
+			this.peerLocks.set(form, chain)
 		}
 
 		try {
 			return await settled
 		} finally {
-			const remaining = (this.peerLockDepths.get(lockKey) ?? 1) - 1
-			if (remaining <= 0) {
-				this.peerLockDepths.delete(lockKey)
-			} else {
-				this.peerLockDepths.set(lockKey, remaining)
+			let live = chain
+			while (live.mergedInto !== undefined) {
+				live = live.mergedInto
 			}
 
-			for (const form of forms) {
-				if (this.peerLocks.get(form) === tracked) {
-					this.peerLocks.delete(form)
+			live.depth -= 1
+			if (live.depth <= 0) {
+				for (const form of live.forms) {
+					if (this.peerLocks.get(form) === live) {
+						this.peerLocks.delete(form)
+					}
 				}
 			}
 		}
@@ -1729,6 +1864,7 @@ export class TcTokenManager {
 		let issueToLid: unknown
 		let storeTimeoutMs: unknown
 		let resolverTimeoutMs: unknown
+		let queryTimeoutMs: unknown
 		try {
 			depKeys = Object.keys(deps)
 			const record = deps as Record<string, unknown>
@@ -1740,6 +1876,7 @@ export class TcTokenManager {
 			issueToLid = record['issueToLid']
 			storeTimeoutMs = record['storeTimeoutMs']
 			resolverTimeoutMs = record['resolverTimeoutMs']
+			queryTimeoutMs = record['queryTimeoutMs']
 		} catch {
 			throw new KernelError('service/invalid-request', 'TcTokenManager deps could not be read', {})
 		}
@@ -1753,7 +1890,8 @@ export class TcTokenManager {
 				key !== 'resolveIssuanceJid' &&
 				key !== 'issueToLid' &&
 				key !== 'storeTimeoutMs' &&
-				key !== 'resolverTimeoutMs'
+				key !== 'resolverTimeoutMs' &&
+				key !== 'queryTimeoutMs'
 			) {
 				throw new KernelError('service/invalid-request', `TcTokenManager received an unrecognised deps key: ${sliceWellFormed(key, 512)}`, { key: sliceWellFormed(key, 512) })
 			}
@@ -1827,17 +1965,32 @@ export class TcTokenManager {
 			throw new KernelError('service/invalid-request', 'TcTokenManager resolverTimeoutMs must be a positive finite number when supplied', {})
 		}
 
+		if (
+			queryTimeoutMs !== undefined &&
+			(typeof queryTimeoutMs !== 'number' || !Number.isFinite(queryTimeoutMs) || queryTimeoutMs <= 0)
+		) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager queryTimeoutMs must be a positive finite number when supplied', {})
+		}
+
 		this.issueToLid = (issueToLid as boolean | undefined) ?? false
 		this.storeTimeoutMs = Math.min(Math.trunc((storeTimeoutMs as number | undefined) ?? 30_000), 2_147_483_647)
 		this.resolverTimeoutMs = Math.min(Math.trunc((resolverTimeoutMs as number | undefined) ?? 5_000), 2_147_483_647)
+		// HB-1069 addendum 20 (fix1688): the default aligns
+		// with the client query timeout the in-tree path
+		// already rides, so the manager boundary refuses a
+		// never-settling host query on the same schedule.
+		this.queryTimeoutMs = Math.min(Math.trunc((queryTimeoutMs as number | undefined) ?? 10_000), 2_147_483_647)
 	}
 
 	// fix1309: every store call races a bound — one store
 	// write that never settles used to hold the single index
 	// chain (and its peer lock) forever, wedging every peer
 	// behind it. The timeout refuses structured and frees
-	// both chains; the late write, if it ever lands, is the
-	// store's own idempotent entry/index write.
+	// both chains. HB-1069 addendum 19 (fix1686): the late
+	// write is NOT idempotent across generations — it
+	// carries a read-modify-write snapshot — so writes
+	// ride the per-key chains below and land in enqueue
+	// order even when the caller's verdict already left.
 	private async boundedStore<T>(call: () => Promise<T>): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
@@ -1847,6 +2000,96 @@ export class TcTokenManager {
 					timer = setTimeout(() => {
 						reject(new KernelError('service/send-failed', 'the tc-token store did not settle within its bound', {}))
 					}, this.storeTimeoutMs)
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
+	}
+
+	// HB-1069 addendum 19 (fix1686): queue one store write
+	// behind the key's earlier writes, so the store sees
+	// them settle in enqueue order. The returned promise
+	// settles with this write; the chain link never
+	// rejects, and the map entry drops once the tail
+	// settles.
+	private enqueueStoreWrite(key: string, call: () => Promise<void>): Promise<void> {
+		const previous = this.storeWriteChains.get(key) ?? Promise.resolve()
+		const run = previous.then(
+			() => adoptThenable(call()),
+			() => adoptThenable(call())
+		)
+		const tracked = run.then(
+			() => undefined,
+			() => undefined
+		)
+		this.storeWriteChains.set(key, tracked)
+		void tracked.then(() => {
+			if (this.storeWriteChains.get(key) === tracked) {
+				this.storeWriteChains.delete(key)
+			}
+		})
+
+		return run
+	}
+
+	// HB-1069 addendum 19 (fix1686): a write-path read
+	// waits for the keys' pending writes before judging
+	// the stored value — reading beside a write the bound
+	// abandoned computed the next snapshot from the value
+	// that write was about to replace. The wait races the
+	// same store bound; expiry refuses structured like a
+	// failed store read, never a stale snapshot.
+	private async awaitStoreWritesSettled(keys: readonly string[]): Promise<void> {
+		const pending: Promise<void>[] = []
+		for (const key of keys) {
+			const chain = this.storeWriteChains.get(key)
+			if (chain !== undefined) {
+				pending.push(chain)
+			}
+		}
+
+		if (pending.length === 0) {
+			return
+		}
+
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			await Promise.race([
+				Promise.all(pending),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(new KernelError('service/send-failed', 'the tc-token store write did not settle within its bound', {}))
+					}, this.storeTimeoutMs)
+				})
+			])
+		} finally {
+			if (timer !== undefined) {
+				clearTimeout(timer)
+			}
+		}
+	}
+
+	// HB-1069 addendum 20 (fix1688): the issuance query
+	// await carried no bound at the manager boundary —
+	// the store and the resolver each race theirs, but a
+	// host query that never settles parked the peer's
+	// single-flight entry forever, and enough such peers
+	// refused every issuance permanently. Expiry is a
+	// query failure: it throws before the attempt marker
+	// is recorded, so the addendum 12 cadence never
+	// memoises a query that did not complete.
+	private async boundedQuery<T>(call: () => Promise<T>): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		try {
+			return await Promise.race([
+				adoptThenable(call()),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(() => {
+						reject(new KernelError('service/send-failed', 'the tc-token issuance query did not settle within its bound', {}))
+					}, this.queryTimeoutMs)
 				})
 			])
 		} finally {
@@ -2028,6 +2271,12 @@ export class TcTokenManager {
 	}
 
 	private async readMergedEntry(forms: readonly string[], forWrite: boolean): Promise<{ merged: StoredTcTokenEntry | undefined; storedForms: string[] }> {
+		if (forWrite) {
+			// HB-1069 addendum 19 (fix1686): judge the stored
+			// entries only after their pending writes land.
+			await this.awaitStoreWritesSettled(forms.map((form) => this.storageKey(form)))
+		}
+
 		const entries: (StoredTcTokenEntry | undefined)[] = []
 		const storedForms: string[] = []
 		for (const form of forms) {
@@ -2096,8 +2345,15 @@ export class TcTokenManager {
 	}
 
 	private async writeStoredEntry(storageJid: string, entry: StoredTcTokenEntry): Promise<void> {
+		const key = this.storageKey(storageJid)
+		const encoded = encodeTcTokenEntry(entry)
 		try {
-			await this.boundedStore(() => this.storeSet(this.storageKey(storageJid), encodeTcTokenEntry(entry)))
+			// HB-1069 addendum 19 (fix1686): the write rides
+			// the key's chain so it lands in enqueue order
+			// even when this call's verdict times out first.
+			await this.boundedStore(() => this.enqueueStoreWrite(key, async () => {
+				await this.storeSet(key, encoded)
+			}))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -2194,8 +2450,35 @@ export class TcTokenManager {
 			index = index.slice(-MAX_TC_TOKEN_INDEX_ENTRIES)
 		}
 
+		const indexKey = this.storageKey(TC_TOKEN_INDEX_KEY)
+		const serialized = JSON.stringify(index)
+		// HB-1069 addendum 19 (fix1686): the write takes
+		// the next index generation and records its
+		// intent; a settlement older than the newest
+		// generation landed over a newer index and
+		// replays the newer intents (see
+		// repairStaleIndexWrite). The caller's verdict
+		// still races the bound, so a hung index write
+		// frees the chains for other peers (fix1309).
+		this.indexWriteGeneration += 1
+		const generation = this.indexWriteGeneration
+		this.indexWriteIntents.push({ generation, storageJid, removeForms: [...removeForms] })
+		if (this.indexWriteIntents.length > 64) {
+			this.indexWriteIntents.splice(0, this.indexWriteIntents.length - 64)
+		}
+
+		let write: Promise<void>
 		try {
-			await this.boundedStore(() => this.storeSet(this.storageKey(TC_TOKEN_INDEX_KEY), JSON.stringify(index)))
+			write = adoptThenable(this.storeSet(indexKey, serialized))
+		} catch (error) {
+			write = Promise.reject(error)
+		}
+		void write.then(
+			() => this.repairStaleIndexWrite(generation),
+			() => this.repairStaleIndexWrite(generation)
+		)
+		try {
+			await this.boundedStore(() => write)
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
@@ -2203,6 +2486,34 @@ export class TcTokenManager {
 
 			throw new KernelError('service/send-failed', 'the tc-token index could not be written', {})
 		}
+	}
+
+	// HB-1069 addendum 19 (fix1686): an index write that
+	// settles after a newer generation started landed
+	// its stale snapshot over the newer index — replay
+	// every newer intent in order (each re-reads the
+	// landed index and re-applies its peer/removals),
+	// so the index converges on every landed update.
+	// A repair write is itself a generation; a still
+	// older pending write landing behind it triggers
+	// the next replay. Repair failures surface nowhere:
+	// the next update re-reads the landed index, and a
+	// store that cannot write refuses its own callers.
+	private repairStaleIndexWrite(generation: number): void {
+		if (generation >= this.indexWriteGeneration) {
+			return
+		}
+
+		const intents = this.indexWriteIntents.filter((intent) => intent.generation > generation)
+		if (intents.length === 0) {
+			return
+		}
+
+		void this.withIndexLock(async () => {
+			for (const intent of intents) {
+				await this.updateIndexLocked(intent.storageJid, intent.removeForms)
+			}
+		}).catch(() => undefined)
 	}
 
 	/**
@@ -2585,9 +2896,10 @@ export class TcTokenManager {
 				}
 			]
 		}
+		const query = this.query
 		let result: BinaryNode
 		try {
-			result = await adoptThenable(this.query(node))
+			result = await this.boundedQuery(() => adoptThenable(query(node)))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error

@@ -1354,7 +1354,6 @@ const LOCK_DEFAULT_TIMEOUT_MS = 30_000
  * the per-chat lock bound and its watchdog are untouched.
  */
 const RECEIVE_STAGE_BOUND_MULTIPLE = 12
-const RECEIPT_PIPELINE_BOUND_MULTIPLE = 6
 /** Largest delay a platform timer accepts without overflowing to ~1ms. */
 const MAX_TIMER_MS = 2_147_483_647
 // HB-1019: wire timestamps are epoch seconds; anything past
@@ -1717,6 +1716,19 @@ const MAX_ABANDON_REARMS = 10_000
 const MAX_LOCK_WORK_FORMS = 1_000
 /** Ceiling on progress re-arms of one retry-receipt hop bound (each re-arm is one 3-bound hop window, so a hop lives at most 33 lock bounds — past one provider operation's 30-bound ceiling, so no single bounded phase is ever cut by the ceiling). */
 const MAX_HOP_REARMS = 10
+/** One retry-receipt hop window, in lock bounds (HB-885 addendum 6): the bound spans the handler's phases, and progress re-arms it. */
+const HOP_WINDOW_MULTIPLE = 3
+/**
+ * HB-1035 addendum 60 (fix1707): the receipt settle
+ * bound derives from the hop ceiling — a hop lives
+ * one window plus up to MAX_HOP_REARMS re-armed
+ * windows, so its abandon decline can arrive at
+ * 33 lock bounds. The former flat 6x bound retired
+ * the stanza at the core ack long before a
+ * post-re-arm decline landed, and the redelivery the
+ * decline exists to trigger never happened.
+ */
+const RECEIPT_SETTLE_BOUND_MULTIPLE = HOP_WINDOW_MULTIPLE * (1 + MAX_HOP_REARMS)
 /** Separate retry budget for sender-key distribution (HB-518): it is not charged against the message-send budget. */
 const MAX_DISTRIBUTION_ATTEMPTS = 3
 /** Delivery records are an optimisation (re-sending a distribution is always safe), so the map is capped and evicts oldest-first. */
@@ -2308,6 +2320,17 @@ const isTransientErrorValue = (err: unknown): boolean => {
  * chain that has diverged from the peer's, which the
  * validation branch used to wedge forever.
  */
+/**
+ * fix1758: a direct 1:1 chat address (PN or LID form) — the
+ * below-threshold bundled retry receipt is scoped to these;
+ * broadcast and group channels keep their threshold-only
+ * recovery surfaces.
+ */
+const isDirectChatAddress = (chatId: string): boolean => {
+	const kind = classifyAddress(chatId)
+	return kind === 'user-pn' || kind === 'user-lid'
+}
+
 const isMacValidationFailure = (err: unknown): boolean => {
 	const code = errorCodeOf(err)
 	// HB-609 addendum 108: the MAC class is a structured
@@ -3541,6 +3564,27 @@ const assertSendableMediaAtDepth = (content: ContentInput, depth: number): void 
 				read(wallpaper as Record<string, unknown>, 'kind') === 'customImage'
 			) {
 				assertMediaSlotSendable(wallpaper, 'chatTheme')
+			}
+		}
+
+		return
+	}
+
+	// HB-973 addendum 5 (fix1711): a sticker pack's
+	// downloadable blob facets (directPath plus the
+	// mediaKey / hash pair) sit on the pack record
+	// itself, outside the media core — a pack naming a
+	// blob with neither a 32-byte mediaKey nor the
+	// plaintext hash pair committed as a success no
+	// peer could decrypt. A metadata-only pack (no
+	// directPath) carries no blob and stays sendable,
+	// the chatTheme conditional shape.
+	if (kind === 'stickerPack') {
+		const pack = read(record, 'stickerPack')
+		if (pack !== null && typeof pack === 'object' && !Array.isArray(pack)) {
+			const directPath = read(pack as Record<string, unknown>, 'directPath')
+			if (typeof directPath === 'string') {
+				assertMediaSlotSendable(pack, 'stickerPack')
 			}
 		}
 
@@ -6051,7 +6095,12 @@ export class MessagesService implements DomainService {
 					// the chain's bound like the receive
 					// pipeline's, so a slow-but-bounded chain
 					// decline still withholds the ack.
-					settleBoundMs: Math.min(this.lockTimeoutMs * RECEIPT_PIPELINE_BOUND_MULTIPLE, MAX_TIMER_MS)
+					// HB-1035 addendum 60 (fix1707): the
+					// declared bound spans the whole hop
+					// ceiling (window plus re-arms), not one
+					// window — a decline after a re-arm
+					// abandon must still withhold the ack.
+					settleBoundMs: Math.min(this.lockTimeoutMs * RECEIPT_SETTLE_BOUND_MULTIPLE, MAX_TIMER_MS)
 				})
 			)
 			install(
@@ -6597,7 +6646,12 @@ export class MessagesService implements DomainService {
 		for (const [field, cap] of [
 			['peerDevices', MAX_FANOUT_DEVICES],
 			['ownDevices', MAX_FANOUT_DEVICES],
-			['statusAudience', MAX_STATUS_AUDIENCE]
+			['statusAudience', MAX_STATUS_AUDIENCE],
+			// HB-1082 addendum 7 (fix1709): statusMentions
+			// takes the same shape verdict — a non-array
+			// value rode through to a .some call and
+			// escaped send() as a raw TypeError.
+			['statusMentions', MAX_STATUS_MENTIONS]
 		] as const) {
 			const list = opts[field]
 			if (list === undefined) {
@@ -7555,14 +7609,23 @@ export class MessagesService implements DomainService {
 	 */
 	private async attachTcToken(stanza: BinaryNode, target: string, chatId: string): Promise<void> {
 		if (this.portIssueTcTokenIfNeeded !== undefined) {
+			// HB-698 addendum 58 (fix1681): the issuance
+			// is fire-and-forget, so its failure
+			// announce is scoped to the generation
+			// that triggered it — a dispose+restart
+			// before the issuance settles made
+			// disposed false again and announced the
+			// dead generation's verdict into the
+			// lifecycle that never triggered it.
+			const issuanceGeneration = this.generation
 			try {
 				settleThenable(this.portIssueTcTokenIfNeeded(target), undefined, (err: unknown) => {
-					if (!this.disposed) {
+					if (!this.disposed && this.generation === issuanceGeneration) {
 						this.busEmit('messages.tc-token-issuance-failed', { chatId, code: errorCodeOf(err) })
 					}
 				})
 			} catch (err) {
-				if (!this.disposed) {
+				if (!this.disposed && this.generation === issuanceGeneration) {
 					this.busEmit('messages.tc-token-issuance-failed', { chatId, code: errorCodeOf(err) })
 				}
 			}
@@ -7848,7 +7911,16 @@ export class MessagesService implements DomainService {
 				return
 			}
 		} catch (err) {
-			if (!this.disposed) {
+			// HB-609 addendum 147 (fix1678): the
+			// synchronous throw takes the async arms'
+			// generation gate — a port that
+			// reentrantly disposes and restarts the
+			// service before throwing read
+			// disposed=false from the new lifecycle
+			// and announced the dead generation's
+			// receipt failure into it. onFailed still
+			// runs; its reservation is token-scoped.
+			if (!this.disposed && this.generation === handoffGeneration) {
 				this.busEmit('messages.receipt-failed', { chatId, id, code: errorCodeOf(err) })
 			}
 
@@ -8710,7 +8782,19 @@ export class MessagesService implements DomainService {
 							}
 
 							firstFailure ??= err
-							this.busEmit('messages.fanout-failed', { chatId: target, device, code: errorCodeOf(err) })
+							// HB-698 addendum 57 (fix1680): the
+							// fan-out announce takes the
+							// distribution arm's gate
+							// (addendum 18) — a provider
+							// encrypt that reentrantly
+							// disposes and restarts the
+							// service before throwing must
+							// not announce the dead
+							// generation's verdict into
+							// the new lifecycle.
+							if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+								this.busEmit('messages.fanout-failed', { chatId: target, device, code: errorCodeOf(err) })
+							}
 						}
 					}
 				} finally {
@@ -8842,7 +8926,13 @@ export class MessagesService implements DomainService {
 							primaryFailure = err
 						}
 
-						this.busEmit('messages.fanout-failed', { chatId: target, device, code: errorCodeOf(err) })
+						// HB-698 addendum 57 (fix1680): gated
+						// like the status fan-out above — a
+						// dead generation's companion
+						// verdict announces nothing.
+						if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+							this.busEmit('messages.fanout-failed', { chatId: target, device, code: errorCodeOf(err) })
+						}
 					}
 				}
 
@@ -8889,7 +8979,11 @@ export class MessagesService implements DomainService {
 							throw err
 						}
 
-						this.busEmit('messages.fanout-failed', { chatId: target, device: ownDevice, code: errorCodeOf(err) })
+						// HB-698 addendum 57 (fix1680): gated
+						// like the fan-outs above.
+						if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
+							this.busEmit('messages.fanout-failed', { chatId: target, device: ownDevice, code: errorCodeOf(err) })
+						}
 					}
 				}
 			} finally {
@@ -9828,7 +9922,14 @@ export class MessagesService implements DomainService {
 					return
 				}
 
-				if (!this.disposed) {
+				// HB-698 addendum 57 (fix1680): the
+				// notice announce takes the same
+				// generation gate — the loop head
+				// re-judges the generation per target,
+				// but a restart landing inside one
+				// notice send still announced the dead
+				// generation's verdict here.
+				if (!this.disposed && lockGenerations.every((generation) => generation === this.generation)) {
 					this.busEmit('messages.fanout-failed', { chatId: target, device: target, code: errorCodeOf(err) })
 				}
 			}
@@ -10048,6 +10149,15 @@ export class MessagesService implements DomainService {
 			return { bundle: undefined }
 		}
 
+		// HB-698 addendum 58 (fix1681): the fetch's
+		// generation scopes its failure announce
+		// and its TTL stamp — disposal settles the
+		// query race with the disposed verdict, and
+		// a synchronous restart made disposed false
+		// again before failFetch ran, announcing
+		// (and stamping) the dead generation's
+		// verdict into the new lifecycle.
+		const fetchGeneration = this.generation
 		const peerId = this.canonicalSessionPeerId(deviceJid)
 		// HB-1056 addendum 7 (fix1453): the TTL entry is
 		// read across every linked session slot — a
@@ -10101,12 +10211,25 @@ export class MessagesService implements DomainService {
 					stanzaNumeric !== undefined &&
 					Number.isSafeInteger(stanzaNumeric) &&
 					(stanzaNumeric >= 500 || stanzaNumeric === 408 || stanzaNumeric === 429))
+			const generationLive = !this.disposed && this.generation === fetchGeneration
 			if (transientIq) {
 				this.clearBundleFetchFailure(fetchSlots)
-				if (!this.disposed) {
+				if (generationLive) {
 					this.busEmit('messages.bundle-fetch-failed', { chatId, peerId, code })
 				}
 
+				return stanzaCode === undefined ? { bundle: undefined, failureCode: code } : { bundle: undefined, failureCode: code, failureStanzaCode: stanzaCode }
+			}
+
+			// HB-698 addendum 58 (fix1681): a dead
+			// generation's verdict stamps nothing —
+			// its disposed code in the TTL would
+			// suppress the restarted lifecycle's
+			// own fetch with a verdict that
+			// lifecycle never earned. The caller
+			// still receives the failure code; its
+			// own generation checks judge it.
+			if (!generationLive) {
 				return stanzaCode === undefined ? { bundle: undefined, failureCode: code } : { bundle: undefined, failureCode: code, failureStanzaCode: stanzaCode }
 			}
 
@@ -10127,9 +10250,7 @@ export class MessagesService implements DomainService {
 				this.bundleFetchFailureStanzaCodes.set(peerId, stanzaCode)
 			}
 
-			if (!this.disposed) {
-				this.busEmit('messages.bundle-fetch-failed', { chatId, peerId, code })
-			}
+			this.busEmit('messages.bundle-fetch-failed', { chatId, peerId, code })
 
 			return stanzaCode === undefined ? { bundle: undefined, failureCode: code } : { bundle: undefined, failureCode: code, failureStanzaCode: stanzaCode }
 		}
@@ -13572,11 +13693,32 @@ export class MessagesService implements DomainService {
 							// slot the pin gate refused (HB-1039
 							// addendum 1) consults the legacy slot
 							// the same way, under the same gate.
+							// HB-549 addendum 20 (fix1677): a raw
+							// 'signal/decrypt-failed' opens the legacy
+							// consultation too — the raw slot holding
+							// the rotated chain answers decrypt-failed
+							// for a delayed old-chain message whose
+							// chain lives in the legacy slot, and the
+							// state-absent-only gate lost that message
+							// and struck the healthy new chain.
+							// Sender-key and ratchet decryption
+							// failures are decided before key material
+							// is consumed (the canonical-arrival
+							// branch's premise below), and the legacy
+							// attempt touches only the legacy slot's
+							// state, so the wider gate cannot consume
+							// material twice. The 1:1 arm stays on
+							// ratchet messages under the HB-1039 pin
+							// gate (fallbackSlotMayDecrypt below): a
+							// pre-key decrypt-failed still carries the
+							// trust refusal no fallback may bypass.
+							const rawCode = rawAttempted ? errorCodeOf(rawErr) : undefined
+							const legacyGateOpen =
+								!rawAttempted ||
+								rawCode === (isGroup ? 'signal/no-sender-key' : 'signal/no-session') ||
+								(rawCode === 'signal/decrypt-failed' && (isGroup || candidateType === 'msg'))
 							const legacyPeerId = legacySessionPeerIdOfName(peerIdFromJid(canonicalSenderJid))
-							const legacyApplies =
-								legacyPeerId !== rawPeerId &&
-								legacyPeerId !== senderPeerId &&
-								(!rawAttempted || errorCodeOf(rawErr) === (isGroup ? 'signal/no-sender-key' : 'signal/no-session'))
+							const legacyApplies = legacyPeerId !== rawPeerId && legacyPeerId !== senderPeerId && legacyGateOpen
 							// HB-684 addendum 7: a LID sender's chain
 							// established before the class
 							// qualification sits in the unqualified
@@ -13589,7 +13731,7 @@ export class MessagesService implements DomainService {
 								unqualifiedPeerId !== rawPeerId &&
 								unqualifiedPeerId !== senderPeerId &&
 								unqualifiedPeerId !== legacyPeerId &&
-								(!rawAttempted || errorCodeOf(rawErr) === (isGroup ? 'signal/no-sender-key' : 'signal/no-session')) &&
+								legacyGateOpen &&
 								(isGroup || (await this.fallbackSlotMayDecrypt(unqualifiedPeerId, candidateType)))
 							) {
 								try {
@@ -16036,6 +16178,16 @@ export class MessagesService implements DomainService {
 			// the status author (or a group chat as the
 			// status post) encoded verbatim and framed.
 			collect('statusMention.key.chat', keyOf('statusMention', 'key'))
+			// HB-914 addendum 20 (fix1710): the three
+			// remaining status key kinds were likewise
+			// never collected — a statusNotification,
+			// statusQuoted or statusStickerInteraction
+			// key naming a third party's status or a
+			// group chat committed to any target.
+			collect('statusNotification.responseMessageKey.chat', keyOf('statusNotification', 'responseMessageKey'))
+			collect('statusNotification.originalMessageKey.chat', keyOf('statusNotification', 'originalMessageKey'))
+			collect('statusQuoted.originalStatusId.chat', keyOf('statusQuoted', 'originalStatusId'))
+			collect('statusStickerInteraction.key.chat', keyOf('statusStickerInteraction', 'key'))
 			for (const entry of Object.values(holder)) {
 				walk(entry, depth + 1)
 			}
@@ -16143,7 +16295,25 @@ export class MessagesService implements DomainService {
 					selfForms !== undefined &&
 					(selfForms.has(participant) || [...this.addressFormsOf(participant)].some((form) => selfForms.has(form)))
 			}
-			if (!bound && what === 'reaction.key.chat' && chat === 'status@broadcast' && typeof participant === 'string') {
+			if (
+				!bound &&
+				(what === 'reaction.key.chat' ||
+					// HB-914 addendum 20 (fix1710): the
+					// status key kinds bind in the status
+					// form exactly like a status reaction —
+					// the status chat as key chat, the
+					// status author as participant, bound
+					// when that author is the send target.
+					// The participant author binding below
+					// then holds the author to this chat's
+					// author set, as for every key.
+					what === 'statusNotification.responseMessageKey.chat' ||
+					what === 'statusNotification.originalMessageKey.chat' ||
+					what === 'statusQuoted.originalStatusId.chat' ||
+					what === 'statusStickerInteraction.key.chat') &&
+				chat === 'status@broadcast' &&
+				typeof participant === 'string'
+			) {
 				// A status reaction keys the status chat itself and
 				// names the status author as participant: bound
 				// when that author is the send target.
@@ -18562,10 +18732,17 @@ export class MessagesService implements DomainService {
 	 * not complete — above all a bundle that could not be built —
 	 * gets a fresh attempt at the next multiple instead of wedging
 	 * the conversation for good.
-	 * Below the threshold nothing is sent, exactly as the pinned
-	 * tests demand, and failures that never enter this counter (a
-	 * bot-only stanza, a missing enc node, a rejected plaintext
-	 * distribution) still produce no receipt of any kind. The retry
+	 * Below the threshold the diverged-chain verdict
+	 * (signal/decrypt-failed, and its MAC kin in
+	 * noteMacValidationFailure) draws the bundled retry receipt
+	 * at once without a reset (fix1758, owner order 2026-12-22,
+	 * superseding the below-threshold silence): waiting for the
+	 * third consecutive failure acked the first messages away
+	 * lost, and the in-memory run reset on every restart, so a
+	 * diverged peer's DM could vanish with no re-send provoked.
+	 * Failures that never enter this counter (a bot-only stanza,
+	 * a missing enc node, a rejected plaintext distribution)
+	 * still produce no receipt of any kind. The retry
 	 * receipt is not a delivery receipt: it acknowledges nothing —
 	 * the message was never committed — it only asks the peer to
 	 * re-send that one message under the rebuilt session. Group runs
@@ -18602,8 +18779,24 @@ export class MessagesService implements DomainService {
 		// 37) escalate at the FIRST failure: the stored record will
 		// never load, so the usual threshold only burns more
 		// genuine messages before the same recovery runs.
-		const threshold = DECRYPT_CORRUPT_KEY_CODES.has(code) ? 1 : DECRYPT_FAILURE_ESCALATION_THRESHOLD
+		const corrupt = DECRYPT_CORRUPT_KEY_CODES.has(code)
+		const threshold = corrupt ? 1 : DECRYPT_FAILURE_ESCALATION_THRESHOLD
 		if (failures < threshold) {
+			// fix1758 (owner order 2026-12-22): the plain
+			// ratchet verdict is the diverged-chain
+			// signature, like its MAC kin — below the
+			// threshold it draws the bundled retry
+			// receipt at once (no reset), so the peer
+			// rebuilds from the bundle and re-sends
+			// instead of the message acking away lost
+			// while the in-memory run resets on restart.
+			// Other strike verdicts keep the plain
+			// below-threshold surface, and a group
+			// channel keeps its escalation-only path.
+			if (code === 'signal/decrypt-failed' && isDirectChatAddress(chatId)) {
+				await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId)
+			}
+
 			return
 		}
 
@@ -18613,7 +18806,17 @@ export class MessagesService implements DomainService {
 		// the threshold flooded the host during a consecutive
 		// failure run while recovery itself re-armed per
 		// multiple.
-		if (failures % threshold === 0) {
+		// HB-609 addendum 148 (fix1708): a corrupt threshold
+		// of 1 made every failure a multiple, so the event
+		// flooded at traffic rate for a record that never
+		// heals. The cadence separates from the recovery
+		// urgency: corrupt failures escalate (and recover)
+		// at the first failure, then at the standard
+		// threshold multiples.
+		const cadenceHit = corrupt
+			? failures === 1 || failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD === 0
+			: failures % threshold === 0
+		if (cadenceHit) {
 			this.busEmit('messages.decrypt-failure-escalation', {
 				chatId,
 				peerId: senderPeerId,
@@ -18626,8 +18829,15 @@ export class MessagesService implements DomainService {
 		// session rebuilds exactly the ratchet the broadcast
 		// stanza decrypts under. Only the group sender-key
 		// channel still stops at the escalation.
-		if (failures % threshold === 0 && classifyAddress(chatId) !== 'group') {
+		if (cadenceHit && classifyAddress(chatId) !== 'group') {
 			await this.recoverPeerSession(chatId, id, canonicalSenderJid, senderPeerId, failures)
+		} else if (!cadenceHit && code === 'signal/decrypt-failed' && isDirectChatAddress(chatId)) {
+			// fix1758: a diverged-chain failure between
+			// threshold multiples is a distinct lost
+			// message exactly like the below-threshold
+			// ones — it draws the bundled receipt (no
+			// reset) instead of acking away silent.
+			await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId)
 		}
 	}
 
@@ -18651,8 +18861,22 @@ export class MessagesService implements DomainService {
 		// committed and draws no receipt, so the server WILL
 		// redeliver it, and that redelivery's decrypt failure must
 		// be recognised as this same unreadable message — not as a
-		// strike against the healthy session.
+		// strike against the healthy session. The record is
+		// written even when disposal landed during the success
+		// accounting (HB-698 addendum 56, fix1679): that window
+		// slips past the addendum-14 discard check, and dropping
+		// the record with the emit would leave the redelivery
+		// unrecognised to strike the healthy session — the
+		// addendum-14 discard writes its record while disposed
+		// for the same reason.
 		this.parseFailedSet(this.uncommittedRecordKeyOf(chatId, canonicalSenderJid, id))
+		// HB-698 addendum 56 (fix1679): the emit takes the
+		// sibling helpers' disposed gate — a dead service
+		// does not speak on the shared bus.
+		if (this.disposed) {
+			return
+		}
+
 		// HB-1064 addendum 1: a hidden stanza whose
 		// plaintext decrypted but failed to parse carries
 		// the hidden mark exactly like its decrypt-failure
@@ -18807,7 +19031,10 @@ export class MessagesService implements DomainService {
 	 * has diverged from the peer's fails the MAC of EVERY
 	 * following genuine message, though, and the validation
 	 * branch alone wedged that channel forever: no strike, no
-	 * escalation, no receipt, no recovery signal. At the
+	 * escalation, no receipt, no recovery signal. Below the
+	 * threshold a 1:1 channel now draws the bundled retry
+	 * receipt at once (fix1758) so the peer rebuilds and
+	 * re-sends instead of the message acking away lost. At the
 	 * escalation threshold of consecutive MAC failures the
 	 * run therefore joins the strike path's outcome — the
 	 * escalation event fires, and a 1:1 (or broadcast poster)
@@ -18831,6 +19058,26 @@ export class MessagesService implements DomainService {
 		const failures = this.macFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1
 		this.setMacFailureRun(chatId, canonicalSenderJid, senderPeerId, failures)
 		if (failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD !== 0) {
+			// fix1758 (owner order 2026-12-22): below the
+			// threshold a 1:1 MAC failure now draws the
+			// bundled retry receipt
+			// at once, without a reset. Waiting for the
+			// third consecutive failure lost the first
+			// messages silently: the stanza acked away,
+			// the in-memory run reset on every restart,
+			// and no re-send was ever provoked — the
+			// diverged-chain peer had no way to learn a
+			// fresh bundle. The receipt spends the shared
+			// per-message stamp cap, so one undecryptable
+			// message still cannot draw receipts without
+			// bound; the threshold recovery below keeps
+			// the reset. A group channel keeps the plain
+			// surface (its decline budget and escalation
+			// are the recovery path there).
+			if (isDirectChatAddress(chatId)) {
+				await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId)
+			}
+
 			return
 		}
 
@@ -18878,8 +19125,18 @@ export class MessagesService implements DomainService {
 		this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden })
 		const failures = this.groupLoadFailureRunOf(chatId, canonicalSenderJid, senderPeerId) + 1
 		this.setGroupLoadFailureRun(chatId, canonicalSenderJid, senderPeerId, failures)
-		const threshold = code === 'signal/corrupt-sender-key-state' ? 1 : DECRYPT_FAILURE_ESCALATION_THRESHOLD
-		if (failures % threshold !== 0) {
+		// HB-609 addendum 148 (fix1708): the corrupt
+		// state's threshold of 1 emitted the escalation
+		// on every failure — a group whose sender-key
+		// state never heals flooded the host at traffic
+		// rate. The event fires at the first failure,
+		// then at the standard threshold multiples, like
+		// the 1:1 corrupt cadence.
+		const corrupt = code === 'signal/corrupt-sender-key-state'
+		const cadenceHit = corrupt
+			? failures === 1 || failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD === 0
+			: failures % DECRYPT_FAILURE_ESCALATION_THRESHOLD === 0
+		if (!cadenceHit) {
 			return failures
 		}
 
@@ -20147,7 +20404,7 @@ export class MessagesService implements DomainService {
 				// clamped to — past it setTimeout overflows
 				// and fires in ~1ms, timing out every healthy
 				// hop under a large-but-legal lock bound.
-				const hopBoundMs = Math.min(this.lockTimeoutMs * 3, MAX_TIMER_MS)
+				const hopBoundMs = Math.min(this.lockTimeoutMs * HOP_WINDOW_MULTIPLE, MAX_TIMER_MS)
 				try {
 					await this.raceHopBound(
 						this.handleRetryReceipt(node, hop),
@@ -20715,7 +20972,15 @@ export class MessagesService implements DomainService {
 				// flight (HB-698 addendum 13): the rollback above is
 				// internal bookkeeping, but a dead service announces
 				// nothing on the shared bus.
-				if (this.disposed || handlerGeneration !== this.generation) {
+				// HB-885 addendum 16 (fix1706): an abandoned
+				// hop announces nothing either — the chain
+				// already emitted the timeout signal and
+				// declined the receipt for redelivery, so a
+				// signal from this frame would be the second
+				// failure verdict for one logical receipt.
+				// The rollback and dead-letter drop above
+				// stay unconditional.
+				if (this.disposed || handlerGeneration !== this.generation || hopAbandoned()) {
 					return
 				}
 
@@ -20733,7 +20998,11 @@ export class MessagesService implements DomainService {
 				return
 			}
 
-			if (!this.disposed && handlerGeneration === this.generation) {
+			// HB-885 addendum 16 (fix1706): the same
+			// abandoned-hop silence as the rollback
+			// branch above — the timeout signal already
+			// spoke for this receipt.
+			if (!this.disposed && handlerGeneration === this.generation && !hopAbandoned()) {
 				this.busEmit('messages.receipt-failed', { chatId: peerChat, id: messageId, code })
 			}
 			})

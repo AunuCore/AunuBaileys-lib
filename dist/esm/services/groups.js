@@ -323,6 +323,8 @@ const canonicalOutboundParticipant = (value, what) => {
 const MAX_PARTICIPANTS = 1024;
 /** HB-982 addendum 41: roster entries examined per group parse — the participant cap counts valid unique participants, so invalid/duplicate entries ahead of a valid one no longer spend it; this separate budget keeps the scan itself bounded. HB-982 addendum 108: the budget counts every child examined, whatever its tag, in the node parse and the outcome scans below. */
 const MAX_PARTICIPANT_EXAMINE = 8192;
+/** HB-897 addendum 16 (fix1558): children the field-only scan examines after the participant budget is spent, so stated fields behind a junk prefix still settle before the record is judged complete. */
+const MAX_GROUP_FIELD_SCAN_EXAMINE = 65_536;
 /** HB-982 addendum 98: children examined per group response scan (metadata, invite code, accept-invite candidates) — the candidate filters count usable answers, so this separate budget bounds the raw scan itself; every child examined spends it, whatever its tag. */
 const MAX_RESPONSE_CHILD_EXAMINE = 8192;
 /** Total participantsUpdate bound per call (HB-982 addendum 66): sixteen stanzas at most, so one call's wire work stays bounded however the per-stanza batching slices it. */
@@ -458,13 +460,37 @@ examinedBudget) => {
     if (!isArrayValue(participantList)) {
         throw new KernelError(errorCode, `${operation} participant list must be an array of participant ids`, {});
     }
+    // HB-982 addendum 189 (fix1552): the snapshot read
+    // the whole list unbounded — 50,000 entries were
+    // read for one outcome, and the requestedByClass
+    // loop below grew with it. The snapshot examines
+    // at most MAX_PARTICIPANTS_UPDATE_TOTAL entries
+    // (the sibling snapshot bound in this file) and
+    // refuses past it, so the examined work stays
+    // bounded however long the host list runs.
     const requestedList = [];
     try {
-        for (const entry of participantList) {
+        const list = participantList;
+        const length = list.length;
+        if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PARTICIPANTS_UPDATE_TOTAL) {
+            throw new KernelError(errorCode, `${operation} participant list exceeds the examined bound`, { limit: MAX_PARTICIPANTS_UPDATE_TOTAL });
+        }
+        for (let index = 0; index < length; index += 1) {
+            const entry = list[index];
             if (typeof entry !== 'string') {
                 throw new KernelError(errorCode, `${operation} participant list entries must be participant id strings`, {});
             }
             requestedList.push(entry);
+        }
+        // HB-982 addendum 200 (fix1669): the walk above trusts
+        // the one-read length claim, so a list under-claiming
+        // its length silently dropped the participants past
+        // the claim — they earned no outcome even when the
+        // server stated one. An entry readable at the claimed
+        // end proves the claim false; the list is inconsistent
+        // and refuses instead of answering for a prefix.
+        if (list[length] !== undefined) {
+            throw new KernelError(errorCode, `${operation} participant list understates its length`, {});
         }
     }
     catch (error) {
@@ -616,21 +642,65 @@ export const fillMissingOutcomes = (outcomes, participantList) => {
     if (!isArrayValue(outcomes) || !isArrayValue(participantList)) {
         throw new KernelError('groups/invalid-response', 'fillMissingOutcomes requires outcome and participant arrays', {});
     }
+    // HB-982 addendum 190 (fix1553): both lists were
+    // walked unbounded and the fill pushed without a
+    // cap — 200,000 participants grew the caller's
+    // outcomes array to 200,000 entries. Both lists
+    // snapshot under the sibling examined bound
+    // (MAX_PARTICIPANTS_UPDATE_TOTAL), the needed
+    // fills are counted before any push lands (a
+    // refusal leaves the caller's array untouched),
+    // and the filled total caps at MAX_PARTICIPANTS,
+    // the outcome cap parseParticipantOutcomes
+    // already enforces.
     const answeredJids = new Set();
     try {
-        for (const entry of outcomes) {
+        const snapshotList = (list, label) => {
+            const length = list.length;
+            if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PARTICIPANTS_UPDATE_TOTAL) {
+                throw new KernelError('groups/invalid-response', `fillMissingOutcomes ${label} exceeds the examined bound`, { limit: MAX_PARTICIPANTS_UPDATE_TOTAL });
+            }
+            const snapshot = [];
+            for (let index = 0; index < length; index += 1) {
+                snapshot.push(list[index]);
+            }
+            // HB-982 addendum 200 (fix1669): the snapshot walk
+            // trusts the one-read length claim — a list
+            // under-claiming its length hid the entries past
+            // the claim, so participants beyond it were never
+            // filled as missing. An entry readable at the
+            // claimed end proves the claim false and refuses.
+            if (list[length] !== undefined) {
+                throw new KernelError('groups/invalid-response', `fillMissingOutcomes ${label} understates its length`, {});
+            }
+            return snapshot;
+        };
+        const outcomesSnapshot = snapshotList(outcomes, 'outcomes');
+        for (const entry of outcomesSnapshot) {
             if (!isRecordValue(entry) || typeof entry['jid'] !== 'string') {
                 throw new KernelError('groups/invalid-response', 'fillMissingOutcomes outcomes must carry string jids', {});
             }
             answeredJids.add(entry['jid']);
         }
-        for (const participant of participantList) {
+        const missing = [];
+        for (const participant of snapshotList(participantList, 'participants')) {
             if (typeof participant !== 'string') {
                 throw new KernelError('groups/invalid-response', 'fillMissingOutcomes participant entries must be participant id strings', {});
             }
             if (!answeredJids.has(participant)) {
-                outcomes.push({ jid: participant, status: 'missing' });
+                answeredJids.add(participant);
+                missing.push(participant);
             }
+        }
+        // HB-982 addendum 200 (fix1669): the cap counts the
+        // snapshotted outcomes, not a fresh length read — a
+        // second read could understate the list the fill is
+        // about to grow past the cap.
+        if (outcomesSnapshot.length + missing.length > MAX_PARTICIPANTS) {
+            throw new KernelError('groups/invalid-response', 'fillMissingOutcomes filled outcomes exceed the participant cap', { limit: MAX_PARTICIPANTS });
+        }
+        for (const participant of missing) {
+            outcomes.push({ jid: participant, status: 'missing' });
         }
     }
     catch (error) {
@@ -718,6 +788,18 @@ export const parseApprovalRequestRecords = (node, examinedBudget, errorCode = 'g
                         break;
                     }
                     if (!Object.prototype.hasOwnProperty.call(attrsRecord, name)) {
+                        continue;
+                    }
+                    // HB-982 addendum 196 (fix1642): a
+                    // `__proto__` key assigned to the plain
+                    // record is a prototype-setter no-op —
+                    // no own property landed, yet `copied`
+                    // rose, so the ghost copy spent the
+                    // budget ahead of the requester jid and
+                    // the request vanished silently. The
+                    // key never lands, so it is skipped
+                    // before the copy.
+                    if (name === '__proto__') {
                         continue;
                     }
                     const value = attrsRecord[name];
@@ -894,7 +976,14 @@ const normalizeGroupId = (id, errorCode = 'service/invalid-request') => {
  * the completion added, so the caller spends the shared
  * budget only on roster actually completed.
  */
-const completeGroupMetadataFrom = (target, source) => {
+// HB-897 addendum 20 (fix1736): the roster completion
+// knows both copies' truncation verdicts. A truncated
+// target completed from a whole source roster (union by
+// participant id) is whole again — the partial first copy
+// used to shadow the whole duplicate forever, because
+// completion only filled an EMPTY roster and the combined
+// verdict never recovered.
+const completeGroupMetadataFrom = (target, source, roster) => {
     const fill = (field) => {
         if (target[field] === undefined && source[field] !== undefined) {
             target[field] = source[field];
@@ -973,9 +1062,28 @@ const completeGroupMetadataFrom = (target, source) => {
         // floor forbids. The completed size is the
         // largest of the two stated sizes and the roster.
         target.size = Math.max(target.size ?? 0, source.size ?? 0, target.participants.length);
-        return target.participants.length;
+        return { addedParticipants: target.participants.length, rosterWhole: !roster.sourceTruncated };
     }
-    return 0;
+    // HB-897 addendum 20 (fix1736): a truncated target
+    // roster is a partial parse, not a stated roster — a
+    // whole duplicate in the same response supersedes it.
+    // Union by participant id (the target's parsed entries
+    // are genuine; the whole source is the complete list),
+    // and the combined record is whole again.
+    if (roster.targetTruncated && !roster.sourceTruncated && source.participants.length > 0) {
+        const known = new Set(target.participants.map((participant) => participant.id));
+        let addedParticipants = 0;
+        for (const participant of source.participants) {
+            if (!known.has(participant.id)) {
+                known.add(participant.id);
+                target.participants.push({ ...participant });
+                addedParticipants += 1;
+            }
+        }
+        target.size = Math.max(target.size ?? 0, source.size ?? 0, target.participants.length);
+        return { addedParticipants, rosterWhole: true };
+    }
+    return { addedParticipants: 0, rosterWhole: false };
 };
 export const copyGroupMetadata = (metadata) => {
     // HB-1004 addenda 136/143: a throwing field/participants/key
@@ -1231,7 +1339,7 @@ const usableEncryptionKeysOf = (node, budget) => {
  * were seen past the storage cap — so a cache writer never
  * stores a partial roster as a complete one.
  */
-const parseGroupNodeWithTruncation = (group, participantBudget = MAX_PARTICIPANTS, pinnedId, 
+export const parseGroupNodeWithTruncation = (group, participantBudget = MAX_PARTICIPANTS, pinnedId, 
 // HB-982 addendum 111: a caller scanning several
 // containers hands one examined budget through —
 // each container used to restart its own, so junk
@@ -1364,17 +1472,46 @@ examinedBudget) => {
     const statedSize = strictGroupSize(attrOf(group, 'size'));
     const rosterProvablyComplete = () => statedSize !== undefined && seenParticipantCount === statedSize && participants.length === seenParticipantCount;
     let rosterTruncated = false;
+    // HB-897 addendum 16 (fix1558): the budget stop
+    // judged only the roster — fields stated behind
+    // the stop point (announcement, member_add_mode)
+    // were never read, yet a provably complete roster
+    // in front of the junk marked the record complete
+    // and the defaults (announce=false,
+    // memberAddMode=admin) were published AND cached
+    // as the group's stated settings. fieldsSettled
+    // above was defined for exactly this and never
+    // wired. A budget stop now continues as a bounded
+    // field-only scan (participants no longer spend
+    // work): fields behind the stop point settle, and
+    // only when the field scan itself runs out of
+    // budget with fields still unsettled does the stop
+    // truncate on field grounds. A field scan that
+    // reaches the end of the children proves the
+    // unstated fields absent, so the addendum 14
+    // tail-junk case (no fields anywhere) stays
+    // complete and cacheable.
+    let budgetSpent = false;
+    let fieldScanExamined = 0;
     for (const { tag, node: entry } of iterateChildren(group)) {
         childrenExamined += 1;
-        if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
-            rosterTruncated = !rosterProvablyComplete();
-            break;
+        if (!budgetSpent && childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+            budgetSpent = true;
         }
-        if (examinedBudget !== undefined) {
+        if (!budgetSpent && examinedBudget !== undefined) {
             examinedBudget.remaining -= 1;
             if (examinedBudget.remaining < 0) {
-                rosterTruncated = !rosterProvablyComplete();
+                budgetSpent = true;
+            }
+        }
+        if (budgetSpent) {
+            fieldScanExamined += 1;
+            if (fieldScanExamined > MAX_GROUP_FIELD_SCAN_EXAMINE) {
+                rosterTruncated = !(rosterProvablyComplete() && fieldsSettled());
                 break;
+            }
+            if (tag === 'participant') {
+                continue;
             }
         }
         if (tag !== 'participant') {
@@ -1689,6 +1826,13 @@ examinedBudget) => {
         // feed the size fallback, so the scan runs until the
         // examined budget is spent (the budget break at the
         // head of the loop, HB-982 addendum 108).
+    }
+    // HB-897 addendum 16 (fix1558): a field scan that
+    // reached the end of the children read every field
+    // the node states — truncation then judges the
+    // roster alone, exactly the addendum 14 proof.
+    if (budgetSpent && fieldScanExamined <= MAX_GROUP_FIELD_SCAN_EXAMINE) {
+        rosterTruncated = !rosterProvablyComplete();
     }
     // HB-897 add. 1: sanitizeInt CLAMPS a finite-but-invalid size
     // ("-5" -> 0, a huge value -> MAX_SAFE_INTEGER) instead of
@@ -5172,11 +5316,41 @@ export class GroupsService {
                     if (seenIds.has(meta.id)) {
                         const existing = data[meta.id];
                         if (existing !== undefined && !staleIds.has(meta.id)) {
-                            const addedParticipants = completeGroupMetadataFrom(existing, meta);
-                            participantBudget -= addedParticipants;
-                            const combinedTruncated = rosterTruncatedById.get(meta.id) === true || (addedParticipants > 0 && rosterTruncated);
+                            const completion = completeGroupMetadataFrom(existing, meta, {
+                                targetTruncated: rosterTruncatedById.get(meta.id) === true,
+                                sourceTruncated: rosterTruncated
+                            });
+                            participantBudget -= completion.addedParticipants;
+                            // HB-897 addendum 20 (fix1736): a
+                            // whole duplicate roster recovers
+                            // the combined verdict — the
+                            // first copy's truncation no
+                            // longer shadows a roster the
+                            // same response stated whole.
+                            const combinedTruncated = (rosterTruncatedById.get(meta.id) === true && !completion.rosterWhole) ||
+                                (completion.addedParticipants > 0 && rosterTruncated);
                             rosterTruncatedById.set(meta.id, combinedTruncated);
-                            if (!combinedTruncated) {
+                            // HB-897 addendum 19 (fix1693): the
+                            // duplicate completion syncs the emit
+                            // withholding with the combined verdict
+                            // — a completion that turned the record
+                            // truncated published its partial roster
+                            // in the emit while the cache kept the
+                            // first copy, so return, emit and cache
+                            // gave three answers (mirrors the
+                            // community bulk pass).
+                            if (combinedTruncated) {
+                                truncatedIds.add(meta.id);
+                                // The first copy may already sit in
+                                // the cache as a complete record —
+                                // the combined verdict says the
+                                // roster is partial, so the cached
+                                // copy must not keep answering as
+                                // whole; the next read refetches.
+                                this.invalidateGroupMetadata(meta.id);
+                            }
+                            else {
+                                truncatedIds.delete(meta.id);
                                 this.cacheMetadata(copyGroupMetadata(existing));
                             }
                         }
@@ -5319,11 +5493,21 @@ export class GroupsService {
         // HB-1004 add. 49: emit copies so a listener cannot poison
         // the records this caller receives (the cache already holds
         // its own copies).
-        this.emitEvent('groups.update', {
-            groups: Object.values(data)
-                .filter((meta) => !staleIds.has(meta.id) && !truncatedIds.has(meta.id))
-                .map(copyGroupMetadata)
-        });
+        // HB-631 addendum 34 (fix1671): the final emit takes the
+        // eviction half's epoch gate — a fetch sent before
+        // dispose and resolving after dispose->start filtered
+        // every record stale and returned empty, yet still
+        // published that empty update into the new lifecycle,
+        // where a merging host read it as the current state.
+        // A dead generation's resolution returns its data
+        // without publishing.
+        if (this.epochCurrent(epochAtSend)) {
+            this.emitEvent('groups.update', {
+                groups: Object.values(data)
+                    .filter((meta) => !staleIds.has(meta.id) && !truncatedIds.has(meta.id))
+                    .map(copyGroupMetadata)
+            });
+        }
         return data;
     }
 }

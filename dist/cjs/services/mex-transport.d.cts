@@ -4,6 +4,7 @@ export declare class MexTransportService implements DomainService {
     readonly name = "mex-transport";
     private readonly iq;
     private disposedFlag;
+    private generation;
     constructor(port: SessionPort);
     start(): void;
     dispose(): void;

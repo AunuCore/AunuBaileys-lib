@@ -215,15 +215,19 @@ test('O-1470-A(a): a consecutive decrypt-failure run reaching the threshold rese
 	port.inject(incomingFrom(B_JID, 'FAIL-2'))
 	await waitFor(() => events.decryptFailures.length === 2, 'two decrypt-failure events')
 	await settle()
-	assert.equal(port.receipts().length, 0, 'below the threshold a decrypt failure still produces no receipt of any kind')
+	// fix1758 amendment: below the threshold each diverged-chain
+	// failure draws its bundled retry receipt (no reset, no
+	// escalation — that core is unchanged).
+	assert.equal(port.retryReceipts().length, 2, 'below-threshold failures draw bundled retry receipts (fix1758)')
+	assert.deepEqual(port.retryReceipts().map((n) => n.attrs.id), ['FAIL-1', 'FAIL-2'])
 	assert.equal(signal.resetPeerIds.length, 0, 'below the threshold no session reset is attempted')
 	assert.equal(events.escalations.length, 0)
 
 	port.inject(incomingFrom(B_JID, 'FAIL-3'))
-	await waitFor(() => port.retryReceipts().length === 1, 'retry receipt at the threshold crossing')
+	await waitFor(() => port.retryReceipts().length === 3, 'retry receipt at the threshold crossing')
 	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the stale 1:1 session is reset for the canonical peer id')
-	assert.deepEqual(order, ['reset', 'retry-receipt'], 'the reset completes before the retry receipt leaves')
-	const retry = port.retryReceipts()[0]
+	assert.deepEqual(order, ['retry-receipt', 'retry-receipt', 'reset', 'retry-receipt'], 'below-threshold receipts first; the reset completes before the crossing receipt leaves (fix1758)')
+	const retry = port.retryReceipts()[2]
 	assert.equal(retry.attrs.id, 'FAIL-3', 'the retry receipt names the undecryptable crossing message')
 	assert.equal(retry.attrs.to, B_JID)
 	assert.equal(events.upserts.length, 0, 'no failed message was committed')
@@ -240,7 +244,7 @@ test('O-1470-A(a): after the session rebuild, the redelivery the retry receipt a
 		port.inject(incomingFrom(B_JID, id))
 	}
 
-	await waitFor(() => port.retryReceipts().length === 1, 'retry receipt published')
+	await waitFor(() => port.retryReceipts().length === 3, 'retry receipts published (fix1758: one per lost message)')
 	assert.equal(signal.failDecrypt, false, 'the reset rebuilt the session')
 
 	// The peer answers the retry receipt by re-sending FAIL-3, freshly
@@ -248,7 +252,7 @@ test('O-1470-A(a): after the session rebuild, the redelivery the retry receipt a
 	port.inject(incomingFrom(B_JID, 'FAIL-3'))
 	await waitFor(() => events.upserts.length === 1, 'redelivery committed')
 	assert.equal(events.upserts[0].message.content.text, 'halo masuk')
-	assert.equal(port.retryReceipts().length, 1, 'no second retry receipt: the redelivery succeeded')
+	assert.equal(port.retryReceipts().length, 3, 'no further retry receipt: the redelivery succeeded')
 	const deliveries = port.receipts().filter((node) => node.attrs?.type !== 'retry')
 	assert.equal(deliveries.length, 1, 'the successful redelivery gets its ordinary delivery receipt after commit')
 	assert.equal(deliveries[0].attrs.id, 'FAIL-3')
@@ -342,7 +346,11 @@ test('O-1470-A(a): a failed session reset surfaces session-reset-failed and no r
 	assert.equal(events.resetFailed[0].peerId, `${B_ID}.0`)
 	assert.equal(events.resetFailed[0].code, 'signal/reset-unsupported')
 	assert.equal(events.escalations.length, 1, 'the escalation event still fires')
-	assert.equal(port.receipts().length, 0, 'no retry receipt: a redelivery cannot be accepted under a session that was not rebuilt')
+	// fix1758 amendment: the two below-threshold receipts already
+	// left; the crossing receipt is still withheld when the reset
+	// fails — no receipt names FAIL-3.
+	assert.equal(port.retryReceipts().length, 2, 'only the below-threshold receipts left (fix1758)')
+	assert.ok(port.retryReceipts().every((n) => n.attrs.id !== 'FAIL-3'), 'no crossing receipt: a redelivery cannot be accepted under a session that was not rebuilt')
 	service.dispose()
 })
 

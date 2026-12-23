@@ -576,8 +576,8 @@ const resolveFetchOptions = (options) => {
  * isLatest false — the caller (the combined fetcher) then falls back
  * to the secondary source instead of failing the connect.
  */
-const fetchLatestWaWebVersion = async (options = {}) => {
-    const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
+const fetchWaWebWith = async (resolved) => {
+    const { fetchImpl, timeoutMs } = resolved;
     // HB-1012 addendum 4: one deadline covers the fetch AND
     // the body phase — each phase used to race its own full
     // timeoutMs, so a slow-headers-then-stalled-body fetch
@@ -653,15 +653,16 @@ const fetchLatestWaWebVersion = async (options = {}) => {
         return fallbackLatest();
     }
 };
-exports.fetchLatestWaWebVersion = fetchLatestWaWebVersion;
 /**
  * Read the pinned version from the reference repo's Defaults file
  * (secondary source): GET the file, parse the
  * `const version = [x, y, z]` line. Any failure yields the bundled
  * floor with isLatest false.
  */
-const fetchLatestBaileysVersion = async (options = {}) => {
-    const { fetchImpl, timeoutMs } = resolveFetchOptions(options);
+const fetchLatestWaWebVersion = async (options = {}) => fetchWaWebWith(resolveFetchOptions(options));
+exports.fetchLatestWaWebVersion = fetchLatestWaWebVersion;
+const fetchPinWith = async (resolved) => {
+    const { fetchImpl, timeoutMs } = resolved;
     // HB-1012 addendum 4: one shared fetch+body deadline (see
     // fetchLatestWaWebVersion). fix1320: monotonic, as there.
     const deadline = performance.now() + timeoutMs;
@@ -731,7 +732,6 @@ const fetchLatestBaileysVersion = async (options = {}) => {
         return fallbackLatest();
     }
 };
-exports.fetchLatestBaileysVersion = fetchLatestBaileysVersion;
 /**
  * Read the latest wire version with cross-validation: BOTH public
  * sources are read, and the answer is the maximum of the values that
@@ -742,14 +742,22 @@ exports.fetchLatestBaileysVersion = fetchLatestBaileysVersion;
  * proxy. When neither source can be read, the bundled floor is
  * returned with isLatest false. Never throws.
  */
+const fetchLatestBaileysVersion = async (options = {}) => fetchPinWith(resolveFetchOptions(options));
+exports.fetchLatestBaileysVersion = fetchLatestBaileysVersion;
 const fetchLatestWaVersion = async (options = {}) => {
     // HB-1004 addendum 127: the options verdict is a caller
     // error, not a fetch failure — resolve (and refuse) before
     // the never-throws fetch boundary below, whose fallback
     // would otherwise swallow the structured bad-options error.
-    resolveFetchOptions(options);
+    // HB-1004 addendum 377: resolve ONCE and hand the resolved
+    // pair to both fetchers — re-resolving the raw options in
+    // each fetcher let a getter that flips its answer pass
+    // the first verdict, throw bad-version-options on the
+    // second read inside the fetch boundary, and be swallowed
+    // into the fallback floor.
+    const resolved = resolveFetchOptions(options);
     try {
-        const [fromWeb, fromPin] = await Promise.all([(0, exports.fetchLatestWaWebVersion)(options), (0, exports.fetchLatestBaileysVersion)(options)]);
+        const [fromWeb, fromPin] = await Promise.all([fetchWaWebWith(resolved), fetchPinWith(resolved)]);
         // A candidate whose components fail the sanity gate is not a
         // version at all: it is discarded here instead of reaching
         // compareVersions, which would reject it with a structured
@@ -790,6 +798,45 @@ const createConnectVersionResolver = (options = {}) => {
     }
     catch {
         throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver options could not be read (an accessor threw)');
+    }
+    // HB-872 addendum 3: a non-function fetchLatest used to
+    // construct cleanly and every resolve() silently fell
+    // back to the bundled floor — a permanent misconfiguration
+    // invisible until the server refused the stale version.
+    // Wrong-shaped ports refuse at construction, the
+    // resolveFetchOptions verdict. A revoked callable passes
+    // typeof, so liveness is probed beside it.
+    const isLivePortFunction = (value) => {
+        if (typeof value !== 'function') {
+            return false;
+        }
+        try {
+            Object.getPrototypeOf(value);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    if (fetchLatestOption !== undefined && !isLivePortFunction(fetchLatestOption)) {
+        throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver fetchLatest must be a function when present');
+    }
+    if (storageOption !== undefined) {
+        let storageRead;
+        let storageWrite;
+        try {
+            const candidate = storageOption;
+            if (candidate !== null && typeof candidate === 'object' && !isArrayValue(candidate)) {
+                storageRead = candidate.read;
+                storageWrite = candidate.write;
+            }
+        }
+        catch {
+            throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver storage could not be read (an accessor threw)');
+        }
+        if (!isLivePortFunction(storageRead) || !isLivePortFunction(storageWrite)) {
+            throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver storage must be a port with read/write functions when present');
+        }
     }
     let memory = JSON.stringify({ version: [...exports.BUNDLED_WA_VERSION] });
     const storage = storageOption ?? {

@@ -36,7 +36,7 @@ import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 import { effectiveContentKindOf, groupStatusOf } from './content.js'
-import { isGroupStatusAddonKind, type ContentInput } from './message-proto.js'
+import { contentKindOf, isGroupStatusAddonKind, type ContentInput } from './message-proto.js'
 
 /** Recorded selection cap: at most 100 shared messages. */
 export const GROUP_HISTORY_MAX_MESSAGES = 100
@@ -211,6 +211,26 @@ const reqCandidates = (value: unknown): GroupHistoryCandidate[] => {
 		candidates.push(reqCandidate(entry, index))
 	}
 
+	// HB-982 addendum 200 (fix1669): the examined walk trusts
+	// the one-read length claim — a list under-claiming its
+	// length hid the candidates past the claim from selection
+	// entirely. When the claim sits below the examined cap,
+	// an entry readable at the claimed end proves it false
+	// and refuses; at the cap the tail is unexamined by
+	// design, claim or not.
+	if (length < GROUP_HISTORY_MAX_CANDIDATES_EXAMINED) {
+		let beyond: unknown
+		try {
+			beyond = list[length]
+		} catch {
+			return fail('invalid-input', 'group history candidates could not be read (an accessor threw)')
+		}
+
+		if (beyond !== undefined) {
+			fail('invalid-input', 'group history candidates understate their length')
+		}
+	}
+
 	return candidates
 }
 
@@ -261,13 +281,64 @@ const isShareable = (candidate: GroupHistoryCandidate, nowMs: number): boolean =
 		return false
 	}
 
+	// HB-795 addendum 122 (fix1694): the viewOnce read
+	// judges the unwrapped inner content — the kind
+	// above already unwraps the forward chain, but the
+	// slot read named the top level, where a forwarded
+	// image has no 'image' slot, so forwarded view-once
+	// media shared while direct view-once media did
+	// not. The unwrap mirrors effectiveContentKindOf's
+	// bounded, guarded walk; an unreadable wrapper
+	// leaves the top level judged, like the kind read.
+	let unwrapped: unknown = candidate.content
+	for (let depth = 0; depth <= 32; depth += 1) {
+		let isArray = false
+		try {
+			isArray = Array.isArray(unwrapped)
+		} catch {
+			return false
+		}
+
+		if (unwrapped === null || typeof unwrapped !== 'object' || isArray) {
+			break
+		}
+
+		let layerKind: string
+		try {
+			layerKind = contentKindOf(unwrapped as GroupHistoryCandidate['content'])
+		} catch {
+			break
+		}
+
+		if (layerKind !== 'forward') {
+			break
+		}
+
+		let next: unknown
+		try {
+			const forward = (unwrapped as Record<string, unknown>)['forward']
+			next =
+				forward !== null && typeof forward === 'object' && !Array.isArray(forward)
+					? (forward as Record<string, unknown>)['content']
+					: undefined
+		} catch {
+			return false
+		}
+
+		if (next === undefined) {
+			break
+		}
+
+		unwrapped = next
+	}
+
 	// HB-1004 addendum 387 (fix1637): this inner read ran
 	// bare between guarded reads — a slot getter answering
 	// the kind read and throwing here made the total
 	// selection throw raw instead of skipping.
 	let inner: unknown
 	try {
-		inner = (candidate.content as Record<string, unknown>)[kind]
+		inner = (unwrapped as Record<string, unknown>)[kind]
 	} catch {
 		return false
 	}

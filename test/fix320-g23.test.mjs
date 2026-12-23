@@ -505,14 +505,18 @@ async function preKeysCase(count) {
 
 test('HB-982 addendum 76: the recovery pre-key walk stops at its examined budget', async () => {
 	const huge = await preKeysCase(200000)
-	assert.ok(huge.examined <= 256, `examined budget bounds candidate reads, got ${huge.examined}`)
+	// fix1758 amendment: three failures now build three bundles
+	// (below-threshold receipts included), each walk still
+	// bounded by the 256 examined budget — 768 total reads.
+	assert.ok(huge.examined <= 768, `examined budget bounds candidate reads per build, got ${huge.examined}`)
 	assert.equal(huge.escalations, 1)
 	assert.equal(huge.retryReceipts, 0, 'no bundle is built from beyond the budget')
 
 	const control = await preKeysCase(10)
 	assert.ok(control.examined <= 256)
 	assert.equal(control.escalations, 1)
-	assert.equal(control.retryReceipts, 1, 'a valid candidate inside the budget still builds the recovery receipt')
+	// fix1758 amendment: one receipt per lost message.
+	assert.equal(control.retryReceipts, 3, 'a valid candidate inside the budget still builds the recovery receipts (fix1758)')
 	assert.ok(control.receiptTags.includes('keys'), 'the recovery receipt carries the keys bundle')
 })
 

@@ -259,7 +259,9 @@ test('HB-676 addendum 92: a synchronously throwing host bus emit cannot stall th
 		}
 		assert.equal(escalations.length, 1)
 		assert.equal(resets, 1)
-		assert.equal(retryReceipts(s.port).length, 1)
+		// fix1758 amendment: below-threshold receipts included —
+		// the pipeline still reaches escalation/reset/retry.
+		assert.equal(retryReceipts(s.port).length, 3)
 		s.service.dispose()
 	}
 	// Facet 2: upsert emit throws — the commit stands and

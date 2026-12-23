@@ -427,7 +427,10 @@ test('HB-700 control: genuine decrypt failures under new ids still escalate and 
 
 	await waitFor(() => events.escalations.length === 1, 'genuine failures still escalate')
 	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the session is recovered after genuine failures (HB-1045: the failing device slot is reset)')
-	assert.equal(port.receipts().filter((node) => node.attrs?.type === 'retry').length, 1, 'one retry receipt for the crossing message')
+	// fix1758 amendment: each diverged-chain failure now draws its
+	// own bundled receipt below the threshold too — three receipts
+	// for three lost messages; escalation + reset core unchanged.
+	assert.equal(port.receipts().filter((node) => node.attrs?.type === 'retry').length, 3, 'one retry receipt per lost message (fix1758)')
 	service.dispose()
 })
 

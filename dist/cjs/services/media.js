@@ -334,6 +334,12 @@ const isValidMediaDownloadUrl = (value) => {
             parsed.port.length === 0 &&
             parsed.username.length === 0 &&
             parsed.password.length === 0 &&
+            // HB-878 addendum 35 (fix1737): a fragment is
+            // refused like the port and userinfo — it rode
+            // verbatim into outgoing protos and the fetch
+            // while every other locator component was
+            // judged.
+            parsed.hash.length === 0 &&
             (0, exports.isAllowedMediaHost)(parsed.hostname) &&
             (0, exports.isValidMediaDirectPath)(parsed.pathname));
     }
@@ -1513,6 +1519,17 @@ class MediaService {
                 host: target.hostname
             });
         }
+        // HB-878 addendum 35 (fix1737): a fragment-bearing
+        // target is refused like the port and userinfo —
+        // a fragment-only Location resolved to the current
+        // url and was followed to the hop cap, burning the
+        // download attempts on a target that names no new
+        // blob.
+        if (target.hash.length > 0) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect points at a URL carrying a fragment', {
+                host: target.hostname
+            });
+        }
         // HB-1021 addendum 2: a redirect target whose
         // pathname names no blob is refused like the other
         // target facets — following it would fetch a root
@@ -1604,6 +1621,14 @@ class MediaService {
         // judged before the same-host return, like the port.
         if (parsed.username.length > 0 || parsed.password.length > 0) {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL carrying userinfo', {
+                host: parsed.hostname
+            });
+        }
+        // HB-878 addendum 35 (fix1737): a fragment on the
+        // landing URL is judged before the same-host
+        // return, like the port and userinfo.
+        if (parsed.hash.length > 0) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL carrying a fragment', {
                 host: parsed.hostname
             });
         }
@@ -1762,9 +1787,18 @@ class MediaService {
         // its domain) is stale, not fresh — a negative age
         // satisfied the freshness test for as long as the
         // step lasted.
-        const cacheAgeMs = this.cachedConn ? this.clockNow() - this.cachedConn.fetchedAt : -1;
-        if (!force && this.cachedConn && cacheAgeMs >= 0 && cacheAgeMs < this.cachedConn.ttlSeconds * 1000) {
-            return snapshotMediaConn(this.cachedConn);
+        // HB-698 addendum 50: the cache is snapshotted
+        // before the clock read and the generation
+        // re-checked after it — the clock is host code,
+        // and a dispose (or dispose+start cycle)
+        // reentered from it cleared cachedConn mid-
+        // expression, so the fetchedAt read escaped as a
+        // raw TypeError instead of the disposed verdict.
+        const cached = this.cachedConn;
+        const cacheAgeMs = cached ? this.clockNow() - cached.fetchedAt : -1;
+        this.assertNotDisposed(generation);
+        if (!force && cached && cacheAgeMs >= 0 && cacheAgeMs < cached.ttlSeconds * 1000) {
+            return snapshotMediaConn(cached);
         }
         // HB-1080: concurrent refreshes coalesce onto one
         // in-flight query — two refreshes used to issue two
@@ -1810,6 +1844,14 @@ class MediaService {
             const refreshSignal = this.transferAbort.signal;
             result = (await new Promise((resolve, reject) => {
                 const timer = setTimeout(() => {
+                    // HB-698 addendum 54: the timeout settle
+                    // releases the abort listener itself —
+                    // deferring cleanup to the losing query's
+                    // settlement left one listener on the
+                    // generation signal per stalled refresh,
+                    // without bound (the fetchWithTimeout
+                    // finish() discipline).
+                    refreshSignal.removeEventListener('abort', onAbort);
                     reject(mediaTimeoutError(this.timeoutMs));
                 }, this.timeoutMs);
                 const onAbort = () => {
@@ -1996,6 +2038,25 @@ class MediaService {
         if (trueByteLength(bytes) > this.maxUploadBytes) {
             throw new errors_js_1.KernelError('service/media-too-large', `media upload exceeded the limit of ${this.maxUploadBytes} bytes`, { limit: this.maxUploadBytes });
         }
+        // HB-1004 addendum 373 (fix1587): snapshot the bytes
+        // at the boundary, before any options getter runs —
+        // the caps above judged the caller's live view, and
+        // a getter resizing a resizable buffer between the
+        // judgement and the encryption uploaded an empty
+        // body as success or a body past the cap. The
+        // encryption and both hashes below read this copy,
+        // whose length must be the judged one.
+        const judgedByteLength = trueByteLength(bytes);
+        let uploadBytes;
+        try {
+            uploadBytes = new Uint8Array(bytes);
+        }
+        catch {
+            throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia bytes could not be read', {});
+        }
+        if (trueByteLength(uploadBytes) !== judgedByteLength) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia bytes changed while they were read', {});
+        }
         if (!options || typeof options !== 'object' || isArrayValue(options)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'uploadMedia requires upload options with a media type', {});
         }
@@ -2047,8 +2108,8 @@ class MediaService {
         }
         const mediaKey = resolveUploadMediaKey(suppliedMediaKey);
         const keys = deriveMediaKeys(mediaKey, mediaType);
-        const encBytes = encryptMedia(bytes, keys);
-        const fileSha256 = new Uint8Array((0, node_crypto_1.createHash)('sha256').update(bytes).digest());
+        const encBytes = encryptMedia(uploadBytes, keys);
+        const fileSha256 = new Uint8Array((0, node_crypto_1.createHash)('sha256').update(uploadBytes).digest());
         const fileEncSha256 = new Uint8Array((0, node_crypto_1.createHash)('sha256').update(encBytes).digest());
         const fileEncSha256B64 = encodeForUpload(fileEncSha256);
         // A failed initial refresh falls back to the cached
@@ -2131,6 +2192,11 @@ class MediaService {
                         continue;
                     }
                     catch {
+                        // HB-698 addendum 55: a dispose
+                        // landing during the all-skipped
+                        // refresh outranks the post-loop
+                        // media-too-large verdict.
+                        this.assertNotDisposed(generation);
                         break;
                     }
                 }
@@ -2259,7 +2325,15 @@ class MediaService {
                     // other stands, both broken stays
                     // terminal, and a valid pair that
                     // disagrees stays terminal (addendum 9).
-                    const directPathUsable = directPath !== undefined && (0, exports.isValidMediaDirectPath)(directPath);
+                    // HB-878 addendum 34 (fix1674): direct_path is
+                    // a server-issued locator — its genuine form
+                    // carries the auth query, which the plain
+                    // predicate refused, condemning a solo query
+                    // answer terminal after the blob had stored.
+                    // It judges the server-issued domain (fix1508)
+                    // and the normalised form is what resolves.
+                    const normalizedDirectPath = directPath !== undefined ? (0, exports.normalizeServerIssuedDirectPath)(directPath) : undefined;
+                    const directPathUsable = normalizedDirectPath !== undefined;
                     let parsedUrl;
                     let urlUsable = false;
                     if (mediaUrl !== undefined) {
@@ -2304,6 +2378,13 @@ class MediaService {
                                 // outgoing protos verbatim.
                                 parsedUrl.username.length === 0 &&
                                 parsedUrl.password.length === 0 &&
+                                // HB-878 addendum 35 (fix1737): a
+                                // fragment is refused too — the
+                                // response url rode into
+                                // UploadResult.url verbatim while
+                                // userinfo earned a clean
+                                // reconstruction.
+                                parsedUrl.hash.length === 0 &&
                                 ((0, exports.isAllowedMediaHost)(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname));
                     }
                     if (!directPathUsable && !urlUsable) {
@@ -2325,17 +2406,26 @@ class MediaService {
                     // held to the agreement — a dropped locator
                     // names nothing, so the surviving one
                     // resolves alone.
-                    let resolvedDirectPath = directPathUsable ? directPath : '';
+                    // HB-878 addendum 34 (fix1674): agreement reads
+                    // the normalised directPath's pathname, and a
+                    // url-only derivation keeps the url's search —
+                    // the pathname-only derivation stripped the
+                    // auth query, leaving a pair whose directPath
+                    // the media host refuses.
+                    let resolvedDirectPath = directPathUsable ? normalizedDirectPath : '';
                     let resolvedUrl = urlUsable ? mediaUrl : undefined;
                     if (urlUsable && parsedUrl !== undefined) {
-                        if (directPathUsable && parsedUrl.pathname !== directPath) {
+                        const directPathname = normalizedDirectPath !== undefined && normalizedDirectPath.includes('?')
+                            ? normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?'))
+                            : normalizedDirectPath;
+                        if (directPathUsable && parsedUrl.pathname !== directPathname) {
                             throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url whose path disagrees with its direct_path', {});
                         }
                         if (!directPathUsable) {
                             if (!(0, exports.isValidMediaDirectPath)(parsedUrl.pathname)) {
                                 throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url with no usable direct path', {});
                             }
-                            resolvedDirectPath = parsedUrl.pathname;
+                            resolvedDirectPath = (0, exports.normalizeServerIssuedDirectPath)(`${parsedUrl.pathname}${parsedUrl.search}`) ?? parsedUrl.pathname;
                         }
                     }
                     resolvedUrl ??= `https://${host}${resolvedDirectPath}`;
@@ -2634,6 +2724,13 @@ class MediaService {
                 await this.refreshMediaConn(true);
             }
             catch {
+                // HB-698 addendum 55: a dispose landing
+                // during the rescue refresh outranks the
+                // pre-refresh verdict — the disposed
+                // verdict surfaces instead of the stale
+                // media-too-large; an ordinary refresh
+                // failure keeps the original verdict.
+                this.assertNotDisposed(generation);
                 throw error;
             }
             // HB-698 addendum 34: the rescue re-fetch does not
@@ -2801,6 +2898,8 @@ class MediaService {
         // untrusted flag to fetchDownload and fails over
         // to a whole download from the next host; a
         // single-segment body keeps the terminal verdict.
+        // Addendum 22 extends the flag to a restart body
+        // replacing held bytes (see the restart sites).
         let resumedAssembly = false;
         // HB-877 addendum 21: a redirect that lands on a
         // different pathname than the one requested serves
@@ -3181,6 +3280,19 @@ class MediaService {
                     if (ranged && offset > 0 && segment.length > 0) {
                         resumedAssembly = true;
                     }
+                    // HB-877 addendum 22: a restart body that
+                    // replaces held bytes is a second serving
+                    // by the same host — its prefix agreeing
+                    // with the held bytes does not prove it
+                    // is the same blob (shared CBC prefixes
+                    // agree across blobs), so the assembly
+                    // rides the untrusted flag like a ranged
+                    // resume: an integrity failure after a
+                    // restart is the host's inconsistency and
+                    // fails over, never the terminal verdict.
+                    if (!ranged && offset > 0 && segment.length > 0) {
+                        resumedAssembly = true;
+                    }
                     accumulated = ranged || offset === 0 ? concatBytes(accumulated, segment) : segment;
                     // HB-877 addendum 9: a stream that fails AFTER
                     // delivering the final byte (a reset right at
@@ -3227,6 +3339,16 @@ class MediaService {
                     }
                 }
                 if (ranged && offset > 0 && segment.length > 0) {
+                    resumedAssembly = true;
+                }
+                // HB-877 addendum 22: the clean-read restart
+                // takes the same untrusted flag as the
+                // stream-error restart above — a whole-body
+                // replacement of held bytes whose prefix
+                // agrees may still be another blob, so its
+                // integrity failure fails over instead of
+                // condemning the blob.
+                if (!ranged && offset > 0 && segment.length > 0) {
                     resumedAssembly = true;
                 }
                 accumulated = ranged ? concatBytes(accumulated, segment) : segment;
@@ -3380,6 +3502,9 @@ class MediaService {
                 parsedUrl.port.length === 0 &&
                 parsedUrl.username.length === 0 &&
                 parsedUrl.password.length === 0 &&
+                // HB-878 addendum 35 (fix1737): judged
+                // like the url branch — fragment included.
+                parsedUrl.hash.length === 0 &&
                 parsedUrl.pathname === (directPath.includes('?') ? directPath.slice(0, directPath.indexOf('?')) : directPath) &&
                 ((0, exports.isAllowedMediaHost)(parsedUrl.hostname) || allowedHosts.has(parsedUrl.hostname.toLowerCase()))) {
                 extraHosts.push(parsedUrl.hostname === PLACEHOLDER_MEDIA_HOST ? exports.DEFAULT_MEDIA_HOST : parsedUrl.hostname);
@@ -3632,6 +3757,15 @@ class MediaService {
             // out to `https://user:pass@host:8443/...` verbatim.
             if (parsed.port.length > 0 || parsed.username.length > 0 || parsed.password.length > 0) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download url carrying a non-default port or userinfo', {
+                    host: parsed.hostname
+                });
+            }
+            // HB-878 addendum 35 (fix1737): a fragment on
+            // an allowlisted host is refused before any
+            // fetch, like the port and userinfo — the
+            // fragment rode into the fetch verbatim.
+            if (parsed.hash.length > 0) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download url carrying a fragment', {
                     host: parsed.hostname
                 });
             }

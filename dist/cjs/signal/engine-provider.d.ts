@@ -106,6 +106,15 @@ export declare class EngineSignalProvider implements SignalProvider {
     /** Addresses whose tombstones have been hydrated from the store's durable slot. */
     private readonly tombstonesHydrated;
     /**
+     * HB-627 addendum 34 (fix1720): addresses whose tombstone
+     * load failure was already surfaced for the current
+     * failure episode, so a persistent store fault seams
+     * once per address instead of once per decrypt. An entry
+     * clears when hydration next succeeds; the set is
+     * bounded like the hydrated memo it shadows.
+     */
+    private readonly tombstoneLoadFailuresNoted;
+    /**
      * HB-627 addendum 10: the tail of each address's tombstone
      * persist chain. Persists are fire-and-forget behind the
      * in-memory merge, and two unserialised writes could land
@@ -145,6 +154,14 @@ export declare class EngineSignalProvider implements SignalProvider {
      * a state change re-trials; bounded, oldest evicted.
      */
     private readonly archivedTrialRefusals;
+    /**
+     * HB-1090 addendum 4: per-session fresh-chain trial
+     * verdicts under the archived-trial cache key (stanza +
+     * record + tombstones) — an identical repeat answers
+     * each session's trial from here instead of re-paying
+     * its DH + MAC walk. Bounded like the refusal memo.
+     */
+    private readonly freshChainTrialVerdicts;
     /**
      * HB-1090 addendum 3: negative cache of forged group
      * envelopes. A validly signed envelope at iteration
@@ -187,6 +204,17 @@ export declare class EngineSignalProvider implements SignalProvider {
      * evicted; in-memory only.
      */
     private readonly senderKeySyncWalks;
+    /**
+     * HB-1048 addendum 10: sparse chain-key ladders for the
+     * distribution verification walks — a rung every 4096
+     * steps, so a later target below the furthest walked
+     * iteration resumes from the nearest rung instead of
+     * re-walking the whole shared prefix (chain keys step
+     * forward only, so the furthest checkpoint alone cannot
+     * serve a smaller target). Keyed per (stateKey, chain);
+     * bounded per key and overall, oldest evicted.
+     */
+    private readonly distributionWalkLadders;
     /**
      * Recorded holders of our own group sender-key chains
      * (HB-1044 addendum 1), cached per group and persisted
@@ -879,6 +907,33 @@ export declare class EngineSignalProvider implements SignalProvider {
      */
     private synchroniseSenderKeyCopy;
     /**
+     * Walk one chain's key forward to a target iteration,
+     * resuming from the furthest checkpoint this chain has
+     * already walked to (fix1324, HB-1048 addendum 8): the
+     * walked key at an iteration is a function of the chain
+     * alone, so a walk against a target one iteration
+     * further costs one step, not the whole gap again. A
+     * checkpoint past the target cannot step backward and
+     * is ignored for this call. Callers bound the gap by
+     * MAX_DISTRIBUTION_RESYNC_STEPS before calling. With
+     * abandonCheck the walk checkpoints abandonment at its
+     * yield cadence (HB-1059 addendum 15) and throws
+     * lock-timeout, recording progress first.
+     */
+    private walkSenderKeyChainKeyTo;
+    /**
+     * HB-1048 addendum 13 (fix1728): the full-gap same-chain
+     * proof — the walk synchroniseSenderKeyCopy runs, to
+     * the resync budget. senderKeyChainsConsistent proves
+     * only within one chain-jump window and answers false
+     * past it without proof either way; the decrypt
+     * fallback gate read that false as "not a copy" and
+     * let a true copy lagging further resurrect a consumed
+     * iteration. A gap past the budget stays unproven
+     * (false), exactly as the synchronisation leaves it.
+     */
+    private senderKeyChainsProvenSameChain;
+    /**
      * HB-695 addenda 7/8: retire a sender-key id whose chain has
      * left both slots, now that the replacement is durable. One
      * retry; a still-failing retirement is surfaced on the host
@@ -902,6 +957,24 @@ export declare class EngineSignalProvider implements SignalProvider {
      * either side re-verifies.
      */
     private distributionRefusalMemoHit;
+    /**
+     * HB-1048 addendum 10: the furthest cached walk of this
+     * exact chain at or below the target iteration — a new
+     * target resumes from it instead of re-walking the
+     * shared prefix from the stored chain (the
+     * senderKeySyncWalks checkpoint pattern, fix1324).
+     * Walk keys end `:<fromIteration>:<fromChainKeyHex>:<toIteration>`
+     * under every arm's prefix, so the chain identity is
+     * matched on those trailing segments. The resumed
+     * entry's recency refreshes like a hit.
+     */
+    private distributionWalkResume;
+    /**
+     * HB-1048 addendum 10: record one ladder rung (every
+     * 4096 walked steps and at the walk's end) so later
+     * targets resume near their iteration.
+     */
+    private noteDistributionWalkRung;
     private noteDistributionRefusal;
     /**
      * fix1344: one chain-key verification walk, served
@@ -988,6 +1061,22 @@ export declare class EngineSignalProvider implements SignalProvider {
     private sessionPruneTombstonesFor;
     /** Mark an address's tombstones hydrated, keeping the memo bounded like the retired-id memo. */
     private markTombstonesHydrated;
+    /**
+     * HB-627 addendum 34 (fix1720): surface a tombstone slot
+     * load failure on the host seam, once per address per
+     * failure episode. The shape-corrupt facet of this slot
+     * already seams and heals (addenda 14/31), but a load
+     * that THREW degraded silently: the address stayed
+     * un-hydrated, classification answered from an empty
+     * map, and a never-delivered pruned-chain message read
+     * as replayed-message — acked silently by the message
+     * layer — instead of the receipt-drawing
+     * corrupt-skipped-key, for as long as the store fault
+     * lasted, with no trace anywhere. Classification and
+     * the per-decrypt hydration retry are unchanged; only
+     * the silence is gone.
+     */
+    private noteTombstoneLoadFailure;
     /** One sender-key chain step: message key for the current position, then advance. */
     private stepChain;
     private messageKeysFor;

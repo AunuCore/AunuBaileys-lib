@@ -146,13 +146,20 @@ test('HB-985: backoff resets to the base delay after a successful connect', asyn
 	assert.deepEqual(delays.slice(0, 4), [1000, 2000, 1000, 1000])
 })
 
-test('HB-985: maxAttempts budget is not spent by cycles that connected', async () => {
-	const { manager, giveUps, built } = scriptedManager([fail(), fail(), drop(500), drop(500)], { maxAttempts: 3 })
+test('HB-985: instant connected cycles spend the budget below the stability floor (HB-992 add. 8)', async () => {
+	// HB-992 addendum 8 (fix1713): a connect-drop cycle
+	// whose session lived ~0 ms earns no streak reset —
+	// the charge lands at settlement, so the third cycle
+	// spends the last attempt. A session past the floor
+	// still resets (fix1713's control).
+	const { manager, delays, giveUps, built } = scriptedManager([fail(), fail(), drop(500), drop(500)], { maxAttempts: 3 })
 	await manager.start()
-	await waitFor(() => built() >= 4)
+	await waitFor(() => giveUps.length >= 1)
 	await manager.dispose()
-	assert.deepEqual(giveUps, [])
-	assert.ok(manager.attempts >= 4)
+	assert.deepEqual(giveUps, [500])
+	assert.equal(built(), 3, 'no cycle past maxAttempts is built')
+	assert.equal(manager.attempts, 3)
+	assert.deepEqual(delays, [1000, 2000, 1000], 'failures escalate; the connected cycle waits the base delay')
 })
 
 test('HB-992: repeated 503 closes enter waiting, then resume automatically', async () => {

@@ -492,7 +492,19 @@ const cloneDescriptorValue = (value, depth, budget) => {
         fail('photo-reaction-invalid-input', 'the sticker descriptor carried too many fields to snapshot');
     }
     for (const key of keys) {
-        out[key] = cloneDescriptorValue(value[key], depth + 1, budget);
+        // HB-507 addendum 5: an own `__proto__` key assigned
+        // plainly installs the snapshot's prototype instead
+        // of landing as a field — the encoder then read an
+        // inherited `id` the descriptor never owned, the
+        // next copy dropped it, and the id-less descriptor
+        // poisoned the upload cache. Define every key as
+        // an own data property, like the view-once copy.
+        Object.defineProperty(out, key, {
+            value: cloneDescriptorValue(value[key], depth + 1, budget),
+            enumerable: true,
+            writable: true,
+            configurable: true
+        });
     }
     return out;
 };
@@ -1180,8 +1192,18 @@ class PhotoReactions {
         // HB-974 addendum 2: the locator is held to the same
         // rule the sibling descriptor guards and the downloader
         // enforce, not a bare typeof check.
-        if (descriptor.directPath !== undefined && !(0, media_js_1.isValidMediaDirectPath)(descriptor.directPath)) {
-            fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a malformed directPath');
+        // HB-878 addendum 34 (fix1674): that rule is the
+        // server-issued domain — the plain predicate refused
+        // the auth-query locator the upload itself returns.
+        // The normalised form is what the descriptor carries.
+        if (descriptor.directPath !== undefined) {
+            const normalizedDirectPath = (0, media_js_1.normalizeServerIssuedDirectPath)(descriptor.directPath);
+            if (normalizedDirectPath === undefined) {
+                fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a malformed directPath');
+            }
+            else {
+                descriptor.directPath = normalizedDirectPath;
+            }
         }
         if (!isCountShape(descriptor.mediaKeyTimestamp)) {
             fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying an invalid mediaKeyTimestamp');

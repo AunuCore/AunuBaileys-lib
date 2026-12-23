@@ -16,7 +16,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { chmod, link, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 import { ConfigError, KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
@@ -2530,6 +2530,14 @@ const sharedChainsByBackend = new WeakMap<object, Map<string, SharedNamespaceCha
  */
 const SHARED_CHAINS_SYMBOL = Symbol.for('aunucore.auth-state.shared-chains.v1')
 
+// HB-975 addendum 93 (fix1700): the shared-chains object
+// is the identity two sibling auth states over one
+// backend and namespace have in common, so each
+// sub-store exposes it under this key for the migration
+// latch to claim. Symbol.for keeps the identity one
+// across the dual ESM/CJS copies, like the registry.
+const MIGRATION_BACKEND_IDENTITY_SYMBOL = Symbol.for('aunucore.migration.backendIdentity')
+
 const sharedChainsRegistryFor = (store: AuthKeyValueStore): Map<string, SharedNamespaceChains> => {
 	try {
 		const existing: unknown = (store as unknown as Record<symbol, unknown>)[SHARED_CHAINS_SYMBOL]
@@ -2589,30 +2597,51 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 	checkOptionsShape(options, extraOptionKeys)
 	const namespace = resolveNamespace(options)
 	const sharedChains = sharedChainsFor(store, namespace)
-	const storeMethods = checkStoreShape(store, resolveBackendTimeoutMs(options), sharedChains)
-	// HB-1043 addendum 42 (fix1246): onEvict is validated
-	// BEFORE the instance count rises — a construction that
-	// threw after the increment leaked the count forever, so
-	// dispose never reached zero and the drain latch never
-	// released for the epoch.
-	// HB-1004 add. 22: read onEvict once; validating one read and
-	// storing a later read let a getter swap the hook for a
-	// non-function whose throw was swallowed at notify time, so
-	// evictions were counted but never delivered.
-	// HB-1004 addendum 125: a throwing onEvict getter is the
-	// invalid-eviction-hook verdict, never a raw escape.
+	// HB-1043 addendum 56 (fix1704): a construction that
+	// throws before the instance count rises releases the
+	// registry entry it created, like dispose does at
+	// zero — otherwise the failed namespace leaks its
+	// chains object on the backend forever.
+	let storeMethods: ReturnType<typeof checkStoreShape>
 	let onEvict: AuthStateOptions['onEvict']
 	try {
-		onEvict = options.onEvict
-	} catch {
-		throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict could not be read')
-	}
-	// HB-1004 addendum 215: the verdict probes liveness — a
-	// revoked callable Proxy hook was accepted here and every
-	// eviction notice then vanished into its throw at notify
-	// time, counted but never delivered.
-	if (onEvict !== undefined && !isLiveFunction(onEvict)) {
-		throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict })
+		storeMethods = checkStoreShape(store, resolveBackendTimeoutMs(options), sharedChains)
+		// HB-1043 addendum 42 (fix1246): onEvict is validated
+		// BEFORE the instance count rises — a construction that
+		// threw after the increment leaked the count forever, so
+		// dispose never reached zero and the drain latch never
+		// released for the epoch.
+		// HB-1004 add. 22: read onEvict once; validating one read and
+		// storing a later read let a getter swap the hook for a
+		// non-function whose throw was swallowed at notify time, so
+		// evictions were counted but never delivered.
+		// HB-1004 addendum 125: a throwing onEvict getter is the
+		// invalid-eviction-hook verdict, never a raw escape.
+		try {
+			onEvict = options.onEvict
+		} catch {
+			throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict could not be read')
+		}
+		// HB-1004 addendum 215: the verdict probes liveness — a
+		// revoked callable Proxy hook was accepted here and every
+		// eviction notice then vanished into its throw at notify
+		// time, counted but never delivered.
+		if (onEvict !== undefined && !isLiveFunction(onEvict)) {
+			throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict })
+		}
+	} catch (error) {
+		if (sharedChains.instances === 0) {
+			try {
+				const byNamespace = sharedChainsRegistryFor(store)
+				if (byNamespace.get(namespace) === sharedChains) {
+					byNamespace.delete(namespace)
+				}
+			} catch {
+				// The construction verdict below stands.
+			}
+		}
+
+		throw error
 	}
 
 	sharedChains.instances += 1
@@ -5146,6 +5175,14 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		}
 	}
 
+	// HB-975 addendum 93 (fix1700): expose the shared
+	// backend identity on both sub-stores so the
+	// migration latch serializes sibling wrappers over
+	// this backend and namespace, not only identical
+	// wrapper objects.
+	Object.defineProperty(credsStore, MIGRATION_BACKEND_IDENTITY_SYMBOL, { value: sharedChains })
+	Object.defineProperty(signalStore, MIGRATION_BACKEND_IDENTITY_SYMBOL, { value: sharedChains })
+
 	return {
 		credsStore,
 		signalStore,
@@ -5400,6 +5437,24 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				sharedChains.instances = Math.max(0, sharedChains.instances - 1)
 				if (sharedChains.instances === 0) {
 					storeMethods.releaseWrites()
+					// HB-1043 addendum 56 (fix1704): the
+					// last instance releases the registry
+					// entry — a disposed instance cannot
+					// write again, and a later instance
+					// over this namespace builds fresh
+					// chains. Without the release every
+					// namespace ever built stayed attached
+					// to the backend forever.
+					try {
+						const byNamespace = sharedChainsRegistryFor(store)
+						if (byNamespace.get(namespace) === sharedChains) {
+							byNamespace.delete(namespace)
+						}
+					} catch {
+						// Dispose never throws; a registry
+						// that cannot be reached keeps its
+						// entry, the pre-fix shape.
+					}
 				}
 			}
 			// HB-756: only a backend this factory created (ownsStore)
@@ -5457,6 +5512,16 @@ const FILE_LOCK_FUTURE_TOLERANCE_MS = 5_000
 const FILE_LOCK_TIMEOUT_MS = 60_000
 /** HB-974 addendum 13: written ceiling on the file-lock deadline (one hour). */
 const MAX_FILE_LOCK_TIMEOUT_MS = 3_600_000
+// HB-755 addendum 9 (fix1703): the absolute age past
+// which a lock is stolen even when its token names a
+// live pid. A legitimate hold is bounded by roughly
+// twice the holder's own lock deadline (load plus
+// persist, each deadline-bounded) plus fsync, so twice
+// the maximum deadline plus slack is past every live
+// hold; past it the pid is a reused pid, pid 1, or an
+// orphan a failed close left behind, and trusting it
+// wedged every writer forever.
+const FILE_LOCK_ABSOLUTE_STEAL_MS = 2 * MAX_FILE_LOCK_TIMEOUT_MS + 300_000
 // HB-2026-1112-14 add. 3: a temp file older than this whose writer
 // process is dead is residue of a crashed write and is swept at cold
 // load. A live write holds its temp for milliseconds, so 60 s is far
@@ -5526,21 +5591,47 @@ const readBoundedTokenFile = async (path: string): Promise<string | undefined> =
  * undefined when the token cannot be read or does not
  * carry a plausible pid. An unreadable token proves no
  * live holder; a readable one is judged by isPidAlive.
+ * HB-755 addendum 9 (fix1703): the token also carries
+ * the holder's start time (`<pid>:<instance>:<startMs>:
+ * <random>`); the steal judgement reads both, so a
+ * lock older than the absolute bound is stolen even
+ * when its pid is alive. A token in the older
+ * three-segment form carries no start time and is
+ * judged by its mtime alone.
  */
-const readLockHolderPid = async (lockPath: string): Promise<number | undefined> => {
+const readLockHolder = async (lockPath: string): Promise<{ pid?: number; startedAtMs?: number }> => {
 	const token = await readBoundedTokenFile(lockPath)
 	if (token === undefined) {
-		return undefined
+		return {}
 	}
 
 	const match = /^(\d{1,10}):/.exec(token)
 	if (match === null) {
-		return undefined
+		return {}
 	}
 
 	const pid = Number(match[1])
-	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+	if (!Number.isSafeInteger(pid) || pid <= 0) {
+		return {}
+	}
+
+	const segments = token.split(':')
+	const startSegment = segments.length >= 4 ? segments[2] : undefined
+	const startedAtMs =
+		startSegment !== undefined && /^\d{1,16}$/.test(startSegment) && Number.isSafeInteger(Number(startSegment))
+			? Number(startSegment)
+			: undefined
+	return startedAtMs === undefined ? { pid } : { pid, startedAtMs }
 }
+
+/**
+ * HB-755 addendum 9 (fix1703): whether a lock's age —
+ * from its token start time when it carries one, else
+ * its mtime — is past the absolute steal bound, so no
+ * live holder can be behind it whatever pid it names.
+ */
+const lockAbsoluteAgeExceeded = (holder: { startedAtMs?: number }, mtimeMs: number): boolean =>
+	(holder.startedAtMs !== undefined ? Date.now() - holder.startedAtMs : Date.now() - mtimeMs) > FILE_LOCK_ABSOLUTE_STEAL_MS
 
 export interface SingleFileKeyValueStoreOptions {
 	/**
@@ -5677,6 +5768,30 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	}
 
 	/**
+	 * HB-1036 addendum 2 (fix1702): tighten the auth
+	 * file to 0600 through a no-follow handle bound to
+	 * the inode at the path — a per-path chmod landed
+	 * on whatever a swap had put there in between.
+	 * Best-effort like every mode tightening here: a
+	 * vanished file, a link, or a platform without
+	 * POSIX modes leaves the mode as it is.
+	 */
+	private async tightenAuthFileMode(): Promise<void> {
+		let handle: Awaited<ReturnType<typeof open>> | undefined
+		try {
+			handle = await open(this.path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+			const info = await handle.stat()
+			if (info.isFile() && (info.mode & 0o777) !== 0o600) {
+				await handle.chmod(0o600)
+			}
+		} catch {
+			// Permission modes are not supported on every platform.
+		} finally {
+			await handle?.close().catch(() => undefined)
+		}
+	}
+
+	/**
 	 * Stat the backing file: a FileStamp when it exists, null when it
 	 * does not, undefined when stat itself failed — in which case the
 	 * caller keeps trusting the cache rather than failing the
@@ -5684,7 +5799,15 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	 */
 	private async statStamp(): Promise<FileStamp | null | undefined> {
 		try {
-			const info = await stat(this.path)
+			// HB-1036 addendum 2 (fix1702): lstat, not
+			// stat — the stamp names the node at the
+			// path itself, so a symlink swapped in
+			// changes the stamp and forces the reload
+			// whose O_NOFOLLOW read refuses it, instead
+			// of stamping the link target as if it were
+			// the auth file. For a regular file the two
+			// stamps are identical.
+			const info = await lstat(this.path)
 			return { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
 		} catch (error) {
 			return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
@@ -5711,7 +5834,24 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	 * nodes and an over-cap pull are corrupt-file.
 	 */
 	private async readAuthFileBounded(): Promise<{ text: string; stamp: FileStamp }> {
-		const handle = await open(this.path, constants.O_RDONLY | constants.O_NONBLOCK)
+		// HB-1036 addendum 2 (fix1702): the read never
+		// follows a symlink at the auth path — a planted
+		// link loaded the victim file as this store's own
+		// creds. O_NOFOLLOW refuses the link itself with
+		// ELOOP, judged corrupt-file like every other
+		// non-regular node at this path. Platforms without
+		// the flag pass 0 and keep the handle's regular-
+		// file proof below.
+		let handle: Awaited<ReturnType<typeof open>>
+		try {
+			handle = await open(this.path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+				fail('corrupt-file', 'the single-file auth store is a symbolic link', { path: this.path })
+			}
+
+			throw error
+		}
 		try {
 			const info = await handle.stat()
 			if (!info.isFile()) {
@@ -5749,10 +5889,43 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				chunks.push(chunk.subarray(0, bytesRead))
 			}
 
-			return {
-				text: Buffer.concat(chunks).toString('utf8'),
-				stamp: { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+			// HB-1018 addendum 126 (fix1705): the decode is
+			// fatal — a lossy decode turned an invalid byte
+			// inside a JSON string into U+FFFD, loaded the
+			// mangled record, and the next save persisted
+			// it. ignoreBOM keeps a BOM as U+FEFF so the
+			// JSON verdict below stays corrupt-file, as it
+			// was under the lossy decode.
+			const text = ((): string => {
+				try {
+					return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks))
+				} catch {
+					return fail('corrupt-file', 'the single-file auth store is not valid UTF-8', { path: this.path })
+				}
+			})()
+
+			// HB-1036 addendum 2 (fix1702): the 0600
+			// tightening runs through this handle, bound
+			// to the inode actually read — the per-path
+			// chmod after the parse landed on whatever a
+			// swap had put at the path in between. The
+			// stamp is re-taken after the tightening so it
+			// describes the tightened file (HB-646
+			// addendum 2's ordering, kept).
+			let stamp: FileStamp = { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+			if ((info.mode & 0o777) !== 0o600) {
+				try {
+					await handle.chmod(0o600)
+					const tightened = await handle.stat()
+					stamp = { ino: tightened.ino, size: tightened.size, mtimeMs: tightened.mtimeMs, ctimeMs: tightened.ctimeMs }
+				} catch {
+					// Best-effort, like the write path: a
+					// file that cannot be chmodded still
+					// loads; the next write tightens it.
+				}
 			}
+
+			return { text, stamp }
 		} finally {
 			await handle.close().catch(() => undefined)
 		}
@@ -6094,24 +6267,16 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					entries.set(entryKey, entryValue as string)
 				}
 
-				// HB-646 addendum 2: the 0600 tightening lived
-				// only on the write path — a pre-existing
-				// creds file at 0644 (host-created, restored,
+				// HB-646 addendum 2: a pre-existing creds
+				// file at 0644 (host-created, restored,
 				// umask-born) stayed world-readable through
-				// every read-only session. Tighten on load,
-				// best-effort like the write path, before the
-				// closing stat so the recorded stamp describes
-				// the tightened file.
-				try {
-					const info = await stat(this.path)
-					if ((info.mode & 0o777) !== 0o600) {
-						await chmod(this.path, 0o600)
-					}
-				} catch {
-					// Best-effort, like the write path: a file
-					// that vanished or cannot be chmodded
-					// still loads; the next write tightens it.
-				}
+				// every read-only session when the 0600
+				// tightening lived only on the write path.
+				// The tightening now runs inside
+				// readAuthFileBounded through the read
+				// handle (HB-1036 addendum 2, fix1702), so
+				// the stamp it returns already describes
+				// the tightened inode.
 
 				const after = await this.statStamp()
 				// HB-982 addendum 199: the before side is
@@ -6215,7 +6380,11 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				// had been stolen unlinked the STEALER's live lock
 				// on release and reopened the clobber window the
 				// lock exists to close.
-				const token = `${process.pid}:${this.instanceId}:${randomBytes(8).toString('hex')}`
+				// HB-755 addendum 9 (fix1703): the token
+				// carries the holder's start time so the
+				// steal judgement can bound a live pid's
+				// trust by the lock's absolute age.
+				const token = `${process.pid}:${this.instanceId}:${Date.now()}:${randomBytes(8).toString('hex')}`
 				let held: Awaited<ReturnType<typeof handle.stat>>
 				try {
 					await handle.writeFile(token)
@@ -6226,7 +6395,18 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					throw error
 				}
 
-				await handle.close()
+				// HB-755 addendum 9 (fix1703): a close
+				// failure after the token landed used to
+				// orphan the lock under this process's
+				// own live pid, wedging every later
+				// writer; the failure path unlinks the
+				// lock like the write failure above.
+				try {
+					await handle.close()
+				} catch (error) {
+					await unlink(lockPath).catch(() => undefined)
+					throw error
+				}
 				const releasePath = `${lockPath}.release-${this.instanceId}-${randomBytes(6).toString('hex')}`
 				return async (): Promise<void> => {
 					// Release only what is still ours: if the lock
@@ -6294,13 +6474,22 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 			// until its own acquire deadline. Age-stealing
 			// applies only to a dead pid or an unreadable
 			// token (no live holder can be proven behind
-			// either).
-			const holderPid = info === undefined ? undefined : await readLockHolderPid(lockPath)
-			const holderLive = holderPid !== undefined && isPidAlive(holderPid)
+			// either). Addendum 9 bounds that trust: past
+			// the absolute age bound the lock is stolen
+			// even under a live pid.
+			const holder = info === undefined ? {} : await readLockHolder(lockPath)
+			const holderLive = holder.pid !== undefined && isPidAlive(holder.pid)
+			// HB-755 addendum 9 (fix1703): past the
+			// absolute age bound the lock is stolen
+			// even when its pid is alive — the pid is
+			// reused, pid 1, or an orphan, and no
+			// legitimate hold runs that long.
+			const absoluteStale = info !== undefined && lockAbsoluteAgeExceeded(holder, info.mtimeMs)
 			if (
 				info !== undefined &&
-				!holderLive &&
-				(Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS || info.mtimeMs - Date.now() > FILE_LOCK_FUTURE_TOLERANCE_MS)
+				(absoluteStale ||
+					(!holderLive &&
+						(Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS || info.mtimeMs - Date.now() > FILE_LOCK_FUTURE_TOLERANCE_MS)))
 			) {
 				const stealPath = `${lockPath}.steal-${this.instanceId}-${randomBytes(6).toString('hex')}`
 				try {
@@ -6314,12 +6503,13 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				// holder before unlinking — a lock swapped in
 				// after the judgement (its holder live) is
 				// restored, never stolen.
-				const stolenPid = stolen === undefined ? undefined : await readLockHolderPid(stealPath)
+				const stolenHolder = stolen === undefined ? {} : await readLockHolder(stealPath)
 				if (
 					stolen !== undefined &&
 					stolen.dev === info.dev &&
 					stolen.ino === info.ino &&
-					!(stolenPid !== undefined && isPidAlive(stolenPid))
+					(lockAbsoluteAgeExceeded(stolenHolder, stolen.mtimeMs) ||
+						!(stolenHolder.pid !== undefined && isPidAlive(stolenHolder.pid)))
 				) {
 					await unlink(stealPath).catch(() => undefined)
 				} else {
@@ -6482,11 +6672,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 					// delete of an absent key used to return
 					// before the chmod below, leaving a 0644
 					// creds file world-readable indefinitely.
-					try {
-						await chmod(this.path, 0o600)
-					} catch {
-						// Permission modes are not supported on every platform.
-					}
+					await this.tightenAuthFileMode()
 
 					return
 				}
@@ -6625,11 +6811,7 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 				await unlink(tempPath).catch(() => undefined)
 			}
 		}
-		try {
-			await chmod(this.path, 0o600)
-		} catch {
-			// Permission modes are not supported on every platform.
-		}
+		await this.tightenAuthFileMode()
 
 		try {
 			const dirHandle = await open(dirname(this.path), 'r')

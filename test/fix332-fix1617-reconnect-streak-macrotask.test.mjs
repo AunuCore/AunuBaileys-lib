@@ -4,8 +4,9 @@
 // failure streak every cycle, so maxAttempts never landed and
 // the loop spun at the base delay forever. A macrotask-touched
 // cycle now earns the streak reset only past the stability
-// floor; pure-microtask cycles keep the HB-992 addendum 3 /
-// HB-985 settlement.
+// floor. HB-992 addendum 8 (fix1713) binds pure-microtask
+// cycles to the same floor: an instant cycle resets only
+// at or past it, so microtask cycles spend the budget too.
 
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
@@ -101,7 +102,13 @@ test('fix1617: macrotask connect-drop cycles spend the budget and give up', asyn
 	}
 })
 
-test('fix1617: the HB-985 microtask cycle still resets after a macrotask wait', async () => {
+test('fix1617: microtask cycles spend the budget below the stability floor (HB-992 add. 8)', async () => {
+	// HB-992 addendum 8 (fix1713): the stability floor binds
+	// pure-microtask cycles too — an instant cycle behind a
+	// macrotask wait no longer resets the streak, so the
+	// budget lands. Connected cycles still wait the base
+	// delay; the charge lands at settlement.
+	const delays = []
 	const giveUps = []
 	let built = 0
 	const manager = createReconnectManager({
@@ -111,12 +118,17 @@ test('fix1617: the HB-985 microtask cycle still resets after a macrotask wait', 
 		},
 		maxAttempts: 3,
 		onGiveUp: (code) => giveUps.push(code),
-		sleep: () => new Promise((resolve) => setImmediate(resolve))
+		sleep: (ms) => {
+			delays.push(ms)
+			return new Promise((resolve) => setImmediate(resolve))
+		}
 	})
 	try {
-			await manager.start()
-		await waitFor(() => built >= 5)
-		assert.deepEqual(giveUps, [], 'connected microtask cycles do not spend the budget (HB-985)')
+		await manager.start()
+		await waitFor(() => giveUps.length >= 1)
+		assert.deepEqual(giveUps, [500], 'the budget lands instead of resetting every cycle')
+		assert.equal(built, 3, 'exactly maxAttempts sockets were built')
+		assert.deepEqual(delays, [1000, 1000, 1000], 'connected cycles wait the base delay; the charge lands at settlement')
 	} finally {
 		await manager.dispose()
 	}

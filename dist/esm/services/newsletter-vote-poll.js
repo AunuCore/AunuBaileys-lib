@@ -196,7 +196,11 @@ export class NewsletterVotePoll {
             rejectUnknownVoteKeys(options, VOTE_OPTION_KEYS, 'NewsletterVotePoll options', 'newsletter-vote-invalid-options');
         }
         const now = hostRead(() => options?.now, 'newsletter-vote-invalid-options');
-        if (now !== undefined && now !== null && typeof now !== 'function') {
+        // HB-1004 addendum 386 (fix1636): typeof alone accepted
+        // a revoked callable as the clock — construction
+        // passed and every vote failed clock-failed. The
+        // slot takes the sendVote liveness verdict.
+        if (now !== undefined && now !== null && !isLiveFunction(now)) {
             fail('newsletter-vote-invalid-options', 'NewsletterVotePoll now must be a function when supplied');
         }
         this.now = now ?? Date.now;

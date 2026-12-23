@@ -28,7 +28,7 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js';
 import { copyIntrinsicBytes, sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { parseInteropJid } from './interop.js';
-import { computeMediaEncSha256, isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH } from './media.js';
+import { computeMediaEncSha256, isAllowedMediaHost, isValidMediaDirectPath, MAX_MEDIA_LOCATOR_LENGTH, normalizeServerIssuedDirectPath } from './media.js';
 import { buildMessageProto, isDigitUserAddress } from './message-proto.js';
 import { oggOpusDurationSamples } from './ogg-opus.js';
 import { buildExifChunkData, isWebPBuffer, webpCanvasSize, webpIsAnimated, writeWebpExif } from './sticker-exif.js';
@@ -576,10 +576,16 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes, med
     }
     if (directPath !== undefined) {
         // HB-1021: same locator rule as the downloader.
-        if (!isValidMediaDirectPath(directPath)) {
+        // HB-878 addendum 34 (fix1674): that rule is the
+        // server-issued domain — the plain predicate refused
+        // the auth-query locator the uploads themselves
+        // return, after both had landed. The normalised
+        // form is what the descriptor carries.
+        const normalizedDirectPath = normalizeServerIssuedDirectPath(directPath);
+        if (normalizedDirectPath === undefined) {
             return invalid(`the sound sticker upload port answered a ${what} descriptor with a malformed directPath`);
         }
-        descriptor.directPath = directPath;
+        descriptor.directPath = normalizedDirectPath;
     }
     // HB-878 addendum 10: the url is bound like every other
     // locator this tree embeds into protos, as on the plain
@@ -611,8 +617,16 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes, med
     if (!isValidMediaDirectPath(parsedUrl.pathname)) {
         return invalid(`the sound sticker upload port answered a ${what} descriptor with a url carrying no usable direct path`);
     }
-    if (descriptor.directPath !== undefined && parsedUrl.pathname !== descriptor.directPath) {
-        return invalid(`the sound sticker upload port answered a ${what} descriptor whose url path disagrees with its directPath`);
+    // HB-878 addendum 34 (fix1674): agreement reads the
+    // normalised directPath's pathname — the raw comparison
+    // could never match a query-carrying directPath.
+    if (descriptor.directPath !== undefined) {
+        const directPathname = descriptor.directPath.includes('?')
+            ? descriptor.directPath.slice(0, descriptor.directPath.indexOf('?'))
+            : descriptor.directPath;
+        if (parsedUrl.pathname !== directPathname) {
+            return invalid(`the sound sticker upload port answered a ${what} descriptor whose url path disagrees with its directPath`);
+        }
     }
     if (!isAllowedMediaHost(parsedUrl.hostname) && !(allowedUploadHosts ?? []).includes(parsedUrl.hostname)) {
         return invalid(`the sound sticker upload port answered a ${what} descriptor with a url outside the media host allowlist`);
@@ -627,7 +641,10 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes, med
     // this guard and failing in the encoder after both
     // uploads had landed.
     if (!isAllowedMediaHost(parsedUrl.hostname) && descriptor.directPath === undefined) {
-        descriptor.directPath = parsedUrl.pathname;
+        // HB-878 addendum 34 (fix1674): the derivation keeps
+        // the url's search — a pathname-only directPath
+        // loses the auth query the host demands.
+        descriptor.directPath = normalizeServerIssuedDirectPath(`${parsedUrl.pathname}${parsedUrl.search}`) ?? parsedUrl.pathname;
     }
     if (mediaKeyTimestamp !== undefined) {
         // HB-974 addendum 5: the timestamp takes the encoder's
@@ -772,32 +789,74 @@ export const buildSoundSticker = async (upload, stickerInput, audioInput, option
             return Promise.reject(error);
         }
     };
-    let uploaded;
-    try {
-        // HB-1004 addendum 167: each upload hands the port its
-        // own copy, as the plain sticker surface does — the
-        // sound hash is stamped from audioBytes before the
-        // upload, so a port mutating the live buffer made the
-        // uploaded audio disagree with its stamped hash while
-        // the build still succeeded.
-        // HB-1043 addendum 11: each upload await is
-        // time-bounded — one never-settling upload hung
-        // the pair (and the caller) forever.
-        uploaded = await Promise.all([
-            awaitPortBounded(() => startUpload(() => upload(new Uint8Array(stampedSticker), 'sticker', uploadOptionsSnapshot)), options.portTimeoutMs, 'the sound sticker upload port'),
-            awaitPortBounded(() => startUpload(() => upload(new Uint8Array(audioBytes), options.ptt === true ? 'ptt' : 'audio', uploadOptionsSnapshot)), options.portTimeoutMs, 'the sound sticker upload port')
-        ]);
+    // HB-1004 addendum 167: each upload hands the port its
+    // own copy, as the plain sticker surface does — the
+    // sound hash is stamped from audioBytes before the
+    // upload, so a port mutating the live buffer made the
+    // uploaded audio disagree with its stamped hash while
+    // the build still succeeded.
+    // HB-1043 addendum 11: each upload await is
+    // time-bounded — one never-settling upload hung
+    // the pair (and the caller) forever.
+    // HB-676 addendum 161 (fix1695): both uploads settle
+    // before either verdict is taken — Promise.all
+    // rejected on the first failure and discarded the
+    // sibling descriptor that had already landed, so a
+    // host retry re-uploaded both blobs and orphaned
+    // the first. A descriptor that landed and validates
+    // rides the failure's context (uploadedSticker /
+    // uploadedAudio, the builtSticker/packDirectPath
+    // carry), so the retry reuses it instead of
+    // uploading the same bytes again. The same carry
+    // covers a landed pair whose one descriptor fails
+    // validation.
+    const settled = await Promise.allSettled([
+        awaitPortBounded(() => startUpload(() => upload(new Uint8Array(stampedSticker), 'sticker', uploadOptionsSnapshot)), options.portTimeoutMs, 'the sound sticker upload port'),
+        awaitPortBounded(() => startUpload(() => upload(new Uint8Array(audioBytes), options.ptt === true ? 'ptt' : 'audio', uploadOptionsSnapshot)), options.portTimeoutMs, 'the sound sticker upload port')
+    ]);
+    let stickerUpload;
+    let audioUpload;
+    let stickerError;
+    let audioError;
+    if (settled[0]?.status === 'fulfilled') {
+        try {
+            stickerUpload = validateUploadedMedia(settled[0].value, 'sticker', allowedUploadHosts, stampedSticker, 'sticker');
+        }
+        catch (error) {
+            stickerError = error;
+        }
     }
-    catch (error) {
-        if (isKernelError(error) && error.code === 'service/sound-sticker-port-timeout') {
-            throw error;
+    else {
+        stickerError = settled[0]?.status === 'rejected' ? settled[0].reason : undefined;
+    }
+    if (settled[1]?.status === 'fulfilled') {
+        try {
+            audioUpload = validateUploadedMedia(settled[1].value, 'audio', allowedUploadHosts, audioBytes, options.ptt === true ? 'ptt' : 'audio');
+        }
+        catch (error) {
+            audioError = error;
+        }
+    }
+    else {
+        audioError = settled[1]?.status === 'rejected' ? settled[1].reason : undefined;
+    }
+    if (stickerUpload === undefined || audioUpload === undefined) {
+        const carry = {
+            ...(stickerUpload !== undefined ? { uploadedSticker: stickerUpload } : {}),
+            ...(audioUpload !== undefined ? { uploadedAudio: audioUpload } : {})
+        };
+        const primary = stickerError ?? audioError;
+        if (isKernelError(primary) && primary.code === 'service/sound-sticker-port-timeout') {
+            throw new KernelError(primary.code, primary.message, { ...primary.context, ...carry });
+        }
+        if (isKernelError(primary)) {
+            throw new KernelError(primary.code, primary.message, { ...primary.context, ...carry });
         }
         return fail('sound-sticker-upload-failed', 'the sound sticker upload port failed', {
-            reason: safeErrorMessage(error)
+            reason: safeErrorMessage(primary),
+            ...carry
         });
     }
-    const stickerUpload = validateUploadedMedia(uploaded[0], 'sticker', allowedUploadHosts, stampedSticker, 'sticker');
-    const audioUpload = validateUploadedMedia(uploaded[1], 'audio', allowedUploadHosts, audioBytes, options.ptt === true ? 'ptt' : 'audio');
     const sticker = {
         url: stickerUpload.url,
         mimetype: 'image/webp',

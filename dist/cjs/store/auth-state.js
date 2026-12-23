@@ -17,6 +17,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.useObjectStorageAuthState = exports.InMemoryObjectStorageClient = exports.ObjectStorageKeyValueStore = exports.useRedisAuthState = exports.RedisKeyValueStore = exports.useMongoAuthState = exports.MongoKeyValueStore = exports.usePostgresAuthState = exports.useMysqlAuthState = exports.useSqliteAuthState = exports.SqlKeyValueStore = exports.makeNodeSqliteClient = exports.useSingleFileAuthState = exports.SingleFileKeyValueStore = exports.makeAuthStateFromStore = exports.MemoryAuthKeyValueStore = exports.DEFAULT_BACKEND_TIMEOUT_MS = void 0;
 const node_crypto_1 = require("node:crypto");
+const node_fs_1 = require("node:fs");
 const promises_1 = require("node:fs/promises");
 const node_path_1 = require("node:path");
 const errors_js_1 = require("../kernel/errors.js");
@@ -296,6 +297,19 @@ const callBackend = async (operation, invoke, timeoutMs = exports.DEFAULT_BACKEN
             clearTimeout(timer);
         }
     }
+};
+// HB-1043 addendum 52: a multi-step backend walk (a document
+// cursor, a SCAN cursor) runs under ONE absolute deadline from
+// the walk's start — each step spends only what remains, the
+// addendum-40 funnel pattern. Per-step bounds alone let a
+// slow-drip server hold a walk for steps × latency with no
+// total bound.
+const walkStepTimeoutMs = (deadlineMs, operation, timeoutMs) => {
+    const remainingMs = deadlineMs - performance.now();
+    if (!(remainingMs > 0)) {
+        fail('backend-failed', `the auth-state backend ${operation} walk did not settle within ${timeoutMs}ms`, { operation, timeoutMs });
+    }
+    return Math.max(1, Math.min(Math.ceil(remainingMs), MAX_BACKEND_TIMER_MS));
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && probeIsArray(value) === false;
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -2035,6 +2049,48 @@ const checkOptionsShape = (options, extraKeys = []) => {
     }
 };
 const sharedChainsByBackend = new WeakMap();
+/**
+ * HB-1043 addendum 50: the shared chains live on the
+ * backend object itself, under a global-registry
+ * symbol — the WeakMap alone is per module copy, so
+ * an ESM instance and a CJS instance over one backend
+ * each kept their own epoch/clearDepth and a save
+ * from one copy landed after the other copy's
+ * clearAll, resurrecting cleared records. Symbol.for
+ * is shared across the dual copies in one realm, so
+ * both copies find the one registry. A backend that
+ * refuses the property (frozen, hostile) falls back
+ * to the per-copy WeakMap — its cross-copy
+ * coordination degrades to the pre-addendum shape,
+ * never to a raw throw.
+ */
+const SHARED_CHAINS_SYMBOL = Symbol.for('aunucore.auth-state.shared-chains.v1');
+// HB-975 addendum 93 (fix1700): the shared-chains object
+// is the identity two sibling auth states over one
+// backend and namespace have in common, so each
+// sub-store exposes it under this key for the migration
+// latch to claim. Symbol.for keeps the identity one
+// across the dual ESM/CJS copies, like the registry.
+const MIGRATION_BACKEND_IDENTITY_SYMBOL = Symbol.for('aunucore.migration.backendIdentity');
+const sharedChainsRegistryFor = (store) => {
+    try {
+        const existing = store[SHARED_CHAINS_SYMBOL];
+        if (existing instanceof Map) {
+            return existing;
+        }
+        const registry = new Map();
+        Object.defineProperty(store, SHARED_CHAINS_SYMBOL, { value: registry, configurable: true });
+        return registry;
+    }
+    catch {
+        let byNamespace = sharedChainsByBackend.get(store);
+        if (byNamespace === undefined) {
+            byNamespace = new Map();
+            sharedChainsByBackend.set(store, byNamespace);
+        }
+        return byNamespace;
+    }
+};
 const sharedChainsFor = (store, namespace) => {
     // fix1277 (HB-1004 addendum 340): a primitive store
     // (null, a string, a number from an unfilled config
@@ -2044,11 +2100,7 @@ const sharedChainsFor = (store, namespace) => {
     if ((typeof store !== 'object' || store === null) && typeof store !== 'function') {
         throw new errors_js_1.ConfigError('invalid-auth-store', 'makeAuthStateFromStore needs an AuthKeyValueStore with get/set/delete/list methods');
     }
-    let byNamespace = sharedChainsByBackend.get(store);
-    if (byNamespace === undefined) {
-        byNamespace = new Map();
-        sharedChainsByBackend.set(store, byNamespace);
-    }
+    const byNamespace = sharedChainsRegistryFor(store);
     let shared = byNamespace.get(namespace);
     if (shared === undefined) {
         let releaseDrain = () => { };
@@ -2073,31 +2125,53 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
     checkOptionsShape(options, extraOptionKeys);
     const namespace = resolveNamespace(options);
     const sharedChains = sharedChainsFor(store, namespace);
-    const storeMethods = checkStoreShape(store, resolveBackendTimeoutMs(options), sharedChains);
-    // HB-1043 addendum 42 (fix1246): onEvict is validated
-    // BEFORE the instance count rises — a construction that
-    // threw after the increment leaked the count forever, so
-    // dispose never reached zero and the drain latch never
-    // released for the epoch.
-    // HB-1004 add. 22: read onEvict once; validating one read and
-    // storing a later read let a getter swap the hook for a
-    // non-function whose throw was swallowed at notify time, so
-    // evictions were counted but never delivered.
-    // HB-1004 addendum 125: a throwing onEvict getter is the
-    // invalid-eviction-hook verdict, never a raw escape.
+    // HB-1043 addendum 56 (fix1704): a construction that
+    // throws before the instance count rises releases the
+    // registry entry it created, like dispose does at
+    // zero — otherwise the failed namespace leaks its
+    // chains object on the backend forever.
+    let storeMethods;
     let onEvict;
     try {
-        onEvict = options.onEvict;
+        storeMethods = checkStoreShape(store, resolveBackendTimeoutMs(options), sharedChains);
+        // HB-1043 addendum 42 (fix1246): onEvict is validated
+        // BEFORE the instance count rises — a construction that
+        // threw after the increment leaked the count forever, so
+        // dispose never reached zero and the drain latch never
+        // released for the epoch.
+        // HB-1004 add. 22: read onEvict once; validating one read and
+        // storing a later read let a getter swap the hook for a
+        // non-function whose throw was swallowed at notify time, so
+        // evictions were counted but never delivered.
+        // HB-1004 addendum 125: a throwing onEvict getter is the
+        // invalid-eviction-hook verdict, never a raw escape.
+        try {
+            onEvict = options.onEvict;
+        }
+        catch {
+            throw new errors_js_1.ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict could not be read');
+        }
+        // HB-1004 addendum 215: the verdict probes liveness — a
+        // revoked callable Proxy hook was accepted here and every
+        // eviction notice then vanished into its throw at notify
+        // time, counted but never delivered.
+        if (onEvict !== undefined && !isLiveFunction(onEvict)) {
+            throw new errors_js_1.ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict });
+        }
     }
-    catch {
-        throw new errors_js_1.ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict could not be read');
-    }
-    // HB-1004 addendum 215: the verdict probes liveness — a
-    // revoked callable Proxy hook was accepted here and every
-    // eviction notice then vanished into its throw at notify
-    // time, counted but never delivered.
-    if (onEvict !== undefined && !isLiveFunction(onEvict)) {
-        throw new errors_js_1.ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict });
+    catch (error) {
+        if (sharedChains.instances === 0) {
+            try {
+                const byNamespace = sharedChainsRegistryFor(store);
+                if (byNamespace.get(namespace) === sharedChains) {
+                    byNamespace.delete(namespace);
+                }
+            }
+            catch {
+                // The construction verdict below stands.
+            }
+        }
+        throw error;
     }
     sharedChains.instances += 1;
     if (sharedChains.instances === 1) {
@@ -2224,10 +2298,19 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
     };
     const get = async (inner) => {
         assertOpen();
+        // HB-1015 addendum 43: the latch is re-judged
+        // after the backend settles — a load issued
+        // before dispose() used to resolve its value
+        // into a torn-down auth state, where a load
+        // issued after dispose refuses closed. The
+        // value a disposed store answers is the closed
+        // verdict either way.
+        const text = await storeMethods.get(key(inner));
+        assertOpen();
         // HB-1015: validate the backend's answer here, the one
         // funnel every load path shares, so a non-string value can
         // never leak out typed as a stored string.
-        return checkBackendValue(await storeMethods.get(key(inner)), 'a stored value');
+        return checkBackendValue(text, 'a stored value');
     };
     const set = async (inner, value) => {
         assertOpen();
@@ -2244,7 +2327,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // backend volunteered cannot refuse the list — but a key
         // that IS ours and past the cap (or NUL-bearing) is a
         // corrupt record, never a verbatim peer address.
-        const full = snapshotBackendKeys(await storeMethods.list(key(innerPrefix)), 'a backend key list');
+        const listed = await storeMethods.list(key(innerPrefix));
+        // HB-1015 addendum 43: a listing issued before
+        // dispose() answers the closed verdict, not
+        // its keys (see get).
+        assertOpen();
+        const full = snapshotBackendKeys(listed, 'a backend key list');
         return assertBackendKeyCaps(full.filter((entry) => entry.startsWith(key(innerPrefix))), 'a backend key list');
     };
     /**
@@ -2279,9 +2367,14 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // the plain list() refused at 50.001 keys and the
         // trim died with it on SQL/Mongo/Redis.
         if (storeMethods.listForTrim !== undefined) {
-            return validateTrimListing(await storeMethods.listForTrim(fullPrefix, acceptFull), 'a backend key list', acceptFull);
+            const trimListing = await storeMethods.listForTrim(fullPrefix, acceptFull);
+            // HB-1015 addendum 43: see get.
+            assertOpen();
+            return validateTrimListing(trimListing, 'a backend key list', acceptFull);
         }
-        return snapshotBackendKeysBounded(await storeMethods.list(fullPrefix), 'a backend key list', acceptFull);
+        const listed = await storeMethods.list(fullPrefix);
+        assertOpen();
+        return snapshotBackendKeysBounded(listed, 'a backend key list', acceptFull);
     };
     /**
      * HB-1015 addendum 21: the enumeration listing. The strict
@@ -2319,7 +2412,10 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // veto (see snapshotBackendKeysForEnumeration).
         assertOpen();
         const fullPrefix = key(innerPrefix);
-        return snapshotBackendKeysForEnumeration(await storeMethods.list(fullPrefix), 'a backend key list', (entry) => entry.startsWith(fullPrefix) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry));
+        const listed = await storeMethods.list(fullPrefix);
+        // HB-1015 addendum 43: see get.
+        assertOpen();
+        return snapshotBackendKeysForEnumeration(listed, 'a backend key list', (entry) => entry.startsWith(fullPrefix) && entry.length <= MAX_KEY_LENGTH && !KEY_FORBIDDEN_CHARS.test(entry));
     };
     // Collection caps for the signal collections (HB-613), identical
     // to the in-memory store's budgets in src/signal/memory-store.ts:
@@ -2853,47 +2949,72 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             });
         },
         async clear() {
-            // fix1282 (HB-732 addendum 6): both deletes
-            // are attempted and failures reported after,
-            // clearAll's discipline — a window delete
-            // failing behind a landed creds delete used
-            // to leave the old identity's spent pairing
-            // budget stored for the next identity, and a
-            // creds delete failing first hid the window
-            // state entirely.
-            let firstFailure;
-            let failureCount = 0;
-            const noteFailure = (err) => {
-                failureCount += 1;
-                if (firstFailure === undefined)
-                    firstFailure = err;
-            };
+            assertOpen();
+            // HB-1043 addendum 49: the clear takes
+            // clearAll's epoch discipline — the two
+            // deletes used to ride their own chains with
+            // no generation bump, so a creds save issued
+            // after the creds delete landed (while the
+            // window delete was still in flight) chained
+            // onto a settled tail and survived the clear
+            // it was issued inside. Bumping the epoch and
+            // raising the sweep depth in one synchronous
+            // step refuses every queued or mid-sweep save
+            // structured; the tails are waited out so an
+            // in-flight save lands BEFORE the deletes,
+            // never after them.
+            sharedChains.epoch += 1;
+            sharedChains.clearDepth += 1;
             try {
-                await serializeCollection('creds', async () => {
-                    await del('creds');
-                });
+                await Promise.all([collectionTails.get('creds') ?? Promise.resolve(), collectionTails.get('pairing-window') ?? Promise.resolve()]);
+                assertOpen();
+                // fix1282 (HB-732 addendum 6): both deletes
+                // are attempted and failures reported after,
+                // clearAll's discipline — a window delete
+                // failing behind a landed creds delete used
+                // to leave the old identity's spent pairing
+                // budget stored for the next identity, and a
+                // creds delete failing first hid the window
+                // state entirely.
+                let firstFailure;
+                let failureCount = 0;
+                const noteFailure = (err) => {
+                    failureCount += 1;
+                    if (firstFailure === undefined)
+                        firstFailure = err;
+                };
+                try {
+                    await storeMethods.delete(key('creds'));
+                }
+                catch (err) {
+                    noteFailure(err);
+                }
+                // HB-732 addendum 5: the pairing budget is per
+                // creds identity — clearing the credentials
+                // clears the window with them, or the next
+                // identity paired on this store inherits a
+                // spent budget and starts in `failed`.
+                // clearAll already removed both; clear()
+                // now matches.
+                try {
+                    await storeMethods.delete(key('pairing-window'));
+                }
+                catch (err) {
+                    noteFailure(err);
+                }
+                // HB-1043 addendum 49: a delete that lost
+                // its timeout race must not land after
+                // the clear reopens the chains and delete
+                // a post-clear save (clearAll's drain).
+                await storeMethods.drainWrites();
+                if (failureCount > 0) {
+                    throw firstFailure;
+                }
             }
-            catch (err) {
-                noteFailure(err);
-            }
-            // HB-732 addendum 5: the pairing budget is per
-            // creds identity — clearing the credentials
-            // clears the window with them (on its own
-            // chain, preserving issue order against window
-            // saves), or the next identity paired on this
-            // store inherits a spent budget and starts in
-            // `failed`. clearAll already removed both;
-            // clear() now matches.
-            try {
-                await serializeCollection('pairing-window', async () => {
-                    await del('pairing-window');
-                });
-            }
-            catch (err) {
-                noteFailure(err);
-            }
-            if (failureCount > 0) {
-                throw firstFailure;
+            finally {
+                await storeMethods.drainWrites();
+                sharedChains.clearDepth -= 1;
+                sharedChains.epoch += 1;
             }
         },
         async loadPairingWindow() {
@@ -2913,11 +3034,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             // attempts count past the written cap and a
             // fractional or astronomical window start are
             // corrupt records, not a spent budget.
-            // HB-732 addenda 3/4: the two fields cohere or the
-            // record is corrupt — attempts spent without a
-            // window start, or a window start with no attempts,
-            // is a shape no writer produces (the cleared state
-            // is {0, 0}).
+            // HB-732 addendum 4: a window start with no
+            // attempts is a shape no writer produces (the
+            // cleared state is {0, 0}). HB-907 addendum 5:
+            // attempts beside a zero start are a window
+            // that began at the epoch (a clock reading
+            // exactly 0 stamps it) and load as one.
             if (typeof attempts !== 'number' ||
                 !Number.isSafeInteger(attempts) ||
                 attempts < 0 ||
@@ -2926,7 +3048,6 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 !Number.isSafeInteger(windowStartedAt) ||
                 windowStartedAt < 0 ||
                 windowStartedAt > MAX_EPOCH_MS ||
-                (attempts > 0 && windowStartedAt === 0) ||
                 (attempts === 0 && windowStartedAt > 0) ||
                 // HB-907 addendum 3: the load domain mirrors
                 // the save domain — a far-future start is a
@@ -2973,16 +3094,17 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 !Number.isSafeInteger(windowStartedAt) ||
                 windowStartedAt < 0 ||
                 windowStartedAt > MAX_EPOCH_MS ||
-                // HB-732 addenda 3/4: the fields cohere or the
-                // save refuses — attempts without a window start
-                // (addendum 3) and a window start without
-                // attempts (addendum 4) both exempted themselves
-                // from the monotonic guard below (its stale check
-                // keys on a non-zero start and a lower count),
-                // overwrote a live spent window, and refunded
-                // the pairing budget. The cleared state {0, 0}
-                // is the one zero-start shape that stays legal.
-                (attempts > 0 && windowStartedAt === 0) ||
+                // HB-732 addendum 4: a window start without
+                // attempts exempts itself from the monotonic
+                // guard below, overwrites a live spent
+                // window, and refunds the pairing budget —
+                // that mirror shape stays refused. HB-907
+                // addendum 5: attempts beside a zero start
+                // are an epoch-start window (a clock reading
+                // exactly 0 stamps it); the guard below
+                // judges the epoch start as the oldest real
+                // start, so the refund stays guarded. The
+                // cleared state is {0, 0}.
                 (attempts === 0 && windowStartedAt > 0) ||
                 // HB-907 addendum 1: refuse a far-future start at the
                 // boundary — accepted, it poisoned the monotonic guard
@@ -3010,7 +3132,10 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 // its attempt count is lower. The cleared state
                 // (windowStartedAt 0, written by reset/validation) is never
                 // stale: it carries no window to be older than.
-                if (snapshot.windowStartedAt !== 0) {
+                // HB-907 addendum 5: only the cleared state
+                // {0, 0} is never stale — an epoch-start
+                // window is the oldest real start.
+                if (!(snapshot.attempts === 0 && snapshot.windowStartedAt === 0)) {
                     const currentText = await get('pairing-window');
                     if (currentText !== undefined) {
                         let current;
@@ -3031,12 +3156,13 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                                 Number.isSafeInteger(startedAt) &&
                                 startedAt >= 0 &&
                                 startedAt <= MAX_EPOCH_MS &&
-                                // HB-732 addenda 3/4: an incoherent
-                                // stored shape is corrupt like a
-                                // far-future one — leaving `current`
-                                // absent lets the coherent save land
-                                // and overwrite it.
-                                !(currentAttempts > 0 && startedAt === 0) &&
+                                // HB-732 addendum 4: a start-without-
+                                // attempts stored shape is corrupt
+                                // like a far-future one — leaving
+                                // `current` absent lets the coherent
+                                // save land and overwrite it. An
+                                // epoch-start window ({attempts > 0,
+                                // 0}) is coherent (HB-907 addendum 5).
                                 !(currentAttempts === 0 && startedAt > 0) &&
                                 !(0, creds_js_1.isFarFuturePairingWindowStart)(startedAt)) {
                                 current = { attempts: currentAttempts, windowStartedAt: startedAt };
@@ -3049,7 +3175,7 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                             current = undefined;
                         }
                         if (current !== undefined &&
-                            current.windowStartedAt !== 0 &&
+                            !(current.attempts === 0 && current.windowStartedAt === 0) &&
                             (snapshot.windowStartedAt < current.windowStartedAt || (snapshot.windowStartedAt === current.windowStartedAt && snapshot.attempts < current.attempts))) {
                             return;
                         }
@@ -3410,6 +3536,19 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                     fail('corrupt-record', 'a stored session record must hold a non-empty _sessions map of session records');
                 }
                 (0, signal_store_js_1.assertSerializedSessionConsistent)(parsedSession, (reason) => fail('corrupt-record', reason));
+                // HB-1046 addendum 8: refresh the session's
+                // write-order recency on every load hit, like
+                // every sibling capped collection. Sessions
+                // were exempted on the premise that saves ride
+                // every operation, but failed/duplicate
+                // decrypts and provider snapshot reads load a
+                // session without saving it — a load-hot,
+                // save-cold peer aged at its last save (or the
+                // baseline) and was the first eviction victim
+                // past the cap.
+                const fullKey = key(`session:${validAddress}`);
+                stampWriteOrder('session:', fullKey, MAX_ADAPTER_SESSIONS);
+                baselineByCollection.get('session:')?.delete(fullKey);
             }
             return text;
         },
@@ -3667,13 +3806,25 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // chat-clear purge. The value is the canonical base64
         // of the 32-byte secret, decoded under the same
         // canonical discipline as every other slot.
-        async saveMessageSecret(chatId, messageId, secret) {
+        // HB-795 addendum 107: a save may carry the secret's
+        // expiry — it rides as a `<expiresAtMs>.` prefix on
+        // the value ('.' is outside the base64 alphabet, so
+        // pre-expiry records stay readable verbatim), and
+        // the load enforces it like the memory store.
+        async saveMessageSecret(chatId, messageId, secret, expiresAtMs) {
             const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:');
             const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:');
             if (validChatId.includes(':') || validMessageId.includes(':')) {
                 fail('invalid-id', 'message-secret chat and message ids must not contain ":"');
             }
-            const encoded = encodeB64(reqKeyBytes(secret, 'message secret', 32));
+            // HB-795 addendum 107 + HB-974 addendum 82: the
+            // expiry takes the full epoch-ms domain at this
+            // boundary too, ceiling included.
+            if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS)) {
+                fail('invalid-record', 'message secret expiresAtMs must be a positive epoch-millisecond integer within the epoch-ms domain when present');
+            }
+            const encodedSecret = encodeB64(reqKeyBytes(secret, 'message secret', 32));
+            const encoded = expiresAtMs === undefined ? encodedSecret : `${expiresAtMs}.${encodedSecret}`;
             const inner = `message-secret:${validChatId}:${validMessageId}`;
             await serializeCollection('message-secret:', async (rescueOrigin) => {
                 await setWithCeilingTrimRetry(inner, encoded, () => enforceCap('message-secret:', MAX_ADAPTER_MESSAGE_SECRETS, false, 'messageSecret', key(inner), encoded, rescueOrigin));
@@ -3686,15 +3837,64 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             if (validChatId.includes(':') || validMessageId.includes(':')) {
                 fail('invalid-id', 'message-secret chat and message ids must not contain ":"');
             }
-            const text = await get(`message-secret:${validChatId}:${validMessageId}`);
+            const inner = `message-secret:${validChatId}:${validMessageId}`;
+            const text = await get(inner);
             if (text === undefined) {
                 return undefined;
             }
-            const bytes = decodeB64(text, 'message secret');
-            if (bytes.length !== 32) {
-                fail('corrupt-record', 'a stored message secret is not 32 bytes');
+            // HB-795 addendum 107: split the optional expiry
+            // prefix and enforce it — an expired secret is
+            // dropped and answered undefined, never handed
+            // back past the surface it protects. A malformed
+            // prefix is corruption, like any other slot.
+            const judgeSecretText = (value) => {
+                let encodedSecret = value;
+                const separator = value.indexOf('.');
+                if (separator !== -1) {
+                    const stampText = value.slice(0, separator);
+                    encodedSecret = value.slice(separator + 1);
+                    const expiresAtMs = /^(0|[1-9][0-9]*)$/.test(stampText) ? Number(stampText) : Number.NaN;
+                    if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > MAX_EPOCH_MS) {
+                        fail('corrupt-record', 'a stored message secret carries an expiry outside the epoch-ms domain');
+                    }
+                    if (Date.now() >= expiresAtMs) {
+                        return { expired: true };
+                    }
+                }
+                const bytes = decodeB64(encodedSecret, 'message secret');
+                if (bytes.length !== 32) {
+                    fail('corrupt-record', 'a stored message secret is not 32 bytes');
+                }
+                return { expired: false, bytes: new Uint8Array(bytes) };
+            };
+            const verdict = judgeSecretText(text);
+            if (!verdict.expired) {
+                return verdict.bytes;
             }
-            return new Uint8Array(bytes);
+            // HB-795 addendum 119: the expiry verdict above
+            // was read OUTSIDE the collection chain, so a
+            // fresh save for this id landing between that
+            // read and the queued delete was deleted by the
+            // stale record's verdict — the save resolved
+            // stored, the next load answered undefined, and
+            // the edit/revoke evidence was silently lost.
+            // The delete task re-reads the current record
+            // inside the chain (the pairing-window /
+            // high-water discipline) and drops it only
+            // while it is still expired; a fresh record is
+            // kept and its bytes are the answer.
+            return serializeCollection('message-secret:', async () => {
+                const current = await get(inner);
+                if (current === undefined) {
+                    return undefined;
+                }
+                const currentVerdict = judgeSecretText(current);
+                if (!currentVerdict.expired) {
+                    return currentVerdict.bytes;
+                }
+                await del(inner);
+                return undefined;
+            });
         },
         async removeMessageSecret(chatId, messageId) {
             const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:');
@@ -3712,6 +3912,14 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // current slots only; the `peer-previous:` fallback
         // prefix is its own type.
         async listIds(type) {
+            // HB-1015 addendum 44: the dispose latch is
+            // judged before the type verdict — an
+            // unrecognised type used to fall through the
+            // switch and answer undefined silently, even
+            // on a disposed adapter whose valid types
+            // refuse closed. An unknown type is a
+            // structured refusal, never an empty answer.
+            assertOpen();
             const enumerateSuffixes = async (innerPrefix, what) => {
                 const keys = await listInnerForEnumeration(innerPrefix);
                 const suffixes = [];
@@ -3757,6 +3965,8 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                     return (await enumerateSuffixes('sender-key:', 'a sender-key state key')).filter((stateKey) => stateKey.startsWith('peer-previous:'));
                 case 'message-secret':
                     return enumerateSuffixes('message-secret:', 'a message-secret id');
+                default:
+                    return fail('invalid-key-type', 'a signal store key type must be one of pre-key, signed-pre-key, session, peer-identity, sender-key, sender-key-previous, message-secret');
             }
         },
         async loadSenderKeyState(stateKey) {
@@ -3771,7 +3981,14 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             // in-memory store's load recency — a hot slot
             // read on every group message was evicted ahead
             // of cold filler it had outlived by use.
-            stampWriteOrder('sender-key:', key(`sender-key:${validStateKey}`), MAX_ADAPTER_SENDER_KEY_STATES);
+            const fullKey = key(`sender-key:${validStateKey}`);
+            stampWriteOrder('sender-key:', fullKey, MAX_ADAPTER_SENDER_KEY_STATES);
+            // HB-695 addendum 18: drop the slot from the
+            // flooded-backend baseline like every sibling
+            // stamp site — without it, once the capped stamp
+            // map evicted this stamp the slot aged at 0 again
+            // and a hot slot was evicted ahead of cold ones.
+            baselineByCollection.get('sender-key:')?.delete(fullKey);
             return state;
         },
         async saveSenderKeyState(stateKey, state) {
@@ -4326,6 +4543,13 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             });
         }
     };
+    // HB-975 addendum 93 (fix1700): expose the shared
+    // backend identity on both sub-stores so the
+    // migration latch serializes sibling wrappers over
+    // this backend and namespace, not only identical
+    // wrapper objects.
+    Object.defineProperty(credsStore, MIGRATION_BACKEND_IDENTITY_SYMBOL, { value: sharedChains });
+    Object.defineProperty(signalStore, MIGRATION_BACKEND_IDENTITY_SYMBOL, { value: sharedChains });
     return {
         credsStore,
         signalStore,
@@ -4574,6 +4798,25 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 sharedChains.instances = Math.max(0, sharedChains.instances - 1);
                 if (sharedChains.instances === 0) {
                     storeMethods.releaseWrites();
+                    // HB-1043 addendum 56 (fix1704): the
+                    // last instance releases the registry
+                    // entry — a disposed instance cannot
+                    // write again, and a later instance
+                    // over this namespace builds fresh
+                    // chains. Without the release every
+                    // namespace ever built stayed attached
+                    // to the backend forever.
+                    try {
+                        const byNamespace = sharedChainsRegistryFor(store);
+                        if (byNamespace.get(namespace) === sharedChains) {
+                            byNamespace.delete(namespace);
+                        }
+                    }
+                    catch {
+                        // Dispose never throws; a registry
+                        // that cannot be reached keeps its
+                        // entry, the pre-fix shape.
+                    }
                 }
             }
             // HB-756: only a backend this factory created (ownsStore)
@@ -4627,6 +4870,16 @@ const FILE_LOCK_FUTURE_TOLERANCE_MS = 5_000;
 const FILE_LOCK_TIMEOUT_MS = 60_000;
 /** HB-974 addendum 13: written ceiling on the file-lock deadline (one hour). */
 const MAX_FILE_LOCK_TIMEOUT_MS = 3_600_000;
+// HB-755 addendum 9 (fix1703): the absolute age past
+// which a lock is stolen even when its token names a
+// live pid. A legitimate hold is bounded by roughly
+// twice the holder's own lock deadline (load plus
+// persist, each deadline-bounded) plus fsync, so twice
+// the maximum deadline plus slack is past every live
+// hold; past it the pid is a reused pid, pid 1, or an
+// orphan a failed close left behind, and trusting it
+// wedged every writer forever.
+const FILE_LOCK_ABSOLUTE_STEAL_MS = 2 * MAX_FILE_LOCK_TIMEOUT_MS + 300_000;
 // HB-2026-1112-14 add. 3: a temp file older than this whose writer
 // process is dead is residue of a crashed write and is swept at cold
 // load. A live write holds its temp for milliseconds, so 60 s is far
@@ -4646,24 +4899,87 @@ const isPidAlive = (pid) => {
     }
 };
 /**
+ * HB-982 addendum 198: one bounded token-file read —
+ * open non-blocking, prove a regular file from the
+ * handle, pull at most cap+1 bytes. A bare readFile on
+ * a FIFO planted at the lock path blocked forever
+ * (the acquire deadline sits after the pid read and
+ * was never reached), and a giant regular lock file
+ * was pulled whole on every retry pass. An unreadable,
+ * non-regular or over-cap token answers undefined,
+ * exactly like a token that cannot be read.
+ */
+const MAX_LOCK_TOKEN_BYTES = 256;
+const readBoundedTokenFile = async (path) => {
+    let handle;
+    try {
+        handle = await (0, promises_1.open)(path, node_fs_1.constants.O_RDONLY | node_fs_1.constants.O_NONBLOCK);
+        const info = await handle.stat();
+        if (!info.isFile() || info.size > MAX_LOCK_TOKEN_BYTES) {
+            return undefined;
+        }
+        const buffer = Buffer.alloc(MAX_LOCK_TOKEN_BYTES + 1);
+        let offset = 0;
+        while (offset <= MAX_LOCK_TOKEN_BYTES) {
+            const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+            if (bytesRead === 0) {
+                break;
+            }
+            offset += bytesRead;
+        }
+        if (offset > MAX_LOCK_TOKEN_BYTES) {
+            return undefined;
+        }
+        return buffer.toString('utf8', 0, offset);
+    }
+    catch {
+        return undefined;
+    }
+    finally {
+        await handle?.close().catch(() => undefined);
+    }
+};
+/**
  * HB-755 addendum 7: the pid named by a lock file's
  * ownership token (`<pid>:<instance>:<random>`), or
  * undefined when the token cannot be read or does not
  * carry a plausible pid. An unreadable token proves no
  * live holder; a readable one is judged by isPidAlive.
+ * HB-755 addendum 9 (fix1703): the token also carries
+ * the holder's start time (`<pid>:<instance>:<startMs>:
+ * <random>`); the steal judgement reads both, so a
+ * lock older than the absolute bound is stolen even
+ * when its pid is alive. A token in the older
+ * three-segment form carries no start time and is
+ * judged by its mtime alone.
  */
-const readLockHolderPid = async (lockPath) => {
-    const token = await (0, promises_1.readFile)(lockPath, 'utf8').catch(() => undefined);
+const readLockHolder = async (lockPath) => {
+    const token = await readBoundedTokenFile(lockPath);
     if (token === undefined) {
-        return undefined;
+        return {};
     }
     const match = /^(\d{1,10}):/.exec(token);
     if (match === null) {
-        return undefined;
+        return {};
     }
     const pid = Number(match[1]);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+        return {};
+    }
+    const segments = token.split(':');
+    const startSegment = segments.length >= 4 ? segments[2] : undefined;
+    const startedAtMs = startSegment !== undefined && /^\d{1,16}$/.test(startSegment) && Number.isSafeInteger(Number(startSegment))
+        ? Number(startSegment)
+        : undefined;
+    return startedAtMs === undefined ? { pid } : { pid, startedAtMs };
 };
+/**
+ * HB-755 addendum 9 (fix1703): whether a lock's age —
+ * from its token start time when it carries one, else
+ * its mtime — is past the absolute steal bound, so no
+ * live holder can be behind it whatever pid it names.
+ */
+const lockAbsoluteAgeExceeded = (holder, mtimeMs) => (holder.startedAtMs !== undefined ? Date.now() - holder.startedAtMs : Date.now() - mtimeMs) > FILE_LOCK_ABSOLUTE_STEAL_MS;
 const sameStamp = (a, b) => a !== undefined && b !== undefined && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 /** Whether two taken stamps describe different file states: a file present on one side and absent on the other, or two present files whose identity fields differ. */
 const stampsDiffer = (a, b) => (a === null) !== (b === null) || (a !== null && b !== null && !sameStamp(a, b));
@@ -4755,6 +5071,31 @@ class SingleFileKeyValueStore {
         }
     }
     /**
+     * HB-1036 addendum 2 (fix1702): tighten the auth
+     * file to 0600 through a no-follow handle bound to
+     * the inode at the path — a per-path chmod landed
+     * on whatever a swap had put there in between.
+     * Best-effort like every mode tightening here: a
+     * vanished file, a link, or a platform without
+     * POSIX modes leaves the mode as it is.
+     */
+    async tightenAuthFileMode() {
+        let handle;
+        try {
+            handle = await (0, promises_1.open)(this.path, node_fs_1.constants.O_RDONLY | node_fs_1.constants.O_NONBLOCK | (node_fs_1.constants.O_NOFOLLOW ?? 0));
+            const info = await handle.stat();
+            if (info.isFile() && (info.mode & 0o777) !== 0o600) {
+                await handle.chmod(0o600);
+            }
+        }
+        catch {
+            // Permission modes are not supported on every platform.
+        }
+        finally {
+            await handle?.close().catch(() => undefined);
+        }
+    }
+    /**
      * Stat the backing file: a FileStamp when it exists, null when it
      * does not, undefined when stat itself failed — in which case the
      * caller keeps trusting the cache rather than failing the
@@ -4762,11 +5103,130 @@ class SingleFileKeyValueStore {
      */
     async statStamp() {
         try {
-            const info = await (0, promises_1.stat)(this.path);
+            // HB-1036 addendum 2 (fix1702): lstat, not
+            // stat — the stamp names the node at the
+            // path itself, so a symlink swapped in
+            // changes the stamp and forces the reload
+            // whose O_NOFOLLOW read refuses it, instead
+            // of stamping the link target as if it were
+            // the auth file. For a regular file the two
+            // stamps are identical.
+            const info = await (0, promises_1.lstat)(this.path);
             return { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
         }
         catch (error) {
             return error.code === 'ENOENT' ? null : undefined;
+        }
+    }
+    /**
+     * HB-982 addendum 199: the auth file read is bounded
+     * like every sibling file read — open non-blocking,
+     * prove a regular file from the handle, pull at most
+     * the text cap + 1 byte through it. A bare readFile
+     * blocked forever on a FIFO at the auth path (stat
+     * size 0 passed the pre-check, the load deadline
+     * sits between reads and was never reached, and
+     * dispose could not free the blocked read), and a
+     * file grown past the cap after the stat pre-check
+     * was pulled whole before the post-read byte check
+     * could refuse it. The stamp is taken from the same
+     * handle, so it describes the inode actually read.
+     * Filesystem errors (ENOENT above all) propagate
+     * with their errno for the caller's miss handling; a
+     * directory keeps the transient backend-failed
+     * verdict its EISDIR always took, other non-regular
+     * nodes and an over-cap pull are corrupt-file.
+     */
+    async readAuthFileBounded() {
+        // HB-1036 addendum 2 (fix1702): the read never
+        // follows a symlink at the auth path — a planted
+        // link loaded the victim file as this store's own
+        // creds. O_NOFOLLOW refuses the link itself with
+        // ELOOP, judged corrupt-file like every other
+        // non-regular node at this path. Platforms without
+        // the flag pass 0 and keep the handle's regular-
+        // file proof below.
+        let handle;
+        try {
+            handle = await (0, promises_1.open)(this.path, node_fs_1.constants.O_RDONLY | node_fs_1.constants.O_NONBLOCK | (node_fs_1.constants.O_NOFOLLOW ?? 0));
+        }
+        catch (error) {
+            if (error.code === 'ELOOP') {
+                fail('corrupt-file', 'the single-file auth store is a symbolic link', { path: this.path });
+            }
+            throw error;
+        }
+        try {
+            const info = await handle.stat();
+            if (!info.isFile()) {
+                if (info.isDirectory()) {
+                    fail('backend-failed', `the single-file auth store could not be read: the path is a directory`, { path: this.path });
+                }
+                fail('corrupt-file', 'the single-file auth store is not a regular file', { path: this.path });
+            }
+            if (info.size > MAX_FILE_TEXT_LENGTH) {
+                fail('corrupt-file', 'the single-file auth store exceeds the file size cap', {
+                    path: this.path,
+                    length: info.size
+                });
+            }
+            const chunks = [];
+            let total = 0;
+            for (;;) {
+                const chunk = Buffer.alloc(64 * 1024);
+                const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+                if (bytesRead === 0) {
+                    break;
+                }
+                total += bytesRead;
+                if (total > MAX_FILE_TEXT_LENGTH) {
+                    fail('corrupt-file', 'the single-file auth store exceeds the file size cap', {
+                        path: this.path,
+                        length: total
+                    });
+                }
+                chunks.push(chunk.subarray(0, bytesRead));
+            }
+            // HB-1018 addendum 126 (fix1705): the decode is
+            // fatal — a lossy decode turned an invalid byte
+            // inside a JSON string into U+FFFD, loaded the
+            // mangled record, and the next save persisted
+            // it. ignoreBOM keeps a BOM as U+FEFF so the
+            // JSON verdict below stays corrupt-file, as it
+            // was under the lossy decode.
+            const text = (() => {
+                try {
+                    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+                }
+                catch {
+                    return fail('corrupt-file', 'the single-file auth store is not valid UTF-8', { path: this.path });
+                }
+            })();
+            // HB-1036 addendum 2 (fix1702): the 0600
+            // tightening runs through this handle, bound
+            // to the inode actually read — the per-path
+            // chmod after the parse landed on whatever a
+            // swap had put at the path in between. The
+            // stamp is re-taken after the tightening so it
+            // describes the tightened file (HB-646
+            // addendum 2's ordering, kept).
+            let stamp = { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+            if ((info.mode & 0o777) !== 0o600) {
+                try {
+                    await handle.chmod(0o600);
+                    const tightened = await handle.stat();
+                    stamp = { ino: tightened.ino, size: tightened.size, mtimeMs: tightened.mtimeMs, ctimeMs: tightened.ctimeMs };
+                }
+                catch {
+                    // Best-effort, like the write path: a
+                    // file that cannot be chmodded still
+                    // loads; the next write tightens it.
+                }
+            }
+            return { text, stamp };
+        }
+        finally {
+            await handle.close().catch(() => undefined);
         }
     }
     /** Record the backing file's current stamp; an unstat-able file disables freshness checks instead of failing loads. */
@@ -4846,6 +5306,10 @@ class SingleFileKeyValueStore {
             // re-establishes the stamp); only a stat that still
             // fails keeps the historical trust-the-cache fallback.
             const now = await this.statStamp();
+            // HB-631 addendum 30: a dispose landing during
+            // the stat must refuse here — the cache-hit path
+            // used to hand the map back after teardown.
+            this.assertOpen();
             if (now !== undefined) {
                 const changed = !this.stampKnown ||
                     (now === null) !== (this.fileStamp === null) ||
@@ -4871,6 +5335,9 @@ class SingleFileKeyValueStore {
             // mtime is older than TEMP_STALE_MS, so it can never
             // touch a live writer's temp.
             await this.sweepStaleTemps();
+            // HB-631 addendum 30: dispose during the sweep
+            // refuses before the read starts.
+            this.assertOpen();
             // HB-755 addendum 2: the stamp recorded for the cache
             // must describe the bytes actually read. The old shape
             // read the file first and stat-ed it afterwards
@@ -4940,15 +5407,32 @@ class SingleFileKeyValueStore {
                     });
                 }
                 let text = '';
+                let readStamp;
                 try {
-                    text = await (0, promises_1.readFile)(this.path, 'utf8');
+                    // HB-982 addendum 199: bounded handle
+                    // read (see readAuthFileBounded) — the
+                    // stamp it returns describes the inode
+                    // actually read and takes the before
+                    // side of the freshness comparison
+                    // below.
+                    const read = await this.readAuthFileBounded();
+                    text = read.text;
+                    readStamp = read.stamp;
                 }
                 catch (error) {
+                    if (isKernelError(error)) {
+                        throw error;
+                    }
                     if (error.code === 'ENOENT') {
                         const afterMiss = await this.statStamp();
                         if (afterMiss === undefined) {
+                            // HB-631 addendum 30: judge disposal
+                            // after the awaits settle, before
+                            // the cache fills or answers.
+                            this.assertOpen();
                             this.cache = new Map();
                             await this.refreshStamp();
+                            this.assertOpen();
                             return this.cache;
                         }
                         if (afterMiss !== null || (before !== undefined && before !== null)) {
@@ -4962,6 +5446,9 @@ class SingleFileKeyValueStore {
                         }
                         // Absent at both observations: the empty
                         // cache is current and is stamped as such.
+                        // HB-631 addendum 30: disposal judged
+                        // after the read/stat settles.
+                        this.assertOpen();
                         this.cache = new Map();
                         this.fileStamp = null;
                         this.stampKnown = true;
@@ -5048,30 +5535,33 @@ class SingleFileKeyValueStore {
                     }
                     entries.set(entryKey, entryValue);
                 }
-                // HB-646 addendum 2: the 0600 tightening lived
-                // only on the write path — a pre-existing
-                // creds file at 0644 (host-created, restored,
+                // HB-646 addendum 2: a pre-existing creds
+                // file at 0644 (host-created, restored,
                 // umask-born) stayed world-readable through
-                // every read-only session. Tighten on load,
-                // best-effort like the write path, before the
-                // closing stat so the recorded stamp describes
-                // the tightened file.
-                try {
-                    const info = await (0, promises_1.stat)(this.path);
-                    if ((info.mode & 0o777) !== 0o600) {
-                        await (0, promises_1.chmod)(this.path, 0o600);
-                    }
-                }
-                catch {
-                    // Best-effort, like the write path: a file
-                    // that vanished or cannot be chmodded
-                    // still loads; the next write tightens it.
-                }
+                // every read-only session when the 0600
+                // tightening lived only on the write path.
+                // The tightening now runs inside
+                // readAuthFileBounded through the read
+                // handle (HB-1036 addendum 2, fix1702), so
+                // the stamp it returns already describes
+                // the tightened inode.
                 const after = await this.statStamp();
-                if (before !== undefined && after !== undefined && stampsDiffer(before, after)) {
+                // HB-982 addendum 199: the before side is
+                // the read handle's own stamp when the
+                // bounded read produced one — it names
+                // the inode the bytes came from, where
+                // the path stat above could name a file
+                // swapped in between stat and open.
+                const beforeStamp = readStamp ?? before;
+                if (beforeStamp !== undefined && after !== undefined && stampsDiffer(beforeStamp, after)) {
                     await retryLoad();
                     continue;
                 }
+                // HB-631 addendum 30: a dispose landing during
+                // the read/parse/stat settles refuses here —
+                // the load used to fill the cache and hand
+                // creds values back after teardown.
+                this.assertOpen();
                 this.cache = entries;
                 if (after !== undefined) {
                     this.fileStamp = after;
@@ -5079,6 +5569,7 @@ class SingleFileKeyValueStore {
                 }
                 else {
                     await this.refreshStamp();
+                    this.assertOpen();
                 }
                 return entries;
             }
@@ -5154,7 +5645,11 @@ class SingleFileKeyValueStore {
                 // had been stolen unlinked the STEALER's live lock
                 // on release and reopened the clobber window the
                 // lock exists to close.
-                const token = `${process.pid}:${this.instanceId}:${(0, node_crypto_1.randomBytes)(8).toString('hex')}`;
+                // HB-755 addendum 9 (fix1703): the token
+                // carries the holder's start time so the
+                // steal judgement can bound a live pid's
+                // trust by the lock's absolute age.
+                const token = `${process.pid}:${this.instanceId}:${Date.now()}:${(0, node_crypto_1.randomBytes)(8).toString('hex')}`;
                 let held;
                 try {
                     await handle.writeFile(token);
@@ -5165,7 +5660,19 @@ class SingleFileKeyValueStore {
                     await (0, promises_1.unlink)(lockPath).catch(() => undefined);
                     throw error;
                 }
-                await handle.close();
+                // HB-755 addendum 9 (fix1703): a close
+                // failure after the token landed used to
+                // orphan the lock under this process's
+                // own live pid, wedging every later
+                // writer; the failure path unlinks the
+                // lock like the write failure above.
+                try {
+                    await handle.close();
+                }
+                catch (error) {
+                    await (0, promises_1.unlink)(lockPath).catch(() => undefined);
+                    throw error;
+                }
                 const releasePath = `${lockPath}.release-${this.instanceId}-${(0, node_crypto_1.randomBytes)(6).toString('hex')}`;
                 return async () => {
                     // Release only what is still ours: if the lock
@@ -5189,7 +5696,12 @@ class SingleFileKeyValueStore {
                         return;
                     }
                     const moved = await (0, promises_1.stat)(releasePath).catch(() => undefined);
-                    const movedToken = await (0, promises_1.readFile)(releasePath, 'utf8').catch(() => undefined);
+                    // HB-982 addendum 198: the release-token
+                    // verification reads under the same bound
+                    // as the holder read — a swapped-in FIFO
+                    // or giant file at the release path must
+                    // not hang or flood the release.
+                    const movedToken = await readBoundedTokenFile(releasePath);
                     if (moved !== undefined && moved.dev === held.dev && moved.ino === held.ino && movedToken === token) {
                         await (0, promises_1.unlink)(releasePath).catch(() => undefined);
                         return;
@@ -5226,12 +5738,21 @@ class SingleFileKeyValueStore {
             // until its own acquire deadline. Age-stealing
             // applies only to a dead pid or an unreadable
             // token (no live holder can be proven behind
-            // either).
-            const holderPid = info === undefined ? undefined : await readLockHolderPid(lockPath);
-            const holderLive = holderPid !== undefined && isPidAlive(holderPid);
+            // either). Addendum 9 bounds that trust: past
+            // the absolute age bound the lock is stolen
+            // even under a live pid.
+            const holder = info === undefined ? {} : await readLockHolder(lockPath);
+            const holderLive = holder.pid !== undefined && isPidAlive(holder.pid);
+            // HB-755 addendum 9 (fix1703): past the
+            // absolute age bound the lock is stolen
+            // even when its pid is alive — the pid is
+            // reused, pid 1, or an orphan, and no
+            // legitimate hold runs that long.
+            const absoluteStale = info !== undefined && lockAbsoluteAgeExceeded(holder, info.mtimeMs);
             if (info !== undefined &&
-                !holderLive &&
-                (Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS || info.mtimeMs - Date.now() > FILE_LOCK_FUTURE_TOLERANCE_MS)) {
+                (absoluteStale ||
+                    (!holderLive &&
+                        (Date.now() - info.mtimeMs > FILE_LOCK_STALE_MS || info.mtimeMs - Date.now() > FILE_LOCK_FUTURE_TOLERANCE_MS)))) {
                 const stealPath = `${lockPath}.steal-${this.instanceId}-${(0, node_crypto_1.randomBytes)(6).toString('hex')}`;
                 try {
                     await (0, promises_1.rename)(lockPath, stealPath);
@@ -5244,11 +5765,12 @@ class SingleFileKeyValueStore {
                 // holder before unlinking — a lock swapped in
                 // after the judgement (its holder live) is
                 // restored, never stolen.
-                const stolenPid = stolen === undefined ? undefined : await readLockHolderPid(stealPath);
+                const stolenHolder = stolen === undefined ? {} : await readLockHolder(stealPath);
                 if (stolen !== undefined &&
                     stolen.dev === info.dev &&
                     stolen.ino === info.ino &&
-                    !(stolenPid !== undefined && isPidAlive(stolenPid))) {
+                    (lockAbsoluteAgeExceeded(stolenHolder, stolen.mtimeMs) ||
+                        !(stolenHolder.pid !== undefined && isPidAlive(stolenHolder.pid)))) {
                     await (0, promises_1.unlink)(stealPath).catch(() => undefined);
                 }
                 else {
@@ -5401,12 +5923,7 @@ class SingleFileKeyValueStore {
                     // delete of an absent key used to return
                     // before the chmod below, leaving a 0644
                     // creds file world-readable indefinitely.
-                    try {
-                        await (0, promises_1.chmod)(this.path, 0o600);
-                    }
-                    catch {
-                        // Permission modes are not supported on every platform.
-                    }
+                    await this.tightenAuthFileMode();
                     return;
                 }
                 // HB-1008 addendum 1: the aggregate caps bind at
@@ -5534,12 +6051,7 @@ class SingleFileKeyValueStore {
                 await (0, promises_1.unlink)(tempPath).catch(() => undefined);
             }
         }
-        try {
-            await (0, promises_1.chmod)(this.path, 0o600);
-        }
-        catch {
-            // Permission modes are not supported on every platform.
-        }
+        await this.tightenAuthFileMode();
         try {
             const dirHandle = await (0, promises_1.open)((0, node_path_1.dirname)(this.path), 'r');
             try {
@@ -6537,10 +7049,21 @@ class MongoKeyValueStore {
             }
             keys.push(docId);
         };
-        if (typeof next === 'function') {
+        // HB-1043 addendum 52: one absolute deadline for the
+        // whole cursor walk — each step spends only what
+        // remains of it.
+        const walkDeadlineMs = performance.now() + this.backendTimeoutMs;
+        // HB-1004 addendum 389: the cursor's `next` slot
+        // selects the walk strategy, so it is judged by
+        // liveness — a revoked callable answering
+        // 'function' used to take the cursor path, fail
+        // the whole enumeration backend-failed on its
+        // first call, and never reach the healthy
+        // toArray fallback on the same cursor.
+        if (isLiveFunction(next)) {
             try {
                 for (;;) {
-                    const doc = await callBackend('find', () => next.call(cursor), this.backendTimeoutMs);
+                    const doc = await callBackend('find', () => next.call(cursor), walkStepTimeoutMs(walkDeadlineMs, 'find', this.backendTimeoutMs));
                     if (doc === null) {
                         break;
                     }
@@ -6686,10 +7209,16 @@ class MongoKeyValueStore {
             }
             return true;
         };
-        if (typeof next === 'function') {
+        // HB-1043 addendum 52: one absolute deadline for the
+        // whole cursor walk (see list()).
+        const walkDeadlineMs = performance.now() + this.backendTimeoutMs;
+        // HB-1004 addendum 389: liveness-judged strategy
+        // slot, as in list() — a dead `next` takes the
+        // toArray walk so the trim listing still runs.
+        if (isLiveFunction(next)) {
             try {
                 for (;;) {
-                    const doc = await callBackend('find', () => next.call(cursor), this.backendTimeoutMs);
+                    const doc = await callBackend('find', () => next.call(cursor), walkStepTimeoutMs(walkDeadlineMs, 'find', this.backendTimeoutMs));
                     if (doc === null || !judgeDoc(doc)) {
                         break;
                     }
@@ -6769,6 +7298,11 @@ class RedisKeyValueStore {
     delCommand;
     keysCommand;
     scanCommand;
+    // HB-1043 addendum 52: the raw scan + bound, so a SCAN
+    // walk can spend one absolute deadline across its steps
+    // instead of a fresh full bound per batch.
+    scanRaw;
+    backendTimeoutMs;
     keyPrefix;
     /** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
     writeTracker = { pending: new Set() };
@@ -6806,7 +7340,15 @@ class RedisKeyValueStore {
         // HB-982 addendum 110: scan is optional, but a present
         // non-function scan is a config mistake, not a request
         // for the KEYS fallback (the HB-975 addendum 27 rule).
-        if (scan !== undefined && typeof scan !== 'function') {
+        // HB-1004 addendum 388: presence is judged by
+        // liveness, not typeof alone — scan's presence
+        // SELECTS the enumeration strategy (SCAN replaces
+        // KEYS), so a revoked callable that answers
+        // 'function' yet throws on every call used to pass
+        // construction and fail every list() forever while
+        // the healthy keys path was never tried again. A
+        // present-but-dead scan is the same config mistake.
+        if (scan !== undefined && !isLiveFunction(scan)) {
             throw new errors_js_1.ConfigError('invalid-redis-client', 'useRedisAuthState needs RedisAuthClient.scan to be a function when present');
         }
         // HB-1018 addendum 40: a lone surrogate cannot ride in
@@ -6825,7 +7367,15 @@ class RedisKeyValueStore {
         this.keysCommand = (pattern) => callBackend('keys', () => keys.call(client, pattern), backendTimeoutMs);
         this.scanCommand =
             typeof scan === 'function' ? (cursor, pattern, count) => callBackend('scan', () => scan.call(client, cursor, pattern, count), backendTimeoutMs) : undefined;
+        this.scanRaw = typeof scan === 'function' ? (cursor, pattern, count) => scan.call(client, cursor, pattern, count) : undefined;
+        this.backendTimeoutMs = backendTimeoutMs;
         this.keyPrefix = keyPrefix;
+    }
+    // HB-1043 addendum 52: one SCAN step under the walk's
+    // absolute deadline — the step spends only what remains.
+    async scanStep(cursor, pattern, deadlineMs) {
+        const scan = this.scanRaw;
+        return callBackend('scan', () => scan(cursor, pattern, REDIS_SCAN_COUNT), walkStepTimeoutMs(deadlineMs, 'scan', this.backendTimeoutMs));
     }
     async get(key) {
         checkKey(key);
@@ -6950,16 +7500,24 @@ class RedisKeyValueStore {
             return true;
         };
         if (this.scanCommand !== undefined) {
-            const scan = this.scanCommand;
             let batches = 0;
             let cursor = '0';
+            // HB-1043 addendum 52: one absolute deadline for
+            // the whole SCAN walk.
+            const walkDeadlineMs = performance.now() + this.backendTimeoutMs;
             for (;;) {
                 batches += 1;
-                if (batches > MAX_TRIM_WALK) {
+                // HB-982 addendum 185: the batch bound matches
+                // scanKeys (MAX_BACKEND_KEY_ENUMERATION) —
+                // MAX_TRIM_WALK counts entries, and an empty-
+                // batch cycling cursor never raised it, so
+                // this walk burned a million round-trips
+                // inside every collection save.
+                if (batches > MAX_BACKEND_KEY_ENUMERATION) {
                     truncated = true;
                     break;
                 }
-                const answer = await scan(cursor, pattern, REDIS_SCAN_COUNT);
+                const answer = await this.scanStep(cursor, pattern, walkDeadlineMs);
                 let nextCursorRaw;
                 let batchRaw;
                 try {
@@ -7031,6 +7589,13 @@ class RedisKeyValueStore {
                 if (!keepWalking) {
                     break;
                 }
+                // HB-982 addendum 185: a cursor that answers
+                // itself makes no progress — stop the walk
+                // (truncated) instead of cycling.
+                if (nextCursor === cursor && cursor !== '0') {
+                    truncated = true;
+                    break;
+                }
                 cursor = nextCursor;
                 if (cursor === '0') {
                     break;
@@ -7090,18 +7655,20 @@ class RedisKeyValueStore {
     }
     /** HB-982 addendum 110: the SCAN cursor walk behind list() — see there. */
     async scanKeys(pattern) {
-        const scan = this.scanCommand;
         const collected = [];
         const seen = new Set();
         let examined = 0;
         let batches = 0;
         let cursor = '0';
+        // HB-1043 addendum 52: one absolute deadline for the
+        // whole SCAN walk.
+        const walkDeadlineMs = performance.now() + this.backendTimeoutMs;
         for (;;) {
             batches += 1;
             if (batches > MAX_BACKEND_KEY_ENUMERATION) {
                 fail('corrupt-record', `a redis key list scan walks more than ${MAX_BACKEND_KEY_ENUMERATION} batches`);
             }
-            const answer = await scan(cursor, pattern, REDIS_SCAN_COUNT);
+            const answer = await this.scanStep(cursor, pattern, walkDeadlineMs);
             let nextCursorRaw;
             let batchRaw;
             try {
@@ -7182,6 +7749,13 @@ class RedisKeyValueStore {
                 if (!walkFinished) {
                     closeIterator(batchIterator);
                 }
+            }
+            // HB-982 addendum 185: a cursor that answers
+            // itself is a walk that makes no progress —
+            // refuse it now instead of burning the whole
+            // batch bound on round-trips.
+            if (nextCursor === cursor && cursor !== '0') {
+                fail('corrupt-record', 'a redis key list scan cursor does not advance');
             }
             cursor = nextCursor;
             if (cursor === '0') {

@@ -29,12 +29,12 @@
 // structured KernelError whose code starts with
 // 'group-history/'.
 import { deflateSync, inflateSync } from 'node:zlib';
-import { foldedUserServer } from '../identity/identity.js';
+import { foldedUserServer, userIdentityKeyOf } from '../identity/identity.js';
 import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError } from '../kernel/errors.js';
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
 import { effectiveContentKindOf, groupStatusOf } from './content.js';
-import { isGroupStatusAddonKind } from './message-proto.js';
+import { contentKindOf, isGroupStatusAddonKind } from './message-proto.js';
 /** Recorded selection cap: at most 100 shared messages. */
 export const GROUP_HISTORY_MAX_MESSAGES = 100;
 /** Recorded selection window: the last 30 days. */
@@ -43,6 +43,13 @@ export const GROUP_HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 export const GROUP_HISTORY_MAX_PINNED = 1;
 /** Local bound on a decompressed history payload (invariant A). */
 export const GROUP_HISTORY_MAX_PLAIN_BYTES = 8 * 1024 * 1024;
+/** HB-982 addendum 186 (fix1544): candidates one selection examines — the host array is snapshotted under this bound, never materialised whole for a 100-message result. */
+export const GROUP_HISTORY_MAX_CANDIDATES_EXAMINED = 16_384;
+/** HB-1004 addendum 359 (fix1545): linked alternates one retry verdict enumerates. */
+export const GROUP_HISTORY_MAX_ALTERNATES_EXAMINED = 64;
+/** HB-982 addendum 187 (fix1546): poll options one add-option list carries (the content catalog's poll bound) and the longest poll name/option text it surfaces. */
+export const GROUP_HISTORY_MAX_POLL_OPTIONS = 64;
+export const GROUP_HISTORY_MAX_POLL_TEXT_LENGTH = 1024;
 const fail = (code, message, context) => {
     throw new KernelError(`group-history/${code}`, message, context);
 };
@@ -131,7 +138,58 @@ const reqCandidates = (value) => {
     if (!isArray) {
         fail('invalid-input', 'group history candidates must be an array');
     }
-    return value.map((entry, index) => reqCandidate(entry, index));
+    // HB-982 addendum 186 (fix1544): the snapshot read
+    // every index through .map with no examined bound —
+    // a 200,000-candidate host array was read and
+    // validated whole for a 100-message selection, and
+    // an index accessor that throws escaped as a raw
+    // Error without a code. The length pins once under
+    // a guard, at most GROUP_HISTORY_MAX_CANDIDATES_EXAMINED
+    // entries are read (each under the same guard), and
+    // a read failure is this site's structured verdict.
+    const list = value;
+    let length;
+    try {
+        length = list.length;
+    }
+    catch {
+        return fail('invalid-input', 'group history candidates could not be read (an accessor threw)');
+    }
+    if (!Number.isSafeInteger(length) || length < 0) {
+        fail('invalid-input', 'group history candidates must be an array');
+    }
+    const examined = Math.min(length, GROUP_HISTORY_MAX_CANDIDATES_EXAMINED);
+    const candidates = [];
+    for (let index = 0; index < examined; index += 1) {
+        let entry;
+        try {
+            entry = list[index];
+        }
+        catch {
+            return fail('invalid-input', `a group history candidate at index ${index} could not be read (an accessor threw)`, { index });
+        }
+        candidates.push(reqCandidate(entry, index));
+    }
+    // HB-982 addendum 200 (fix1669): the examined walk trusts
+    // the one-read length claim — a list under-claiming its
+    // length hid the candidates past the claim from selection
+    // entirely. When the claim sits below the examined cap,
+    // an entry readable at the claimed end proves it false
+    // and refuses; at the cap the tail is unexamined by
+    // design, claim or not.
+    if (length < GROUP_HISTORY_MAX_CANDIDATES_EXAMINED) {
+        let beyond;
+        try {
+            beyond = list[length];
+        }
+        catch {
+            return fail('invalid-input', 'group history candidates could not be read (an accessor threw)');
+        }
+        if (beyond !== undefined) {
+            fail('invalid-input', 'group history candidates understate their length');
+        }
+    }
+    return candidates;
 };
 const reqNowMs = (value) => {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
@@ -174,7 +232,64 @@ const isShareable = (candidate, nowMs) => {
     catch {
         return false;
     }
-    const inner = candidate.content[kind];
+    // HB-795 addendum 122 (fix1694): the viewOnce read
+    // judges the unwrapped inner content — the kind
+    // above already unwraps the forward chain, but the
+    // slot read named the top level, where a forwarded
+    // image has no 'image' slot, so forwarded view-once
+    // media shared while direct view-once media did
+    // not. The unwrap mirrors effectiveContentKindOf's
+    // bounded, guarded walk; an unreadable wrapper
+    // leaves the top level judged, like the kind read.
+    let unwrapped = candidate.content;
+    for (let depth = 0; depth <= 32; depth += 1) {
+        let isArray = false;
+        try {
+            isArray = Array.isArray(unwrapped);
+        }
+        catch {
+            return false;
+        }
+        if (unwrapped === null || typeof unwrapped !== 'object' || isArray) {
+            break;
+        }
+        let layerKind;
+        try {
+            layerKind = contentKindOf(unwrapped);
+        }
+        catch {
+            break;
+        }
+        if (layerKind !== 'forward') {
+            break;
+        }
+        let next;
+        try {
+            const forward = unwrapped['forward'];
+            next =
+                forward !== null && typeof forward === 'object' && !Array.isArray(forward)
+                    ? forward['content']
+                    : undefined;
+        }
+        catch {
+            return false;
+        }
+        if (next === undefined) {
+            break;
+        }
+        unwrapped = next;
+    }
+    // HB-1004 addendum 387 (fix1637): this inner read ran
+    // bare between guarded reads — a slot getter answering
+    // the kind read and throwing here made the total
+    // selection throw raw instead of skipping.
+    let inner;
+    try {
+        inner = unwrapped[kind];
+    }
+    catch {
+        return false;
+    }
     if (isRecord(inner)) {
         let viewOnce;
         try {
@@ -209,12 +324,33 @@ export const selectGroupHistoryMessages = (candidates, nowMs) => {
         if (!isShareable(candidate, now)) {
             continue;
         }
-        const key = `${candidate.id}:${candidate.participant}:${candidate.fromMe ? '1' : '0'}`;
+        // HB-795 addendum 109 (fix1505): the dedupe key is a
+        // structured tuple, and the participant component
+        // folds to its identity key — the old
+        // `id:participant:fromMe` string split one sender
+        // across device/hosted spellings (the same message
+        // selected twice) and collided distinct pairs at
+        // the ':' separator (id `a:b` + participant `c`
+        // against id `a` + participant `b:c`, suppressing
+        // a different message from the share).
+        const key = JSON.stringify([candidate.id, userIdentityKeyOf(candidate.participant), candidate.fromMe]);
         if (seen.has(key)) {
             continue;
         }
         seen.add(key);
         selected.push(candidate);
+        // HB-982 addendum 186 (fix1544): the selection
+        // window stays bounded during the scan — only
+        // the newest GROUP_HISTORY_MAX_MESSAGES can
+        // survive the final slice, so past a working
+        // window the oldest surplus drops instead of
+        // the whole examined set being retained and
+        // sorted. The seen set is bounded by the
+        // examined cap on reqCandidates.
+        if (selected.length >= GROUP_HISTORY_MAX_MESSAGES * 8) {
+            selected.sort((a, b) => b.timestampMs - a.timestampMs);
+            selected.length = GROUP_HISTORY_MAX_MESSAGES * 2;
+        }
     }
     selected.sort((a, b) => a.timestampMs - b.timestampMs);
     return selected.slice(-GROUP_HISTORY_MAX_MESSAGES);
@@ -273,7 +409,16 @@ export const buildPollAddOptionLists = (selected) => {
         if (kind !== 'pollCreation') {
             continue;
         }
-        const inner = candidate.content['pollCreation'];
+        // HB-1004 addendum 387 (fix1637): the bare inner read
+        // let a throwing pollCreation getter escape raw
+        // instead of skipping the poll.
+        let inner;
+        try {
+            inner = candidate.content['pollCreation'];
+        }
+        catch {
+            continue;
+        }
         if (!isRecord(inner)) {
             continue;
         }
@@ -286,16 +431,79 @@ export const buildPollAddOptionLists = (selected) => {
         catch {
             continue;
         }
-        if (typeof name !== 'string' || !Array.isArray(options)) {
+        // HB-982 addendum 187 (fix1546): the poll name
+        // and its options rode unbounded — one candidate
+        // carried 5,000 options and a 100,000-char name
+        // whole into the add-option list. A list states
+        // at most the content catalog's poll bound
+        // (GROUP_HISTORY_MAX_POLL_OPTIONS) with name and
+        // option text within the poll text cap; a poll
+        // past either bound is not a list a receiver can
+        // render, so it is skipped like the malformed
+        // shapes above. The options read is index-guarded
+        // and examined-bounded, so a throwing accessor
+        // skips the poll instead of escaping raw.
+        let optionsIsArray = false;
+        try {
+            optionsIsArray = Array.isArray(options);
+        }
+        catch {
+            optionsIsArray = false;
+        }
+        if (typeof name !== 'string' || name.length > GROUP_HISTORY_MAX_POLL_TEXT_LENGTH || !optionsIsArray) {
+            continue;
+        }
+        const optionList = options;
+        let optionsLength;
+        try {
+            optionsLength = optionList.length;
+        }
+        catch {
+            continue;
+        }
+        if (!Number.isSafeInteger(optionsLength) || optionsLength < 0) {
             continue;
         }
         const cleanOptions = [];
         const seenOptions = new Set();
-        for (const option of options) {
-            if (typeof option === 'string' && option.length > 0 && !seenOptions.has(option)) {
+        let pollReadable = true;
+        // HB-795 addendum 117 (fix1640): the bound was judged
+        // from the claimed length — a 100-option list
+        // claiming 2 built a truncated 2-option list. The
+        // walk counts examined entries itself and probes
+        // presence past the claimed length, so the claim
+        // cannot shrink the bound.
+        let examinedOptions = 0;
+        for (let index = 0; examinedOptions < GROUP_HISTORY_MAX_POLL_OPTIONS * 64; index += 1) {
+            if (index >= optionsLength) {
+                let present;
+                try {
+                    present = Object.hasOwn(optionList, index);
+                }
+                catch {
+                    pollReadable = false;
+                    break;
+                }
+                if (!present) {
+                    break;
+                }
+            }
+            examinedOptions += 1;
+            let option;
+            try {
+                option = optionList[index];
+            }
+            catch {
+                pollReadable = false;
+                break;
+            }
+            if (typeof option === 'string' && option.length > 0 && option.length <= GROUP_HISTORY_MAX_POLL_TEXT_LENGTH && !seenOptions.has(option)) {
                 seenOptions.add(option);
                 cleanOptions.push(option);
             }
+        }
+        if (!pollReadable || cleanOptions.length > GROUP_HISTORY_MAX_POLL_OPTIONS) {
+            continue;
         }
         lists.push({ pollMessageId: candidate.id, name, options: cleanOptions });
     }
@@ -343,16 +551,55 @@ const addressForms = (jid, alternatesOf) => {
     }
     forms.add(addressKeyOf(jid));
     if (alternatesOf !== undefined) {
-        let alternates = [];
+        // HB-1004 addendum 354 (fix1506): the hook's answer
+        // is host data — only an array is iterated. A
+        // non-iterable answer (42, null, an object) used
+        // to throw a raw TypeError out of this predicate,
+        // even for a requester matching the recipient
+        // directly, and a string answer iterated per
+        // character into a silent false verdict. Anything
+        // but an array states no alternates: fail closed,
+        // never throw. The snapshot runs under the same
+        // guard, so a hostile element getter cannot
+        // escape raw either.
+        // HB-1004 addendum 359 (fix1545): the snapshot
+        // copied the whole answer — a 500,000-entry
+        // alternates array was materialised whole for
+        // one verdict. At most
+        // GROUP_HISTORY_MAX_ALTERNATES_EXAMINED entries
+        // are read by index under the same guard; a
+        // throwing length or index states no further
+        // alternates.
+        let answered;
         try {
-            alternates = alternatesOf(jid);
+            const raw = alternatesOf(jid);
+            if (Array.isArray(raw)) {
+                answered = raw;
+            }
         }
         catch {
-            alternates = [];
+            answered = undefined;
         }
-        for (const alternate of alternates) {
-            if (typeof alternate === 'string' && alternate.length > 0) {
-                forms.add(addressKeyOf(alternate));
+        if (answered !== undefined) {
+            let length;
+            try {
+                length = answered.length;
+            }
+            catch {
+                length = 0;
+            }
+            const examined = Number.isSafeInteger(length) && length > 0 ? Math.min(length, GROUP_HISTORY_MAX_ALTERNATES_EXAMINED) : 0;
+            for (let index = 0; index < examined; index += 1) {
+                let alternate;
+                try {
+                    alternate = answered[index];
+                }
+                catch {
+                    break;
+                }
+                if (typeof alternate === 'string' && alternate.length > 0) {
+                    forms.add(addressKeyOf(alternate));
+                }
             }
         }
     }

@@ -663,12 +663,21 @@ const snapshotPdoResendKey = (value) => {
             (!isDigitChatAddress(remoteJid) && remoteJid !== 'status@broadcast'))) {
         return undefined;
     }
+    // HB-1063 addendum 8 (fix1574): an unkeyable-device
+    // participant (device > 255) is a digit user whose
+    // record sits under the bare spelling — the
+    // enumeration boundary already normalises it, but the
+    // snapshot refused it outright, so a pending key the
+    // enumeration produced correlated to nothing and the
+    // response answered unknown-request. The snapshot
+    // accepts it and normalises below, like the
+    // enumeration.
     if (participant !== undefined &&
         (typeof participant !== 'string' ||
             participant.length === 0 ||
             participant.length > 1024 ||
             identifierMalformed(participant) ||
-            !isDigitUserAddress(participant))) {
+            (!isDigitUserAddress(participant) && !isUnkeyableDeviceUserAddress(participant)))) {
         return undefined;
     }
     // HB-1063 addendum 4: the snapshot canonicalises like
@@ -680,7 +689,7 @@ const snapshotPdoResendKey = (value) => {
         ...(remoteJid !== undefined ? { remoteJid: canonicalPdoJid(remoteJid) } : {}),
         id,
         fromMe,
-        ...(participant !== undefined ? { participant: canonicalPdoJid(participant) } : {})
+        ...(participant !== undefined ? { participant: normalizeParticipantJid(participant) } : {})
     };
 };
 /**

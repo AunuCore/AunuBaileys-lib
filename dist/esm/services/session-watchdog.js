@@ -98,19 +98,24 @@ const isLiveFunction = (value) => {
         return false;
     }
 };
-const probeOrFalse = (probe) => {
+const probeVerdictOf = (probe) => {
     try {
         // HB-729 addendum 7: only the boolean true proves the
         // session usable — a truthy non-boolean probe result
         // ('false' from an untyped host) read as "connected"
         // and fired the deaf-session report on no evidence.
-        return probe() === true;
+        // A non-boolean answer is not the boolean false
+        // either: it is no evidence, so it takes the
+        // unknown verdict beside a throw.
+        const answer = probe();
+        return answer === true ? 'usable' : answer === false ? 'disconnected' : 'unknown';
     }
     catch {
-        // A throwing probe proves nothing about the session; treating
-        // it as "not usable" suppresses the report instead of firing
-        // one on no evidence.
-        return false;
+        // A throwing probe proves nothing about the session;
+        // treating it as "not usable" suppresses the report
+        // instead of firing one on no evidence — and it must
+        // not be recorded as a disconnect observation.
+        return 'unknown';
     }
 };
 const SHARED_EPISODE_KEY = Symbol.for('aunucore.watchdog-episode.v1');
@@ -464,7 +469,9 @@ export class SessionWatchdogService {
         if (this.disposed) {
             return false;
         }
-        if (!probeOrFalse(this.isConnected) || !probeOrFalse(this.isHealthy)) {
+        const connectedVerdict = probeVerdictOf(this.isConnected);
+        const healthyVerdict = probeVerdictOf(this.isHealthy);
+        if (connectedVerdict === 'disconnected' || healthyVerdict === 'disconnected') {
             // HB-795 addendum 61: record the outage instead
             // of merely returning — the stamp keeps ageing
             // while offline, and without this observation
@@ -472,6 +479,16 @@ export class SessionWatchdogService {
             // whole outage as quiet time and reported a
             // just-reconnected healthy session deaf.
             this.shared.disconnectedObserved = true;
+            return false;
+        }
+        if (connectedVerdict === 'unknown' || healthyVerdict === 'unknown') {
+            // HB-795 addendum 101 (fix1477): an unusable
+            // probe suppresses this check without recording
+            // a disconnect — the episode state (the quiet
+            // stamp, the fired flag, any standing disconnect
+            // observation) is left exactly as it was, so
+            // the next usable check judges the session on
+            // evidence, not on a manufactured reconnect.
             return false;
         }
         // HB-795 addendum 61: the disconnected→connected
@@ -517,6 +534,17 @@ export class SessionWatchdogService {
         const now = this.effectiveNow();
         if (!isValidEpisodeStamp(this.shared.lastInboundAt) || this.shared.lastInboundAt > now + this.checkIntervalMs) {
             this.shared.lastInboundAt = now;
+            // HB-795 addendum 115: the restart cleared the
+            // fired flag silently — a deaf episode this
+            // restart replaces never published 'recovered',
+            // so the host that acted on the deaf report was
+            // never told it ended (the reconnect branch
+            // above already closes its episode with the
+            // report, HB-1004 addendum 328). The restarted
+            // episode closes a fired predecessor the same
+            // way; a failed emit re-arms the flag and the
+            // next markInbound retries it.
+            const wasFired = this.shared.firedForEpisode;
             this.shared.firedForEpisode = false;
             this.shared.clockHighWater = now;
             this.shared.rollbackFloor = undefined;
@@ -525,6 +553,9 @@ export class SessionWatchdogService {
             this.shared.episodeOffsetMs = 0;
             this.shared.lastRawReading = undefined;
             this.shared.lastMonoReading = undefined;
+            if (wasFired) {
+                this.emitRecovered();
+            }
         }
         const quietForMs = now - this.shared.lastInboundAt;
         if (!Number.isFinite(quietForMs) || quietForMs < this.quietAfterMs || this.shared.firedForEpisode) {

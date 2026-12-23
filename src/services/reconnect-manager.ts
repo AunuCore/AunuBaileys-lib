@@ -578,7 +578,7 @@ class ReconnectManagerImpl implements ReconnectManager {
 	/** HB-681 addendum 1: the in-flight dispose promise — a concurrent second dispose() joins it instead of resolving ahead of the socket end it is waiting on. */
 	private disposePromise: Promise<void> | undefined
 	/** HB-798 addendum 4: underlying end() settlements still running past their bound, keyed by socket. Entries delete themselves on settlement, and the loop builds no replacement while one stands, so the map holds at most the sockets one serial loop can have ending at once. */
-	private readonly pendingEnds = new Map<ReconnectSocket, Promise<void>>()
+	private readonly pendingEnds = new Map<ReconnectSocket, { settled: Promise<void>; deadlineMs: number }>()
 	/** Sockets this manager has already ended: end() must land exactly once per socket, however many teardown paths (dispose, generation race, close handoff) reach for it. */
 	private readonly endedSockets = new WeakSet<ReconnectSocket>()
 	/** Dispose waiters (HB-1043 addendum 26): each race registers one and removes it as it settles — the previous shared disposedSignal promise kept every race's .then reaction for the manager's whole life. dispose() fires and clears the set, waking a loop parked on a connected socket so the loop promise settles instead of outliving the manager. */
@@ -1457,14 +1457,15 @@ class ReconnectManagerImpl implements ReconnectManager {
 
 	/**
 	 * Settle a pending HB-985 streak reset (HB-992
-	 * addendum 3). The reset is refused only for the
-	 * pathological cycle: a pure-microtask connect-drop
+	 * addendum 3). The reset is refused for the
+	 * pathological cycle — a pure-microtask connect-drop
 	 * followed by a wait no macrotask passed during —
-	 * that cycle keeps the charge attemptOnce opened
-	 * with, so the budget spends and the spin guard
-	 * accumulates. Every other connected cycle resets
-	 * the streak and the spin guard, exactly as HB-985
-	 * prescribes. A post-open 515 resets only inside its
+	 * and for any cycle whose session lived less than
+	 * the stability floor (addenda 7-8): those cycles
+	 * keep the charge attemptOnce opened with, so the
+	 * budget spends and the spin guard accumulates.
+	 * Every other connected cycle resets the streak and
+	 * the spin guard, exactly as HB-985 prescribes. A post-open 515 resets only inside its
 	 * burst cap (HB-1053 addendum 8): the exemption used
 	 * to be code-based and unbounded, so a pathological
 	 * 515 cadence reset the streak every cycle, the
@@ -1508,12 +1509,19 @@ class ReconnectManagerImpl implements ReconnectManager {
 		// peer dropping every session a few milliseconds
 		// after open used to reset the streak every cycle,
 		// so maxAttempts never landed and the loop spun at
-		// the base delay forever. Pure-microtask cycles
-		// keep the addendum-3 settlement above (their reset
-		// is paced by the wait that follows them); a
-		// session at or past the floor resets exactly as
-		// HB-985 prescribes.
-		if (!instantCycle && sessionAgeMs < RESTART_515_STABLE_MS) {
+		// the base delay forever. A session at or past the
+		// floor resets exactly as HB-985 prescribes.
+		// HB-992 addendum 8 (fix1713): the floor binds
+		// pure-microtask cycles too. The addendum-7 guard
+		// exempted them, so an instant cycle (session age
+		// ~0 ms) behind a macrotask wait reset the streak
+		// every cycle while a 5 ms macrotask session was
+		// refused — the floor inverted for exactly the
+		// cycles it exists to charge, and maxAttempts
+		// never landed. An instant cycle now resets only
+		// at or past the floor; the addendum-3 refusal
+		// above still covers the instant-wait spin.
+		if (sessionAgeMs < RESTART_515_STABLE_MS) {
 			return
 		}
 
@@ -1740,9 +1748,15 @@ class ReconnectManagerImpl implements ReconnectManager {
 					() => undefined,
 					() => undefined
 				)
-				this.pendingEnds.set(socket, endSettled)
+				// HB-798 addendum 5 (fix1714): the tracked
+				// settlement carries a deadline — endTimeoutMs
+				// past the bound this call itself waits below.
+				// awaitPendingEnds gives up on the entry at
+				// that deadline instead of parking the loop
+				// on an end() that never settles.
+				this.pendingEnds.set(socket, { settled: endSettled, deadlineMs: Date.now() + this.endTimeoutMs * 2 })
 				void endSettled.then(() => {
-					if (this.pendingEnds.get(socket) === endSettled) {
+					if (this.pendingEnds.get(socket)?.settled === endSettled) {
 						this.pendingEnds.delete(socket)
 					}
 				})
@@ -1762,14 +1776,52 @@ class ReconnectManagerImpl implements ReconnectManager {
 	 * two live sockets on one identity is the exact overlap
 	 * the manager exists to prevent. Disposal cuts the wait;
 	 * the caller re-judges running/generation afterwards.
+	 * HB-798 addendum 5 (fix1714): the wait is bounded per
+	 * socket. The unbounded wait traded the addendum-4
+	 * overlap for a permanent silent stall — an end() that
+	 * never settles parked attemptOnce forever, the factory
+	 * never ran again, and onGiveUp never fired, against
+	 * endTimeoutMs' own contract that such an end() is
+	 * given up on at the bound. An entry past its deadline
+	 * (endTimeoutMs beyond the wait endQuietly already
+	 * spent) is dropped and the replacement is built: the
+	 * overlap endQuietly's bound already accepts, instead
+	 * of a loop that never moves again.
 	 */
 	private async awaitPendingEnds(): Promise<void> {
 		while (this.pendingEnds.size > 0 && this.running) {
+			const now = Date.now()
+			let nearestDeadline = Number.POSITIVE_INFINITY
+			for (const [socket, entry] of this.pendingEnds) {
+				if (entry.deadlineMs <= now) {
+					this.pendingEnds.delete(socket)
+					continue
+				}
+
+				if (entry.deadlineMs < nearestDeadline) {
+					nearestDeadline = entry.deadlineMs
+				}
+			}
+
+			if (this.pendingEnds.size === 0) {
+				break
+			}
+
 			const disposal = this.disposedRace<undefined>(undefined)
+			let deadlineTimer: ReturnType<typeof setTimeout> | undefined
 			try {
-				await Promise.race([Promise.all([...this.pendingEnds.values()]), disposal.promise])
+				await Promise.race([
+					Promise.all([...this.pendingEnds.values()].map((entry) => entry.settled)),
+					disposal.promise,
+					new Promise<void>((resolve) => {
+						deadlineTimer = setTimeout(resolve, Math.min(nearestDeadline - now, MAX_TIMER_MS))
+					})
+				])
 			} finally {
 				disposal.release()
+				if (deadlineTimer !== undefined) {
+					clearTimeout(deadlineTimer)
+				}
 			}
 		}
 	}

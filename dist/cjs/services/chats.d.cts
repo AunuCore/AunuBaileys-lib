@@ -20,10 +20,20 @@ export interface ChatModification {
         participant?: string;
     };
 }
+/** HB-795 addendum 114 (fix1557): bound for one purge-hook await (ms) — the attach paths' bound, so a hanging host hook refuses structured instead of wedging clearChat. */
+export declare const CHAT_PURGE_HOOK_TIMEOUT_MS = 5000;
 export declare class ChatsService implements DomainService {
     private readonly bus?;
     readonly name = "chats";
     private readonly patcher;
+    /**
+     * HB-1004 addendum 384 (fix1634): the patcher applyPatch
+     * slot, snapshotted and bound at construction — the slot
+     * was judged once and then read live per patch, so a
+     * flipping getter handed every app-state spec to a
+     * function that was never judged.
+     */
+    private readonly applyPatchBound;
     /**
      * HB-1004 addendum 200: the bus emit slot, snapshotted
      * and bound at construction (the addendum 187 shape) —
@@ -56,6 +66,7 @@ export declare class ChatsService implements DomainService {
      */
     private lifecycleEpoch;
     private readonly ownsPatcher;
+    private readonly applyDisposeWaiters;
     private assertLive;
     private epochCurrent;
     /** Refuse a patch that would depart from a dead lifecycle epoch. */
@@ -174,6 +185,10 @@ export interface TcTokenManagerDeps {
     issueToLid?: boolean;
     /** Bound for one store call (ms); a store that never settles refuses structured instead of wedging the lock chains (fix1309). */
     storeTimeoutMs?: number;
+    /** Bound for one resolver call (ms); a resolver that never settles falls back to the JID itself instead of hanging the read/issuance path (HB-1069 addendum 17, fix1548). */
+    resolverTimeoutMs?: number;
+    /** Bound for one issuance query call (ms); a query that never settles refuses structured instead of parking the single-flight entry forever (HB-1069 addendum 20, fix1688). */
+    queryTimeoutMs?: number;
 }
 /**
  * HB-1069: the regular-user gate — PN/LID/hosted user domains
@@ -208,17 +223,49 @@ export declare class TcTokenManager {
     private readonly resolveIssuanceJid;
     private readonly issueToLid;
     private readonly storeTimeoutMs;
+    private readonly resolverTimeoutMs;
+    private readonly queryTimeoutMs;
     private readonly inFlight;
+    private readonly storeWriteChains;
+    private indexWriteGeneration;
+    private readonly indexWriteIntents;
     private readonly peerLocks;
-    private readonly peerLockDepths;
     private indexLock;
     private withPeerLock;
     private withIndexLock;
     constructor(deps: TcTokenManagerDeps);
     private boundedStore;
+    private enqueueStoreWrite;
+    private awaitStoreWritesSettled;
+    private boundedQuery;
     private nowSeconds;
     private storageKey;
+    private boundedResolver;
     private storageJidOf;
+    private issuanceFormOf;
+    /**
+     * HB-1069 addendum 13 (fix1475): every storage form
+     * one peer can sit under — the resolver's current
+     * answer first (the canonical write target), the
+     * canonical JID itself, and the linked alternates
+     * both resolvers name. A token stored before the
+     * PN<->LID link was learned sits under the PN form;
+     * the single resolver answer flipped to the LID
+     * form afterwards, so reads missed the live token,
+     * the due check re-issued inside the same bucket
+     * (the addendum 11/12 markers sat unread in the old
+     * entry), and the orphaned entry kept a second
+     * store/index slot for one peer. Reads merge every
+     * form (the youngest token wins, timestamps take
+     * their maxima); writes land on the primary form
+     * and blank the migrated ones.
+     */
+    private storageFormsOf;
+    /** The merged view of one peer's per-form entries: the youngest token wins; sender/attempt stamps take their maxima. */
+    private mergeTcEntries;
+    private readMergedEntry;
+    /** Write the merged entry on the primary form, blank the migrated forms (the store port has no delete; an empty entry states nothing), and move the index to the primary. */
+    private writeMergedEntry;
     private readStoredEntry;
     /**
      * HB-1069 addendum 4: the write-path read. A store
@@ -236,6 +283,7 @@ export declare class TcTokenManager {
     private writeStoredEntry;
     private updateIndex;
     private updateIndexLocked;
+    private repairStaleIndexWrite;
     /**
      * Read one peer's stored token. Never throws: a
      * non-regular peer, an unreadable entry and an expired
@@ -261,6 +309,7 @@ export declare class TcTokenManager {
      * was stored.
      */
     storeTcTokenFromResult(result: BinaryNode, fallbackJid: string): Promise<boolean>;
+    private storeFromResultForms;
     /**
      * Issue a fresh token for one peer when the rolling
      * bucket says one is due (no sender timestamp, or the

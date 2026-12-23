@@ -62,6 +62,10 @@ export declare class WsTransport implements Transport {
     private frameHeaderBytes;
     private frameBodyRemaining;
     private frameTrackerBroken;
+    /** HB-527 addendum 9: inbound bytes the per-message header bound deferred — resumed at the next message instead of breaking the tracker. Capped at one maximum inbound message; past the cap the tracker breaks and the partial-frame deadline disarms with it. */
+    private frameTrackerPending;
+    /** HB-930 addendum 4: connect attempts started — emitClose compares it across the handler loop so a handler's own reconnect is not charged a second, timer-scheduled attempt. */
+    private connectGeneration;
     private readonly reconnectTimer;
     /** HB-930 addendum 2: the stability timer for the current socket — armed on open, it resets the reconnect attempt only once the session has outlived the instant-drop window; every close/dispose path clears it. */
     private reconnectStableTimer;
@@ -185,6 +189,8 @@ export declare class WsTransport implements Transport {
     /** The partial-frame stall verdict for one socket generation (HB-527). */
     private firePartialFrameTimeout;
     private resetFrameTracker;
+    /** HB-527 addendum 9: a broken tracker can no longer re-anchor the partial-frame deadline — the deadline disarms with it instead of firing against a stream the tracker stopped judging (the reassembler remains the framing authority). */
+    private breakFrameTracker;
     /**
      * HB-527 addendum 5: watch inbound bytes for frame
      * completions (3-byte big-endian length prefix + body).
@@ -206,6 +212,16 @@ export declare class WsTransport implements Transport {
     private armReconnectStableTimer;
     private clearReconnectStableTimer;
     private emitError;
+    /**
+     * HB-1004 addendum 378: liveness was judged only at
+     * registration — a handler revoked afterwards threw on
+     * every invocation, the throw was swallowed, and the
+     * dead registration silently ate every message. The
+     * verdict is re-judged at invocation: a dead handler is
+     * deregistered, and (outside the error registry itself)
+     * the loss surfaces on the error channel.
+     */
+    private invokeRegisteredHandler;
     /** Notify close subscribers, then engage the reconnect policy for an unexpected close (unless a replacement attempt already owns the connection — HB-994 addendum 1). */
     private emitClose;
 }

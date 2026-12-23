@@ -526,10 +526,16 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
     if (directPath !== undefined) {
         // HB-1021: the descriptor locator is held to the same rule
         // the downloader enforces.
-        if (!(0, media_js_1.isValidMediaDirectPath)(directPath)) {
+        // HB-878 addendum 34 (fix1674): that rule is the
+        // server-issued domain — the plain predicate refused
+        // the auth-query locator the upload itself returns,
+        // after the upload had landed. The normalised form
+        // is what the descriptor carries.
+        const normalizedDirectPath = (0, media_js_1.normalizeServerIssuedDirectPath)(directPath);
+        if (normalizedDirectPath === undefined) {
             return invalid('the sticker upload port answered a descriptor with a malformed directPath');
         }
-        descriptor.directPath = directPath;
+        descriptor.directPath = normalizedDirectPath;
     }
     // HB-878 addendum 10: the url is bound like every other
     // locator this tree embeds into protos — https only, no
@@ -563,8 +569,16 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
     if (!(0, media_js_1.isValidMediaDirectPath)(parsedUrl.pathname)) {
         return invalid('the sticker upload port answered a descriptor with a url carrying no usable direct path');
     }
-    if (descriptor.directPath !== undefined && parsedUrl.pathname !== descriptor.directPath) {
-        return invalid('the sticker upload port answered a descriptor whose url path disagrees with its directPath');
+    // HB-878 addendum 34 (fix1674): agreement reads the
+    // normalised directPath's pathname — the raw comparison
+    // could never match a query-carrying directPath.
+    if (descriptor.directPath !== undefined) {
+        const directPathname = descriptor.directPath.includes('?')
+            ? descriptor.directPath.slice(0, descriptor.directPath.indexOf('?'))
+            : descriptor.directPath;
+        if (parsedUrl.pathname !== directPathname) {
+            return invalid('the sticker upload port answered a descriptor whose url path disagrees with its directPath');
+        }
     }
     if (!(0, media_js_1.isAllowedMediaHost)(parsedUrl.hostname) && !(allowedUploadHosts ?? []).includes(parsedUrl.hostname)) {
         return invalid('the sticker upload port answered a descriptor with a url outside the media host allowlist');
@@ -578,7 +592,10 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
     // (HB-878 addendum 9) — instead of passing this guard
     // and failing in the encoder after the upload landed.
     if (!(0, media_js_1.isAllowedMediaHost)(parsedUrl.hostname) && descriptor.directPath === undefined) {
-        descriptor.directPath = parsedUrl.pathname;
+        // HB-878 addendum 34 (fix1674): the derivation keeps
+        // the url's search — a pathname-only directPath
+        // loses the auth query the host demands.
+        descriptor.directPath = (0, media_js_1.normalizeServerIssuedDirectPath)(`${parsedUrl.pathname}${parsedUrl.search}`) ?? parsedUrl.pathname;
     }
     if (mediaKeyTimestamp !== undefined) {
         // HB-974 addendum 5: the timestamp takes the encoder's

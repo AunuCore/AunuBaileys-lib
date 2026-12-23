@@ -11,6 +11,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseMessageProto = exports.wrapDeviceSentMessageBytes = exports.buildSenderKeyDistributionProto = exports.buildMessageProto = exports.unwrapMessageRecord = exports.MESSAGE_ENVELOPE_KEYS = exports.parseUnCountedAssociatedMessageBytesList = exports.buildUnCountedAssociatedMessageBytesList = exports.parseUnCountedAssociatedMessageList = exports.buildUnCountedAssociatedMessageList = exports.uncountedEntryFromContent = exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES = exports.buildLivePhotoPairing = exports.parseMessageAssociationRecord = exports.validateMessageAssociation = exports.PAIRED_MEDIA_MOTION_PHOTO_CHILD = exports.PAIRED_MEDIA_MOTION_PHOTO_PARENT = exports.PAIRED_MEDIA_ASSOCIATION_TYPE = exports.MESSAGE_ASSOCIATION_TYPES = exports.richInlineImageSubmessage = exports.richLatexSubmessage = exports.richTableSubmessage = exports.richCodeSubmessage = exports.RICH_SUBMESSAGE_TYPE = exports.isGroupStatusAddonKind = exports.GROUP_STATUS_CONTEXT_FIELD = exports.GROUP_STATUS_WRAPPER_FIELD = exports.contentKindOf = exports.BOT_CAPABILITY_TYPES = exports.MAX_MESSAGE_PROTO_BYTES = exports.isDigitUserAddress = void 0;
 const node_crypto_1 = require("node:crypto");
+const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
@@ -290,6 +291,18 @@ const isBytesValue = (value) => {
         return false;
     }
 };
+// HB-1004 addendum 371 (fix1583): instanceof runs
+// getPrototypeOf on the caught value, which throws afresh on
+// a revoked proxy inside the catch that exists to produce
+// the structured verdict.
+const isKernelErrorValue = (error) => {
+    try {
+        return error instanceof errors_js_1.KernelError;
+    }
+    catch {
+        return false;
+    }
+};
 const reqBytes = (value, what, exactLength) => {
     // HB-1004 addendum 159: -1 (unmeasurable) refuses here
     // too — a bare === 0 check would wave a Proxy-wrapped
@@ -557,6 +570,14 @@ const stickerFactsOf = (explicitWidth, explicitHeight, explicitAnimated, mediaBy
  * refuses structured. Bytes proving no canvas (a
  * JPEG or PNG payload, whose dimensions this tree
  * does not compute) leave caller claims standing.
+ *
+ * HB-1073 addendum 27 (fix1698): the JPEG premise
+ * lapsed when the SOF walk landed in-tree — the
+ * builder now judges a proven JPEG frame exactly
+ * like the WebP canvas (absent dimensions stamp the
+ * computed ones, a refuted claim refuses). PNG
+ * stays unjudged: the tree computes no IHDR
+ * dimensions yet.
  */
 const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
     const width = optDimension(explicitWidth, 'image.width');
@@ -564,7 +585,7 @@ const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
     if (mediaBytes === undefined) {
         return { width, height };
     }
-    const canvas = (0, sticker_exif_js_1.webpCanvasSize)(mediaBytes);
+    const canvas = (0, sticker_exif_js_1.webpCanvasSize)(mediaBytes) ?? (0, media_inspect_js_1.jpegFrameDimensions)(mediaBytes);
     if (canvas === undefined) {
         return { width, height };
     }
@@ -721,6 +742,15 @@ const optMentions = (value) => {
     // twice (a repeated mentionedJid field). Mentions are a
     // set of addresses — the first copy wins and a duplicate
     // does not spend the mentions cap either.
+    // HB-795 addendum 123 (fix1697): the set folds identity
+    // spellings — a hosted twin or a device spelling of an
+    // already-listed user is the same mention, and the
+    // verbatim dedupe encoded it twice, splitting one
+    // identity across two mentionedJid fields the send
+    // path's canonical fold would have merged. The first
+    // occurrence emits its canonical spelling (the
+    // identity key itself), and the cap counts folded
+    // entries.
     const seenMentions = new Set();
     for (const entry of value) {
         if (typeof entry !== 'string') {
@@ -743,11 +773,12 @@ const optMentions = (value) => {
         if (!(0, exports.isDigitUserAddress)(entry)) {
             fail('invalid-mentions', 'every mention must be a user JID');
         }
-        if (seenMentions.has(entry)) {
+        const folded = (0, identity_js_1.userIdentityKeyOf)(entry);
+        if (seenMentions.has(folded)) {
             continue;
         }
-        seenMentions.add(entry);
-        snapshot.push(entry);
+        seenMentions.add(folded);
+        snapshot.push(folded);
         checkCollectionCap(snapshot.length, MAX_MENTIONS, 'invalid-mentions', 'mentions');
     }
     return snapshot;
@@ -1009,7 +1040,7 @@ const pinContentForEncode = (content, kind) => {
     catch (err) {
         // The facet refusal above is already structured;
         // only a raw accessor throw takes the generic verdict.
-        if (err instanceof errors_js_1.KernelError) {
+        if (isKernelErrorValue(err)) {
             throw err;
         }
         return fail('invalid-content', 'content could not be read (an accessor threw)');
@@ -1969,14 +2000,20 @@ const parseContextInfo = (bytes, depth = 0) => {
     const seenMentions = new Set();
     for (const entry of fAllBytes(fields, 15)) {
         const mention = new TextDecoder().decode(entry);
+        // HB-795 addendum 123 (fix1697): the parse dedupe
+        // folds identity spellings like the encoder — a
+        // hosted or device twin of a listed user is the
+        // same mention, committed once in its canonical
+        // spelling.
+        const folded = (0, identity_js_1.userIdentityKeyOf)(mention);
         if (mention.length === 0 ||
             /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mention) ||
             !(0, exports.isDigitUserAddress)(mention) ||
-            seenMentions.has(mention)) {
+            seenMentions.has(folded)) {
             continue;
         }
-        seenMentions.add(mention);
-        mentions.push(mention);
+        seenMentions.add(folded);
+        mentions.push(folded);
         if (mentions.length >= MAX_MENTIONS) {
             break;
         }
@@ -2185,7 +2222,11 @@ const validateUnifiedResponse = (value, what) => {
     }
     const gzipData = record['gzipData'];
     if (gzipData !== undefined) {
-        if (!(gzipData instanceof Uint8Array) || trueByteLength(gzipData) === 0 || trueByteLength(gzipData) > MAX_UNIFIED_RESPONSE_GZIP_BYTES) {
+        // HB-1004 addendum 372 (fix1584): the bytes probe is
+        // the guarded isBytesValue — a revoked proxy made
+        // the bare instanceof throw raw instead of taking
+        // this invalid-rich verdict.
+        if (!isBytesValue(gzipData) || trueByteLength(gzipData) === 0 || trueByteLength(gzipData) > MAX_UNIFIED_RESPONSE_GZIP_BYTES) {
             fail('invalid-rich', `${what}.gzipData must be non-empty bytes within the unified-response cap`, { what });
         }
         normalized.gzipData = new Uint8Array(gzipData);
@@ -3188,6 +3229,11 @@ const isCallerAllowedMediaUrl = (url, allowedMediaHosts) => {
             parsed.port.length === 0 &&
             parsed.username.length === 0 &&
             parsed.password.length === 0 &&
+            // HB-878 addendum 35 (fix1737): the fragment
+            // takes the same refusal as the allowlist
+            // predicate — only the host membership
+            // differs between the two branches.
+            parsed.hash.length === 0 &&
             allowedMediaHosts.has(parsed.hostname.toLowerCase()) &&
             (0, media_js_1.isValidMediaDirectPath)(parsed.pathname));
     }
@@ -3231,6 +3277,38 @@ const reqMediaMimetype = (value, kind) => {
         fail('invalid-mimetype', `media.mimetype must name a ${kind} media type`, { what: 'media.mimetype' });
     }
     return mimetype;
+};
+/**
+ * HB-957 addendum 8 (fix1699): the mimetype claim is
+ * judged against the container the held bytes prove,
+ * like the hash and dimension claims beside it — the
+ * domain check alone stamped JPEG bytes as image/png
+ * and MP3 bytes as audio/ogg (with the MP3 duration),
+ * and a receiver choosing its decode path from the
+ * mimetype failed on a proto its own bytes refuted.
+ * Bytes proving no container leave the domain-checked
+ * claim standing. A document's generic
+ * application/octet-stream names no container and
+ * stands beside any proven one.
+ */
+const verifyMediaMimetypeAgreement = (mediaBytes, kind, mimetype) => {
+    if (mediaBytes === undefined) {
+        return;
+    }
+    const sniffed = (0, media_inspect_js_1.sniffMediaContainer)(mediaBytes);
+    if (sniffed === undefined) {
+        return;
+    }
+    const base = (mimetype.split(';')[0].trim().toLowerCase());
+    if (kind === 'document' && base === 'application/octet-stream') {
+        return;
+    }
+    if (!sniffed.mimetypes.includes(base)) {
+        fail('invalid-mimetype', `media.mimetype contradicts the ${sniffed.container} container computed from mediaBytes`, {
+            what: 'media.mimetype',
+            container: sniffed.container
+        });
+    }
 };
 // HB-982 addendum 106: the parse-side mimetype domain — wire
 // media whose mimetype is absent or outside its kind's domain
@@ -3385,6 +3463,7 @@ const writeMediaCore = (writer, media, fields, allowedMediaHosts, kind = 'docume
         ...(mediaKey !== undefined ? { mediaKey } : {}),
         ...(fileEncSha256 !== undefined ? { fileEncSha256 } : {})
     });
+    verifyMediaMimetypeAgreement(mediaBytesSnapshot, kind, mimetype);
     writer.stringField(fields.url, url);
     writer.stringField(fields.mimetype, mimetype);
     if (fields.caption !== undefined && caption !== undefined) {
@@ -3403,7 +3482,16 @@ const writeMediaCore = (writer, media, fields, allowedMediaHosts, kind = 'docume
     // HB-1018 addendum 85: same locator domain for the
     // directPath — a relative or parent-segment path encoded
     // verbatim into a proto no downloader would fetch.
-    if (directPath !== undefined && !(0, media_js_1.isValidMediaDirectPath)(directPath)) {
+    // HB-878 addendum 33 (fix1673): that domain is the
+    // server-issued one fix1508 widened the downloader to —
+    // the plain predicate refused the genuine auth-query
+    // locator the upload itself returned, so media the
+    // downloader accepts could not be encoded. The
+    // normalised form is what the proto carries; the
+    // server-issued predicate keeps every anti-smuggling
+    // rejection the plain one had.
+    const normalizedDirectPath = directPath !== undefined ? (0, media_js_1.normalizeServerIssuedDirectPath)(directPath) : undefined;
+    if (directPath !== undefined && normalizedDirectPath === undefined) {
         fail('invalid-locator', 'media.directPath must be a downloadable media direct path', { what: 'media.directPath' });
     }
     // HB-878 addendum 19: the two locators name ONE blob —
@@ -3415,7 +3503,11 @@ const writeMediaCore = (writer, media, fields, allowedMediaHosts, kind = 'docume
     // fetches. The pair must agree on the pathname (the
     // query string is the url's own), judged only where
     // the directPath is actually encoded.
-    if (directPath !== undefined && fields.directPath !== undefined) {
+    // HB-878 addendum 33 (fix1673): agreement reads the
+    // normalised directPath's pathname — the raw
+    // comparison could never match a query-carrying
+    // directPath against a url pathname.
+    if (normalizedDirectPath !== undefined && fields.directPath !== undefined) {
         let pathname;
         try {
             pathname = new URL(url).pathname;
@@ -3423,12 +3515,15 @@ const writeMediaCore = (writer, media, fields, allowedMediaHosts, kind = 'docume
         catch {
             pathname = undefined;
         }
-        if (pathname !== directPath) {
+        const directPathname = normalizedDirectPath.includes('?')
+            ? normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?'))
+            : normalizedDirectPath;
+        if (pathname !== directPathname) {
             fail('invalid-locator', 'media.url and media.directPath must name the same blob', { what: 'media.directPath' });
         }
     }
-    if (fields.directPath !== undefined && directPath !== undefined) {
-        writer.stringField(fields.directPath, directPath);
+    if (fields.directPath !== undefined && normalizedDirectPath !== undefined) {
+        writer.stringField(fields.directPath, normalizedDirectPath);
     }
     if (fields.mediaKeyTimestamp !== undefined && mediaKeyTimestamp !== undefined) {
         writer.varintField(fields.mediaKeyTimestamp, BigInt(mediaKeyTimestamp));
@@ -3448,8 +3543,14 @@ const readMediaCore = (fields, map, kind) => {
     // it on the default media host — the fetch the
     // downloader itself would make. A url disagreeing with
     // the directPath loses to it, the inspector's rule.
+    // HB-878 addendum 33 (fix1673): the directPath domain is
+    // the server-issued one — the plain predicate dropped
+    // every wire locator carrying its auth query, leaving
+    // media with no locator at all or none to relay with.
+    // The normalised form is what the parse carries, and
+    // agreement reads its pathname.
     const rawDirectPath = map.directPath !== undefined ? fString(fields, map.directPath) : undefined;
-    const directPath = rawDirectPath !== undefined && (0, media_js_1.isValidMediaDirectPath)(rawDirectPath) ? rawDirectPath : undefined;
+    const directPath = rawDirectPath !== undefined ? (0, media_js_1.normalizeServerIssuedDirectPath)(rawDirectPath) : undefined;
     const rawUrl = fString(fields, map.url);
     let url = rawUrl !== undefined && (0, media_js_1.isValidMediaDownloadUrl)(rawUrl) ? rawUrl : undefined;
     if (url !== undefined && directPath !== undefined) {
@@ -3460,7 +3561,8 @@ const readMediaCore = (fields, map, kind) => {
         catch {
             pathname = undefined;
         }
-        if (pathname !== directPath) {
+        const directPathname = directPath.includes('?') ? directPath.slice(0, directPath.indexOf('?')) : directPath;
+        if (pathname !== directPathname) {
             url = undefined;
         }
     }
@@ -4630,6 +4732,35 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             }
             const audioWriter = new proto_js_1.ProtoWriter();
             const mediaBytesSnapshot = writeMediaCore(audioWriter, audio, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio');
+            // HB-957 addendum 9 (fix1738): the sound link
+            // is judged wherever the bytes are held. The
+            // receiver ties sticker to audio through the
+            // EXIF sound-sha256, so a sticker linked to
+            // audio A encoded beside audio B played the
+            // wrong sound (or none), and a sticker with no
+            // EXIF link encoded as a sound sticker at all.
+            // EXIF, claim and the audio hash must agree;
+            // a parseable WebP without the link refuses.
+            const audioHash = mediaBytesSnapshot === undefined ? undefined : sha256BytesHex(mediaBytesSnapshot);
+            if (soundSha256 !== undefined && audioHash !== undefined && soundSha256.toLowerCase() !== audioHash) {
+                fail('invalid-sound-sticker', 'stickerAudio.soundSha256 does not match the audio bytes');
+            }
+            if (stickerBytesSnapshot !== undefined) {
+                const exifHash = (0, sticker_exif_js_1.readSoundSha256FromWebP)(stickerBytesSnapshot);
+                if (exifHash === undefined) {
+                    if ((0, sticker_exif_js_1.webpCanvasSize)(stickerBytesSnapshot) !== undefined) {
+                        fail('invalid-sound-sticker', 'stickerAudio sticker carries no EXIF sound-sha256 link');
+                    }
+                }
+                else {
+                    if (audioHash !== undefined && exifHash.toLowerCase() !== audioHash) {
+                        fail('invalid-sound-sticker', 'stickerAudio sticker EXIF sound-sha256 does not match the audio bytes');
+                    }
+                    if (soundSha256 !== undefined && exifHash.toLowerCase() !== soundSha256.toLowerCase()) {
+                        fail('invalid-sound-sticker', 'stickerAudio.soundSha256 does not match the sticker EXIF sound-sha256');
+                    }
+                }
+            }
             const seconds = mediaSecondsOf(audio['seconds'], mediaBytesSnapshot, 'stickerAudio.audio.seconds');
             if (seconds !== undefined) {
                 audioWriter.varintField(5, seconds);
@@ -4803,6 +4934,17 @@ const encodeShape = (content, forwardPatch, depth = 0, allowedMediaHosts) => {
             const inner = new proto_js_1.ProtoWriter().stringField(1, reqString(record['splitId'], 'splitPaymentUpdate.splitId'));
             const participantJid = optString(record['participantJid'], 'splitPaymentUpdate.participantJid');
             if (participantJid !== undefined) {
+                // HB-953 addendum 11 (fix1712): the
+                // participant is a user address like
+                // every other participant field — a
+                // group or ghost participant encoded
+                // verbatim and committed as a success
+                // no peer could resolve.
+                if (!isDigitAuthorAddress(participantJid)) {
+                    fail('invalid-message-key', 'splitPaymentUpdate.participantJid must be a user address', {
+                        what: 'splitPaymentUpdate.participantJid'
+                    });
+                }
                 inner.stringField(2, participantJid);
             }
             writer.bytesField(128, inner.finish());
@@ -5296,6 +5438,24 @@ const encodeInteractive = (input, forwardPatch, topLevel = false, depth = 0) => 
     if (headerTitleRaw !== undefined && (typeof headerTitleRaw !== 'string' || (0, safe_render_js_1.hasLoneSurrogate)(headerTitleRaw))) {
         fail('invalid-interactive', 'interactive.headerTitle must be a string when present');
     }
+    // HB-982 addendum 192 (fix1585): the pinned reads above
+    // judged type and well-formedness only, skipping the
+    // per-string cap their reqString/optString siblings
+    // enforce — a 300000-character bodyText encoded whole
+    // while an extendedText of the same size refused. Both
+    // fields take the same cap and verdict.
+    if (typeof bodyTextRaw === 'string' && bodyTextRaw.length > MAX_CONTENT_STRING_LENGTH) {
+        fail('invalid-string', `interactive.bodyText must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+            what: 'interactive.bodyText',
+            length: bodyTextRaw.length
+        });
+    }
+    if (typeof headerTitleRaw === 'string' && headerTitleRaw.length > MAX_CONTENT_STRING_LENGTH) {
+        fail('invalid-string', `interactive.headerTitle must be at most ${MAX_CONTENT_STRING_LENGTH} characters`, {
+            what: 'interactive.headerTitle',
+            length: headerTitleRaw.length
+        });
+    }
     const hasBody = typeof bodyTextRaw === 'string' && bodyTextRaw.length > 0;
     const hasHeader = typeof headerTitleRaw === 'string' && headerTitleRaw.length > 0;
     const hasButtons = isArrayValue(buttonsRaw) && buttonsRaw.length > 0;
@@ -5642,7 +5802,8 @@ const sanitizeQuotedStub = (content, depth = 0) => {
  * blob, which is exactly the preview's contract.
  */
 const writeMediaPreviewCore = (writer, media, fields, kind) => {
-    writer.stringField(fields.mimetype, reqMediaMimetype(media.mimetype, kind));
+    const mimetype = reqMediaMimetype(media.mimetype, kind);
+    writer.stringField(fields.mimetype, mimetype);
     const caption = optMediaText(media.caption, 'media.caption');
     if (caption !== undefined && fields.caption !== undefined) {
         writer.stringField(fields.caption, caption);
@@ -5655,6 +5816,11 @@ const writeMediaPreviewCore = (writer, media, fields, kind) => {
     // flipping getter used to verify the length
     // against one blob and stamp another's facts.
     const mediaBytesSnapshot = mediaBytesOf(media);
+    // HB-957 addendum 8 (fix1699): the preview stamps
+    // the same mimetype claim the full core judges —
+    // a container the held bytes prove refutes it here
+    // too, so a relayed preview never restates it.
+    verifyMediaMimetypeAgreement(mediaBytesSnapshot, kind, mimetype);
     const fileLength = optCount(media.fileLength, 'media.fileLength');
     if (fileLength !== undefined) {
         if (fileLength < 1 || fileLength > MAX_MEDIA_FILE_LENGTH) {
@@ -6123,17 +6289,43 @@ const buildMessageProto = (content, options = {}, depth = 0) => {
     const association = options.association === undefined ? undefined : (0, exports.validateMessageAssociation)(options.association, content);
     // HB-878 addendum 10: snapshot the caller's extra media
     // hosts once — hostname-shaped strings only, capped.
+    // HB-1004 addendum 370 (fix1582): the cap is judged
+    // during a guarded walk, not from .length — a
+    // length-lying iterator walked past the cap without
+    // bound, and a throwing iterator or element getter
+    // escaped raw instead of taking the invalid-options
+    // verdict.
     let allowedMediaHosts;
-    if (options.allowedMediaHosts !== undefined) {
-        if (!isArrayValue(options.allowedMediaHosts) || options.allowedMediaHosts.length > 64) {
+    let rawAllowedMediaHosts;
+    try {
+        rawAllowedMediaHosts = options.allowedMediaHosts;
+    }
+    catch {
+        fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
+    }
+    if (rawAllowedMediaHosts !== undefined) {
+        if (!isArrayValue(rawAllowedMediaHosts)) {
             fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
         }
         const hosts = new Set();
-        for (const host of options.allowedMediaHosts) {
-            if (typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host) || host.length > 253) {
-                fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
+        let examinedHosts = 0;
+        try {
+            for (const host of rawAllowedMediaHosts) {
+                examinedHosts += 1;
+                if (examinedHosts > 64) {
+                    fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
+                }
+                if (typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host) || host.length > 253) {
+                    fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
+                }
+                hosts.add(host.toLowerCase());
             }
-            hosts.add(host.toLowerCase());
+        }
+        catch (err) {
+            if (isKernelErrorValue(err)) {
+                throw err;
+            }
+            fail('invalid-options', 'buildMessageProto allowedMediaHosts must be an array of at most 64 hostnames', {});
         }
         allowedMediaHosts = hosts;
     }

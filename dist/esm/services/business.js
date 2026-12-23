@@ -10,6 +10,18 @@ import { IqClient, SERVER_JID, childOf, childText, childrenNamed, iterateChildre
 import { MAX_MEDIA_LOCATOR_LENGTH } from './media.js';
 /** One delete stanza carries at most this many product ids (wire cap). */
 const MAX_PRODUCTS_PER_DELETE = 256;
+// HB-1004 addendum 374 (fix1592): Array.isArray itself
+// throws on a revoked proxy; the shape probe is guarded so
+// a revoked host value takes the site's structured refusal
+// instead of a raw TypeError.
+const isArrayValue = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return false;
+    }
+};
 /** Page bound for the getAllCatalogProducts walk (invariant A: every loop is bounded). */
 const MAX_CATALOG_PAGES = 32;
 const DEFAULT_CATALOG_PAGES = 8;
@@ -535,10 +547,15 @@ const toProductNode = (productId, input) => {
     // number (NaN, Infinity) the same way, while the call resolved
     // as success with the price missing.
     if (product.price !== undefined) {
-        if (typeof product.price !== 'number' || !Number.isFinite(product.price)) {
-            throw new KernelError('service/invalid-request', 'product price must be a finite number when present', {});
+        // HB-974 addendum 84 (fix1591): finiteness alone let
+        // 1e21 ride the wire as "1e+21", -500 as a negative
+        // price, and 15000.99 silently truncate to "15000".
+        // A price is a non-negative safe-integer minor-unit
+        // amount — anything else refuses, never coerces.
+        if (typeof product.price !== 'number' || !Number.isSafeInteger(product.price) || product.price < 0) {
+            throw new KernelError('service/invalid-request', 'product price must be a non-negative integer minor-unit amount when present', {});
         }
-        content.push(textNode('price', String(Math.trunc(product.price))));
+        content.push(textNode('price', String(product.price)));
     }
     if (product.currency !== undefined) {
         content.push(textNode('currency', product.currency));
@@ -720,6 +737,13 @@ export class BusinessService {
     }
     async createProduct(product) {
         this.assertLive();
+        // HB-908 addendum 2 (fix1593): judge the caller's
+        // actual value before the spread below — spreading
+        // null yields {}, so an absent product sailed past
+        // toProductNode's guard as an empty product query.
+        if (!product || typeof product !== 'object' || isArrayValue(product)) {
+            throw new KernelError('service/invalid-request', 'a product input object is required', {});
+        }
         // HB-1004 add. 37: one read of isHidden for the defaulting
         // below; toProductNode snapshots the rest.
         const isHidden = product?.isHidden;
@@ -762,8 +786,10 @@ export class BusinessService {
         // HB-894: a non-array argument (a lone id string) reached
         // the batch loop, whose .slice produced another string and
         // whose .map then threw a raw TypeError — refuse the wrong
-        // shape at the boundary.
-        if (!Array.isArray(productIds)) {
+        // shape at the boundary. HB-1004 addendum 374
+        // (fix1592): the probe is guarded — a revoked id list
+        // made the bare Array.isArray throw raw.
+        if (!isArrayValue(productIds)) {
             throw new KernelError('service/invalid-request', 'deleteProduct requires an array of product ids', {});
         }
         // HB-1004 add. 37: snapshot the ids once, at the head —
@@ -793,6 +819,12 @@ export class BusinessService {
         // full one.
         let deleted = 0;
         for (let offset = 0; offset < idList.length; offset += MAX_PRODUCTS_PER_DELETE) {
+            // HB-631 addendum 31 (fix1589): re-judge the
+            // dispose latch at every batch head — a dispose
+            // landing while the previous batch was in flight
+            // must stop the next query, not let a dead
+            // service finish the loop and resolve.
+            this.assertLive();
             const batch = idList.slice(offset, offset + MAX_PRODUCTS_PER_DELETE);
             const result = await this.iq.queryIq({
                 to: SERVER_JID,
@@ -808,7 +840,11 @@ export class BusinessService {
             if (!deleteNode) {
                 throw new KernelError('service/invalid-response', 'product delete response carried no product_catalog_delete node', {});
             }
-            deleted += sanitizeInt(deleteNode.attrs?.deleted_count, 0);
+            // HB-974 addendum 83 (fix1590): a batch's answer
+            // can never delete more ids than the batch
+            // carried — an inflated deleted_count is clamped
+            // to the batch size instead of reported as fact.
+            deleted += Math.min(sanitizeInt(deleteNode.attrs?.deleted_count, 0), batch.length);
         }
         return { deleted };
     }

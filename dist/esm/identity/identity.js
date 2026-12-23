@@ -233,13 +233,23 @@ export class IdentityMap {
      * a link stated is kept beside the pair and answers
      * lookups, so a hosted peer still answers in its
      * hosted form.
+     * HB-795 addendum 118: the key also drops leading
+     * zeros from a digit user part, mirroring
+     * userIdentityKeyOf — links are stored under the
+     * zero-free key (the link domain refuses leading
+     * zeros), so a lookup spelled '00123@…' built a
+     * different key and missed the stored pair, and
+     * the send-lock form sets of the two spellings
+     * stopped intersecting. Stored keys do not change:
+     * they were always zero-free.
      */
     canonicalKey(jid) {
         const parsed = parseJid(jid);
         if (!parsed) {
             return jid;
         }
-        return `${parsed.user}@${foldedUserServer(parsed.server)}`;
+        const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
+        return `${user}@${foldedUserServer(parsed.server)}`;
     }
     /**
      * The PN currently mapped to `lid`, or undefined. The index entry
@@ -395,10 +405,18 @@ export class IdentityMap {
      * decimal user part in the link domain answers; a
      * malformed same-class spelling stays unknown, exactly
      * as an unmapped cross-class address does.
+     * HB-795 addendum 118: the domain test judges the
+     * zero-stripped user part — a leading-zero spelling
+     * of a link-domain user answers its folded form
+     * instead of staying unknown beside its plain twin.
      */
     sameClassForm(jid) {
         const parsed = parseJid(jid);
-        if (!parsed || !USER_PART_PATTERN.test(parsed.user)) {
+        if (!parsed) {
+            return undefined;
+        }
+        const user = /^\d+$/.test(parsed.user) ? parsed.user.replace(/^0+(?=\d)/, '') : parsed.user;
+        if (!USER_PART_PATTERN.test(user)) {
             return undefined;
         }
         return this.canonicalKey(jid);

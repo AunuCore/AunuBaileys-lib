@@ -270,7 +270,15 @@ const applyChannelStatusAttribution = (content) => {
     if (!isRecord(content)) {
         return fail('invalid-input', 'channel status attribution needs object content to carry its context');
     }
-    return { ...content, channelStatusAttribution: (0, exports.buildChannelStatusAttribution)() };
+    // HB-1004 addendum 382 (fix1632): the spread read
+    // own-enumerable getters outside any guard — a throwing
+    // getter escaped raw instead of this verdict.
+    try {
+        return { ...content, channelStatusAttribution: (0, exports.buildChannelStatusAttribution)() };
+    }
+    catch {
+        return fail('invalid-input', 'channel status attribution content could not be read (an accessor threw)');
+    }
 };
 exports.applyChannelStatusAttribution = applyChannelStatusAttribution;
 /** Build the recorded channel-status publish stanza (D-1704-C addenda 1-2). */
@@ -558,6 +566,23 @@ exports.buildChannelStatusAckNode = buildChannelStatusAckNode;
 /** HB-1051: channel statuses remembered for redelivery dedupe (invariant A: every collection is bounded). */
 const MAX_CHANNEL_STATUS_DEDUPE = 1024;
 /**
+ * HB-1051 addendum 4 (fix1484): distinct statuses with
+ * an emit in flight, and deliveries parked waiting on
+ * one key's emit. The marker map and the waiter loop
+ * carried no cap — while a host emit hung, every
+ * distinct status added a marker and every redelivery
+ * parked another waiter promise, both growing with
+ * wire traffic and no timeout to free them (invariant
+ * A: every collection carries a bound and a written
+ * eviction policy). Past either cap the excess
+ * delivery returns unacked and unemitted: the server
+ * redelivers it once a slot frees, so at-least-once
+ * delivery survives the bound instead of the excess
+ * being acked into oblivion.
+ */
+const MAX_CHANNEL_STATUS_EMITS_IN_FLIGHT = 256;
+const MAX_CHANNEL_STATUS_WAITERS_PER_KEY = 32;
+/**
  * Receive-side wiring for channel statuses (D-1704-C): subscribes to
  * top-level <status> stanzas on the session port, decodes channel
  * statuses through parseChannelStatusNode and emits them as
@@ -589,6 +614,8 @@ class ChannelStatusReceiver {
      * over the emit itself.
      */
     statusEmitsInFlight = new Map();
+    /** HB-1051 addendum 4 (fix1484): deliveries parked on each key's in-flight emit, capped per key. */
+    statusEmitWaiters = new Map();
     // HB-899 addendum 7: registration is its own flag — the
     // port's return value used to double as the idempotence
     // guard, so a port answering undefined (or a truthy
@@ -751,6 +778,7 @@ class ChannelStatusReceiver {
         // emitting, so the restarted receiver never
         // emitted the status dispose was meant to free.
         this.statusEmitsInFlight.clear();
+        this.statusEmitWaiters.clear();
         if (unsubscribe !== undefined) {
             try {
                 // HB-676 addendum 110: the unsubscribe result
@@ -804,8 +832,38 @@ class ChannelStatusReceiver {
                 }
                 const inFlight = this.statusEmitsInFlight.get(dedupeKey);
                 if (inFlight !== undefined) {
-                    await inFlight;
+                    // HB-1051 addendum 4 (fix1484): the
+                    // waiter park is capped per key — past
+                    // the cap this delivery returns unacked
+                    // (the redelivery retries once the emit
+                    // settles) instead of retaining another
+                    // promise behind a hanging emit.
+                    const waiters = this.statusEmitWaiters.get(dedupeKey) ?? 0;
+                    if (waiters >= MAX_CHANNEL_STATUS_WAITERS_PER_KEY) {
+                        return;
+                    }
+                    this.statusEmitWaiters.set(dedupeKey, waiters + 1);
+                    try {
+                        await inFlight;
+                    }
+                    finally {
+                        const remaining = (this.statusEmitWaiters.get(dedupeKey) ?? 1) - 1;
+                        if (remaining <= 0) {
+                            this.statusEmitWaiters.delete(dedupeKey);
+                        }
+                        else {
+                            this.statusEmitWaiters.set(dedupeKey, remaining);
+                        }
+                    }
                     continue;
+                }
+                // HB-1051 addendum 4 (fix1484): the marker
+                // map is capped — a new distinct status past
+                // the cap returns unacked for redelivery
+                // instead of growing the in-flight set with
+                // wire traffic.
+                if (this.statusEmitsInFlight.size >= MAX_CHANNEL_STATUS_EMITS_IN_FLIGHT) {
+                    return;
                 }
                 let release = () => undefined;
                 const marker = new Promise((resolve) => {
@@ -895,6 +953,16 @@ class ChannelStatusService {
      * observing nothing.
      */
     busEmit;
+    /**
+     * HB-1004 addendum 385 (fix1635): the sendNode slot,
+     * snapshotted and bound at construction (the
+     * ChannelStatusReceiver shape) — postStatus read
+     * `this.port.sendNode` live per post, so a slot flipped
+     * after construction sent through a function that was
+     * never judged, and a flip to a revoked callable failed
+     * every post while the judged function sat unused.
+     */
+    portSendNode;
     constructor(port, fetchMetadata, bus) {
         this.port = port;
         this.fetchMetadata = fetchMetadata;
@@ -903,9 +971,18 @@ class ChannelStatusService {
         // module): refuse an unusable port or metadata fetch at
         // construction with a structured error instead of failing
         // later with a raw TypeError on first use.
-        if (!isLiveFunction(readPortMethod(port, 'sendNode'))) {
+        const sendNodeSlot = readPortMethod(port, 'sendNode');
+        if (!isLiveFunction(sendNodeSlot)) {
             fail('invalid-port', 'ChannelStatusService requires a session port with sendNode');
         }
+        this.portSendNode = (() => {
+            try {
+                return sendNodeSlot.bind(port);
+            }
+            catch {
+                return fail('invalid-port', 'ChannelStatusService port.sendNode could not be bound');
+            }
+        })();
         if (!isLiveFunction(fetchMetadata)) {
             fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function');
         }
@@ -940,6 +1017,9 @@ class ChannelStatusService {
         if (this.disposedFlag || this.lifecycleEpoch !== epochAtSend) {
             throw new errors_js_1.KernelError('service/disposed', 'the channel status service has been disposed', {});
         }
+    }
+    epochCurrent(epochAtSend) {
+        return !this.disposedFlag && this.lifecycleEpoch === epochAtSend;
     }
     /** Post one status to a channel the caller owns or administers. */
     async postStatus(input) {
@@ -1048,7 +1128,7 @@ class ChannelStatusService {
         // sends (addendum 83), and a non-structured failure
         // takes this surface's own send-failed verdict.
         try {
-            await (0, thenable_js_1.adoptThenable)(this.port.sendNode(node));
+            await (0, thenable_js_1.adoptThenable)(this.portSendNode(node));
         }
         catch (error) {
             if (isKernelErrorValue(error)) {
@@ -1066,7 +1146,12 @@ class ChannelStatusService {
         // a throwing or rejecting bus loses the report,
         // never the post's verdict, and its rejection is
         // adopted so it cannot orphan.
-        if (this.busEmit !== undefined) {
+        // HB-631 addendum 33 (fix1638): the emit rechecks
+        // the pinned epoch — a dispose (or dispose -> start)
+        // landing inside sendNode kept the caller's result
+        // but still published 'posted' from a dead
+        // lifecycle into the new one.
+        if (this.busEmit !== undefined && this.epochCurrent(epochAtSend)) {
             try {
                 void (0, thenable_js_1.adoptThenable)(this.busEmit('newsletter.status', { jid, status: 'posted' })).then(undefined, () => { });
             }

@@ -466,16 +466,27 @@ const reqMessageSecretId = (value: unknown, what: string): string => {
 // then refused it as corrupt), and a post-call mutation
 // reached the store through the queued save. The intrinsic
 // byte length judges, and the store receives a snapshot.
+// HB-795 addendum 124 (fix1727): length alone let a zero or
+// erased-flash fill through as a genuine secret — publicly
+// derivable material every other 32-byte key boundary in
+// the tree refuses. The fill refuses here too.
 const reqMessageSecretBytes = (value: unknown, what: string): Uint8Array => {
 	if (!isBytes(value) || byteLengthOf(value) !== 32) {
 		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
 	}
 
+	let snapshot: Uint8Array
 	try {
-		return new Uint8Array(value)
+		snapshot = new Uint8Array(value)
 	} catch {
 		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
 	}
+
+	if (isZeroOrErasedFillBytes(snapshot)) {
+		throw new SignalError('invalid-record', `${what} must not be a zero or erased-flash fill`)
+	}
+
+	return snapshot
 }
 
 // HB-1004 addendum 165: `err instanceof SignalError` in a catch
@@ -1171,9 +1182,10 @@ const serializeSessionRecordForStore = (
  * before and absent now was evicted under the
  * provider, and each receiving chain it held leaves
  * the same whole-chain tombstone the provider prune
- * leaves (its held slots, plus the next counter when
- * the chain still held key material — that counter's
- * key was derivable from the evicted material). Any
+ * leaves (its held slots, plus the derivable window
+ * when the chain still held key material — those
+ * counters' keys were derivable from the evicted
+ * material). Any
  * shape surprise derives nothing: tombstone
  * bookkeeping must never break a session save.
  */
@@ -1224,13 +1236,22 @@ const engineEvictedEntryTombstones = (priorSerialized: string | undefined, nextS
 
 			const holdsMaterial = typeof chain['chainKey']['key'] === 'string' && chain['chainKey']['key'].length > 0
 			const ranges = slotCounters.map((slot) => ({ from: slot, through: slot }))
+			// HB-1025 addendum 5 (fix1733): a material-holding
+			// chain could derive every counter the engine's
+			// fill reaches — recording only C+1 sent genuine
+			// delayed messages at C+2..C+2000 into the
+			// addendum 24 veto (invalid-ciphertext) instead
+			// of the receipt-drawing corrupt-skipped-key.
+			// The tombstone records the whole derivable
+			// window; past it the veto stands.
+			const derivableThrough = holdsMaterial ? counter + MAX_MESSAGE_KEYS_PER_CHAIN_LOAD : counter
 			if (holdsMaterial) {
-				ranges.push({ from: counter + 1, through: counter + 1 })
+				ranges.push({ from: counter + 1, through: derivableThrough })
 			}
 
 			tombstones.push({
 				chainId,
-				evictedThrough: holdsMaterial ? counter + 1 : counter,
+				evictedThrough: derivableThrough,
 				wholeChain: true,
 				evictedRanges: mergeEvictedRanges(ranges)
 			})
@@ -1252,6 +1273,8 @@ class EngineStorageAdapter implements EngineStorage {
 	private readonly isOperationAbandoned: (() => boolean) | undefined
 	/** HB-1059 addendum 4: register an undo for a persist that may land after abandonment. */
 	private readonly registerAbandonRollback: ((rollback: () => Promise<void>) => void) | undefined
+	/** HB-660 addendum 16 (fix1722): surface a forced owed-pin eviction on the host seam. */
+	private readonly onStoreFailure: ((error: SignalError) => void) | undefined
 	/**
 	 * TOFU pins staged by isTrustedIdentity but not yet committed
 	 * (HB-550 facet). The engine asks the trust question in the
@@ -1364,13 +1387,15 @@ class EngineStorageAdapter implements EngineStorage {
 		ensureIdentity: () => Promise<{ identity: StoredIdentityKeyPair; registrationId: number }>,
 		onSessionPruneEvictions?: (address: string, evictions: SessionPruneTombstone[]) => void,
 		isOperationAbandoned?: () => boolean,
-		registerAbandonRollback?: (rollback: () => Promise<void>) => void
+		registerAbandonRollback?: (rollback: () => Promise<void>) => void,
+		onStoreFailure?: (error: SignalError) => void
 	) {
 		this.store = store
 		this.ensureIdentity = ensureIdentity
 		this.onSessionPruneEvictions = onSessionPruneEvictions
 		this.isOperationAbandoned = isOperationAbandoned
 		this.registerAbandonRollback = registerAbandonRollback
+		this.onStoreFailure = onStoreFailure
 	}
 
 	/** Persist a staged pin after the operation that asked for it succeeded. */
@@ -1636,11 +1661,34 @@ class EngineStorageAdapter implements EngineStorage {
 		// own, derived from the stored record this write
 		// replaces. A prior-load failure derives nothing
 		// — tombstone bookkeeping never breaks the save.
+		// HB-1025 addendum 4 (fix1726): the single
+		// prior load made one transient failure
+		// permanent — the save below overwrote the
+		// prior record, so the derivation could never
+		// repeat and the evicted entry's tombstones
+		// were lost silently. The load retries once
+		// and seams a still-failing load, like
+		// snapshotSession; the save still proceeds.
 		let priorForEvictions: string | undefined
 		try {
 			priorForEvictions = await this.store.loadSession(id)
-		} catch {
-			priorForEvictions = undefined
+		} catch (firstError) {
+			try {
+				priorForEvictions = await this.store.loadSession(id)
+			} catch {
+				priorForEvictions = undefined
+				try {
+					this.onStoreFailure?.(
+						new SignalError(
+							'store-failed',
+							`session prior-record load for evicted-entry tombstones failed after one retry: ${describe(firstError)}`,
+							{ peerId: id }
+						)
+					)
+				} catch {
+					// Tombstone bookkeeping never breaks a session save.
+				}
+			}
 		}
 
 		evictions.push(...engineEvictedEntryTombstones(priorForEvictions, serialized))
@@ -1796,10 +1844,46 @@ class EngineStorageAdapter implements EngineStorage {
 		const known = stored ?? this.pendingPeerIdentities.get(canonical)
 		if (known === undefined) {
 			if (this.pendingPeerIdentities.size >= MAX_PENDING_PEER_IDENTITIES) {
-				const oldest = this.pendingPeerIdentities.keys().next()
-				if (!oldest.done) {
-					this.pendingPeerIdentities.delete(oldest.value)
-					this.owedPeerIdentities.delete(oldest.value)
+				// HB-660 addendum 16 (fix1722): the cap
+				// eviction honours the owed invariant
+				// addendum 12 sets for every other release
+				// path — an owed pin (commit failed after
+				// its operation succeeded, session durable)
+				// falls only to a forced reset/sweep
+				// discard. Evicting the oldest entry
+				// blindly un-pinned an owed peer silently:
+				// a reinstall identity was then staged and
+				// trusted without the reset HB-570
+				// requires, with no seam anywhere. Evict
+				// the oldest non-owed pin; only when every
+				// staged pin is owed does the oldest owed
+				// pin fall, and that forced eviction is
+				// surfaced on the host seam.
+				let evicted: string | undefined
+				for (const staged of this.pendingPeerIdentities.keys()) {
+					if (!this.owedPeerIdentities.has(staged)) {
+						evicted = staged
+						break
+					}
+				}
+
+				if (evicted === undefined) {
+					const oldest = this.pendingPeerIdentities.keys().next()
+					if (!oldest.done) {
+						evicted = oldest.value
+						this.onStoreFailure?.(
+							new SignalError(
+								'store-failed',
+								'pending peer identity cap reached with every staged pin owed; the oldest owed pin was evicted',
+								{ peerId: evicted }
+							)
+						)
+					}
+				}
+
+				if (evicted !== undefined) {
+					this.pendingPeerIdentities.delete(evicted)
+					this.owedPeerIdentities.delete(evicted)
 				}
 			}
 			this.pendingPeerIdentities.set(canonical, new Uint8Array(identityKey))
@@ -3681,6 +3765,15 @@ export class EngineSignalProvider implements SignalProvider {
 	/** Addresses whose tombstones have been hydrated from the store's durable slot. */
 	private readonly tombstonesHydrated = new Set<string>()
 	/**
+	 * HB-627 addendum 34 (fix1720): addresses whose tombstone
+	 * load failure was already surfaced for the current
+	 * failure episode, so a persistent store fault seams
+	 * once per address instead of once per decrypt. An entry
+	 * clears when hydration next succeeds; the set is
+	 * bounded like the hydrated memo it shadows.
+	 */
+	private readonly tombstoneLoadFailuresNoted = new Set<string>()
+	/**
 	 * HB-627 addendum 10: the tail of each address's tombstone
 	 * persist chain. Persists are fire-and-forget behind the
 	 * in-memory merge, and two unserialised writes could land
@@ -4043,7 +4136,8 @@ export class EngineSignalProvider implements SignalProvider {
 			() => this.operationAbandoned(),
 			(rollback) => {
 				this.chainContext.getStore()?.abandonRollbacks.push(rollback)
-			}
+			},
+			(error) => this.noteStoreFailure(error)
 		)
 		// HB-1004 addendum 122: the option reads are guarded — a
 		// throwing getter escaped raw from the constructor instead
@@ -4767,6 +4861,23 @@ export class EngineSignalProvider implements SignalProvider {
 				if (offset > 0 && offset % 2 === 0) {
 					await new Promise<void>((resolve) => {
 						setImmediate(resolve)
+					})
+				}
+
+				// HB-1059 addendum 16 (fix1716): an abandoned
+				// operation mints nothing further — without a
+				// checkpoint the batch loop kept minting and
+				// saving the whole batch after the caller
+				// timed out, holding the prekeys chain while
+				// the next operation on it spent its own
+				// start deadline. Keys already saved stay
+				// unpublished inventory (the stored-ids floor
+				// refuses their re-mint), exactly as the
+				// signed mint's checkpoint leaves its probe.
+
+				if (this.operationAbandoned()) {
+					throw new SignalError('lock-timeout', 'pre-key batch mint abandoned after the caller timed out', {
+						keyId: startId + offset
 					})
 				}
 
@@ -5508,12 +5619,28 @@ export class EngineSignalProvider implements SignalProvider {
 				// record that does not verify under this
 				// identity — re-mint the id exactly like a
 				// loaded record failing the assert below,
-				// instead of leaving it wedged. Other read
-				// failures stay best-effort skips.
+				// instead of leaving it wedged.
 				if (signalCodeOf(err) === 'signal/corrupt-signed-pre-key') {
 					await this.createSignedPreKeyRaw(identity, keyId, true)
+					continue
 				}
 
+				this.noteStoreFailure(
+					new SignalError('store-failed', `failed to load a foreign signed pre-key during the identity sweep: ${describe(err)}`, {
+						keyId
+					})
+				)
+				// HB-976 addendum 6 (fix1725): other read
+				// failures stay best-effort skips — the sweep
+				// does not fail over one id — but they are no
+				// longer silent. A skipped id keeps its
+				// foreign-identity signature and wedges
+				// behind the never-re-mint rule permanently,
+				// while the bootstrap above resolved success
+				// and the mint failures in this same loop
+				// propagate loudly. Surface the skip on the
+				// host seam, mirroring the reseed heal seam
+				// (addendum 5).
 				continue
 			}
 
@@ -5837,6 +5964,10 @@ export class EngineSignalProvider implements SignalProvider {
 	 */
 	private queueSignedPreKeyHeal(): void {
 		const heal = this.chainOp('prekeys', async () => {
+			// HB-976 addendum 5 (fix1718): the id this heal
+			// mints, tracked so a failure can name it on the
+			// host seam below.
+			let healKeyId: number | undefined
 			try {
 				const { identity } = await this.ensureIdentity()
 				// A load refused as corrupt-signed-pre-key is a
@@ -5855,7 +5986,8 @@ export class EngineSignalProvider implements SignalProvider {
 					current = loaded === undefined ? undefined : snapshotSignedPreKeyRecord(loaded)
 				} catch (err) {
 					if (!isHealableSignedPreKeyLoadThrow(err)) throw err
-					await this.createSignedPreKeyRaw(identity, await this.nextVerifiedEmptySignedPreKeyId(INITIAL_SIGNED_PRE_KEY_ID - 1), true)
+					healKeyId = await this.nextVerifiedEmptySignedPreKeyId(INITIAL_SIGNED_PRE_KEY_ID - 1)
+					await this.createSignedPreKeyRaw(identity, healKeyId, true)
 					return
 				}
 
@@ -5870,13 +6002,22 @@ export class EngineSignalProvider implements SignalProvider {
 					return
 				}
 
-				await this.createSignedPreKeyRaw(
-					identity,
-					await this.nextVerifiedEmptySignedPreKeyId(signedPreKeyHealFloor(current.keyId)),
-					true
+				healKeyId = await this.nextVerifiedEmptySignedPreKeyId(signedPreKeyHealFloor(current.keyId))
+				await this.createSignedPreKeyRaw(identity, healKeyId, true)
+			} catch (healError) {
+				// HB-976 addendum 5 (fix1718): the heal stays
+				// best-effort, but its failure is no longer
+				// silent. A failed heal leaves the current
+				// signed pre-key wedged behind the
+				// never-re-mint rule with no trace anywhere —
+				// the same silent-wedge shape the reseed
+				// rollback seam (HB-863 addendum 3) and the
+				// sibling sweep's loud mint already refuse.
+				this.noteStoreFailure(
+					new SignalError('store-failed', `signed pre-key heal failed: ${describe(healError)}`, {
+						...(healKeyId !== undefined ? { keyId: healKeyId } : {})
+					})
 				)
-			} catch {
-				// Best-effort heal; see the note above.
 			}
 		})
 		void heal.then(
@@ -5981,7 +6122,24 @@ export class EngineSignalProvider implements SignalProvider {
 			let record: SignedPreKeyRecord | undefined
 			try {
 				record = await this.store.loadSignedPreKey(keyId)
-			} catch {
+			} catch (loadError) {
+				if (signalCodeOf(loadError) !== 'signal/corrupt-signed-pre-key') {
+					this.noteStoreFailure(
+						new SignalError('store-failed', `failed to load a superseded signed pre-key during a reseed: ${describe(loadError)}`, {
+							keyId
+						})
+					)
+				}
+
+				// HB-976 addendum 5 (fix1718): a load failure
+				// that is not the corrupt-record refusal
+				// leaves this id signed by the replaced
+				// identity and wedged behind the
+				// never-re-mint rule — surface it instead of
+				// skipping silently. The corrupt refusal
+				// itself is the deliberate keep-refused
+				// verdict below, not a store failure.
+
 				continue
 			}
 
@@ -5998,8 +6156,20 @@ export class EngineSignalProvider implements SignalProvider {
 
 			try {
 				await this.createSignedPreKeyRaw(newIdentity, keyId, true)
-			} catch {
-				// Best-effort: this id stays wedged, as before.
+			} catch (mintError) {
+				// HB-976 addendum 5 (fix1718): best-effort per
+				// id — this id stays wedged, as before, and
+				// the reseed still succeeds — but the wedge
+				// is now observable. The silent skip left a
+				// permanently corrupt-signed-pre-key id with
+				// no seam call, no retry, and no heal marker,
+				// while the sibling foreign-identity sweep
+				// propagates the same mint failure loudly.
+				this.noteStoreFailure(
+					new SignalError('store-failed', `failed to re-mint a superseded signed pre-key during a reseed: ${describe(mintError)}`, {
+						keyId
+					})
+				)
 			}
 		}
 	}
@@ -7280,6 +7450,14 @@ export class EngineSignalProvider implements SignalProvider {
 
 			if (copied.length !== 32) {
 				throw new SignalError('corrupt-message-secret', 'the store returned a message secret that is not 32 bytes')
+			}
+
+			// HB-795 addendum 124 (fix1727): a zero or
+			// erased-flash fill is corrupt stored material,
+			// not a secret — the same verdict the remember
+			// boundary now takes at write time.
+			if (isZeroOrErasedFillBytes(copied)) {
+				throw new SignalError('corrupt-message-secret', 'the store returned a message secret that is a zero or erased-flash fill')
 			}
 
 			return copied
@@ -9062,9 +9240,20 @@ export class EngineSignalProvider implements SignalProvider {
 					let freshTrialStepsSpent = 0
 					let freshTrialsRun = 0
 					const freshTrialStanzaHash = createHash('sha256').update(data).digest('hex')
+					// HB-1090 addendum 5 (fix1724): verdicts the
+					// naming-strength pre-allocation below
+					// already bought with the trial budget. The
+					// scan further down reads them back instead
+					// of re-charging the budget in scan order.
+					const freshTrialVerdicts = new Map<string, boolean>()
 					const freshChainTrialDecrypts = (session: Record<string, unknown>, sessionKey: string): boolean => {
 						if (msgCiphertext === undefined || msgCounter > 1999n || data.length <= 8) {
 							return false
+						}
+
+						const allocated = freshTrialVerdicts.get(sessionKey)
+						if (allocated !== undefined) {
+							return allocated
 						}
 
 						// The verdict depends on the stanza and
@@ -9215,6 +9404,99 @@ export class EngineSignalProvider implements SignalProvider {
 							return false
 						}
 					}
+					// HB-1090 addendum 5 (fix1724): allocate
+					// the cross-session trial budget by naming
+					// strength, not scan order. First-come
+					// allocation spent the whole budget on the
+					// open session and the youngest archives —
+					// each paying the same counter-1999 cost —
+					// and skipped the oldest archive the
+					// genuine message actually named: its
+					// skipped trial read as failed provenance,
+					// the session never became an archived
+					// candidate, and the genuine message drew
+					// a decrypt-failed strike. A genuine
+					// fresh-chain step continues its own
+					// session's previous chain most exactly
+					// (the smallest previousCounter gap), so
+					// the candidates the scan below would
+					// trial are ranked by that gap — open
+					// before archived, newest close first
+					// inside a tie — and bought in that order.
+					// The budget total is unchanged: forged
+					// stanzas still pay at most
+					// MAX_FRESH_CHAIN_TRIAL_STEPS per stanza;
+					// only the allocation stops starving the
+					// session the message names best.
+					if (msgPreviousCounter !== undefined && msgCiphertext !== undefined && msgCounter <= 1999n && data.length > 8) {
+						const trialCandidates: Array<{
+							sessionKey: string
+							session: Record<string, unknown>
+							gap: number
+							closed: boolean
+							closedAt: number
+						}> = []
+						for (const [sessionKey, session] of Object.entries(sessions)) {
+							if (!isRecord(session) || !isRecord(session['_chains'])) continue
+							const namedChain = session['_chains'][ephemeralId]
+							if (isRecord(namedChain) && namedChain['chainType'] === 2) continue
+							if (
+								!isRecord(session['currentRatchet']) ||
+								typeof session['currentRatchet']['lastRemoteEphemeralKey'] !== 'string'
+							) {
+								continue
+							}
+
+							let sendingStepPlausible = false
+							if (
+								isRecord(session['currentRatchet']['ephemeralKeyPair']) &&
+								typeof session['currentRatchet']['ephemeralKeyPair']['pubKey'] === 'string'
+							) {
+								const sendingId = Buffer.from(
+									session['currentRatchet']['ephemeralKeyPair']['pubKey'] as string,
+									'base64'
+								).toString('base64')
+								const sendingChain = session['_chains'][sendingId]
+								if (isRecord(sendingChain) && sendingChain['chainType'] === 1 && isRecord(sendingChain['chainKey'])) {
+									const sendingCounter = sendingChain['chainKey']['counter']
+									sendingStepPlausible =
+										typeof sendingCounter === 'number' && Number.isInteger(sendingCounter) && sendingCounter >= 0
+								}
+							}
+
+							if (!sendingStepPlausible) continue
+							const previousId = Buffer.from(
+								session['currentRatchet']['lastRemoteEphemeralKey'] as string,
+								'base64'
+							).toString('base64')
+							const previousChain = session['_chains'][previousId]
+							if (!isRecord(previousChain) || previousChain['chainType'] !== 2 || !isRecord(previousChain['chainKey'])) {
+								continue
+							}
+
+							const previousStored = previousChain['chainKey']['counter']
+							if (typeof previousStored !== 'number' || !Number.isInteger(previousStored)) continue
+							if (previousChain['chainKey']['key'] === undefined) continue
+							const gap = msgPreviousCounter - BigInt(previousStored)
+							if (gap <= 0n || gap > 2000n) continue
+							const closedRaw = isRecord(session['indexInfo']) ? session['indexInfo']['closed'] : undefined
+							trialCandidates.push({
+								sessionKey,
+								session,
+								gap: Number(gap),
+								closed: isRecord(session['indexInfo']) && isClosedFlag(session['indexInfo']['closed']),
+								closedAt: typeof closedRaw === 'number' && Number.isFinite(closedRaw) ? closedRaw : 0
+							})
+						}
+
+						trialCandidates.sort(
+							(a, b) => a.gap - b.gap || (a.closed === b.closed ? b.closedAt - a.closedAt : a.closed ? 1 : -1)
+						)
+						for (const candidate of trialCandidates) {
+							freshTrialVerdicts.set(candidate.sessionKey, freshChainTrialDecrypts(candidate.session, candidate.sessionKey))
+						}
+					}
+
 					// HB-1090 addendum 4: trial order — open
 					// entries first, then archived by most
 					// recent close, so the cross-session
@@ -9791,7 +10073,19 @@ export class EngineSignalProvider implements SignalProvider {
 						msgArchivedFresh = true
 					}
 					const chainCounter = matchedCounter ?? archivedMatchedCounter ?? -1
-					if (msgCounter - BigInt(chainCounter) > 2000n) {
+					// HB-1025 addendum 5 (fix1733): a
+					// tombstone-covered counter takes
+					// its prune verdict below, not this
+					// refusal — with the chain evicted
+					// the counter reads 2001 ahead of
+					// the absent chain (-1) at exactly
+					// the derivable window's edge, and
+					// the refusal pre-empted the
+					// corrupt-skipped-key the tombstone
+					// had already earned. Counters past
+					// the tombstone took the addendum 24
+					// veto above.
+					if (msgCounter - BigInt(chainCounter) > 2000n && !msgPruneEvicted && !msgWholeChainConsumed) {
 						throw new SignalError(
 							'invalid-ciphertext',
 							'decryptFromPeer: ratchet counter is more than 2000 messages ahead of the stored chain',
@@ -10887,10 +11181,33 @@ export class EngineSignalProvider implements SignalProvider {
 				this.noteRestoreFailure(parseError, address)
 				return
 			}
-			if (!isRecord(snapshot) || !isRecord(current)) return
+			// HB-712 addendum 6 (fix1721): a parsed record
+			// that is not a record, or holds no session map,
+			// skips the restore like the cap/duplicate/parse
+			// facets above — surfaced, not silent. These two
+			// returns were the only skips in this function
+			// with no seam: the collateral ratchet damage
+			// stayed in the live session, its next genuine
+			// message died invalid-ciphertext, and the host
+			// was never told the session may still carry
+			// the damage (the addendum-2 rationale).
+			if (!isRecord(snapshot) || !isRecord(current)) {
+				this.noteRestoreFailure(
+					new SignalError('store-failed', 'session record shape invalid; restore skipped'),
+					address
+				)
+				return
+			}
+
 			const snapshotSessions = snapshot['_sessions']
 			const currentSessions = current['_sessions']
-			if (!isRecord(snapshotSessions) || !isRecord(currentSessions)) return
+			if (!isRecord(snapshotSessions) || !isRecord(currentSessions)) {
+				this.noteRestoreFailure(
+					new SignalError('store-failed', 'session record shape invalid; restore skipped'),
+					address
+				)
+				return
+			}
 			// HB-982 addendum 79: the entry walks below (winner
 			// scan, restore loop) take the per-record examined
 			// budget — a record past it is not one this restore
@@ -11275,13 +11592,26 @@ export class EngineSignalProvider implements SignalProvider {
 				try {
 					await saveSlot.call(this.store, group, copyGroupHolders(snapshot))
 				} catch (saveErr) {
-					this.noteStoreFailure(
-						new SignalError(
-							'store-failed',
-							`failed to overwrite the corrupt group sender-key holders slot: ${describe(saveErr)}`,
-							{ groupId: group }
+					// HB-1044 addendum 17 (fix1730): the
+					// overwrite was a single attempt — a
+					// transient failure left the slot
+					// corrupt, and every restart repeated
+					// the healing rotation (keyId churn
+					// plus a full redistribution) until a
+					// save happened to land. One retry,
+					// then the seam, like
+					// retireReplacedSenderKeyId.
+					try {
+						await saveSlot.call(this.store, group, copyGroupHolders(snapshot))
+					} catch {
+						this.noteStoreFailure(
+							new SignalError(
+								'store-failed',
+								`failed to overwrite the corrupt group sender-key holders slot: ${describe(saveErr)}`,
+								{ groupId: group }
+							)
 						)
-					)
+					}
 				}
 			}
 		}
@@ -11350,8 +11680,21 @@ export class EngineSignalProvider implements SignalProvider {
 			if (durable === undefined && typeof saveSlot === 'function') {
 				await saveSlot.call(this.store, group, copyGroupHolders(snapshot))
 			}
-		} catch {
-			// Best-effort recency touch; see the doc above.
+		} catch (touchError) {
+			// HB-1044 addendum 16 (fix1719): the touch stays
+			// best-effort and the cache answer stands, but a
+			// failed re-save is no longer silent. This
+			// re-save is the only write keeping the
+			// departure baseline durable after the store
+			// evicted its slot; swallowing its failure lost
+			// the baseline across the next restart with no
+			// trace, while the primary holders save beside
+			// it is loud.
+			this.noteStoreFailure(
+				new SignalError('store-failed', `failed to re-save the group holder baseline on touch: ${describe(touchError)}`, {
+					groupId: group
+				})
+			)
 		}
 	}
 
@@ -11751,38 +12094,74 @@ export class EngineSignalProvider implements SignalProvider {
 			return 'left'
 		}
 
-		// fix1324 (HB-1048 addendum 8): resume from the
-		// furthest checkpoint this copy chain has already
-		// walked to — the walked key at an iteration is a
-		// function of the copy chain alone, so a sync
-		// against a target one iteration further costs
-		// one step, not the whole gap again. A checkpoint
-		// past the target cannot step backward and is
-		// ignored for this call.
-		const walkKey = [copy.keyId, copy.iteration, Buffer.from(copy.chainKey).toString('hex'), Buffer.from(copy.signingPublicKey).toString('hex')].join(':')
+		const walked = await this.walkSenderKeyChainKeyTo(copy, target.iteration, true)
+		return byteLengthOf(walked) === byteLengthOf(target.chainKey) &&
+			walked.every((byte, index) => byte === target.chainKey[index])
+			? 'synced'
+			: 'left'
+	}
+
+	/**
+	 * Walk one chain's key forward to a target iteration,
+	 * resuming from the furthest checkpoint this chain has
+	 * already walked to (fix1324, HB-1048 addendum 8): the
+	 * walked key at an iteration is a function of the chain
+	 * alone, so a walk against a target one iteration
+	 * further costs one step, not the whole gap again. A
+	 * checkpoint past the target cannot step backward and
+	 * is ignored for this call. Callers bound the gap by
+	 * MAX_DISTRIBUTION_RESYNC_STEPS before calling. With
+	 * abandonCheck the walk checkpoints abandonment at its
+	 * yield cadence (HB-1059 addendum 15) and throws
+	 * lock-timeout, recording progress first.
+	 */
+	private async walkSenderKeyChainKeyTo(earlier: SenderKeyState, targetIteration: number, abandonCheck: boolean): Promise<Uint8Array> {
+		const gap = targetIteration - earlier.iteration
+		const walkKey = [earlier.keyId, earlier.iteration, Buffer.from(earlier.chainKey).toString('hex'), Buffer.from(earlier.signingPublicKey).toString('hex')].join(':')
 		const checkpoint = this.senderKeySyncWalks.get(walkKey)
-		let walked: Uint8Array = copy.chainKey
-		let walkedFrom = copy.iteration
-		if (checkpoint !== undefined && checkpoint.iteration >= copy.iteration && checkpoint.iteration <= target.iteration) {
+		let walked: Uint8Array = earlier.chainKey
+		let walkedFrom = earlier.iteration
+		if (checkpoint !== undefined && checkpoint.iteration >= earlier.iteration && checkpoint.iteration <= targetIteration) {
 			walked = new Uint8Array(checkpoint.chainKey)
 			walkedFrom = checkpoint.iteration
-			// Refresh recency: the live copy chain's
+			// Refresh recency: the live chain's
 			// checkpoint must not age out behind one-off
 			// walks.
 			this.senderKeySyncWalks.delete(walkKey)
 			this.senderKeySyncWalks.set(walkKey, checkpoint)
 		}
 
-		for (let at = walkedFrom; at < target.iteration; at += 1) {
+		for (let at = walkedFrom; at < targetIteration; at += 1) {
 			walked = new Uint8Array(this.stepChain(walked).nextChainKey)
-			if (gap > MAX_CHAIN_JUMP && at % 4096 === 4095) {
-				await yieldToEventLoop()
+			// HB-1059 addendum 15 (fix1685): checkpoint
+			// and yield every 128 steps — a 4096-step
+			// chunk starves the abandon timer itself,
+			// so the checkpoint must sit well inside
+			// one timer tick of walk work.
+			if (at % 128 === 127) {
+				if (abandonCheck && this.operationAbandoned()) {
+					this.senderKeySyncWalks.delete(walkKey)
+					this.senderKeySyncWalks.set(walkKey, { iteration: at + 1, chainKey: new Uint8Array(walked) })
+					while (this.senderKeySyncWalks.size > MAX_SENDER_KEY_SYNC_WALKS) {
+						const oldest = this.senderKeySyncWalks.keys().next()
+						if (oldest.done) break
+						this.senderKeySyncWalks.delete(oldest.value)
+					}
+
+					throw new SignalError('lock-timeout', 'sender-key synchronise walk abandoned after the caller timed out', {
+						operation: 'distribution-walk'
+					})
+				}
+
+				if (gap > MAX_CHAIN_JUMP) {
+					await yieldToEventLoop()
+				}
 			}
 		}
 
-		if (checkpoint === undefined || target.iteration >= checkpoint.iteration) {
+		if (checkpoint === undefined || targetIteration >= checkpoint.iteration) {
 			this.senderKeySyncWalks.delete(walkKey)
-			this.senderKeySyncWalks.set(walkKey, { iteration: target.iteration, chainKey: new Uint8Array(walked) })
+			this.senderKeySyncWalks.set(walkKey, { iteration: targetIteration, chainKey: new Uint8Array(walked) })
 			while (this.senderKeySyncWalks.size > MAX_SENDER_KEY_SYNC_WALKS) {
 				const oldest = this.senderKeySyncWalks.keys().next()
 				if (oldest.done) break
@@ -11790,10 +12169,50 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 		}
 
-		return byteLengthOf(walked) === byteLengthOf(target.chainKey) &&
-			walked.every((byte, index) => byte === target.chainKey[index])
-			? 'synced'
-			: 'left'
+		return walked
+	}
+
+	/**
+	 * HB-1048 addendum 13 (fix1728): the full-gap same-chain
+	 * proof — the walk synchroniseSenderKeyCopy runs, to
+	 * the resync budget. senderKeyChainsConsistent proves
+	 * only within one chain-jump window and answers false
+	 * past it without proof either way; the decrypt
+	 * fallback gate read that false as "not a copy" and
+	 * let a true copy lagging further resurrect a consumed
+	 * iteration. A gap past the budget stays unproven
+	 * (false), exactly as the synchronisation leaves it.
+	 */
+	private async senderKeyChainsProvenSameChain(a: SenderKeyState, b: SenderKeyState): Promise<boolean> {
+		if (!this.senderKeySameIdentity(a, b)) return false
+		if (this.senderKeyChainsConsistent(a, b)) return true
+		const [earlier, later] = a.iteration <= b.iteration ? [a, b] : [b, a]
+		if (later.iteration - earlier.iteration > MAX_DISTRIBUTION_RESYNC_STEPS) return false
+		// HB-1059 addendum 15 (fix1685) x HB-1048 addendum 13
+		// (fix1728): abandonment before the walk is the same
+		// verdict as abandonment inside it — the checkpoint's
+		// lock-timeout. Returning "not proven" here opened
+		// the fallback gate for a dead caller (zombie decrypt
+		// work behind a replayed verdict) instead of failing
+		// the operation as abandoned.
+		if (this.operationAbandoned()) {
+			throw new SignalError('lock-timeout', 'sender-key synchronise walk abandoned after the caller timed out', {
+				operation: 'distribution-walk'
+			})
+		}
+
+		// The proof walk takes the abandon checkpoint like
+		// every other long walk — without it a caller that
+		// timed out mid-proof left the walk running as a
+		// zombie on the decrypt gate. The checkpoint's
+		// lock-timeout propagates: the decrypt operation is
+		// abandoned, so it fails as abandoned instead of
+		// promoting slots on a dead caller's behalf.
+		const walked = await this.walkSenderKeyChainKeyTo(earlier, later.iteration, true)
+		return (
+			byteLengthOf(walked) === byteLengthOf(later.chainKey) &&
+			walked.every((byte, index) => byte === later.chainKey[index])
+		)
 	}
 
 	/**
@@ -11898,10 +12317,17 @@ export class EngineSignalProvider implements SignalProvider {
 		tailWindow = 0
 	): { iteration: number; chainKey: Uint8Array; derivedSkipped: Array<{ iteration: number; messageKey: Uint8Array }>; hasTail: boolean } | undefined {
 		const walks = this.distributionWalks.get(stateKey)
-		if (walks === undefined) {
-			return undefined
-		}
-
+		// HB-1059 addendum 15 (fix1685): no completed
+		// walk cached yet is not "nothing to resume
+		// from" — an abandoned walk records ladder
+		// rungs without ever creating the walks entry
+		// (that lands at walk completion), and the
+		// early return here discarded every rung, so
+		// each retry of a far-jump walk restarted
+		// from the stored chain and a caller bound
+		// shorter than the whole walk could never
+		// land the distribution. The ladder below is
+		// consulted with or without a walks entry.
 		const fromHex = Buffer.from(fromChainKey).toString('hex')
 		// HB-1048 addendum 12: a cached walk is eligible
 		// only when the buffered window
@@ -11921,7 +12347,7 @@ export class EngineSignalProvider implements SignalProvider {
 		const windowStart = Math.max(fromIteration, toIteration - tailWindow)
 		let bestKey: string | undefined
 		let bestIteration = fromIteration
-		for (const walkKey of walks.keys()) {
+		for (const walkKey of walks?.keys() ?? []) {
 			const parts = walkKey.split(':')
 			if (parts.length < 3) continue
 			const target = Number(parts[parts.length - 1])
@@ -11929,7 +12355,7 @@ export class EngineSignalProvider implements SignalProvider {
 			const from = Number(parts[parts.length - 3])
 			if (hex !== fromHex || from !== fromIteration || !Number.isSafeInteger(target)) continue
 			if (target <= bestIteration || target > toIteration) continue
-			const entry = walks.get(walkKey)
+			const entry = walks?.get(walkKey)
 			if (entry === undefined) continue
 			const coversWindow =
 				target <= windowStart ||
@@ -11970,8 +12396,8 @@ export class EngineSignalProvider implements SignalProvider {
 			}
 		}
 
-		const entry = walks.get(bestKey as string)
-		if (entry === undefined) {
+		const entry = walks?.get(bestKey as string)
+		if (entry === undefined || walks === undefined) {
 			return undefined
 		}
 
@@ -12067,8 +12493,36 @@ export class EngineSignalProvider implements SignalProvider {
 				this.noteDistributionWalkRung(stateKey, fromChainKey, fromIteration, at + 1, walked)
 			}
 
-			if (gap > MAX_CHAIN_JUMP && at % 4096 === 4095) {
-				await yieldToEventLoop()
+			// HB-1059 addendum 15 (fix1685): the walk
+			// checkpoints abandonment (and yields)
+			// every 128 steps — a coarser chunk
+			// starves the abandon timer itself, so
+			// the checkpoint must sit well inside
+			// one timer tick of walk work. Without
+			// it a far-jump walk
+			// outlived the caller's bound and held
+			// the peer-group chain as a zombie, so
+			// the next trivial operation also
+			// answered lock-timeout. The rungs
+			// already recorded stay, so the retry
+			// resumes instead of restarting.
+			if (at % 128 === 127) {
+				if (this.operationAbandoned()) {
+					// Record the abandon point as a
+					// rung: progress between 4096-step
+					// rungs would otherwise be lost,
+					// and a caller bound shorter than
+					// one rung span could never advance
+					// the walk across retries.
+					this.noteDistributionWalkRung(stateKey, fromChainKey, fromIteration, at + 1, walked)
+					throw new SignalError('lock-timeout', 'distribution verification walk abandoned after the caller timed out', {
+						operation: 'distribution-walk'
+					})
+				}
+
+				if (gap > MAX_CHAIN_JUMP) {
+					await yieldToEventLoop()
+				}
 			}
 		}
 
@@ -12172,6 +12626,24 @@ export class EngineSignalProvider implements SignalProvider {
 				chainConsistent =
 					byteLengthOf(walked) === byteLengthOf(later.chainKey) &&
 					walked.every((byte, index) => byte === later.chainKey[index])
+			} else {
+				// HB-609 addendum 149 (fix1731): past
+				// the stepping budget the heal stopped
+				// and memoised a forgery verdict,
+				// while the same-signing-key arm
+				// accepts an unverified resync past
+				// the same budget on the sender's
+				// authenticated 1:1 channel — and the
+				// resync replaces the whole chain,
+				// trusting the sender strictly more
+				// than this heal, which keeps the
+				// stored position and only replaces
+				// the diverged signing key. Past the
+				// budget the heal takes the same
+				// channel trust; no refusal is
+				// memoised for a proof that was never
+				// run.
+				chainConsistent = true
 			}
 
 			if (chainConsistent) {
@@ -12407,8 +12879,31 @@ export class EngineSignalProvider implements SignalProvider {
 					// A long verification walk must not starve
 					// timers on a synchronous store (the HB-864
 					// addendum 1 discipline at this site).
-					if (jump > MAX_CHAIN_JUMP && at % 4096 === 4095) {
-						await yieldToEventLoop()
+					// HB-1059 addendum 15 (fix1685): the
+					// same cadence checkpoints
+					// abandonment — the zombie walk held
+					// the peer-group chain past the
+					// caller's bound; the rungs recorded
+					// above stay for the retry's resume.
+					if (at % 128 === 127) {
+						if (this.operationAbandoned()) {
+							// Record the abandon point as a
+							// rung (see walkChainKeyCached):
+							// sub-rung progress must survive
+							// the abandonment or retries
+							// shorter than one rung span
+							// never advance the walk.
+							this.noteDistributionWalkRung(refusalStateKey, existing.chainKey, existing.iteration, at + 1, chainKey)
+							throw new SignalError('lock-timeout', 'distribution merge walk abandoned after the caller timed out', {
+								groupId: group,
+								senderId,
+								operation: 'distribution-walk'
+							})
+						}
+
+						if (jump > MAX_CHAIN_JUMP) {
+							await yieldToEventLoop()
+						}
 					}
 				}
 
@@ -12627,9 +13122,26 @@ export class EngineSignalProvider implements SignalProvider {
 								Buffer.from(fallback.state.signingPublicKey).toString('hex')
 							].join(':')
 							let ancestorConsistent = false
+							// HB-609 addendum 150 (fix1732):
+							// the walk no longer demands
+							// signing identity first — a
+							// fallback whose stored signing
+							// key diverged could never
+							// promote through the snapshot
+							// re-distribution, while the
+							// merge arm healed the identical
+							// divergence. The walk itself
+							// proves the chain (forging it
+							// needs the chain key), and the
+							// promoted state already carries
+							// the distribution's signing key
+							// beside the fallback position —
+							// the heal the merge arm takes.
+							// The memo key already names
+							// both signing keys, so a refused
+							// walk stays refused per pair.
 							if (
 								gap <= MAX_DISTRIBUTION_RESYNC_STEPS &&
-								this.senderKeySameIdentity(promoted, fallback.state) &&
 								!this.distributionRefusalMemoHit(ancestorStateKey, ancestorMemoKey)
 							) {
 								const ancestorWalkKey = ['ancestorwalk', promoted.keyId, promoted.iteration, Buffer.from(promoted.chainKey).toString('hex'), fallback.state.iteration].join(':')
@@ -13254,6 +13766,13 @@ export class EngineSignalProvider implements SignalProvider {
 		// merged list instead of clobbering ids a previous life
 		// recorded (HB-695 addendum 2).
 		await this.retiredSenderKeyIdsFor(stateKey)
+		// HB-1059 addendum 17 (fix1723): a second checkpoint
+		// after the hydration await — abandonment landing
+		// while the retired list loaded must not retire an
+		// id whose replacement state the abandoned operation
+		// never persisted (the entry checkpoint alone left
+		// this window open).
+		if (this.operationAbandoned()) return
 		let retired = this.retiredSenderKeyIds.get(stateKey)
 		if (retired === undefined) {
 			if (this.retiredSenderKeyIds.size >= 1_000) {
@@ -13273,15 +13792,38 @@ export class EngineSignalProvider implements SignalProvider {
 			retired = []
 			this.retiredSenderKeyIds.set(stateKey, retired)
 		}
+		// HB-1059 addendum 17 (fix1723): capture the
+		// pre-retirement list before mutating it — the
+		// abandon rollback below restores exactly this.
+		const priorRetired = [...retired]
 		if (!retired.includes(keyId)) {
 			retired.push(keyId)
 			while (retired.length > MAX_RETIRED_SENDER_KEY_IDS) {
 				retired.shift()
 			}
 		}
-		if (typeof this.store.saveRetiredSenderKeyIds === 'function') {
+		const saveRetiredSlot = this.store.saveRetiredSenderKeyIds
+		if (typeof saveRetiredSlot === 'function') {
+			// HB-1059 addendum 17 (fix1723): register the
+			// abandon rollback before the persist, mirroring
+			// saveSenderKeyStateWrapped. A retired-list
+			// persist already in flight when abandonment
+			// lands used to stick while the state saves
+			// around it rolled back — the fallback chain
+			// the rollback revived stayed retired forever,
+			// its resync distribution refused
+			// distribution-stale, slot and retired list
+			// naming one chain alive and retired at once.
+			// The rollback restores the prior list in
+			// memory and in the durable slot, so the pair
+			// agrees again.
+			this.chainContext.getStore()?.abandonRollbacks.push(async () => {
+				this.retiredSenderKeyIds.set(stateKey, [...priorRetired])
+				await saveRetiredSlot.call(this.store, stateKey, [...priorRetired])
+				this.retiredSlotHealOwed.delete(stateKey)
+			})
 			try {
-				await this.store.saveRetiredSenderKeyIds(stateKey, [...retired])
+				await saveRetiredSlot.call(this.store, stateKey, [...retired])
 				// The merged-list persist above is itself the
 				// HB-695 addendum 12 slot overwrite.
 				this.retiredSlotHealOwed.delete(stateKey)
@@ -13328,10 +13870,26 @@ export class EngineSignalProvider implements SignalProvider {
 		let map = this.sessionPruneTombstones.get(address)
 		if (map === undefined) {
 			if (this.sessionPruneTombstones.size >= 1_000) {
-				const oldest = this.sessionPruneTombstones.keys().next()
-				if (!oldest.done) {
-					this.sessionPruneTombstones.delete(oldest.value)
-					this.tombstonesHydrated.delete(oldest.value)
+				// HB-627 addendum 35 (fix1729): the
+				// victim was simply the oldest map —
+				// when its persist was still waiting
+				// on the hydration load, the eviction
+				// discarded tombstones that had not
+				// landed durable yet, and the write
+				// woke to a missing map and gave up
+				// silently. A map with an in-flight
+				// persist is never the victim; when
+				// every map is mid-persist the cap
+				// yields transiently (bounded by the
+				// in-flight persists, each tied to a
+				// running operation) instead of
+				// discarding unlanded tombstones.
+				for (const candidate of this.sessionPruneTombstones.keys()) {
+					if (!this.tombstonePersists.has(candidate)) {
+						this.sessionPruneTombstones.delete(candidate)
+						this.tombstonesHydrated.delete(candidate)
+						break
+					}
 				}
 			}
 
@@ -13444,7 +14002,19 @@ export class EngineSignalProvider implements SignalProvider {
 		await this.sessionPruneTombstonesFor(address)
 		if (!this.tombstonesHydrated.has(address)) return
 		const map = this.sessionPruneTombstones.get(address)
-		if (map === undefined) return
+		if (map === undefined) {
+			// HB-627 addendum 35 (fix1729): the map
+			// vanished between the note and this write
+			// (cap eviction) — the noted tombstones
+			// never landed. That loss seams instead of
+			// returning silently.
+			this.noteStoreFailure(
+				new SignalError('store-failed', 'session prune tombstones were evicted before their persist landed', {
+					address
+				})
+			)
+			return
+		}
 		try {
 			await saveSlot.call(this.store, address, [...map.values()])
 		} catch (err) {
@@ -13467,7 +14037,8 @@ export class EngineSignalProvider implements SignalProvider {
 			let loadSlot: SignalStore['loadSessionPruneTombstones']
 			try {
 				loadSlot = this.store.loadSessionPruneTombstones
-			} catch {
+			} catch (slotError) {
+				this.noteTombstoneLoadFailure(address, slotError)
 				return this.tombstoneMapPeek(address) ?? new Map()
 			}
 
@@ -13475,8 +14046,22 @@ export class EngineSignalProvider implements SignalProvider {
 				let raw: unknown
 				try {
 					raw = await loadSlot.call(this.store, address)
-				} catch {
-					return this.tombstoneMapPeek(address) ?? new Map()
+				} catch (loadError) {
+					// HB-627 addendum 36 (fix1734): one
+					// transient load failure flipped the
+					// verdict with no retry — the sibling
+					// snapshotSession discipline retries
+					// once before degrading. A recovered
+					// load hydrates normally; a
+					// still-failing one seams (addendum
+					// 34) and leaves the address
+					// un-hydrated for the next call.
+					try {
+						raw = await loadSlot.call(this.store, address)
+					} catch {
+						this.noteTombstoneLoadFailure(address, loadError)
+						return this.tombstoneMapPeek(address) ?? new Map()
+					}
 				}
 
 				if (raw !== undefined) {
@@ -13684,6 +14269,46 @@ export class EngineSignalProvider implements SignalProvider {
 		}
 
 		this.tombstonesHydrated.add(address)
+		// HB-627 addendum 34 (fix1720): hydration succeeded —
+		// the load-failure episode for this address is over.
+		this.tombstoneLoadFailuresNoted.delete(address)
+	}
+
+	/**
+	 * HB-627 addendum 34 (fix1720): surface a tombstone slot
+	 * load failure on the host seam, once per address per
+	 * failure episode. The shape-corrupt facet of this slot
+	 * already seams and heals (addenda 14/31), but a load
+	 * that THREW degraded silently: the address stayed
+	 * un-hydrated, classification answered from an empty
+	 * map, and a never-delivered pruned-chain message read
+	 * as replayed-message — acked silently by the message
+	 * layer — instead of the receipt-drawing
+	 * corrupt-skipped-key, for as long as the store fault
+	 * lasted, with no trace anywhere. Classification and
+	 * the per-decrypt hydration retry are unchanged; only
+	 * the silence is gone.
+	 */
+	private noteTombstoneLoadFailure(address: string, error: unknown): void {
+		// HB-627 addendum 36 (fix1734): the addendum 34
+		// seam body was dead code behind an unconditional
+		// return — the silence addendum 34 claimed to
+		// remove was still there. The seam notes again.
+		if (this.tombstoneLoadFailuresNoted.has(address)) {
+			return
+		}
+
+		if (this.tombstoneLoadFailuresNoted.size >= 1_000) {
+			const oldest = this.tombstoneLoadFailuresNoted.values().next()
+			if (!oldest.done && oldest.value !== undefined) this.tombstoneLoadFailuresNoted.delete(oldest.value)
+		}
+
+		this.tombstoneLoadFailuresNoted.add(address)
+		this.noteStoreFailure(
+			new SignalError('store-failed', `failed to load the session prune tombstones: ${describe(error)}`, {
+				address
+			})
+		)
 	}
 
 	/** One sender-key chain step: message key for the current position, then advance. */
@@ -13742,6 +14367,40 @@ export class EngineSignalProvider implements SignalProvider {
 				{ groupId: group, iteration: state.iteration }
 			)
 		}
+		// HB-1059 addendum 14 (fix1684): snapshot the
+		// pre-encrypt state and register its abandon
+		// rollback before the advance persists, like
+		// the group decrypt (addendum 7). The
+		// checkpoint below only refuses a save STARTED
+		// after abandonment; a save already in flight
+		// when the caller's wait expired landed with
+		// the iteration advanced while the envelope
+		// was discarded by the race — one sender-key
+		// iteration burned per timed-out encrypt,
+		// until receivers refuse the chain as too far
+		// ahead. The rollback restores the snapshot
+		// on this operation's chain before the next
+		// operation reads the slot, so the retry
+		// re-derives the same iteration.
+		const preEncryptSnapshot: SenderKeyState = {
+			keyId: state.keyId,
+			iteration: state.iteration,
+			chainKey: new Uint8Array(state.chainKey),
+			signingPublicKey: new Uint8Array(state.signingPublicKey),
+			...(state.signingPrivateKey === undefined ? {} : { signingPrivateKey: new Uint8Array(state.signingPrivateKey) }),
+			skippedMessageKeys: state.skippedMessageKeys.map((entry) => ({
+				iteration: entry.iteration,
+				messageKey: new Uint8Array(entry.messageKey)
+			})),
+			...(state.skippedEvictedThrough === undefined ? {} : { skippedEvictedThrough: state.skippedEvictedThrough }),
+			...(state.skippedEvictedRanges === undefined
+				? {}
+				: { skippedEvictedRanges: state.skippedEvictedRanges.map((range) => ({ from: range.from, through: range.through })) }),
+			...(state.distributionMessage === undefined ? {} : { distributionMessage: new Uint8Array(state.distributionMessage) })
+		}
+		this.chainContext.getStore()?.abandonRollbacks.push(async () => {
+			await this.store.saveSenderKeyState(stateKey, preEncryptSnapshot)
+		})
 		try {
 			const iteration = state.iteration
 			const { messageKey, nextChainKey } = this.stepChain(state.chainKey)
@@ -13916,7 +14575,13 @@ export class EngineSignalProvider implements SignalProvider {
 				}
 
 				const fallback = await this.loadPreviousSenderKeyState(previousKey)
-				if (!fallback.state || envelope.keyId !== fallback.state.keyId || this.senderKeyChainsConsistent(fallback.state, pristineCurrent)) {
+				// HB-1048 addendum 13 (fix1728): the
+				// copy gate takes the full-gap proof —
+				// the bounded check read a true copy
+				// lagging past one chain-jump window
+				// as "not a copy" and let it resurrect
+				// a consumed iteration.
+				if (!fallback.state || envelope.keyId !== fallback.state.keyId || (await this.senderKeyChainsProvenSameChain(fallback.state, pristineCurrent))) {
 					throw currentErr
 				}
 
@@ -14264,14 +14929,27 @@ export class EngineSignalProvider implements SignalProvider {
 					// draws redistribution instead.
 					noteSkippedEviction(state, envelope.iteration)
 					if (!this.operationAbandoned()) {
+						// HB-627 addendum 33 (fix1717): the
+						// eviction persist takes the same
+						// retry-and-seam discipline as every
+						// other post-decrypt write. The bare
+						// swallow left no trace when the
+						// eviction never landed — the corrupt
+						// slot stayed durable, every redelivery
+						// re-derived the same verdict, and a
+						// redistribution merge in the window
+						// carried the corrupt key again, the
+						// exact state this eviction exists to
+						// prevent. The verdict below stands
+						// either way; only the silence is gone.
 						try {
 							await this.store.saveSenderKeyState(saveStateKey, state)
-						} catch {
-							// Best-effort: the verdict below
-							// stands either way, and an
-							// unpersisted eviction simply
-							// re-derives the same verdict on
-							// the next redelivery.
+						} catch (persistError) {
+							await this.retryStoreWrite(
+								() => this.store.saveSenderKeyState(saveStateKey, state),
+								persistError,
+								{ groupId: group, senderId }
+							)
 						}
 					}
 
@@ -14419,13 +15097,23 @@ export class EngineSignalProvider implements SignalProvider {
 						}
 					}
 				} catch (syncLoadErr) {
-					this.noteStoreFailure(
-						new SignalError(
-							'store-failed',
-							`failed to synchronise the duplicate sender-key slot after a group decrypt: ${describe(syncLoadErr)}`,
-							{ groupId: group, senderId }
+					// HB-1059 addendum 15 (fix1685): an
+					// abandonment checkpoint in the sync
+					// walk is not a store failure — the
+					// caller already holds the
+					// lock-timeout verdict and the
+					// abandon rollback restores both
+					// slots; noting store-failed here
+					// would misreport a healthy store.
+					if (!(isSignalError(syncLoadErr) && syncLoadErr.code === 'signal/lock-timeout')) {
+						this.noteStoreFailure(
+							new SignalError(
+								'store-failed',
+								`failed to synchronise the duplicate sender-key slot after a group decrypt: ${describe(syncLoadErr)}`,
+								{ groupId: group, senderId }
+							)
 						)
-					)
+					}
 				}
 			}
 			return decrypted

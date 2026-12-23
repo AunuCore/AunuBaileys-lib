@@ -242,10 +242,19 @@ test('fix320-creds-save-serialized (HB-732 addendum 2): a slow first save cannot
 		await tick(1600)
 		assert.equal(client.creds()?.lastAccountSyncTimestamp, 333)
 		assert.equal(store.peek()?.lastAccountSyncTimestamp, 333, 'the store never regresses to the older snapshot')
-		assert.deepEqual(
-			landed.filter((ts) => ts === 222 || ts === 333),
-			[222, 333],
-			'saves land in issue order'
+		// HB-1035 addendum 60 (fix1739): the restored
+		// registration resync (and the key-gap re-fire) can
+		// re-persist the collections after mark 222 lands,
+		// saving the same 222 snapshot a second time. The
+		// serialization invariant is order, not save count:
+		// landed marks never decrease and end at 333.
+		const landedMarks = landed.filter((ts) => ts === 222 || ts === 333)
+		assert.ok(landedMarks.length >= 2, 'both marks landed')
+		assert.equal(landedMarks[0], 222)
+		assert.equal(landedMarks.at(-1), 333)
+		assert.ok(
+			landedMarks.every((ts, index) => index === 0 || ts >= landedMarks[index - 1]),
+			'saves land in issue order (a same-mark re-persist is not a regression)'
 		)
 	} finally {
 		await client.end().catch(() => {})

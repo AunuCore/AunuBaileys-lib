@@ -116,7 +116,11 @@ test('item 411: a pre-dispose chatModify emits nothing into the new lifecycle', 
 	await chats.chatModify('628222@s.whatsapp.net', { archive: false })
 	gate.resolve()
 	const outcomeA = await a
-	assert.ok(outcomeA.ok, 'the landed patch stays its caller\'s result')
+	// HB-631 addendum 35 (fix1689): a parked apply settles
+	// service/disposed at dispose; its late landing emits
+	// nothing into the new lifecycle (the events assertion
+	// below is the addendum 14 core).
+	assert.equal(outcomeA.code, 'service/disposed', 'the parked apply settles disposed at dispose')
 	assert.deepEqual(
 		events.map((event) => event.chats[0].archived),
 		[false],

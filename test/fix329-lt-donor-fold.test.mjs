@@ -417,15 +417,21 @@ test('HB-1035 add.14 facet 3: a landed key share fires the resync; the snapshot 
 })
 
 test('HB-1035 add.14 facet 3: ib offline (drain complete) fires the resync from the persisted version', async () => {
-	// HB-1035 addendum 59 (batch 3.0.31): only the dirty
-	// mark (and key share) fires the resync; drain
-	// completion alone fires none. The resync still
-	// resumes from the persisted version.
+	// HB-1035 addendum 60 (fix1739) restored the
+	// registration resync trigger addendum 59 had
+	// removed; drain completion alone still fires none.
+	// The resync resumes from the persisted version.
 	const server = seededServer()
 	const { rig, client } = await startClient(server, {}, { appStateSyncKeys: [keyRecord()] })
 	try {
 		await pushDirty(rig, 222)
 		await waitFor(() => client.creds()?.appStateCollections?.regular?.version === 1, 'dirty resync adopted')
+		// Settle the dirty handling (its resync queue drained,
+		// mark persisted) before the baseline: the restored
+		// registration trigger can queue a second resync pass
+		// behind the first, and that pass must not land inside
+		// the drain window below.
+		await waitFor(() => client.creds()?.lastAccountSyncTimestamp === 222, 'dirty mark 222 handled')
 		const before = syncIqs(rig).length
 		await pushNode(rig, { tag: 'ib', attrs: {}, content: [{ tag: 'offline' }] })
 		await new Promise((resolve) => setTimeout(resolve, 1000))
@@ -487,10 +493,16 @@ test('HB-1035 add.14 facet 3: patches fold onto the persisted state and surface 
 	const server = seededServer()
 	const { rig, client } = await startClient(server, {}, { appStateSyncKeys: [keyRecord()], lastAccountSyncTimestamp: 111 })
 	try {
-		// HB-1035 addendum 59: the initial adoption rides
-		// the dirty mark, not registration.
+		// HB-1035 addendum 60 (fix1739): registration fires
+		// a resync again; the dirty handling below still
+		// draws its own clean once settled.
 		await pushDirty(rig, 222)
 		await waitFor(() => client.creds()?.appStateCollections?.regular?.version === 1, 'snapshot adopted')
+		// Settle the first dirty's handling before the second
+		// mark: marks fold onto one handling while a resync
+		// is in flight, and a folded 333 would draw a single
+		// clean instead of the two asserted below.
+		await waitFor(() => client.creds()?.lastAccountSyncTimestamp === 222, 'first dirty handled')
 		// The server advances every collection to version 2
 		// with a second record.
 		for (const name of APP_STATE_COLLECTIONS) {

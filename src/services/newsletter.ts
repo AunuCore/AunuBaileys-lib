@@ -17,7 +17,7 @@ import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
 import { IqClient, assertIqOk, attrOf, childOf, isCleanIdentifier, iterateChildren, sanitizeInt, sanitizeLimit } from './iq.js'
-import { isValidMediaDirectPath } from './media.js'
+import { normalizeServerIssuedDirectPath } from './media.js'
 import type { BinaryNode } from '../kernel/codec/index.js'
 import { ProtoWriter } from '../kernel/session/proto.js'
 import { buildMessageProto, contentKindOf, type ContentInput, type ForwardedNewsletterInfo } from './message-proto.js'
@@ -719,14 +719,33 @@ export const decodeBinaryNewsletterMetadata = (raw: unknown): NewsletterMetadata
 		}
 
 		if (isRecord(value)) {
-			let entries: [string, unknown][]
+			// HB-982 addendum 201 (fix1670): Object.entries
+			// materialised every own-enumerable pair before
+			// the slice — getters past the 64-key window ran
+			// (host side effects the walk never asked for),
+			// and one throwing discarded the identity the
+			// first keys stated. Keys enumerate without
+			// invoking getters; values read per key under
+			// the array branch's guard, first 64 keys only,
+			// and a throwing value read skips that entry
+			// instead of the whole record.
+			let keys: string[]
 			try {
-				entries = Object.entries(value).slice(0, 64)
+				keys = Object.keys(value)
 			} catch {
 				return
 			}
 
-			for (const [key, entry] of entries) {
+			const bounded = Math.min(keys.length, 64)
+			for (let index = 0; index < bounded; index += 1) {
+				const key = keys[index] as string
+				let entry: unknown
+				try {
+					entry = value[key]
+				} catch {
+					continue
+				}
+
 				if (key === 'name' && typeof entry === 'string' && names.length < 64) {
 					names.push(entry.slice(0, MAX_NEWSLETTER_TEXT_LENGTH + 1))
 				}
@@ -993,9 +1012,25 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		// 118: each field is judged per candidate (thread,
 		// then flat), so an unbound thread path/id no longer
 		// discards the valid flat one.
-		const directPath = pictureCandidates
-			.flatMap((picture) => [stringValue(hostRead(() => picture.direct_path)), stringValue(hostRead(() => picture.directPath))])
-			.find((candidate): candidate is string => candidate !== undefined && isValidMediaDirectPath(candidate))
+		// HB-878 addendum 32 (fix1672): the picture locator is
+		// a server-issued direct_path — the plain predicate
+		// refused its auth query and full-URL form, so the
+		// picture vanished from metadata the downloader
+		// could have fetched. The normalised form surfaces.
+		let directPath: string | undefined
+		for (const candidate of pictureCandidates.flatMap((picture) => [
+			stringValue(hostRead(() => picture.direct_path)),
+			stringValue(hostRead(() => picture.directPath))
+		])) {
+			if (candidate === undefined) {
+				continue
+			}
+
+			directPath = normalizeServerIssuedDirectPath(candidate)
+			if (directPath !== undefined) {
+				break
+			}
+		}
 		if (directPath !== undefined) {
 			metadata.pictureDirectPath = directPath
 		}

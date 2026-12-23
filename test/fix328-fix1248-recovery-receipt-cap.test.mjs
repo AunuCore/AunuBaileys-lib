@@ -94,7 +94,11 @@ test('fix1248 strike path caps recovery receipts at five and dead-letters once',
 	const r = await runFailures(async () => { throw err('decrypt-failed') }, 'F1248M1', 18)
 	assert.equal(r.receipts, 5)
 	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
-	assert.equal(r.resets, 5)
+	// fix1758 amendment: below-threshold receipts spend the
+	// shared stamp series earlier, so the cap exhausts before
+	// later threshold multiples — one reset (failure 3) instead
+	// of five; cap + dead-letter + escalation core unchanged.
+	assert.equal(r.resets, 1)
 	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
 	assert.equal(r.escalations, 6)
 })
@@ -103,7 +107,9 @@ test('fix1248 MAC path caps recovery receipts at five and dead-letters once', as
 	const r = await runFailures(async () => { throw err('mac-failed') }, 'F1248M2', 18)
 	assert.equal(r.receipts, 5)
 	assert.deepEqual(r.stamps, ['1', '2', '3', '4', '5'])
-	assert.equal(r.resets, 5)
+	// fix1758 amendment: same shared-series spend as the strike
+	// path — one reset before the cap exhausts.
+	assert.equal(r.resets, 1)
 	assert.deepEqual(r.deadLetters, ['messages/recovery-receipt-limit'])
 	assert.equal(r.escalations, 6)
 })

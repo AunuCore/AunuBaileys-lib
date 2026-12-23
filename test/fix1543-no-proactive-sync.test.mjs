@@ -1,10 +1,14 @@
-// fix1543-no-proactive-sync.test.mjs — HB-1035 addendum 59.
+// fix1543-no-proactive-sync.test.mjs — HB-1035 addendum 59,
+// superseded in part by addendum 60.
 //
-// Field evidence (diag.17-22): proactive sync completed 5/5
-// every run, yet the dirty stanza never arrived and ping was
-// withheld. The recorded healthy flow syncs only on the
-// dirty mark; a proactive sync clears the server dirty bits
-// before delivery, so the clean never fires.
+// Addendum 59 removed both proactive triggers on the theory
+// that a proactive sync clears the server dirty bits before
+// the dirty stanza. The seeded diag.23 field run falsified
+// that theory: no sync iq at all, dirty still absent, ping
+// still withheld, and no post-ping frames (diag.21, with the
+// open-time sync, had them). Addendum 60 restores the
+// registration resync (donor behavior); drain completion
+// still does not resync.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -13,7 +17,7 @@ import { createClient } from '../dist/esm/client/index.js'
 import { generateX25519KeyPair } from '../dist/esm/kernel/session/index.js'
 import { startFakeServer } from './helpers/fake-server.mjs'
 
-test('registration and drain completion fire no sync iq; the dirty mark does', async () => {
+test('registration fires the open-time sync; drain completion adds none; the dirty mark syncs again', async () => {
 	const identity = generateX25519KeyPair()
 	const noise = generateX25519KeyPair()
 	const rig = await startFakeServer({
@@ -56,18 +60,24 @@ test('registration and drain completion fire no sync iq; the dirty mark does', a
 		}
 		rig.sendNode({ tag: 'success', attrs: { t: '1700000000' }, content: [] })
 		await connecting
-		// Let housekeeping settle, then complete an offline drain.
-		await new Promise((resolve) => setTimeout(resolve, 300))
-		rig.sendNode({ tag: 'ib', attrs: { from: 's.whatsapp.net' }, content: [{ tag: 'offline', attrs: { count: '0' } }] })
-		await new Promise((resolve) => setTimeout(resolve, 300))
-		assert.equal(syncCount(), 0, 'no proactive sync after registration + drain')
-		// The dirty mark is the sync trigger.
-		rig.sendNode({ tag: 'ib', attrs: { from: 's.whatsapp.net' }, content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: '1700000001' } }] })
-		const deadline = Date.now() + 30_000
-		while (Date.now() < deadline && syncCount() < 1) {
+		// Registration fires the open-time resync (addendum 60).
+		const openDeadline = Date.now() + 30_000
+		while (Date.now() < openDeadline && syncCount() < 1) {
 			await new Promise((resolve) => setTimeout(resolve, 5))
 		}
-		assert.ok(syncCount() >= 1, 'dirty mark fires the sync')
+		assert.ok(syncCount() >= 1, 'registration fires the open-time sync')
+		const afterOpen = syncCount()
+		// Drain completion adds no further sync (addendum 59 stands).
+		rig.sendNode({ tag: 'ib', attrs: { from: 's.whatsapp.net' }, content: [{ tag: 'offline', attrs: { count: '0' } }] })
+		await new Promise((resolve) => setTimeout(resolve, 300))
+		assert.equal(syncCount(), afterOpen, 'drain completion fires no extra sync')
+		// The dirty mark syncs again.
+		rig.sendNode({ tag: 'ib', attrs: { from: 's.whatsapp.net' }, content: [{ tag: 'dirty', attrs: { type: 'account_sync', timestamp: '1700000001' } }] })
+		const deadline = Date.now() + 30_000
+		while (Date.now() < deadline && syncCount() <= afterOpen) {
+			await new Promise((resolve) => setTimeout(resolve, 5))
+		}
+		assert.ok(syncCount() > afterOpen, 'dirty mark fires another sync')
 	} finally {
 		await client.end().catch(() => {})
 		await rig.close()

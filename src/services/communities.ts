@@ -21,7 +21,7 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
-import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseParticipantOutcomes, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
+import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseGroupNodeWithTruncation, parseParticipantOutcomes, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
 import type { DomainService } from './host.js'
 import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
 
@@ -144,6 +144,9 @@ const MAX_PARTICIPANTS = 1024
 
 /** HB-982 addendum 41: roster entries examined per community parse (mirrors groups) — the participant cap counts valid unique participants. HB-982 addendum 108: the budget counts every child examined, whatever its tag, in the node parse and the response/outcome scans below. */
 const MAX_PARTICIPANT_EXAMINE = 8192
+
+/** HB-897 addendum 17 (fix1691): children the field-only scan examines after the participant budget is spent, so stated fields behind a junk prefix still settle before the record is judged complete (mirrors groups fix1558). */
+const MAX_COMMUNITY_FIELD_SCAN_EXAMINE = 65_536
 
 /** HB-982 addendum 56: entries examined per bulk community pass — the community cap counts entries that pass validation. */
 const MAX_COMMUNITY_EXAMINE = 16_384
@@ -958,18 +961,46 @@ const parseCommunityNodeWithTruncation = (
 	const rosterProvablyComplete = (): boolean =>
 		statedSize !== undefined && seenParticipantCount === statedSize && participants.length === seenParticipantCount
 	let rosterTruncated = false
+	// HB-897 addendum 17 (fix1691): the budget stop
+	// judged only the roster — fields stated behind
+	// the stop point (announcement, member_add_mode)
+	// were never read, yet a provably complete roster
+	// in front of the junk marked the record complete
+	// and the defaults (announce=false,
+	// memberAddMode=admin) were published as the
+	// community's stated settings; and the settled-
+	// fields break below stopped without judging the
+	// roster against the stated size at all. A budget
+	// stop now continues as a bounded field-only scan
+	// (participants no longer spend work): fields
+	// behind the stop point settle, and only when the
+	// field scan itself runs out of budget with fields
+	// still unsettled does the stop truncate on field
+	// grounds (mirrors the group parser, fix1558).
+	let budgetSpent = false
+	let fieldScanExamined = 0
 	for (const { tag, node: entry } of iterateChildren(community)) {
 		childrenExamined += 1
-		if (childrenExamined > MAX_PARTICIPANT_EXAMINE) {
-			rosterTruncated = !rosterProvablyComplete()
-			break
+		if (!budgetSpent && childrenExamined > MAX_PARTICIPANT_EXAMINE) {
+			budgetSpent = true
 		}
 
-		if (examinedBudget !== undefined) {
+		if (!budgetSpent && examinedBudget !== undefined) {
 			examinedBudget.remaining -= 1
 			if (examinedBudget.remaining < 0) {
-				rosterTruncated = !rosterProvablyComplete()
+				budgetSpent = true
+			}
+		}
+
+		if (budgetSpent) {
+			fieldScanExamined += 1
+			if (fieldScanExamined > MAX_COMMUNITY_FIELD_SCAN_EXAMINE) {
+				rosterTruncated = !(rosterProvablyComplete() && fieldsSettled())
 				break
+			}
+
+			if (tag === 'participant') {
+				continue
 			}
 		}
 
@@ -1289,10 +1320,17 @@ const parseCommunityNodeWithTruncation = (
 		// longer stops at the storage cap — unique
 		// participants past it still feed the size fallback,
 		// so the scan runs until the examined budget is
-		// spent and every field is settled.
-		if (childrenExamined >= MAX_PARTICIPANT_EXAMINE && fieldsSettled()) {
-			break
-		}
+		// spent (the budget transition at the head of the
+		// loop, HB-897 addendum 17).
+	}
+
+	// HB-897 addendum 17 (fix1691): a field scan that
+	// reached the end of the children read every field
+	// the node states — truncation then judges the
+	// roster alone, against the stated size (the
+	// addendum 14 proof, mirrored).
+	if (budgetSpent && fieldScanExamined <= MAX_COMMUNITY_FIELD_SCAN_EXAMINE) {
+		rosterTruncated = !rosterProvablyComplete()
 	}
 
 	// A size attribute that does not parse strictly is not a size
@@ -1489,7 +1527,14 @@ const copyCommunityMetadata = (metadata: CommunityMetadata): CommunityMetadata =
  * caller spends the shared budget only on roster
  * actually completed.
  */
-const completeCommunityMetadataFrom = (target: CommunityMetadata, source: CommunityMetadata): number => {
+// HB-897 addendum 20 (fix1736, mirrors groups): a
+// truncated target roster completed from a whole source
+// roster is whole again.
+const completeCommunityMetadataFrom = (
+	target: CommunityMetadata,
+	source: CommunityMetadata,
+	roster: { targetTruncated: boolean; sourceTruncated: boolean }
+): { addedParticipants: number; rosterWhole: boolean } => {
 	const fill = <K extends keyof CommunityMetadata>(field: K): void => {
 		if (target[field] === undefined && source[field] !== undefined) {
 			target[field] = source[field]
@@ -1567,10 +1612,28 @@ const completeCommunityMetadataFrom = (target: CommunityMetadata, source: Commun
 		// roster it now carries, publishing the
 		// impossible size < participants.length.
 		target.size = Math.max(target.size, source.size, target.participants.length)
-		return target.participants.length
+		return { addedParticipants: target.participants.length, rosterWhole: !roster.sourceTruncated }
 	}
 
-	return 0
+	// HB-897 addendum 20 (fix1736, mirrors groups): a
+	// whole duplicate supersedes a truncated target
+	// roster — union by participant id, verdict whole.
+	if (roster.targetTruncated && !roster.sourceTruncated && source.participants.length > 0) {
+		const known = new Set(target.participants.map((participant) => participant.id))
+		let addedParticipants = 0
+		for (const participant of source.participants) {
+			if (!known.has(participant.id)) {
+				known.add(participant.id)
+				target.participants.push({ ...participant })
+				addedParticipants += 1
+			}
+		}
+
+		target.size = Math.max(target.size, source.size, target.participants.length)
+		return { addedParticipants, rosterWhole: true }
+	}
+
+	return { addedParticipants: 0, rosterWhole: false }
 }
 
 /**
@@ -1582,8 +1645,13 @@ const completeCommunityMetadataFrom = (target: CommunityMetadata, source: Commun
  * the requested community) wins; a parseable answer naming
  * another community keeps the binding refusal.
  */
-const parseCommunityResponse = (result: BinaryNode, requested?: string): CommunityMetadata => {
+// HB-897 addendum 18 (fix1692): the response scan
+// carries the winning parse's truncation verdict —
+// discarding it let a single read publish a roster
+// the storage cap had cut as a complete record.
+const parseCommunityResponseWithTruncation = (result: BinaryNode, requested?: string): { metadata: CommunityMetadata; rosterTruncated: boolean } => {
 	let firstParsed: CommunityMetadata | undefined
+	let firstTruncated = false
 	let firstError: unknown
 	// HB-982 addendum 108: the scan counts every child
 	// examined — junk children ahead of the community
@@ -1615,17 +1683,21 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 			continue
 		}
 
-		let metadata: CommunityMetadata
+		let parsed: { metadata: CommunityMetadata; rosterTruncated: boolean }
 		try {
-			metadata = parseCommunityNode(node, MAX_PARTICIPANTS, undefined, examinedBudget)
+			parsed = parseCommunityNodeWithTruncation(node, MAX_PARTICIPANTS, undefined, examinedBudget)
 		} catch (error) {
 			firstError ??= error
 			continue
 		}
 
-		firstParsed ??= metadata
-		if (requested === undefined || metadata.id === requested) {
-			return metadata
+		if (firstParsed === undefined) {
+			firstParsed = parsed.metadata
+			firstTruncated = parsed.rosterTruncated
+		}
+
+		if (requested === undefined || parsed.metadata.id === requested) {
+			return parsed
 		}
 	}
 
@@ -1640,12 +1712,16 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 		throw firstError
 	}
 
-	return parseCommunityNode(undefined)
+	return { metadata: parseCommunityNode(undefined), rosterTruncated: firstTruncated }
 }
 
-/** HB-609 addendum 58: the group-node mirror of parseCommunityResponse. */
-const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetadata => {
+const parseCommunityResponse = (result: BinaryNode, requested?: string): CommunityMetadata =>
+	parseCommunityResponseWithTruncation(result, requested).metadata
+
+/** HB-609 addendum 58: the group-node mirror of parseCommunityResponse. HB-897 addendum 18 (fix1692): carries the truncation verdict like its community twin. */
+const parseGroupResponseWithTruncation = (result: BinaryNode, requested?: string): { metadata: GroupMetadata; rosterTruncated: boolean } => {
 	let firstParsed: GroupMetadata | undefined
+	let firstTruncated = false
 	let firstError: unknown
 	// HB-982 addendum 108: same examined budget as the
 	// community scan above.
@@ -1671,17 +1747,21 @@ const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetada
 			continue
 		}
 
-		let metadata: GroupMetadata
+		let parsed: { metadata: GroupMetadata; rosterTruncated: boolean }
 		try {
-			metadata = parseGroupNode(node, MAX_PARTICIPANTS, undefined, examinedBudget)
+			parsed = parseGroupNodeWithTruncation(node, MAX_PARTICIPANTS, undefined, examinedBudget)
 		} catch (error) {
 			firstError ??= error
 			continue
 		}
 
-		firstParsed ??= metadata
-		if (requested === undefined || metadata.id === requested) {
-			return metadata
+		if (firstParsed === undefined) {
+			firstParsed = parsed.metadata
+			firstTruncated = parsed.rosterTruncated
+		}
+
+		if (requested === undefined || parsed.metadata.id === requested) {
+			return parsed
 		}
 	}
 
@@ -1696,8 +1776,11 @@ const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetada
 		throw firstError
 	}
 
-	return parseGroupNode(undefined)
+	return { metadata: parseGroupNode(undefined), rosterTruncated: firstTruncated }
 }
+
+const parseGroupResponse = (result: BinaryNode, requested?: string): GroupMetadata =>
+	parseGroupResponseWithTruncation(result, requested).metadata
 
 /**
  * HB-609 addendum 58: the first <invite> child without a
@@ -1997,6 +2080,19 @@ export class CommunitiesService implements DomainService {
 	dispose(): void {
 		this.disposedFlag = true
 		this.lifecycleEpoch += 1
+		// HB-795 addendum 120 (fix1687): the seen/seq/
+		// fresh state dies with the lifecycle — a bulk
+		// sent before this dispose resolved into the
+		// restarted service and its snapshot still
+		// matched the surviving sequences, so its
+		// pre-dispose records stored as the new
+		// lifecycle's fresh copies (the group dispose
+		// clears its cache, sequences and tickets the
+		// same way).
+		this.seenCommunityIds.clear()
+		this.communityWriteSeq.clear()
+		this.communityWritePrunedSeq.clear()
+		this.communityFreshRecords.clear()
 		// HB-1035 addendum 36: the participating-sync
 		// generation moves before its handle runs, so a
 		// handler a dead handle strands is inert from
@@ -2050,8 +2146,15 @@ export class CommunitiesService implements DomainService {
 		// stale beside it; the partial fields also land
 		// on the held fresh copy, so a stale bulk record
 		// is replaced by a copy carrying this write.
+		// HB-795 addendum 121 (fix1690): the state effects
+		// take the emit's epoch gate — a mutator resolving
+		// after a dispose -> start cycle bumped the
+		// sequence and overwrote the restarted lifecycle's
+		// fresh copy with pre-dispose values while its
+		// emit was correctly dropped, so the next bulk
+		// served the regressed copy as current.
 		const id = update['id']
-		if (typeof id === 'string') {
+		if (typeof id === 'string' && !this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
 			this.bumpCommunityWriteSeq(id)
 			const fresh = this.communityFreshRecords.get(id)
 			if (fresh !== undefined) {
@@ -2105,7 +2208,15 @@ export class CommunitiesService implements DomainService {
 		// roster change, a fresh read) — it moves the
 		// write sequence like the write itself, so a bulk
 		// snapshot from before it cannot publish over it.
-		this.bumpCommunityWriteSeq(id)
+		// HB-795 addendum 121 (fix1690): the sequence move
+		// takes the emit's epoch gate, like the update
+		// path above — a pre-dispose invalidation landing
+		// after a restart moved the new lifecycle's
+		// sequence and staled its own bulk answer.
+		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			this.bumpCommunityWriteSeq(id)
+		}
+
 		this.emitEvent('group-participants.update', { id }, epochAtSend)
 	}
 
@@ -2130,21 +2241,36 @@ export class CommunitiesService implements DomainService {
 		// (mirrors the HB-1007 group check). HB-609 addendum
 		// 58: the binding now selects among the community
 		// children instead of letting the first one decide.
-		const metadata = parseCommunityResponse(result, normalizeId(jid))
+		const { metadata, rosterTruncated } = parseCommunityResponseWithTruncation(result, normalizeId(jid))
 
 		// HB-795 addendum 92: a single read is a write
 		// beside any bulk in flight — it stores the fresh
 		// copy a stale bulk record is replaced by and
 		// moves the write sequence (the invalidation
 		// below moves it again, harmlessly).
+		// HB-897 addendum 18 (fix1692): a roster the
+		// storage cap truncated is not the fresh copy
+		// and earns no upsert — publishing it replaced
+		// the host's complete roster with the partial
+		// one beside the full stated size, and the
+		// stored partial copy then answered stale bulk
+		// records as if whole. The return value keeps
+		// the record; the invalidation below still
+		// names it, so the next read refetches it whole
+		// (the group single-read judgement, mirrored).
 		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
-			this.storeFreshCommunityRecord(metadata)
+			if (!rosterTruncated) {
+				this.storeFreshCommunityRecord(metadata)
+			}
+
 			this.bumpCommunityWriteSeq(metadata.id)
 		}
 
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.emitEvent('groups.upsert', { groups: [copyCommunityMetadata(metadata)] }, epochAtSend)
+		if (!rosterTruncated) {
+			this.emitEvent('groups.upsert', { groups: [copyCommunityMetadata(metadata)] }, epochAtSend)
+		}
 		// HB-865 addendum 5: this fresh read is newer than
 		// whatever the group cache holds for the same
 		// @g.us id, but the upsert above is not a cache
@@ -2216,8 +2342,11 @@ export class CommunitiesService implements DomainService {
 		// create's own facts and the recovery route instead
 		// (mirrors the group create policy).
 		let metadata: GroupMetadata
+		let rosterTruncated = false
 		try {
-			metadata = parseGroupResponse(result)
+			const parsed = parseGroupResponseWithTruncation(result)
+			metadata = parsed.metadata
+			rosterTruncated = parsed.rosterTruncated
 		} catch (error) {
 			throw new KernelError(
 				'communities/invalid-response',
@@ -2231,11 +2360,23 @@ export class CommunitiesService implements DomainService {
 		}
 
 		// HB-795 addendum 92: the create is a write beside
-		// any bulk in flight.
-		this.bumpCommunityWriteSeq(metadata.id)
+		// any bulk in flight. HB-795 addendum 121
+		// (fix1690): the sequence move takes the epoch
+		// gate — a create resolving after a dispose ->
+		// start cycle moved the new lifecycle's sequence
+		// for a record it never published there.
+		// HB-897 addendum 18 (fix1692): a truncated create
+		// roster earns no upsert, like the single read.
+		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			this.bumpCommunityWriteSeq(metadata.id)
+		}
+
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
+		if (!rosterTruncated) {
+			this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
+		}
+
 		return metadata
 	}
 
@@ -2260,8 +2401,11 @@ export class CommunitiesService implements DomainService {
 		// HB-969: same policy as communityCreate — a malformed
 		// success response must not read as "not created".
 		let metadata: GroupMetadata
+		let rosterTruncated = false
 		try {
-			metadata = parseGroupResponse(result)
+			const parsed = parseGroupResponseWithTruncation(result)
+			metadata = parsed.metadata
+			rosterTruncated = parsed.rosterTruncated
 		} catch (error) {
 			throw new KernelError(
 				'communities/invalid-response',
@@ -2276,11 +2420,21 @@ export class CommunitiesService implements DomainService {
 		}
 
 		// HB-795 addendum 92: the create is a write beside
-		// any bulk in flight.
-		this.bumpCommunityWriteSeq(metadata.id)
+		// any bulk in flight. HB-795 addendum 121
+		// (fix1690) and HB-897 addendum 18 (fix1692): the
+		// sequence move takes the epoch gate and a
+		// truncated create roster earns no upsert, like
+		// the community create above.
+		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			this.bumpCommunityWriteSeq(metadata.id)
+		}
+
 		// HB-1004 add. 49: emit a copy so a listener cannot poison
 		// the object this caller receives.
-		this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
+		if (!rosterTruncated) {
+			this.emitEvent('groups.upsert', { groups: [copyGroupMetadata(metadata)] }, epochAtSend)
+		}
+
 		return metadata
 	}
 
@@ -2556,8 +2710,15 @@ export class CommunitiesService implements DomainService {
 		// HB-795 addendum 92: the leave is a write beside
 		// any bulk in flight — its record must not publish
 		// over the departure, and no fresh copy survives it.
-		this.bumpCommunityWriteSeq(communityId)
-		this.communityFreshRecords.delete(communityId)
+		// HB-795 addendum 121 (fix1690): both effects take
+		// the epoch gate — a leave resolving after a
+		// restart deleted the new lifecycle's fresh copy
+		// and moved its sequence for a departure the new
+		// lifecycle never made.
+		if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+			this.bumpCommunityWriteSeq(communityId)
+			this.communityFreshRecords.delete(communityId)
+		}
 		this.emitEvent('group-participants.update', { id: communityId, action: 'remove' }, epochAtSend)
 	}
 
@@ -2788,9 +2949,13 @@ export class CommunitiesService implements DomainService {
 		if (action === 'approve' && applied.length > 0) {
 			// HB-795 addendum 92: the roster write moves
 			// the sequence and retires the fresh copy
-			// whose roster it changed.
-			this.bumpCommunityWriteSeq(id)
-			this.communityFreshRecords.delete(id)
+			// whose roster it changed. HB-795 addendum
+			// 121 (fix1690): both effects take the epoch
+			// gate, like the leave above.
+			if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+				this.bumpCommunityWriteSeq(id)
+				this.communityFreshRecords.delete(id)
+			}
 			this.emitEvent(
 				'group-participants.update',
 				{
@@ -2893,9 +3058,13 @@ export class CommunitiesService implements DomainService {
 		if (applied.length > 0) {
 			// HB-795 addendum 92: the roster write moves
 			// the sequence and retires the fresh copy
-			// whose roster it changed.
-			this.bumpCommunityWriteSeq(id)
-			this.communityFreshRecords.delete(id)
+			// whose roster it changed. HB-795 addendum
+			// 121 (fix1690): both effects take the epoch
+			// gate, like the leave above.
+			if (!this.disposedFlag && epochAtSend === this.lifecycleEpoch) {
+				this.bumpCommunityWriteSeq(id)
+				this.communityFreshRecords.delete(id)
+			}
 			this.emitEvent(
 				'group-participants.update',
 				{
@@ -3515,16 +3684,29 @@ export class CommunitiesService implements DomainService {
 						// was already replaced by the fresher
 						// answer (mirrors groups).
 						if (existing !== undefined && !staleIds.has(metadata.id)) {
-							const addedParticipants = completeCommunityMetadataFrom(existing, metadata)
-							participantBudget -= addedParticipants
+							const completion = completeCommunityMetadataFrom(existing, metadata, {
+								targetTruncated: rosterTruncatedById.get(metadata.id) === true,
+								sourceTruncated: rosterTruncated
+							})
+							participantBudget -= completion.addedParticipants
 							// fix1325: a duplicate copy that
 							// actually adds roster carries its
 							// own truncation verdict into the
 							// combined record (mirrors groups).
-							const combinedTruncated = rosterTruncatedById.get(metadata.id) === true || (addedParticipants > 0 && rosterTruncated)
+							// HB-897 addendum 20 (fix1736): a
+							// whole duplicate roster recovers
+							// the combined verdict.
+							const combinedTruncated =
+								(rosterTruncatedById.get(metadata.id) === true && !completion.rosterWhole) ||
+								(completion.addedParticipants > 0 && rosterTruncated)
 							rosterTruncatedById.set(metadata.id, combinedTruncated)
 							if (combinedTruncated) {
 								truncatedIds.add(metadata.id)
+								// HB-897 addendum 19 (fix1693): the
+								// first copy's fresh record must not
+								// keep answering as whole once the
+								// combined verdict is truncated.
+								this.communityFreshRecords.delete(metadata.id)
 							} else {
 								truncatedIds.delete(metadata.id)
 								// HB-795 addendum 92: the
@@ -3555,7 +3737,17 @@ export class CommunitiesService implements DomainService {
 					// stored — or no record when none is
 					// held — instead of regressing the host
 					// store to the pre-write snapshot.
+					// HB-795 addendum 120 (fix1687): the
+					// lifecycle epoch joins the stale guard —
+					// a bulk sent before a dispose -> start
+					// cycle carried records older than the
+					// lifecycle itself, yet the sequence
+					// snapshot alone still matched and its
+					// records stored as fresh copies the
+					// post-restart bulk then read as newer
+					// than its own answer.
 					if (
+						epochAtSend !== this.lifecycleEpoch ||
 						this.communityWriteSeqEpoch !== seqEpochAtSend ||
 						this.communityWriteSeq.get(metadata.id) !== seqAtSend.get(metadata.id) ||
 						this.communityWritePrunedSeq.get(metadata.id) !== prunedAtSend.get(metadata.id)

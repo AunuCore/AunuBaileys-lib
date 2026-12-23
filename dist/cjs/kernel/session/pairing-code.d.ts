@@ -143,9 +143,12 @@ export interface PairingCodeCredsHost {
     onCodeIssuing?: () => void;
     /**
      * Called when an issuance that passed the onCodeIssuing gate
-     * is definitively refused by the server (a classified error
-     * reply, thrown or returned, or an answer with no usable
-     * pairing reference): nothing was emitted, so the host
+     * births no pending pairing — a definitive server refusal
+     * (a classified error reply, thrown or returned, or an
+     * answer with no usable pairing reference), a query
+     * timeout or transport failure, or a local staging,
+     * clock, save, or timer failure (HB-1028 addendum 3):
+     * no code stands emitted for this attempt, so the host
      * refunds the budget charge the gate made. Transport throws
      * (server state unknown), host cancellation, and intervening
      * registration do not call it — an emission may have landed.
@@ -181,6 +184,8 @@ export declare class PairingCodeManager {
     private resetRollback;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     private inFlightRequest;
+    /** HB-948 addendum 10: the running expiry pass, tracked so dispose() can join it — an untracked expiry's post-rollback repair save landed after dispose() resolved. */
+    private expiryInFlight;
     /** HB-721 addendum 6: monotonic ms until which a classified 429 cooldown refuses new requests locally, before any query leaves (fix1342: the deadline is performance.now()-based — a wall-clock jump must neither kill the cooldown into hammering nor stretch it past the server's retryAfter). */
     private rateLimitCooldownMonoUntil;
     /** Wall-clock companion of the monotonic cooldown deadline: a wall reading landing just past it is observed passage and expires the cooldown; landing far past it is a clock correction the monotonic deadline overrules (CLOCK_CORRECTION_OVERSHOOT_MS). */
@@ -283,6 +288,18 @@ export declare class PairingCodeManager {
      * structured and the caller's rollback proceeds.
      */
     private queryBounded;
+    /**
+     * HB-677 addendum 4: refuse a request the host has
+     * already cancelled or disposed. The gate in
+     * requestPairingCodeGated checks once, before the
+     * cooldown clock reads and the host callbacks of the
+     * request itself — a cancel reentering from getCreds,
+     * or a dispose reentering from the cooldown clock,
+     * only set flags this path never re-read before
+     * staging and querying, so the companion-hello left
+     * for a request already pronounced dead.
+     */
+    private assertRequestLive;
     private performRequestPairingCode;
     /** Cancel the pending pairing-code request, rolling the provisional credentials back from the snapshot. Returns false when nothing was pending. */
     cancelPairingCode(): Promise<boolean>;
@@ -327,6 +344,15 @@ export declare class PairingCodeManager {
      * Returns true when a finish was started.
      */
     handleLinkCodeNotification(node: BinaryNode): boolean;
+    /**
+     * HB-948 addendum 10: run one expiry pass under
+     * tracking — expirePending guards each of its own
+     * steps (HB-841), and the catch is the final
+     * guarantee that nothing escapes the timer callback
+     * as an unhandled rejection; the tracked promise is
+     * what dispose() joins.
+     */
+    private trackExpiry;
     private expirePending;
     private clearPending;
     /**

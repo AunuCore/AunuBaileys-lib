@@ -171,6 +171,8 @@ export declare class ChannelStatusReceiver implements DomainService {
      * over the emit itself.
      */
     private readonly statusEmitsInFlight;
+    /** HB-1051 addendum 4 (fix1484): deliveries parked on each key's in-flight emit, capped per key. */
+    private readonly statusEmitWaiters;
     private subscribed;
     /**
      * HB-899 addendum 13: the subscription generation. A
@@ -234,11 +236,22 @@ export declare class ChannelStatusService implements DomainService {
      * observing nothing.
      */
     private readonly busEmit;
+    /**
+     * HB-1004 addendum 385 (fix1635): the sendNode slot,
+     * snapshotted and bound at construction (the
+     * ChannelStatusReceiver shape) — postStatus read
+     * `this.port.sendNode` live per post, so a slot flipped
+     * after construction sent through a function that was
+     * never judged, and a flip to a revoked callable failed
+     * every post while the judged function sat unused.
+     */
+    private readonly portSendNode;
     constructor(port: SessionPort, fetchMetadata: (jid: string) => Promise<NewsletterMetadata>, bus?: TypedBus<ServiceEventMap> | undefined);
     start(): void;
     dispose(): void;
     private assertLive;
     private assertEpoch;
+    private epochCurrent;
     /** Post one status to a channel the caller owns or administers. */
     postStatus(input: ChannelStatusPostInput): Promise<ChannelStatusPostResult>;
     /** Post a plain-text status to a channel the caller owns or administers. */

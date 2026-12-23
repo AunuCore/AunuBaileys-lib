@@ -12,6 +12,18 @@
 // unsupported in their own families (see unsupported.ts).
 import { KernelError } from '../kernel/errors.js';
 import { IqClient } from './iq.js';
+// HB-1004 addendum 376: a bare Array.isArray on a revoked
+// variables Proxy throws a raw TypeError out of the public
+// boundary — the guarded probe answers undefined so the
+// caller takes the structured invalid-request verdict.
+const probeIsArray = (value) => {
+    try {
+        return Array.isArray(value);
+    }
+    catch {
+        return undefined;
+    }
+};
 export class MexTransportService {
     name = 'mex-transport';
     iq;
@@ -20,6 +32,12 @@ export class MexTransportService {
     // latch refuses the public surface after dispose;
     // start() clears it (the chats shape).
     disposedFlag = false;
+    // HB-631 addendum 32: dispose bumps the generation — a
+    // query already in flight carries the generation it
+    // started in, and its payload is refused when it settles
+    // into a later generation instead of resolving as a
+    // fresh result after a dispose/start cycle.
+    generation = 0;
     constructor(port) {
         this.iq = new IqClient(port);
     }
@@ -28,6 +46,7 @@ export class MexTransportService {
     }
     dispose() {
         this.disposedFlag = true;
+        this.generation += 1;
     }
     assertLive() {
         if (this.disposedFlag) {
@@ -42,7 +61,8 @@ export class MexTransportService {
      */
     async executeMexQuery(variables, queryId, dataPath) {
         this.assertLive();
-        if (!variables || typeof variables !== 'object' || Array.isArray(variables)) {
+        const generation = this.generation;
+        if (!variables || typeof variables !== 'object' || probeIsArray(variables) !== false) {
             throw new KernelError('service/invalid-request', 'executeMexQuery requires a variables object', {});
         }
         if (typeof queryId !== 'string' || queryId.length === 0) {
@@ -51,7 +71,17 @@ export class MexTransportService {
         if (typeof dataPath !== 'string' || dataPath.length === 0) {
             throw new KernelError('service/invalid-request', 'executeMexQuery requires a non-empty data path', {});
         }
-        return this.iq.queryMex(variables, queryId, dataPath);
+        const payload = await this.iq.queryMex(variables, queryId, dataPath);
+        // HB-631 addendum 32: the latch was only checked at
+        // entry — a query that settled after dispose (or
+        // after a dispose/start cycle moved the generation)
+        // returned its stale payload as a live result. The
+        // generation is re-judged before the payload leaves.
+        this.assertLive();
+        if (generation !== this.generation) {
+            throw new KernelError('service/disposed', 'the mex transport service has been disposed', {});
+        }
+        return payload;
     }
 }
 //# sourceMappingURL=mex-transport.js.map

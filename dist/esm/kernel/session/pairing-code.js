@@ -796,10 +796,26 @@ export const classifyNodeError = (input) => {
  * completion path replaces the whole creds object, markers included,
  * and QR-flow registrations never carry markers at all.
  */
-export const hasProvisionalPairingMarkers = (creds) => creds.pairingCode !== undefined ||
-    creds.pairingEphemeralKeyPair !== undefined ||
-    creds.pairingCodeRef !== undefined ||
-    creds.pairingCodeGeneratedAt !== undefined;
+export const hasProvisionalPairingMarkers = (creds) => {
+    // HB-1004 addendum 358: a null (or otherwise
+    // non-record) creds value from a JS host dereferenced
+    // raw here — every sibling boundary answers a
+    // structured verdict, and a value that cannot answer
+    // whether it carries markers must not be read as
+    // carrying none.
+    if (!creds || typeof creds !== 'object' || isArrayValue(creds)) {
+        throw new SessionError('bad-credentials', 'credentials must be an object to judge provisional pairing markers');
+    }
+    try {
+        return (creds.pairingCode !== undefined ||
+            creds.pairingEphemeralKeyPair !== undefined ||
+            creds.pairingCodeRef !== undefined ||
+            creds.pairingCodeGeneratedAt !== undefined);
+    }
+    catch {
+        throw new SessionError('bad-credentials', 'credentials could not be read (an accessor threw)');
+    }
+};
 export class PairingCodeManager {
     port;
     host;
@@ -817,6 +833,8 @@ export class PairingCodeManager {
     resetRollback;
     /** The in-flight request's own promise, tracked so dispose() can await its rollback before returning (HB-731 / HB-677 add. 2). */
     inFlightRequest;
+    /** HB-948 addendum 10: the running expiry pass, tracked so dispose() can join it — an untracked expiry's post-rollback repair save landed after dispose() resolved. */
+    expiryInFlight;
     /** HB-721 addendum 6: monotonic ms until which a classified 429 cooldown refuses new requests locally, before any query leaves (fix1342: the deadline is performance.now()-based — a wall-clock jump must neither kill the cooldown into hammering nor stretch it past the server's retryAfter). */
     rateLimitCooldownMonoUntil = 0;
     /** Wall-clock companion of the monotonic cooldown deadline: a wall reading landing just past it is observed passage and expires the cooldown; landing far past it is a clock correction the monotonic deadline overrules (CLOCK_CORRECTION_OVERSHOOT_MS). */
@@ -927,6 +945,19 @@ export class PairingCodeManager {
         if (hostOnCodeIssuing !== undefined && !isLiveFunction(hostOnCodeIssuing)) {
             throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuing must be a function when supplied', {
                 received: hostOnCodeIssuing === null ? 'null' : typeof hostOnCodeIssuing
+            });
+        }
+        // HB-1004 addendum 353: the refund hook took the
+        // silent drop its sibling hooks refuse — a
+        // present-but-non-function onCodeIssuanceRefused
+        // vanished in the isLiveFunction snapshot below,
+        // so every definitive server refusal kept the
+        // gate's budget charge and repeated refusals
+        // wedged the attempt the refund exists to free.
+        // Only an absent hook defaults to none.
+        if (hostOnCodeIssuanceRefused !== undefined && !isLiveFunction(hostOnCodeIssuanceRefused)) {
+            throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuanceRefused must be a function when supplied', {
+                received: hostOnCodeIssuanceRefused === null ? 'null' : typeof hostOnCodeIssuanceRefused
             });
         }
         // HB-1004 addendum 327: a present-but-non-function
@@ -1289,7 +1320,27 @@ export class PairingCodeManager {
             }
         }
     }
+    /**
+     * HB-677 addendum 4: refuse a request the host has
+     * already cancelled or disposed. The gate in
+     * requestPairingCodeGated checks once, before the
+     * cooldown clock reads and the host callbacks of the
+     * request itself — a cancel reentering from getCreds,
+     * or a dispose reentering from the cooldown clock,
+     * only set flags this path never re-read before
+     * staging and querying, so the companion-hello left
+     * for a request already pronounced dead.
+     */
+    assertRequestLive() {
+        if (this.closed) {
+            throw new SessionError('client-closed', 'the pairing-code manager has been disposed', { reason: 'disposed' });
+        }
+        if (this.requestCancelled) {
+            throw new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight');
+        }
+    }
     async performRequestPairingCode(phoneInput, customCode) {
+        this.assertRequestLive();
         if (this.pending) {
             throw new PairingConflictError('a pairing-code request is already pending for this client', { reason: 'pending' });
         }
@@ -1305,12 +1356,23 @@ export class PairingCodeManager {
         const phone = normalizePairingPhone(phoneInput);
         const code = customCode !== undefined ? validatePairingCustomCode(customCode) : generatePairingCode();
         const base = this.hostGetCreds();
+        // HB-677 addendum 4: getCreds is host code — a cancel
+        // or dispose reentering from it lands here, before
+        // anything stages.
+        this.assertRequestLive();
         if (!base) {
             throw new SessionError('no-credentials', 'credentials were not loaded before requesting a pairing code');
         }
         const snapshot = snapshotCredentials(base);
         const ephemeral = generateX25519KeyPair();
-        const provisional = snapshotCredentials(base);
+        // HB-1004 addendum 375: the provisional set derives
+        // from the rollback snapshot, never from a second
+        // read of the host's base object — a getter flipping
+        // its identity pair between the two reads staged a
+        // provisional identity B whose rollback restored A,
+        // swapping the identity mid-request with no
+        // registration anywhere.
+        const provisional = snapshotCredentials(snapshot);
         provisional.me = { id: `${phone}@s.whatsapp.net` };
         provisional.pairingCode = code;
         provisional.pairingEphemeralKeyPair = ephemeral;
@@ -1344,6 +1406,20 @@ export class PairingCodeManager {
             await this.rollbackUnlessRegistered(snapshot, code);
             throw error;
         }
+        // HB-677 addendum 4: the last gate before the wire —
+        // staging and the issuance callback are host code,
+        // and a cancel/dispose landing in either must stop
+        // the companion-hello, refund the issuance charge
+        // (no pending state is born) and roll the staged
+        // provisional set back.
+        try {
+            this.assertRequestLive();
+        }
+        catch (error) {
+            this.hostOnCodeIssuanceRefused();
+            await this.rollbackUnlessRegistered(snapshot, code);
+            throw error;
+        }
         let response;
         try {
             // HB-676 addendum 61: adopt the port result so a
@@ -1366,6 +1442,18 @@ export class PairingCodeManager {
             // caller with no code. A structured error keeps
             // its identity; anything else becomes this
             // boundary's verdict.
+            // HB-1028 addendum 3: a query that produced no
+            // pending pairing spent no reissue budget —
+            // the gate's charge refunds on every failure
+            // that births no pending state, timeout and
+            // transport failure included, and the attempt
+            // budget (which charges these verdicts) is
+            // what bounds repetition. Spending the
+            // reissue budget here wedged the code channel
+            // in awaiting-code: four failures exhausted
+            // initial+3, the exhausted refusal charged no
+            // attempt, and no reset edge existed.
+            this.hostOnCodeIssuanceRefused();
             if (isKernelError(err)) {
                 throw err;
             }
@@ -1414,10 +1502,22 @@ export class PairingCodeManager {
         // other pre-pending failure and surface the structured
         // clock error.
         let generatedAt;
+        // HB-721 addendum 12: the monotonic companion stamp is
+        // captured here, when the ref is received — capturing it
+        // after the save below let a slow save stretch the local
+        // pending window past the server ref window that started
+        // at issuance, so a primary_hello the server already
+        // considered expired still burned finish budget locally.
+        let generatedMonoAt;
         try {
             generatedAt = this.nowOrThrow();
+            generatedMonoAt = performance.now();
         }
         catch (error) {
+            // HB-1028 addendum 3: no pending state is
+            // born — the gate's charge refunds (the
+            // attempt budget charges the clock verdict).
+            this.hostOnCodeIssuanceRefused();
             await this.rollbackUnlessRegistered(snapshot, code);
             throw error;
         }
@@ -1433,6 +1533,9 @@ export class PairingCodeManager {
             this.hostSetCreds(withRef);
         }
         catch (error) {
+            // HB-1028 addendum 3: no pending state is
+            // born — the gate's charge refunds.
+            this.hostOnCodeIssuanceRefused();
             await this.rollbackUnlessRegistered(snapshot, code);
             throw error;
         }
@@ -1440,6 +1543,10 @@ export class PairingCodeManager {
             await this.saveCredsBounded(snapshotCredentials(withRef));
         }
         catch (err) {
+            // HB-1028 addendum 3: no pending state is
+            // born — the gate's charge refunds (the
+            // attempt budget charges the save verdict).
+            this.hostOnCodeIssuanceRefused();
             await this.rollbackUnlessRegistered(snapshot, code);
             throw new SessionError('creds-save-failed', `provisional pairing credentials could not be persisted: ${safeErrorMessage(err)}`);
         }
@@ -1484,7 +1591,7 @@ export class PairingCodeManager {
             code,
             ref: Buffer.from(ref),
             generatedAt,
-            generatedMonoAt: performance.now(),
+            generatedMonoAt,
             snapshot,
             timer: undefined,
             finishAttempts: 0,
@@ -1498,21 +1605,63 @@ export class PairingCodeManager {
         // record, no expiry and no rollback, behind a raw throw.
         // Roll back like every other pre-pending failure and surface
         // a structured timer error instead.
+        let timerFired = false;
+        // HB-721 addendum 12: arm with the time REMAINING in the
+        // ref window, not the full timeout — the window opened
+        // when the ref was received (generatedMonoAt), and the
+        // save above already spent part of it. Whole
+        // milliseconds, rounded up so the expiry never fires
+        // ahead of the window it measures.
+        const remainingMs = Math.max(0, Math.ceil(this.timeoutMs - (performance.now() - generatedMonoAt)));
         try {
             pending.timer = this.setTimer(() => {
-                void this.expirePending(pending).catch(() => {
-                    // Expiry is timer-driven housekeeping: expirePending
-                    // guards each of its own steps (HB-841), and this
-                    // catch is the final guarantee that nothing escapes
-                    // the timer callback as an unhandled rejection.
-                });
-            }, this.timeoutMs);
+                timerFired = true;
+                this.trackExpiry(pending);
+            }, remainingMs);
         }
         catch {
+            // HB-1028 addendum 3: no pending state is
+            // born — the gate's charge refunds.
+            this.hostOnCodeIssuanceRefused();
             await this.rollbackUnlessRegistered(snapshot, code);
             throw new SessionError('pairing-timer-failed', 'the injected pairing timer threw before the pending pairing could be armed', { operation: 'setTimer' });
         }
+        // HB-677 addendum 3: setTimer is host code — a
+        // cancel or dispose reentering from inside it
+        // found no pending state to cancel (the arm had
+        // not landed yet) and reported success, after
+        // which this frame installed the pending state
+        // anyway: a pairing the host believed cancelled
+        // lived past dispose(), and its expiry rollback
+        // saved after dispose() resolved. Re-judge
+        // cancellation after the arm, before the pending
+        // state is born; the rollback below still lands
+        // inside dispose()'s in-flight wait.
+        if (this.closed || this.requestCancelled) {
+            pending.cancelled = true;
+            try {
+                this.clearTimer(pending.timer);
+            }
+            catch {
+                // The refusal below stands; a timer that
+                // could not be cleared fires into
+                // expirePending, which no-ops for a
+                // pending state that was never installed.
+            }
+            pending.timer = undefined;
+            await this.rollbackUnlessRegistered(snapshot, code);
+            throw this.closed
+                ? new SessionError('client-closed', 'the pairing-code manager has been disposed', { reason: 'disposed' })
+                : new SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight');
+        }
         this.pending = pending;
+        if (timerFired) {
+            // A timer that fired synchronously inside
+            // setTimer ran expirePending before the
+            // pending state existed, so it no-opped —
+            // run the expiry now that the state stands.
+            this.trackExpiry(pending);
+        }
         return code;
     }
     /** Cancel the pending pairing-code request, rolling the provisional credentials back from the snapshot. Returns false when nothing was pending. */
@@ -1588,6 +1737,14 @@ export class PairingCodeManager {
      */
     async dispose() {
         this.closed = true;
+        // HB-948 addendum 11: capture a running companion-finish
+        // flight before the cancellation below detaches the
+        // pending state — the flight's send may already be on
+        // the wire, and dispose resolving ahead of its
+        // settlement let the companion_finish node land after
+        // teardown was declared complete. The join below waits
+        // for it ahead of the save drain.
+        const finishFlight = this.pending?.finishInFlight;
         // HB-676 addendum 137: the drain below must run even
         // if the cancellation's rollback fails — dispose
         // rejecting here left in-flight saves to land after
@@ -1608,6 +1765,26 @@ export class PairingCodeManager {
                 // rejection) belongs to its caller; dispose waits only
                 // for the rollback to land.
             });
+        }
+        // HB-948 addendum 11: join the captured finish flight
+        // before the save drain — its settlement (and any save
+        // it triggers) belongs inside dispose's quiescence.
+        // The flight never rejects (its catch records the
+        // failure on the pending state), so a plain await is
+        // safe.
+        if (finishFlight !== undefined) {
+            await finishFlight;
+        }
+        // HB-948 addendum 10: join a running expiry pass
+        // before the save drain below — the pass's
+        // post-rollback repair save is issued only after
+        // its rollback settles, so a drain that scanned
+        // first resolved dispose() ahead of that save,
+        // which then landed over a successor's creds.
+        // The pass's own saves are timeout-bounded, so
+        // this join is bounded with them.
+        if (this.expiryInFlight !== undefined) {
+            await this.expiryInFlight;
         }
         // HB-948 (+ add. 1): the waits above only join the RACE
         // promises — a save that already lost its timeout race, and
@@ -1719,8 +1896,14 @@ export class PairingCodeManager {
             if (typeof from !== 'string') {
                 return false;
             }
-            const bare = from.startsWith('@') ? from.slice(1) : from;
-            if (bare.trim().length !== 0 && bare !== 's.whatsapp.net') {
+            // HB-1032 addendum 5: the server spellings are
+            // exact — absent, the empty string, or the bare
+            // server address with or without its '@'. A
+            // whitespace-only or bare-'@' sender trimmed to
+            // empty under the previous shape and was read
+            // as the server, spending finish attempts on a
+            // stanza no server sent.
+            if (from !== '' && from !== 's.whatsapp.net' && from !== '@s.whatsapp.net') {
                 return false;
             }
         }
@@ -1824,6 +2007,23 @@ export class PairingCodeManager {
         });
         pending.finishInFlight = flight;
         return true;
+    }
+    /**
+     * HB-948 addendum 10: run one expiry pass under
+     * tracking — expirePending guards each of its own
+     * steps (HB-841), and the catch is the final
+     * guarantee that nothing escapes the timer callback
+     * as an unhandled rejection; the tracked promise is
+     * what dispose() joins.
+     */
+    trackExpiry(pending) {
+        const expiry = this.expirePending(pending).catch(() => { });
+        this.expiryInFlight = expiry;
+        void expiry.then(() => {
+            if (this.expiryInFlight === expiry) {
+                this.expiryInFlight = undefined;
+            }
+        });
     }
     async expirePending(pending) {
         if (this.pending !== pending) {
@@ -2206,10 +2406,49 @@ export class PairingCodeManager {
         // structured verdict — a throwing getter on the
         // host's credentials object is a host read failure,
         // not a raw escape from the probe.
-        return this.callHostSync(() => live !== undefined &&
-            live.pairingCode !== stagedCode &&
-            live.me !== undefined &&
-            !hasProvisionalPairingMarkers(live), 'getCreds');
+        return this.callHostSync(() => {
+            if (live === undefined) {
+                return false;
+            }
+            // HB-819 addendum 4: every field is read
+            // exactly once and judged from those
+            // locals. The previous shape read
+            // pairingCode here and again inside
+            // hasProvisionalPairingMarkers — a getter
+            // flipping its answer between the reads
+            // ('ZZZZZZZZ', then the staged code) made
+            // a genuine intervening registration read
+            // as the staged set, and the rollback
+            // overwrote it.
+            const livePairingCode = live.pairingCode;
+            const liveEphemeral = live.pairingEphemeralKeyPair;
+            const liveRef = live.pairingCodeRef;
+            const liveGeneratedAt = live.pairingCodeGeneratedAt;
+            const liveMe = live.me;
+            // The marker judged here is THIS request's
+            // staged marker set, from the same single
+            // reads: the staged code itself, or its
+            // companion ephemeral/ref/stamp. A foreign
+            // code string beside a valid registered
+            // `me` is no coherent provisional set (the
+            // creds boundary refuses code-without-
+            // ephemeral), so it cannot veto the
+            // intervention verdict the way the second
+            // read used to.
+            const hasMarkers = livePairingCode === stagedCode || liveEphemeral !== undefined || liveRef !== undefined || liveGeneratedAt !== undefined;
+            // HB-819 addendum 3: `me` counts as a
+            // registration only as a record carrying a
+            // valid registered identity id. A garbage
+            // live set ({ me: null }) passed the old
+            // `!== undefined` probe, read as a foreign
+            // registration, and stranded the staged
+            // provisional set with no pending state
+            // and no expiry.
+            const meId = liveMe && typeof liveMe === 'object' && !isArrayValue(liveMe) ? liveMe.id : undefined;
+            const registeredMe = typeof meId === 'string' &&
+                (/^[1-9]\d{5,14}(?::\d{1,5})?@(s\.whatsapp\.net|hosted)$/.test(meId) || /^[1-9]\d*(?::\d{1,5})?@(lid|hosted\.lid)$/.test(meId));
+            return livePairingCode !== stagedCode && registeredMe && !hasMarkers;
+        }, 'getCreds');
     }
     /**
      * Rollback is always a whole-snapshot restore (invariant B): the
@@ -2237,9 +2476,6 @@ export class PairingCodeManager {
      */
     rollbackSnapshot(snapshot) {
         const restored = snapshotCredentials(snapshot);
-        if (restored.advSecretKey !== undefined) {
-            return restored;
-        }
         let liveAdv;
         try {
             const live = this.hostGetCreds();
@@ -2250,6 +2486,30 @@ export class PairingCodeManager {
         }
         if (liveAdv === undefined) {
             return restored;
+        }
+        // HB-1050 addendum 5: the live adv rides the restore
+        // whenever it differs from the snapshot's — a mint
+        // (addendum 4) and a rotation alike. Restoring the
+        // snapshot's adv A verbatim after the live set
+        // rotated to B discarded the rotated identity
+        // secret, and a QR issued under B then failed
+        // device-identity verification against the restored
+        // set forever. An unreadable or boundary-refused
+        // live adv falls back to the plain snapshot.
+        if (restored.advSecretKey !== undefined) {
+            let same = false;
+            try {
+                same =
+                    isByteArray(liveAdv) &&
+                        intrinsicByteLength(liveAdv) === intrinsicByteLength(restored.advSecretKey) &&
+                        restored.advSecretKey.every((byte, index) => byte === liveAdv[index]);
+            }
+            catch {
+                same = false;
+            }
+            if (same) {
+                return restored;
+            }
         }
         try {
             return snapshotCredentials({ ...restored, advSecretKey: liveAdv });

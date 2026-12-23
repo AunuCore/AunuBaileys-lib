@@ -85,5 +85,40 @@ export declare const computeVideoMetadata: (input: unknown) => ComputedVideoMeta
  * duration for audio shapes, duration + dimensions
  * for MP4 video. Empty when nothing computes.
  */
+/**
+ * HB-1073 addendum 27 (fix1698): the dimensions a JPEG
+ * start-of-frame segment proves — SOI, then
+ * length-prefixed marker segments until a start-of-frame
+ * segment names the frame size (precision, height,
+ * width). The image builder judged only the WebP canvas
+ * on the premise that the tree computed no JPEG
+ * dimensions; the sticker-pack thumbnail probe had
+ * already landed this SOF walk in-tree, so a JPEG claim
+ * the held bytes refuted stamped verbatim. Bytes
+ * proving no readable frame header answer undefined
+ * and leave caller claims standing. The segment walk
+ * is bounded by the segment count and by each
+ * segment's own length, so a hostile marker chain
+ * terminates.
+ */
+export declare const jpegFrameDimensions: (input: unknown) => {
+    width: number;
+    height: number;
+} | undefined;
+/**
+ * HB-957 addendum 8 (fix1699): the container the held
+ * bytes prove, with the base mimetypes that name it.
+ * Only proof-grade signatures answer — the image
+ * magics and the JPEG frame walk, the MP4 ftyp box,
+ * the Ogg capture pattern, the AMR headers, and an
+ * MP3 stream whose frame walk computes a duration.
+ * Bytes proving no container answer undefined and
+ * leave the caller's mimetype claim standing, exactly
+ * as uncomputable dimensions do.
+ */
+export declare const sniffMediaContainer: (input: unknown) => {
+    container: string;
+    mimetypes: readonly string[];
+} | undefined;
 export declare const computeMediaMetadata: (input: unknown) => ComputedMediaMetadata;
 //# sourceMappingURL=media-inspect.d.ts.map

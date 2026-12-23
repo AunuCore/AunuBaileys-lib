@@ -50,6 +50,30 @@ const DEFAULT_WS_ORIGIN = 'https://web.whatsapp.com';
 // TypeError once the proxy is revoked, replacing the structured
 // verdict the probe exists to produce. A value that cannot answer
 // its own shape is simply not that shape.
+/**
+ * HB-1035 addendum 62: whether a chunk is exactly one
+ * WebSocket control frame (FIN set, opcode 8 close / 9 ping
+ * / 10 pong, short-form payload length, whole chunk —
+ * masked or unmasked). Server-to-client frames are never
+ * masked, but a host transport may surface either form.
+ */
+const isWsControlFrameChunk = (data) => {
+    if (data.length < 2) {
+        return false;
+    }
+    const first = data[0];
+    const opcode = first & 0x0f;
+    if ((first & 0x80) === 0 || (opcode !== 8 && opcode !== 9 && opcode !== 10)) {
+        return false;
+    }
+    const second = data[1];
+    const payloadLength = second & 0x7f;
+    if (payloadLength >= 126) {
+        return false;
+    }
+    const headerLength = (second & 0x80) !== 0 ? 6 : 2;
+    return data.length === headerLength + payloadLength;
+};
 const isArrayValue = (value) => {
     try {
         return Array.isArray(value);
@@ -89,6 +113,20 @@ const isSessionErrorValue = (value) => {
     catch {
         return false;
     }
+};
+/** Byte equality for two ADV secrets (HB-1050 addendum 6): the QR late-verdict hooks judge whether the secret a late save persisted is still the live one. */
+const advSecretKeyEquals = (a, b) => {
+    if (a === undefined || b === undefined) {
+        return a === b;
+    }
+    if (a.length !== b.length) {
+        return false;
+    }
+    let diff = 0;
+    for (let i = 0; i < a.length; i += 1) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff === 0;
 };
 const isErrorValue = (value) => {
     try {
@@ -1130,7 +1168,21 @@ const snapshotRawCredentials = (raw) => {
             if (known.has(key)) {
                 continue;
             }
-            target[key] = hostRead(() => record[key]);
+            // HB-729 addendum 53 (fix1701): define the
+            // key, never assign it — assigning
+            // "__proto__" installs the snapshot's
+            // prototype instead of creating the own
+            // key the closed-key verdict judges, so
+            // inherited me/advSecretKey loaded as a
+            // registered identity. A defined own key
+            // rides to the verdict like every other
+            // unknown key.
+            Object.defineProperty(target, key, {
+                value: hostRead(() => record[key]),
+                enumerable: true,
+                configurable: true,
+                writable: true
+            });
             forwarded += 1;
             if (forwarded >= 64) {
                 return;
@@ -1475,6 +1527,8 @@ class ClientFacade {
     activeQrExpiresAt;
     /** HB-1026: QR rotation timer; owned here, stopped on close/end/registered. */
     qrTimer;
+    /** HB-609 addendum 146: awaiting-scan deadline while no pair-device has been seen — bounds the wedge where the server never sends one. Cleared with the chain, on pause, and when the witness lands. */
+    awaitingScanTimer;
     /** HB-1026: true while a QR chain is cycling, so a duplicate pair-device appends refs instead of starting a second chain. */
     qrChainActive = false;
     /** HB-1033 addendum 1: chain generation — every start/pause/stop bumps it, so an emitNextQr frame that was re-entered by a synchronous listener can tell its chain was superseded and must not arm a timer. */
@@ -2288,11 +2342,15 @@ class ClientFacade {
         }
         this.receiptHandoffFailed.add(receiptKeys[0]);
     }
-    sendNode(node) {
-        // HB-561 addendum 2: a receipt stanza's handoff
-        // outcome is recorded by its (chat, participant, id)
-        // key (see noteReceiptHandoff) — the ack decision
-        // for that message consults the record.
+    /**
+     * The handoff keys one outbound receipt stanza records
+     * under (HB-561 addendum 5, fix1573): the receipt's
+     * `to` is the chat the inbound stanza's `from` named,
+     * its participant the stanza's participant. Shared by
+     * sendNode and sendNodeTracked so both send paths
+     * record the same mark.
+     */
+    receiptHandoffKeysOf(node) {
         let receiptId;
         try {
             receiptId = node.tag === 'receipt' && typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined;
@@ -2300,20 +2358,56 @@ class ClientFacade {
         catch {
             receiptId = undefined;
         }
-        let receiptKey;
-        if (receiptId !== undefined) {
-            let receiptChat;
-            let receiptParticipant;
-            try {
-                receiptChat = typeof node.attrs?.to === 'string' && node.attrs.to.length > 0 ? node.attrs.to : undefined;
-                receiptParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined;
-            }
-            catch {
-                receiptChat = undefined;
-                receiptParticipant = undefined;
-            }
-            receiptKey = this.receiptHandoffKeys(receiptChat, receiptParticipant, undefined, receiptId);
+        if (receiptId === undefined) {
+            return undefined;
         }
+        let receiptChat;
+        let receiptParticipant;
+        try {
+            receiptChat = typeof node.attrs?.to === 'string' && node.attrs.to.length > 0 ? node.attrs.to : undefined;
+            receiptParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined;
+        }
+        catch {
+            receiptChat = undefined;
+            receiptParticipant = undefined;
+        }
+        return this.receiptHandoffKeys(receiptChat, receiptParticipant, undefined, receiptId);
+    }
+    /**
+     * Consume the receipt-handoff failure mark one inbound
+     * stanza's ack decision answers for (HB-561 addenda
+     * 2-4): the mark is deleted under every linked
+     * participant form plus the participant-less fallback
+     * key, and the decision declines when any mark stood.
+     * Shared by the async ack bound and the synchronous
+     * ack branch (fix1573) — the sync branch used to ack
+     * straight past a standing mark.
+     */
+    consumeReceiptHandoffFailure(node) {
+        const stanzaId = typeof node.attrs?.id === 'string' && node.attrs.id.length > 0 ? node.attrs.id : undefined;
+        if (stanzaId === undefined) {
+            return false;
+        }
+        const stanzaChat = typeof node.attrs?.from === 'string' && node.attrs.from.length > 0 ? node.attrs.from : undefined;
+        const stanzaParticipant = typeof node.attrs?.participant === 'string' && node.attrs.participant.length > 0 ? node.attrs.participant : undefined;
+        const stanzaParticipantAlt = typeof node.attrs?.participant_alt === 'string' && node.attrs.participant_alt.length > 0 ? node.attrs.participant_alt : undefined;
+        let handoffFailed = false;
+        for (const key of this.receiptHandoffKeys(stanzaChat, stanzaParticipant, stanzaParticipantAlt, stanzaId)) {
+            if (this.receiptHandoffFailed.delete(key)) {
+                handoffFailed = true;
+            }
+        }
+        if (this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId))) {
+            handoffFailed = true;
+        }
+        return handoffFailed;
+    }
+    sendNode(node) {
+        // HB-561 addendum 2: a receipt stanza's handoff
+        // outcome is recorded by its (chat, participant, id)
+        // key (see noteReceiptHandoff) — the ack decision
+        // for that message consults the record.
+        const receiptKey = this.receiptHandoffKeysOf(node);
         if (!this.isOpen || !this.cipher || !this.transport) {
             this.noteReceiptHandoff(receiptKey, false);
             throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`);
@@ -2331,8 +2425,9 @@ class ClientFacade {
             this.noteReceiptHandoff(receiptKey, false);
             throw err;
         }
+        let sendResult;
         try {
-            transport.send(frameMessage(this.cipher.encrypt(bytes)));
+            sendResult = transport.send(frameMessage(this.cipher.encrypt(bytes)));
         }
         catch (err) {
             this.noteReceiptHandoff(receiptKey, false);
@@ -2353,13 +2448,48 @@ class ClientFacade {
             this.poisonAfterFailedSend(transport, failure);
             throw failure;
         }
+        // HB-891 addendum 9: Transport.send is typed void,
+        // but an async host send is type-legal (a
+        // Promise<void> satisfies a void return) — its
+        // result used to be discarded here, so a write
+        // failing asynchronously spent the nonce, reported
+        // success, orphaned its rejection, and desynced
+        // the stream with no poison. A returned thenable
+        // is adopted: fulfilment notes the handoff,
+        // rejection notes the failure and poisons exactly
+        // like the synchronous throw above. The plain
+        // undefined return keeps the synchronous note.
+        if (sendResult !== undefined) {
+            void adoptThenable(sendResult).then(() => {
+                this.noteReceiptHandoff(receiptKey, true);
+            }, (err) => {
+                this.noteReceiptHandoff(receiptKey, false);
+                const failure = isKernelError(err) ? err : new SessionError('send-failed', safeErrorMessage(err));
+                this.poisonAfterFailedSend(transport, failure);
+            });
+            return;
+        }
         this.noteReceiptHandoff(receiptKey, true);
     }
     async sendNodeTracked(node) {
+        // HB-561 addendum 5 (fix1573): the tracked path
+        // records receipt handoffs exactly like sendNode —
+        // it used to record nothing, so a receipt that
+        // failed on the tracked path left no mark and the
+        // ack sealed the loss. The outcome is noted at
+        // settlement below: only a confirmed handoff
+        // clears a standing failure mark, so an external
+        // settlement (close/end) or a send timeout — whose
+        // frame may still deliver but is unconfirmed —
+        // notes the failure and the redelivery retries the
+        // receipt.
+        const receiptKey = this.receiptHandoffKeysOf(node);
         if (!this.isOpen || !this.cipher || !this.transport) {
+            this.noteReceiptHandoff(receiptKey, false);
             throw new SessionError('not-open', `cannot send a stanza while the session is ${this.machine.state}`);
         }
         if (this.sendPoisoned) {
+            this.noteReceiptHandoff(receiptKey, false);
             throw new SessionError('session-poisoned', 'the send stream desynchronized after a failed send; the session is being re-established');
         }
         // HB-891 addendum 8: the tracked-send queue is
@@ -2371,6 +2501,7 @@ class ClientFacade {
         // ceiling the send refuses queue-full at once,
         // before any chain state exists for it.
         if (this.pendingSends.size >= MAX_TRACKED_SEND_QUEUE) {
+            this.noteReceiptHandoff(receiptKey, false);
             throw new SessionError('send-queue-full', 'the tracked-send queue is full; the transport write is not keeping up');
         }
         // The send is registered until its write settles: a transport
@@ -2392,31 +2523,40 @@ class ClientFacade {
             signalSettled = resolve;
         });
         let settled = false;
+        const pendingEntry = {
+            handedOff: false,
+            reject: (error) => {
+                if (settle()) {
+                    this.noteReceiptHandoff(receiptKey, false);
+                    rejectSend(error);
+                }
+            }
+        };
         const settle = () => {
             if (settled) {
                 return false;
             }
             settled = true;
-            this.pendingSends.delete(rejectPending);
+            this.pendingSends.delete(pendingEntry);
             signalSettled();
             return true;
         };
-        const rejectPending = (error) => {
-            if (settle()) {
-                rejectSend(error);
-            }
-        };
-        this.pendingSends.add(rejectPending);
+        this.pendingSends.add(pendingEntry);
         const controls = {
             isSettled: () => settled,
             settledSignal,
+            markHandedOff: () => {
+                pendingEntry.handedOff = true;
+            },
             resolve: () => {
                 if (settle()) {
+                    this.noteReceiptHandoff(receiptKey, true);
                     resolveSend();
                 }
             },
             reject: (error) => {
                 if (settle()) {
+                    this.noteReceiptHandoff(receiptKey, false);
                     rejectSend(error);
                 }
             }
@@ -2503,8 +2643,10 @@ class ClientFacade {
             // can only hand the frame to the socket synchronously, so
             // the promise resolves at handoff — exactly sendNode's
             // semantics — instead of pretending a confirmation exists.
+            controls.markHandedOff();
+            let sendResult;
             try {
-                transport.send(bytes);
+                sendResult = transport.send(bytes);
             }
             catch (err) {
                 // Settle with the real failure BEFORE poisoning:
@@ -2516,10 +2658,55 @@ class ClientFacade {
                 this.poisonAfterFailedSend(transport);
                 return;
             }
+            // HB-891 addendum 9: an async host send (a
+            // Promise<void> is type-legal against the void
+            // signature) used to resolve this tracked send
+            // at handoff while its write was still in
+            // flight — the rejection orphaned, the nonce
+            // spent, no poison. The returned thenable is
+            // the write verdict now: fulfilment resolves,
+            // rejection settles with the real failure
+            // before poisoning, and the same send deadline
+            // as the tracked path bounds a write that
+            // never settles. A plain undefined return
+            // keeps the synchronous resolve.
+            if (sendResult !== undefined) {
+                let timeoutTimer;
+                const timeoutSignal = new Promise((resolve) => {
+                    timeoutTimer = setTimeout(() => resolve('timeout'), this.sendTimeoutMs);
+                });
+                const verdict = await Promise.race([
+                    adoptThenable(sendResult).then(() => 'written', (err) => ({ failed: err })),
+                    timeoutSignal,
+                    controls.settledSignal.then(() => 'settled')
+                ]);
+                if (timeoutTimer !== undefined) {
+                    clearTimeout(timeoutTimer);
+                }
+                if (verdict === 'written') {
+                    controls.resolve();
+                    return;
+                }
+                if (verdict === 'settled') {
+                    return;
+                }
+                if (verdict === 'timeout') {
+                    controls.reject(new SessionError('send-timeout', `the tracked send did not settle within ${this.sendTimeoutMs}ms`, {
+                        timeoutMs: this.sendTimeoutMs,
+                        mayStillDeliver: true
+                    }));
+                    this.poisonAfterFailedSend(transport);
+                    return;
+                }
+                controls.reject(isKernelError(verdict.failed) ? verdict.failed : new SessionError('send-failed', safeErrorMessage(verdict.failed)));
+                this.poisonAfterFailedSend(transport);
+                return;
+            }
             controls.resolve();
             return;
         }
         let tracked;
+        controls.markHandedOff();
         try {
             tracked = sendTracked.call(transport, bytes);
         }
@@ -3359,6 +3546,28 @@ class ClientFacade {
         catch {
             // The drain below owns what happens next.
         }
+        // HB-705 addendum 2: join the pre-key pass chain —
+        // a rotation or replenishment pass in flight at
+        // end() used to outlive it, minting (and marking
+        // unpublished) after teardown returned. The
+        // passes are individually bounded, and the join
+        // takes the same per-link bound as the creds
+        // drain below, so a provider that never settles
+        // cannot park teardown.
+        {
+            let boundTimer;
+            const bound = new Promise((resolve) => {
+                boundTimer = setTimeout(resolve, this.credsLoadTimeoutMs);
+            });
+            try {
+                await Promise.race([this.preKeyPassChain, bound]);
+            }
+            finally {
+                if (boundTimer !== undefined) {
+                    clearTimeout(boundTimer);
+                }
+            }
+        }
         // HB-944 / HB-948 add. 2: the manager dispose above joins
         // the manager's own saves, but THIS client's saves (the
         // finishPairing completion save, the doConnect recovery
@@ -3839,8 +4048,11 @@ class ClientFacade {
             // HB-1035 addendum 22: housekeeping waits for the
             // success stanza; when it already landed during the
             // save, launch now, otherwise the success handler
-            // launches it on arrival.
-            if (this.successForTransport === this.transport) {
+            // launches it on arrival. HB-898 addendum 4: the
+            // gate names a live transport — post-detach both
+            // sides are undefined and bare equality passed
+            // vacuously.
+            if (this.transport !== undefined && this.successForTransport === this.transport) {
                 this.onRegistered();
             }
             return;
@@ -3874,7 +4086,7 @@ class ClientFacade {
         // HB-1035 addendum 22: same success gate as the
         // registered branch above — the success stanza that
         // follows pair-success launches the housekeeping.
-        if (this.successForTransport === this.transport) {
+        if (this.transport !== undefined && this.successForTransport === this.transport) {
             this.onRegistered();
         }
     }
@@ -3962,7 +4174,23 @@ class ClientFacade {
             'session/pairing-no-ref',
             'session/pairing-query-failed',
             'session/pairing-query-timeout',
-            'session/creds-save-failed'
+            'session/creds-save-failed',
+            // HB-1028 addendum 3: the post-gate local
+            // failures refund the reissue budget (no
+            // pending state was born), so the attempt
+            // budget is what bounds their repetition —
+            // and the exhausted refusal itself charges:
+            // it reaches this gate only with no pending
+            // pairing (a live pending conflicts
+            // earlier), so charging it drives the
+            // machine to `failed` and the reset edge
+            // instead of wedging awaiting-code with a
+            // spent reissue budget, no pending, and no
+            // timer (the QR channel's 408 parity).
+            'session/clock-failed',
+            'session/pairing-timer-failed',
+            'session/pairing-host-failed',
+            'session/challenge-reissue-exhausted'
         ]);
         if (!chargeCodes.has(err.code)) {
             return;
@@ -4014,7 +4242,20 @@ class ClientFacade {
     }
     // ---- pre-key replenishment (HB-528) -------------------------------------
     async rotateSignedPreKey() {
+        // HB-705 addendum 2: a disposed client mints
+        // nothing — the rotation used to run the provider
+        // mint after dispose() and commit a signed
+        // pre-key no live session could publish. Refuse
+        // structured like every other post-close surface;
+        // the pass re-checks below for an end() landing
+        // while this pass queues on the chain.
+        if (this.ended) {
+            throw new SessionError('client-closed', 'the client has been closed');
+        }
         await this.runPreKeyPass(async () => {
+            if (this.ended) {
+                throw new SessionError('client-closed', 'the client has been closed');
+            }
             try {
                 const resolved = await this.boundPreKeyCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0, rotateSignedPreKey: true }), 'ownPreKeyBundle');
                 // HB-895 add. 5: a malformed resolved bundle fails the
@@ -4127,15 +4368,21 @@ class ClientFacade {
         void this.runRegisteredHousekeeping().catch(() => {
             // Best-effort housekeeping; nothing further to surface.
         });
-        // HB-1035 addendum 59: NO proactive resync at
-        // registration. The recorded healthy flow syncs only
-        // on the dirty mark (and on key share); a proactive
-        // sync iq completes server-side and clears the dirty
-        // bits before the dirty stanza is delivered, so the
-        // clean never fires and establishment never completes
-        // (diag.17-22: sync 5/5, dirty absent, ping withheld).
-        // The dirty-triggered resync in handleIb carries the
-        // registration case.
+        // HB-1035 addendum 60: registration DOES resync —
+        // the recorded healthy flow syncs its collections on
+        // open. Addendum 59 removed this trigger on the
+        // theory that a proactive sync clears the server
+        // dirty bits before the dirty stanza; the seeded
+        // diag.23 field run falsified that theory (no sync
+        // iq at all, dirty still absent, ping still
+        // withheld, and unlike diag.21 no post-ping frames
+        // arrived). The open-time sync is donor behavior
+        // and partially opens establishment (diag.21:
+        // offline preview, live messages, post-ping
+        // frames); the remaining gate is frame surfacing
+        // (addendum 58). Drain completion still does not
+        // resync (addendum 59's second removal stands).
+        this.triggerAppStateResync();
         // HB-1035 addendum 14 (facet 5): registered
         // housekeeping has launched — replay the ib stanzas
         // queued from the early-frame window. Addendum 22
@@ -4255,7 +4502,7 @@ class ClientFacade {
      */
     /** HB-1050 addendum 3: session-creds patches serialize on this chain (see updateSessionCreds). */
     sessionCredsChain = Promise.resolve();
-    updateSessionCreds(patch) {
+    updateSessionCreds(patch, lateHooks) {
         // HB-1050 addendum 3: patches serialize. Two
         // overlapping patches used to interleave: B read
         // `previous` = A's unpersisted set, A's save failed
@@ -4264,11 +4511,17 @@ class ClientFacade {
         // never held, breaking addendum 2's invariant on
         // the double failure. Serialized, B reads its
         // previous only after A's verdict lands.
-        const run = this.sessionCredsChain.then(() => this.updateSessionCredsOnce(patch));
+        // HB-1050 addendum 6 (fix1683): a caller whose
+        // decision depends on the persist verdict (the QR
+        // ADV mint/rotation) passes late hooks — a save
+        // timeout rejects this promise as an unknown
+        // outcome, and the hooks carry the late verdict
+        // the caller must decide on instead.
+        const run = this.sessionCredsChain.then(() => this.updateSessionCredsOnce(patch, lateHooks));
         this.sessionCredsChain = run.catch(() => { });
         return run;
     }
-    async updateSessionCredsOnce(patch) {
+    async updateSessionCredsOnce(patch, lateHooks) {
         if (!this.currentCreds || this.ended) {
             return;
         }
@@ -4290,11 +4543,20 @@ class ClientFacade {
                         this.events.emit('creds', { creds: publicCredsView(next) });
                         this.maybeResendPresence();
                     }
+                    // HB-1050 addendum 6 (fix1683): the
+                    // caller's late verdict rides after
+                    // the creds bookkeeping — the
+                    // landing is proven either way, and
+                    // the caller re-judges its own
+                    // liveness (chain generation, the
+                    // secret still live) before acting.
+                    lateHooks?.onLateSuccess?.();
                 },
                 onLateFailure: () => {
                     if (this.currentCreds === next) {
                         this.currentCreds = previous;
                     }
+                    lateHooks?.onLateFailure?.();
                 }
             });
         }
@@ -4574,6 +4836,10 @@ class ClientFacade {
     }
     handlePairDevice(stanza, pairDevices) {
         this.pairDeviceSeen = true;
+        // HB-609 addendum 146: the witness this deadline
+        // waited for has landed — the chain (or the
+        // exhaustion verdict below) owns the attempt now.
+        this.clearAwaitingScanDeadline();
         // HB-1026 addendum 3: queue the refs BEFORE answering
         // the iq. The answer used to go first, and in the
         // early-frame window (cipher up, session not yet open)
@@ -4709,9 +4975,21 @@ class ClientFacade {
             if (this.pairDeviceSeen) {
                 this.stopQrChain();
                 this.closeForServer(408, 'qr-refs-exhausted');
+                return;
             }
+            // HB-609 addendum 146: no pair-device seen yet
+            // is the other wedge — the handshake opened
+            // into awaiting-scan and the server simply
+            // never sends one (or its pair-device died
+            // before this attempt): no chain, no timer,
+            // no close, the attempt never spending its
+            // budget. Arm the awaiting-scan deadline: a
+            // witness landing first clears it, expiry
+            // ends the attempt as the exhaustion it is.
+            this.armAwaitingScanDeadline();
             return;
         }
+        this.clearAwaitingScanDeadline();
         this.qrChainActive = true;
         this.qrChainGeneration += 1;
         // HB-1026 addendum 4: the first-QR lifetime belongs to
@@ -4760,17 +5038,60 @@ class ClientFacade {
         // observably instead of issuing an unpersisted secret.
         if (!creds.advSecretKey) {
             const minted = randomBytes(32);
-            void this.updateSessionCreds({ advSecretKey: minted }).then(() => {
-                if (generation !== this.qrChainGeneration) {
-                    return;
-                }
-                this.emitNextQr(first, generation);
-            }, () => {
+            // HB-1050 addendum 6 (fix1683): a save
+            // TIMEOUT is an unknown outcome, not the
+            // unpersisted verdict — closing the
+            // attempt 500 on it burned a pairing
+            // attempt whose secret the slow store
+            // then landed, and a store consistently
+            // slower than the bound made pairing
+            // impossible against a healthy store.
+            // The timeout rejection therefore waits
+            // for the late verdict: a late landing
+            // issues the QR in this same chain
+            // generation, a real late failure (the
+            // mint rolled back out of the live
+            // creds) closes 500 as before.
+            const closeUnpersisted = () => {
                 if (generation !== this.qrChainGeneration) {
                     return;
                 }
                 this.stopQrChain();
                 this.closeForServer(500, 'qr-adv-unpersisted');
+            };
+            void this.updateSessionCreds({ advSecretKey: minted }, {
+                onLateSuccess: () => {
+                    if (generation !== this.qrChainGeneration) {
+                        return;
+                    }
+                    // The landing persisted this mint;
+                    // emit only while it is still the
+                    // live secret — a superseding
+                    // rotation owns its own verdict.
+                    if (advSecretKeyEquals(this.currentCreds?.advSecretKey, minted)) {
+                        this.emitNextQr(first, generation);
+                    }
+                },
+                onLateFailure: () => {
+                    // The rollback removed the mint
+                    // (or a superseding write already
+                    // persisted a secret of its own,
+                    // whose verdict governs): close
+                    // only when no secret stands live.
+                    if (this.currentCreds?.advSecretKey === undefined) {
+                        closeUnpersisted();
+                    }
+                }
+            }).then(() => {
+                if (generation !== this.qrChainGeneration) {
+                    return;
+                }
+                this.emitNextQr(first, generation);
+            }, (err) => {
+                if (isSessionErrorValue(err) && err.code === 'session/creds-save-timeout') {
+                    return;
+                }
+                closeUnpersisted();
             });
             return;
         }
@@ -4849,11 +5170,44 @@ class ClientFacade {
                     : DEFAULT_COMPANION_PLATFORM_ID)
             ].join(','));
     }
+    /**
+     * HB-609 addendum 146: the awaiting-scan deadline.
+     * Armed once per witness-less wait (a repeated arm
+     * keeps the first deadline — the wait it bounds
+     * began then), for the first-QR lifetime: a
+     * pair-device arriving later than the first QR
+     * would have lived is not a pairing still in
+     * flight. Expiry re-judges the wedge conditions
+     * before ending the attempt, so a witness or a
+     * chain that landed in the meantime stands.
+     */
+    armAwaitingScanDeadline() {
+        if (this.awaitingScanTimer !== undefined) {
+            return;
+        }
+        const lifetimeMs = this.qrTimeoutMs ?? DEFAULT_QR_FIRST_TIMEOUT_MS;
+        this.awaitingScanTimer = setTimeout(() => {
+            this.awaitingScanTimer = undefined;
+            if (this.ended || this.machine.state !== 'awaiting-scan' || this.pairDeviceSeen || this.qrChainActive) {
+                return;
+            }
+            this.stopQrChain();
+            this.closeForServer(408, 'qr-pair-device-timeout');
+        }, lifetimeMs);
+        this.awaitingScanTimer.unref?.();
+    }
+    clearAwaitingScanDeadline() {
+        if (this.awaitingScanTimer !== undefined) {
+            clearTimeout(this.awaitingScanTimer);
+            this.awaitingScanTimer = undefined;
+        }
+    }
     stopQrChain() {
         if (this.qrTimer !== undefined) {
             clearTimeout(this.qrTimer);
             this.qrTimer = undefined;
         }
+        this.clearAwaitingScanDeadline();
         this.qrChainActive = false;
         this.qrChainGeneration += 1;
         this.activeQrRef = undefined;
@@ -4871,6 +5225,7 @@ class ClientFacade {
             clearTimeout(this.qrTimer);
             this.qrTimer = undefined;
         }
+        this.clearAwaitingScanDeadline();
         this.qrChainActive = false;
         this.qrChainGeneration += 1;
         // No QR is on display on the code channel — a
@@ -4897,7 +5252,16 @@ class ClientFacade {
      * in flight.
      */
     handleCompanionRegRefresh(node) {
-        if (this.ended || attrOf(node, 'type') !== 'companion_reg_refresh') {
+        // HB-1032 addendum 4: the refresh is a server
+        // signal — only the server itself (an absent
+        // `from`, or the bare server address in either
+        // spelling) may rotate the adv secret and
+        // re-render the QR. A peer notification carrying
+        // the refresh shape rotated the secret mid-
+        // pairing, invalidating the QR already scanned
+        // or about to be, like every sibling session
+        // handler's binding (HB-1032 addendum 1).
+        if (this.ended || !isServerStanza(node) || attrOf(node, 'type') !== 'companion_reg_refresh') {
             return;
         }
         const content = node.content;
@@ -4921,14 +5285,55 @@ class ClientFacade {
         // carrying an unpersisted secret can never
         // validate after a restart, so a failed save ends
         // the attempt observably instead of re-rendering.
-        void this.updateSessionCreds({ advSecretKey: randomBytes(32) }).then(() => {
-            this.rerenderActiveQr();
-        }, () => {
-            if (this.ended) {
+        // HB-1033 addendum 5: both settle branches judge
+        // the chain generation captured here, like the
+        // mint in emitNextQr — a rotation save settling
+        // after its chain was stopped and a successor
+        // attempt started used to close the healthy
+        // successor with this attempt's 500 (or re-render
+        // under its chain), because only `ended` was
+        // judged. A superseded rotation settles silently:
+        // the successor's own mint owns its secret.
+        const generation = this.qrChainGeneration;
+        const rotated = randomBytes(32);
+        const previousSecret = creds.advSecretKey;
+        // HB-1050 addendum 6 (fix1683): the rotation
+        // takes the mint's late-verdict discipline — a
+        // save timeout waits: a late landing
+        // re-renders under the rotated secret, a real
+        // late failure (the rotation rolled back to
+        // the retired secret) closes 500.
+        const closeUnpersisted = () => {
+            if (this.ended || generation !== this.qrChainGeneration) {
                 return;
             }
             this.stopQrChain();
             this.closeForServer(500, 'qr-adv-unpersisted');
+        };
+        void this.updateSessionCreds({ advSecretKey: rotated }, {
+            onLateSuccess: () => {
+                if (generation !== this.qrChainGeneration) {
+                    return;
+                }
+                if (advSecretKeyEquals(this.currentCreds?.advSecretKey, rotated)) {
+                    this.rerenderActiveQr();
+                }
+            },
+            onLateFailure: () => {
+                if (advSecretKeyEquals(this.currentCreds?.advSecretKey, previousSecret)) {
+                    closeUnpersisted();
+                }
+            }
+        }).then(() => {
+            if (generation !== this.qrChainGeneration) {
+                return;
+            }
+            this.rerenderActiveQr();
+        }, (err) => {
+            if (isSessionErrorValue(err) && err.code === 'session/creds-save-timeout') {
+                return;
+            }
+            closeUnpersisted();
         });
     }
     /** Re-render the ref on display under the current creds (HB-721 addendum 11): same ref, same expiry, no budget spent — the challenge did not change, only its secret did. */
@@ -6184,6 +6589,12 @@ class ClientFacade {
         this.keepAlivePingInFlight = undefined;
     }
     ensurePreKeyUpload(prefetch) {
+        // HB-705 addendum 2: a disposed client mints
+        // nothing — the replenishment pass shares the
+        // rotation's ended guard.
+        if (this.ended) {
+            return Promise.resolve();
+        }
         if (this.preKeyUploadInFlight) {
             return this.preKeyUploadInFlight;
         }
@@ -6201,6 +6612,11 @@ class ClientFacade {
         await this.runPreKeyPass(() => this.executePreKeyUpload(prefetch));
     }
     async executePreKeyUpload(prefetch) {
+        // HB-705 addendum 2: a pass queued before end()
+        // mints nothing once teardown has begun.
+        if (this.ended) {
+            return;
+        }
         try {
             // Pass one mints no one-time keys: it only guarantees a local
             // signed pre-key exists and reports whether it changed.
@@ -6738,6 +7154,22 @@ class ClientFacade {
                     state: this.machine.state
                 });
             }
+            // HB-898 addendum 4: the same synchronous emit
+            // can carry a transport close instead of end()
+            // — a pairingState listener closing the
+            // transport (or the socket dying inside the
+            // validation transition) detached it while
+            // `ended` stayed false, the wasOpen gate in
+            // onTransportClosed skipped recovery for a
+            // session that had never opened, and this
+            // block then opened a zombie: connect()
+            // resolved registered with no transport and no
+            // reconnect ever scheduled. Re-validate the
+            // attachment the handshake ran on before
+            // opening; the throw takes the ordinary
+            // attempt-failed path, which schedules the
+            // reconnect the close skipped.
+            this.assertTransportAttached(transport);
             this.isOpen = true;
             this.sessionOpenedAt = performance.now(); // fix1301
             // HB-1053 addendum 2: a reconnect inside a 515
@@ -6753,7 +7185,23 @@ class ClientFacade {
             // sends are legal — before the QR chain starts, so
             // the server sees the result ahead of any challenge.
             this.flushPendingPairDeviceIq();
+            // HB-898 addendum 4: the flush sends — a close
+            // landing inside it detaches the transport
+            // exactly as one inside the transition does,
+            // so the attachment is re-validated once more
+            // before 'open' is announced.
+            this.assertTransportAttached(transport);
             this.events.emit('connection', { state: 'open' });
+            // HB-898 addendum 5: the open emit can equally
+            // carry a transport close — the close path moved
+            // the machine to recovering (charging the drop
+            // itself), yet this block armed the keepalive
+            // and resolved connect() over a session already
+            // recovering. Re-validate the attachment the
+            // handshake ran on before holding the session;
+            // the throw takes the catch below, which refuses
+            // the connect verdict while recovery proceeds.
+            this.assertTransportAttached(transport);
             // HB-690 addendum 6: the open emit is synchronous —
             // a listener calling end() on it started teardown
             // (ended=true, isOpen=false in performEnd), and
@@ -6780,7 +7228,12 @@ class ClientFacade {
             // launches here; otherwise handleServerSuccess
             // launches when the stanza arrives, and a success
             // that never arrives leaves no orphan queries.
-            if (this.machine.state === 'registered' && this.successForTransport === this.transport) {
+            // HB-898 addendum 4: the success gate names a
+            // live transport — after a detach both sides
+            // are undefined and the bare equality passed
+            // vacuously, launching housekeeping on a dead
+            // session.
+            if (this.machine.state === 'registered' && this.transport !== undefined && this.successForTransport === this.transport) {
                 this.onRegistered();
             }
         }
@@ -6794,7 +7247,21 @@ class ClientFacade {
             this.cleanupFailedAttempt();
             let exhausted = false;
             if (!this.ended &&
-                (this.machine.state === 'connecting' || this.machine.state === 'handshake' || this.machine.state === 'registered')) {
+                (this.machine.state === 'connecting' ||
+                    this.machine.state === 'handshake' ||
+                    this.machine.state === 'registered' ||
+                    // HB-898 addendum 5: a synchronous close
+                    // inside the handshake-done emit lands
+                    // here in an awaiting state — the
+                    // wasOpen gate in onTransportClosed
+                    // skipped transport-lost for a session
+                    // that never opened, so this catch is
+                    // the only charge the pre-open drop
+                    // will ever take. Without the awaiting
+                    // arms a peer dropping every pre-open
+                    // session looped forever, never failed.
+                    this.machine.state === 'awaiting-scan' ||
+                    this.machine.state === 'awaiting-code')) {
                 // The `ended` guard mirrors the pre-attempt branch below
                 // (HB-567 facet 3): a failure caused by end() itself —
                 // its client-closed rejection of the frame waiter — is
@@ -7812,14 +8279,35 @@ class ClientFacade {
      * handshake from carrying on over the detached transport.
      */
     sendHandshakeFrame(transport, frame) {
+        let sendResult;
         try {
-            transport.send(frame);
+            sendResult = transport.send(frame);
         }
         catch (err) {
             if (isKernelError(err)) {
                 throw err;
             }
             throw new SessionError('handshake-send-failed', `the transport threw while sending a handshake frame: ${safeErrorMessage(err)}`);
+        }
+        // HB-891 addendum 9: an async host send's result
+        // used to be discarded here too — a handshake
+        // flight failing asynchronously left the attempt
+        // waiting out its full handshake timeout (or
+        // opening over a flight that never left) with
+        // the rejection orphaned. Adopt it: a rejection
+        // fails the frame waiter at once (the waiter
+        // arms synchronously after this call, before any
+        // adoption callback can run) and closes the
+        // transport so the attempt fails through the
+        // close path even when no waiter is armed.
+        if (sendResult !== undefined) {
+            void adoptThenable(sendResult).then(() => undefined, (err) => {
+                if (this.transport !== transport) {
+                    return;
+                }
+                this.rejectFrameWaiter(isKernelError(err) ? err : new SessionError('handshake-send-failed', `the transport failed while sending a handshake frame: ${safeErrorMessage(err)}`));
+                this.closeTransportQuietly(transport);
+            });
         }
         this.assertTransportAttached(transport);
     }
@@ -7936,6 +8424,22 @@ class ClientFacade {
         if (transport !== this.transport) {
             return;
         }
+        // HB-1035 addendum 62: a host transport that forwards
+        // WebSocket control frames as data poisons the
+        // reassembler — the pong bytes 8a 00 read as a frame
+        // length prefix (0x8a008a with the next pong), the
+        // declared size sits under the frame cap, and every
+        // later frame is silently absorbed as partial bytes
+        // (diag.25: ping result held, establishment close).
+        // At a frame boundary, a chunk that is exactly one
+        // WS control frame (FIN, opcode 8/9/10, short
+        // payload, whole chunk) is transport noise, never
+        // wire data: a legitimate chunk of that shape would
+        // be the split header of a >=9 MB frame, which the
+        // wire never carries. Drop it before the reassembler.
+        if (this.reassembler.bufferedBytes === 0 && isWsControlFrameChunk(data)) {
+            return;
+        }
         let frames;
         try {
             frames = this.reassembler.push(data);
@@ -8045,18 +8549,15 @@ class ClientFacade {
             plaintext = cipher.decrypt(frame);
         }
         catch {
-            console.log('[diag22] DECRYPT-FAIL len=' + frame.length + ' recvCounter=' + cipher.recvCounterValue());
             return this.handleDecryptFailure(cipher, frame);
         }
         let node;
         try {
             node = decodeNode(plaintext);
         }
-        catch (err) {
-            console.log('[diag22] DECODE-FAIL len=' + frame.length + ' err=' + String(err));
+        catch {
             return this.failEncryptedFrame();
         }
-        console.log('[diag22] FRAME-OK len=' + frame.length + ' tag=' + node.tag + ' id=' + String(node.attrs?.id ?? '-') + ' type=' + String(node.attrs?.type ?? '-'));
         this.routeNode(node);
         this.drainGapBuffer(cipher);
         return true;
@@ -8081,7 +8582,6 @@ class ClientFacade {
     handleDecryptFailure(cipher, frame) {
         if (this.isOpen && this.cipher === cipher) {
             const ahead = cipher.decryptAhead(frame, RECV_GAP_MAX_COUNTERS);
-            console.log('[diag22] AHEAD-PROBE len=' + frame.length + ' ahead=' + (ahead === undefined ? 'none' : String(ahead.counter)) + ' recvCounter=' + cipher.recvCounterValue() + ' gapSize=' + this.gapBuffer.length);
             if (ahead !== undefined) {
                 let node;
                 try {
@@ -8334,7 +8834,17 @@ class ClientFacade {
         // in time.
         if (ackable) {
             if (handlerSettlements.length === 0) {
-                if (!handlerDeclined) {
+                // HB-561 addendum 5 (fix1573): the
+                // synchronous ack consults the
+                // receipt-handoff mark like the async
+                // bound below — a receipt that failed
+                // to leave during a synchronous handler
+                // was acked away here, sealing the loss
+                // the mark exists to prevent. A handler
+                // decline leaves the mark standing for
+                // the redelivery's decision, exactly as
+                // ackOnce's decline path does.
+                if (!handlerDeclined && !this.consumeReceiptHandoffFailure(node)) {
                     this.sendStanzaAck(node);
                 }
             }
@@ -8403,27 +8913,16 @@ class ClientFacade {
                     if (declineKnown || generation !== this.sessionGeneration || target === undefined) {
                         return;
                     }
-                    if (stanzaId !== undefined) {
-                        // fix1288: consume the mark under
-                        // every linked participant form —
-                        // the recovery receipt recorded it
-                        // under the canonical form while
-                        // this stanza arrived under the
-                        // raw one, and keying on the raw
-                        // form alone acked the lost
-                        // receipt away.
-                        let handoffFailed = false;
-                        for (const key of this.receiptHandoffKeys(stanzaChat, stanzaParticipant, stanzaParticipantAlt, stanzaId)) {
-                            if (this.receiptHandoffFailed.delete(key)) {
-                                handoffFailed = true;
-                            }
-                        }
-                        if (this.receiptHandoffFailed.delete(this.receiptHandoffKey(stanzaChat, undefined, stanzaId))) {
-                            handoffFailed = true;
-                        }
-                        if (handoffFailed) {
-                            return;
-                        }
+                    // fix1288: consume the mark under every
+                    // linked participant form (see
+                    // consumeReceiptHandoffFailure) — the
+                    // recovery receipt recorded it under
+                    // the canonical form while this stanza
+                    // arrived under the raw one, and keying
+                    // on the raw form alone acked the lost
+                    // receipt away.
+                    if (this.consumeReceiptHandoffFailure(target)) {
+                        return;
                     }
                     this.sendStanzaAck(target);
                 };
@@ -8981,9 +9480,25 @@ class ClientFacade {
         }
         const pending = [...this.pendingSends];
         this.pendingSends.clear();
-        for (const reject of pending) {
+        for (const entry of pending) {
             try {
-                reject(error);
+                // HB-676 addendum 160 (fix1588): a send whose
+                // frame was already handed to the transport
+                // takes the transport-closed verdict with
+                // mayStillDeliver — the frame may have landed
+                // before the close, and the bare verdict
+                // invited a duplicating retry. A send still
+                // queued behind the chain was never handed
+                // off and keeps the unmarked verdict.
+                if (entry.handedOff && isKernelError(error) && error.code === 'session/transport-closed') {
+                    entry.reject(new SessionError('transport-closed', error.message, {
+                        ...(error.context ?? {}),
+                        mayStillDeliver: true
+                    }));
+                }
+                else {
+                    entry.reject(error);
+                }
             }
             catch {
                 // A reject callback cannot throw, but one bad entry must

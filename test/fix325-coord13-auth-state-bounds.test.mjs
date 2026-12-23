@@ -250,7 +250,16 @@ test('item 388 (HB-982 add. 144): Mongo cursor iteration stops at the walk bound
 			}
 		})
 	}
-	const store = new MongoKeyValueStore(collection)
+	// The walk runs under two bounds: the count bound
+	// (addendum 144, pinned here) and one absolute deadline
+	// (addendum 52). At the default 60 s deadline the verdict
+	// races CPU share — under starvation the deadline wins
+	// before 1,000,001 instant steps complete (measured
+	// ~13-16 us/step, ~16 s of CPU). A 300 s deadline makes
+	// the count bound the binding constraint at any CPU
+	// share; the deadline's own behaviour is addendum 52's
+	// contract, not this test's.
+	const store = new MongoKeyValueStore(collection, 300_000)
 	await assert.rejects(() => store.list('default:'), hasCode('auth-state/corrupt-record'))
 	assert.equal(nextCalls, 1_000_001, 'iteration stops one step past the walk bound')
 	assert.equal(closed, true, 'the cursor is closed on the refusal path too')

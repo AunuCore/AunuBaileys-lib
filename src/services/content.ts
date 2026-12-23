@@ -6,7 +6,7 @@
 
 import { randomBytes } from 'node:crypto'
 
-import { resolveOutboundAddress, classifyAddress, type IdentityMap, type OutboundAddressDecision } from '../identity/identity.js'
+import { resolveOutboundAddress, classifyAddress, foldedUserServer, type IdentityMap, type OutboundAddressDecision } from '../identity/identity.js'
 import { ConfigError, KernelError, safeStringify } from '../kernel/errors.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
@@ -507,7 +507,32 @@ const withGroupStatusMeta = (metaNode: BinaryNode | undefined): BinaryNode =>
  * naming the explicitly mentioned users and groups.
  * Bounded and address-validated like every send gate:
  * a mention names a user or group chat address.
+ *
+ * HB-858 addendum 28 (fix1682): the send-gate parity is
+ * the digit binding, not the address class alone — the
+ * class-only check admitted the ghost spellings the send
+ * gate refuses (user 0, digit segments past the
+ * significant-digit cap, devices past the keyable range,
+ * three-segment and device-suffixed groups), and the
+ * verbatim dedupe split one account stated hosted and
+ * plain into two targets. A mention now binds like a
+ * send target (non-zero capped segments, a keyable user
+ * device, a group of at most two segments on device 0,
+ * the caller-string entry cap), dedupes on the folded
+ * canonical identity, and emits the first canonical
+ * spelling.
  */
+const MAX_STATUS_MENTION_ENTRY_LENGTH = 256
+
+const canonicalMentionSegment = (segment: string): string | undefined => {
+	if (!/^\d+$/.test(segment)) {
+		return undefined
+	}
+
+	const canonical = segment.replace(/^0+(?=\d)/, '')
+	return /^(?:0|[1-9][0-9]{0,31})$/.test(canonical) && canonical !== '0' ? canonical : undefined
+}
+
 export const buildStatusMentionedUsersNode = (mentions: readonly string[]): BinaryNode => {
 	if (!isArrayValue(mentions) || mentions.length === 0 || mentions.length > 256) {
 		throw new KernelError('content/invalid-status-mention', 'a status mention needs 1..256 mentioned addresses', {})
@@ -517,17 +542,32 @@ export const buildStatusMentionedUsersNode = (mentions: readonly string[]): Bina
 	const targets: BinaryNode[] = []
 	for (const mention of mentions) {
 		const kind = typeof mention === 'string' ? classifyAddress(mention) : 'other'
+		const parsed = typeof mention === 'string' ? parseJid(mention) : undefined
 		if (
 			typeof mention !== 'string' ||
-			parseJid(mention) === undefined ||
+			mention.length > MAX_STATUS_MENTION_ENTRY_LENGTH ||
+			parsed === undefined ||
 			(kind !== 'user-pn' && kind !== 'user-lid' && kind !== 'group')
 		) {
 			throw new KernelError('content/invalid-status-mention', 'every status mention must name a user or group address', {})
 		}
 
-		if (!seen.has(mention)) {
-			seen.add(mention)
-			targets.push({ tag: 'to', attrs: { jid: mention }, content: [] })
+		const segments = parsed.user.split('-')
+		const canonicalSegments = segments.map(canonicalMentionSegment)
+		const device = parsed.device ?? 0
+		if (
+			canonicalSegments.some((segment) => segment === undefined) ||
+			(kind === 'group' ? segments.length > 2 || device !== 0 : segments.length !== 1 || device > 255)
+		) {
+			throw new KernelError('content/invalid-status-mention', 'every status mention must name a user or group address', {})
+		}
+
+		const canonicalUser = canonicalSegments.join('-')
+		const dedupeKey = `${canonicalUser}@${foldedUserServer(parsed.server)}`
+		if (!seen.has(dedupeKey)) {
+			seen.add(dedupeKey)
+			const spelling = `${canonicalUser}${device > 0 ? `:${device}` : ''}@${parsed.server}`
+			targets.push({ tag: 'to', attrs: { jid: spelling }, content: [] })
 		}
 	}
 

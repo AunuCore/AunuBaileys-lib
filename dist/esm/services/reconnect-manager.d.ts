@@ -11,6 +11,8 @@ export declare const RECONNECT_END_TIMEOUT_MS = 5000;
 export declare const RECONNECT_SLEEP_TIMEOUT_MS = 5000;
 /** Default dangerous-close streak that triggers anti-ban waiting (HB-992). */
 export declare const RECONNECT_ANTI_BAN_THRESHOLD = 3;
+/** HB-992 addendum 6: the anti-ban threshold ceiling — an unbounded threshold (1e15) silently disabled anti-ban for the life of the process; the cap sits far above any streak a window can accumulate at the base backoff cadence. */
+export declare const RECONNECT_ANTI_BAN_THRESHOLD_MAX = 1000;
 /** Default window dangerous closes are counted over (HB-992). */
 export declare const RECONNECT_ANTI_BAN_WINDOW_MS = 600000;
 /** Default cooldown waited out before reconnecting resumes (HB-992). */

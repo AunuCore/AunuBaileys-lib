@@ -661,6 +661,17 @@ export const parseParticipantOutcomes = (
 
 			requestedList.push(entry)
 		}
+
+		// HB-982 addendum 200 (fix1669): the walk above trusts
+		// the one-read length claim, so a list under-claiming
+		// its length silently dropped the participants past
+		// the claim — they earned no outcome even when the
+		// server stated one. An entry readable at the claimed
+		// end proves the claim false; the list is inconsistent
+		// and refuses instead of answering for a prefix.
+		if (list[length] !== undefined) {
+			throw new KernelError(errorCode, `${operation} participant list understates its length`, {})
+		}
 	} catch (error) {
 		if (isKernelError(error)) {
 			throw error
@@ -850,10 +861,21 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
 				snapshot.push(list[index])
 			}
 
+			// HB-982 addendum 200 (fix1669): the snapshot walk
+			// trusts the one-read length claim — a list
+			// under-claiming its length hid the entries past
+			// the claim, so participants beyond it were never
+			// filled as missing. An entry readable at the
+			// claimed end proves the claim false and refuses.
+			if (list[length] !== undefined) {
+				throw new KernelError('groups/invalid-response', `fillMissingOutcomes ${label} understates its length`, {})
+			}
+
 			return snapshot
 		}
 
-		for (const entry of snapshotList(outcomes as unknown[], 'outcomes')) {
+		const outcomesSnapshot = snapshotList(outcomes as unknown[], 'outcomes')
+		for (const entry of outcomesSnapshot) {
 			if (!isRecordValue(entry) || typeof entry['jid'] !== 'string') {
 				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes outcomes must carry string jids', {})
 			}
@@ -873,7 +895,11 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
 			}
 		}
 
-		if (outcomes.length + missing.length > MAX_PARTICIPANTS) {
+		// HB-982 addendum 200 (fix1669): the cap counts the
+		// snapshotted outcomes, not a fresh length read — a
+		// second read could understate the list the fill is
+		// about to grow past the cap.
+		if (outcomesSnapshot.length + missing.length > MAX_PARTICIPANTS) {
 			throw new KernelError('groups/invalid-response', 'fillMissingOutcomes filled outcomes exceed the participant cap', { limit: MAX_PARTICIPANTS })
 		}
 
@@ -1180,7 +1206,18 @@ const normalizeGroupId = (id: string, errorCode = 'service/invalid-request'): st
  * the completion added, so the caller spends the shared
  * budget only on roster actually completed.
  */
-const completeGroupMetadataFrom = (target: GroupMetadata, source: GroupMetadata): number => {
+// HB-897 addendum 20 (fix1736): the roster completion
+// knows both copies' truncation verdicts. A truncated
+// target completed from a whole source roster (union by
+// participant id) is whole again — the partial first copy
+// used to shadow the whole duplicate forever, because
+// completion only filled an EMPTY roster and the combined
+// verdict never recovered.
+const completeGroupMetadataFrom = (
+	target: GroupMetadata,
+	source: GroupMetadata,
+	roster: { targetTruncated: boolean; sourceTruncated: boolean }
+): { addedParticipants: number; rosterWhole: boolean } => {
 	const fill = <K extends keyof GroupMetadata>(field: K): void => {
 		if (target[field] === undefined && source[field] !== undefined) {
 			target[field] = source[field]
@@ -1269,10 +1306,31 @@ const completeGroupMetadataFrom = (target: GroupMetadata, source: GroupMetadata)
 		// floor forbids. The completed size is the
 		// largest of the two stated sizes and the roster.
 		target.size = Math.max(target.size ?? 0, source.size ?? 0, target.participants.length)
-		return target.participants.length
+		return { addedParticipants: target.participants.length, rosterWhole: !roster.sourceTruncated }
 	}
 
-	return 0
+	// HB-897 addendum 20 (fix1736): a truncated target
+	// roster is a partial parse, not a stated roster — a
+	// whole duplicate in the same response supersedes it.
+	// Union by participant id (the target's parsed entries
+	// are genuine; the whole source is the complete list),
+	// and the combined record is whole again.
+	if (roster.targetTruncated && !roster.sourceTruncated && source.participants.length > 0) {
+		const known = new Set(target.participants.map((participant) => participant.id))
+		let addedParticipants = 0
+		for (const participant of source.participants) {
+			if (!known.has(participant.id)) {
+				known.add(participant.id)
+				target.participants.push({ ...participant })
+				addedParticipants += 1
+			}
+		}
+
+		target.size = Math.max(target.size ?? 0, source.size ?? 0, target.participants.length)
+		return { addedParticipants, rosterWhole: true }
+	}
+
+	return { addedParticipants: 0, rosterWhole: false }
 }
 
 export const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => {
@@ -1567,7 +1625,7 @@ const usableEncryptionKeysOf = (node: BinaryNode, budget: FieldScanBudget): Grou
  * were seen past the storage cap — so a cache writer never
  * stores a partial roster as a complete one.
  */
-const parseGroupNodeWithTruncation = (
+export const parseGroupNodeWithTruncation = (
 	group: BinaryNode | undefined,
 	participantBudget = MAX_PARTICIPANTS,
 	pinnedId?: string,
@@ -5936,11 +5994,41 @@ export class GroupsService implements DomainService {
 					if (seenIds.has(meta.id)) {
 						const existing = data[meta.id]
 						if (existing !== undefined && !staleIds.has(meta.id)) {
-							const addedParticipants = completeGroupMetadataFrom(existing, meta)
-							participantBudget -= addedParticipants
-							const combinedTruncated = rosterTruncatedById.get(meta.id) === true || (addedParticipants > 0 && rosterTruncated)
+							const completion = completeGroupMetadataFrom(existing, meta, {
+								targetTruncated: rosterTruncatedById.get(meta.id) === true,
+								sourceTruncated: rosterTruncated
+							})
+							participantBudget -= completion.addedParticipants
+							// HB-897 addendum 20 (fix1736): a
+							// whole duplicate roster recovers
+							// the combined verdict — the
+							// first copy's truncation no
+							// longer shadows a roster the
+							// same response stated whole.
+							const combinedTruncated =
+								(rosterTruncatedById.get(meta.id) === true && !completion.rosterWhole) ||
+								(completion.addedParticipants > 0 && rosterTruncated)
 							rosterTruncatedById.set(meta.id, combinedTruncated)
-							if (!combinedTruncated) {
+							// HB-897 addendum 19 (fix1693): the
+							// duplicate completion syncs the emit
+							// withholding with the combined verdict
+							// — a completion that turned the record
+							// truncated published its partial roster
+							// in the emit while the cache kept the
+							// first copy, so return, emit and cache
+							// gave three answers (mirrors the
+							// community bulk pass).
+							if (combinedTruncated) {
+								truncatedIds.add(meta.id)
+								// The first copy may already sit in
+								// the cache as a complete record —
+								// the combined verdict says the
+								// roster is partial, so the cached
+								// copy must not keep answering as
+								// whole; the next read refetches.
+								this.invalidateGroupMetadata(meta.id)
+							} else {
+								truncatedIds.delete(meta.id)
 								this.cacheMetadata(copyGroupMetadata(existing))
 							}
 						}
@@ -6096,11 +6184,21 @@ export class GroupsService implements DomainService {
 		// HB-1004 add. 49: emit copies so a listener cannot poison
 		// the records this caller receives (the cache already holds
 		// its own copies).
-		this.emitEvent('groups.update', {
-			groups: Object.values(data)
-				.filter((meta) => !staleIds.has(meta.id) && !truncatedIds.has(meta.id))
-				.map(copyGroupMetadata)
-		})
+		// HB-631 addendum 34 (fix1671): the final emit takes the
+		// eviction half's epoch gate — a fetch sent before
+		// dispose and resolving after dispose->start filtered
+		// every record stale and returned empty, yet still
+		// published that empty update into the new lifecycle,
+		// where a merging host read it as the current state.
+		// A dead generation's resolution returns its data
+		// without publishing.
+		if (this.epochCurrent(epochAtSend)) {
+			this.emitEvent('groups.update', {
+				groups: Object.values(data)
+					.filter((meta) => !staleIds.has(meta.id) && !truncatedIds.has(meta.id))
+					.map(copyGroupMetadata)
+			})
+		}
 		return data
 	}
 }

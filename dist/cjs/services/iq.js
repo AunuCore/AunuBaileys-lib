@@ -12,7 +12,7 @@
 // - an empty or wrongly-shaped response is a structured error, never
 //   an empty result dressed up as success.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.unsupportedError = exports.IqClient = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.participantIdOf = exports.barePhonePnAddressOf = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.isCleanIdentifier = exports.MAX_IDENTIFIER_LENGTH = exports.GROUP_SERVER_JID = exports.isServerJid = exports.SERVER_JID = void 0;
+exports.unsupportedError = exports.IqClient = exports.MAX_IQ_XMLNS_LENGTH = exports.MAX_IQ_TARGET_LENGTH = exports.MAX_IQ_EXTRA_ATTR_VALUE_LENGTH = exports.MAX_IQ_EXTRA_ATTR_KEY_LENGTH = exports.MAX_IQ_EXTRA_ATTRS = exports.requireIqResult = exports.assertIqOk = exports.stanzaErrorOf = exports.sanitizeLimit = exports.sanitizeInt = exports.attrOf = exports.childText = exports.participantIdOf = exports.barePhonePnAddressOf = exports.textOf = exports.childrenNamed = exports.childOf = exports.childrenOf = exports.isCleanIdentifier = exports.MAX_IDENTIFIER_LENGTH = exports.GROUP_SERVER_JID = exports.isServerJid = exports.SERVER_JID = void 0;
 exports.iterateChildren = iterateChildren;
 const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
@@ -499,6 +499,13 @@ const requireIqResult = (node, operation) => {
     return node;
 };
 exports.requireIqResult = requireIqResult;
+// ---- the client --------------------------------------------------------------
+/** HB-982 addendum 188 (fix1551): bounds on one queryIq stanza's caller-built attributes and address fields. */
+exports.MAX_IQ_EXTRA_ATTRS = 64;
+exports.MAX_IQ_EXTRA_ATTR_KEY_LENGTH = 128;
+exports.MAX_IQ_EXTRA_ATTR_VALUE_LENGTH = 1024;
+exports.MAX_IQ_TARGET_LENGTH = 512;
+exports.MAX_IQ_XMLNS_LENGTH = 256;
 class IqClient {
     port;
     /**
@@ -590,14 +597,18 @@ class IqClient {
         const type = readField(() => request.type);
         const xmlns = readField(() => request.xmlns);
         const timeoutMs = readField(() => request.timeoutMs);
-        if (typeof to !== 'string' || to.length === 0) {
-            invalid('queryIq requires a non-empty string target');
+        // HB-982 addendum 188 (fix1551): the target and
+        // namespace carried no length cap — a 100,000-char
+        // value rode the stanza whole. Both take the
+        // identifier-scale caps their wire roles allow.
+        if (typeof to !== 'string' || to.length === 0 || to.length > exports.MAX_IQ_TARGET_LENGTH) {
+            invalid('queryIq requires a non-empty string target within the length cap');
         }
         if (type !== 'get' && type !== 'set') {
             invalid('queryIq type must be get or set');
         }
-        if (typeof xmlns !== 'string' || xmlns.length === 0) {
-            invalid('queryIq requires a non-empty string xmlns');
+        if (typeof xmlns !== 'string' || xmlns.length === 0 || xmlns.length > exports.MAX_IQ_XMLNS_LENGTH) {
+            invalid('queryIq requires a non-empty string xmlns within the length cap');
         }
         if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {
             invalid('queryIq timeoutMs must be a finite non-negative number when present');
@@ -645,16 +656,41 @@ class IqClient {
             if (typeof extraAttrsRaw !== 'object' || extraAttrsRaw === null || isArrayValue(extraAttrsRaw) || !isLiveValue(extraAttrsRaw)) {
                 invalid('queryIq extraAttrs must be an object when present');
             }
-            let entries = [];
+            // HB-1004 addendum 360 (fix1550): extraAttrs
+            // spread AFTER the validated to/type/xmlns,
+            // so {type:'set', to:'123@g.us', xmlns:'evil'}
+            // silently re-aimed a judged get stanza —
+            // the addendum 257 validation judged fields
+            // the stanza never carried. The reserved
+            // keys refuse here, so the spread below can
+            // only add attributes, never replace the
+            // validated ones.
+            // HB-982 addendum 188 (fix1551): the entry
+            // loop carried no bound — 5,000 entries and
+            // a 100,000-char value rode the stanza whole
+            // (children beside them cap at 8192). Entry
+            // count, key length and value length cap
+            // like every other caller-built collection.
+            let keys = [];
             try {
-                entries = Object.entries(extraAttrsRaw);
+                keys = Object.keys(extraAttrsRaw);
             }
             catch {
                 invalid('queryIq extraAttrs could not be read (an accessor threw)');
             }
-            for (const [key, value] of entries) {
-                if (typeof value !== 'string') {
-                    invalid('queryIq extraAttrs values must be strings');
+            if (keys.length > exports.MAX_IQ_EXTRA_ATTRS) {
+                invalid(`queryIq extraAttrs carries at most ${exports.MAX_IQ_EXTRA_ATTRS} entries`);
+            }
+            for (const key of keys) {
+                if (key === 'to' || key === 'type' || key === 'xmlns') {
+                    invalid(`queryIq extraAttrs must not override the validated ${key} attribute`);
+                }
+                if (key.length === 0 || key.length > exports.MAX_IQ_EXTRA_ATTR_KEY_LENGTH) {
+                    invalid('queryIq extraAttrs keys must be non-empty strings within the length cap');
+                }
+                const value = readField(() => extraAttrsRaw[key]);
+                if (typeof value !== 'string' || value.length > exports.MAX_IQ_EXTRA_ATTR_VALUE_LENGTH) {
+                    invalid('queryIq extraAttrs values must be strings within the length cap');
                 }
                 extraAttrs[key] = value;
             }

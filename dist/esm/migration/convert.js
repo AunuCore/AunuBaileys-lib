@@ -1767,7 +1767,92 @@ export const convertLegacyAuthState = async (sourceDir) => {
  * target is refused with `migration/bad-targets` before the first
  * write; clear the target store first.
  */
+// HB-975 addendum 90: the in-flight latch lives ON the target
+// store instances (a Symbol.for key, shared across the dual
+// ESM/CJS copies) — module-level state would not serialize
+// applies issued through the other copy.
+const APPLY_IN_FLIGHT = Symbol.for('aunucore.migration.applyInFlight');
+// HB-975 addendum 93 (fix1700): sub-stores over one
+// backend and namespace expose their shared backend
+// identity under this key (the auth-state registry's
+// chains object). The latch claims that identity when
+// present, so sibling wrappers serialize against each
+// other; a store without one is claimed by its own
+// identity, the addendum-90 shape.
+const BACKEND_IDENTITY = Symbol.for('aunucore.migration.backendIdentity');
+const latchIdentityOf = (ref) => {
+    const identity = ref[BACKEND_IDENTITY];
+    return identity !== null && typeof identity === 'object' ? identity : ref;
+};
 export const applyMigration = async (result, targets) => {
+    // HB-975 addendum 90: two overlapping applies to the same
+    // targets both passed the emptiness proof and merged two
+    // accounts record by record. Claim both targets for the
+    // whole proof-to-last-save span; a second apply refuses
+    // bad-targets while the first is in flight. Unreadable
+    // targets fall through to the inner snapshot's own
+    // bad-targets verdict.
+    let claimed = [];
+    let preRead;
+    try {
+        const credsRef = targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined;
+        const signalRef = targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined;
+        preRead = { credsRef, signalRef };
+        const refs = [credsRef, signalRef].filter((ref) => ref !== null && typeof ref === 'object');
+        if (refs.length === 2) {
+            // HB-975 addendum 93 (fix1700): claim the
+            // shared backend identity, deduplicated —
+            // the creds and signal sub-stores of one
+            // auth state expose the same identity, and
+            // a sibling wrapper over the same backend
+            // and namespace exposes it too, so its
+            // apply meets this latch instead of merging
+            // a second account record by record.
+            const identities = [...new Set(refs.map((ref) => latchIdentityOf(ref)))];
+            for (const identity of identities) {
+                if (identity[APPLY_IN_FLIGHT] === true) {
+                    throw migrationError('bad-targets', 'applyMigration: another migration is already applying to these targets');
+                }
+            }
+            for (const identity of identities) {
+                const latch = identity;
+                latch[APPLY_IN_FLIGHT] = true;
+                claimed.push(identity);
+            }
+        }
+    }
+    catch (error) {
+        for (const ref of claimed) {
+            try {
+                delete ref[APPLY_IN_FLIGHT];
+            }
+            catch {
+                // Best-effort release; the refusal below stands.
+            }
+        }
+        if (isKernelError(error)) {
+            throw error;
+        }
+        // A target that cannot carry the latch (frozen, a
+        // throwing accessor) cannot be proven exclusive —
+        // refuse rather than apply unserialized.
+        throw migrationError('bad-targets', 'applyMigration: the target stores could not be claimed for an exclusive apply');
+    }
+    try {
+        return await applyMigrationInner(result, targets, preRead);
+    }
+    finally {
+        for (const ref of claimed) {
+            try {
+                delete ref[APPLY_IN_FLIGHT];
+            }
+            catch {
+                // Best-effort release.
+            }
+        }
+    }
+};
+const applyMigrationInner = async (result, targets, preRead) => {
     // HB-975 add. 2 + HB-1004 add. 27: snapshot the targets and
     // their methods exactly once, validate the locals, and call
     // only the bound snapshots. Guarding truthiness and re-reading
@@ -1796,8 +1881,12 @@ export const applyMigration = async (result, targets) => {
             return badTargets();
         }
     };
-    const credsStoreRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined));
-    const signalStoreRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined));
+    // HB-975 addendum 90: the latch claim above already read
+    // the two store fields once — reuse those reads so the
+    // read-once snapshot contract (HB-1004 add. 27) still
+    // holds across the wrapper.
+    const credsStoreRaw = preRead !== undefined ? preRead.credsRef : readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.credsStore : undefined));
+    const signalStoreRaw = preRead !== undefined ? preRead.signalRef : readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.signalStore : undefined));
     const identityMapRaw = readTarget(() => (targets && typeof targets === 'object' && probeIsArray(targets) === false ? targets.identityMap : undefined));
     if (!result || typeof result !== 'object' || probeIsArray(result) !== false || !credsStoreRaw || typeof credsStoreRaw !== 'object' || probeIsArray(credsStoreRaw) !== false || !signalStoreRaw || typeof signalStoreRaw !== 'object' || probeIsArray(signalStoreRaw) !== false) {
         badTargets();
@@ -1849,6 +1938,17 @@ export const applyMigration = async (result, targets) => {
     // messages against the previous account's eviction
     // watermark.
     const loadSessionPruneTombstones = readTarget(() => signalStore.loadSessionPruneTombstones);
+    // HB-975 addendum 92 (fix1676): the message-secret slot
+    // joins the proof through its ids-only enumeration —
+    // the contract names migration emptiness proofs as what
+    // listIds builds on, yet the slot was never probed, so a
+    // previous account's secret survived under the migrated
+    // identity. The slot's own load/save presence is
+    // snapshotted too: a store carrying the slot without
+    // the enumeration cannot prove it empty.
+    const loadListIds = readTarget(() => signalStore.listIds);
+    const loadMessageSecretSlot = readTarget(() => signalStore.loadMessageSecret);
+    const saveMessageSecretSlot = readTarget(() => signalStore.saveMessageSecret);
     const linkIdentity = readTarget(() => identityMapRaw && typeof identityMapRaw === 'object' && probeIsArray(identityMapRaw) === false ? identityMapRaw.link : undefined);
     // HB-1004 addendum 239: the verdicts probe liveness beside
     // typeof — a revoked save/link method answered 'function',
@@ -1881,6 +1981,7 @@ export const applyMigration = async (result, targets) => {
         (loadRetiredSenderKeyIds !== undefined && !isLiveFunction(loadRetiredSenderKeyIds)) ||
         (loadGroupSenderKeyHolders !== undefined && !isLiveFunction(loadGroupSenderKeyHolders)) ||
         (loadSessionPruneTombstones !== undefined && !isLiveFunction(loadSessionPruneTombstones)) ||
+        (loadListIds !== undefined && !isLiveFunction(loadListIds)) ||
         (identityMapRaw !== undefined && !isLiveFunction(linkIdentity))) {
         badTargets();
     }
@@ -2922,6 +3023,21 @@ export const applyMigration = async (result, targets) => {
                 nonEmptyTarget('session prune tombstones');
             }
         }
+    }
+    // HB-975 addendum 92 (fix1676): the message-secret slot
+    // is enumerated like every other collection — a
+    // partially cleared target kept the previous account's
+    // secrets loadable under the migrated identity, and
+    // the proof never asked. A store carrying the slot
+    // without the enumeration cannot prove it empty and
+    // refuses like every unprovable slot (the fix1278
+    // discipline); a store without the slot retains
+    // nothing to inherit.
+    if (loadListIds !== undefined) {
+        await probeEnumeration('message secrets', () => loadListIds.call(signalStore, 'message-secret'));
+    }
+    else if (loadMessageSecretSlot !== undefined || saveMessageSecretSlot !== undefined) {
+        nonEmptyTarget('message secrets cannot be proven empty (the target store carries the slot without its enumeration)');
     }
     // HB-676 addendum 106: the save phase wraps every host
     // save/link call like the load phase already wraps its

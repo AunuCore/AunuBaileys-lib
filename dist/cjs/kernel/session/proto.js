@@ -324,7 +324,21 @@ const fieldVarint = (fields, field) => {
 };
 const fieldString = (fields, field) => {
     const bytes = fieldBytes(fields, field);
-    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+    if (bytes === undefined) {
+        return undefined;
+    }
+    // HB-513 addendum 3: wire strings decode fatally. The
+    // default lossy decode turned invalid UTF-8 (a pushName
+    // of 0xff 0xfe) into replacement characters and accepted
+    // the payload silently — a malformed string field is a
+    // malformed payload, refused with the same verdict as
+    // every other client-payload shape failure here.
+    try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    }
+    catch {
+        throw new errors_js_1.SessionError('bad-client-payload', `string field ${field} is not valid UTF-8`);
+    }
 };
 /**
  * A known field arriving with the wrong wire type is malformed input, not
@@ -829,6 +843,21 @@ const decodeDeviceProps = (data) => {
     }
     return props;
 };
+// HB-945 addendum 3: the registration fields carry recorded
+// exact lengths (spec/noise-session.md; the composition path
+// in client/payload.ts builds them at these widths). The
+// proto boundary judged presence only, so an all-empty
+// registration encoded and decoded cleanly — a payload no
+// server accepts, produced and accepted by this layer.
+const DEVICE_PAIRING_FIELD_LENGTHS = {
+    eRegid: 4,
+    eKeytype: 1,
+    eIdent: 33,
+    eSkeyId: 3,
+    eSkeyVal: 33,
+    eSkeySig: 64,
+    buildHash: 16
+};
 const encodeDevicePairingRegistration = (registration) => {
     const eRegid = hostRead(() => registration.eRegid);
     const eKeytype = hostRead(() => registration.eKeytype);
@@ -838,6 +867,20 @@ const encodeDevicePairingRegistration = (registration) => {
     const eSkeySig = hostRead(() => registration.eSkeySig);
     const buildHash = hostRead(() => registration.buildHash);
     const deviceProps = hostRead(() => registration.deviceProps);
+    for (const [label, value] of [
+        ['eRegid', eRegid],
+        ['eKeytype', eKeytype],
+        ['eIdent', eIdent],
+        ['eSkeyId', eSkeyId],
+        ['eSkeyVal', eSkeyVal],
+        ['eSkeySig', eSkeySig],
+        ['buildHash', buildHash]
+    ]) {
+        const expected = DEVICE_PAIRING_FIELD_LENGTHS[label];
+        if (!isByteArray(value) || intrinsicByteLength(value) !== expected) {
+            throw new errors_js_1.SessionError('bad-protobuf-value', `device pairing registration field ${label} must be exactly ${expected} bytes`);
+        }
+    }
     return new ProtoWriter()
         .bytesField(1, eRegid)
         .bytesField(2, eKeytype)
@@ -867,6 +910,24 @@ const decodeDevicePairingRegistration = (data) => {
     const devicePropsBytes = fieldBytes(fields, 8);
     if (!eRegid || !eKeytype || !eIdent || !eSkeyId || !eSkeyVal || !eSkeySig || !buildHash || !devicePropsBytes) {
         throw new errors_js_1.SessionError('bad-client-payload', 'device pairing registration is missing a required field');
+    }
+    // HB-945 addendum 3: presence is not the domain — an
+    // empty Uint8Array is truthy, so the check above waved
+    // zero-length fields through. Each field takes its
+    // recorded exact length at this boundary too.
+    for (const [label, value] of [
+        ['eRegid', eRegid],
+        ['eKeytype', eKeytype],
+        ['eIdent', eIdent],
+        ['eSkeyId', eSkeyId],
+        ['eSkeyVal', eSkeyVal],
+        ['eSkeySig', eSkeySig],
+        ['buildHash', buildHash]
+    ]) {
+        const expected = DEVICE_PAIRING_FIELD_LENGTHS[label];
+        if (intrinsicByteLength(value) !== expected) {
+            throw new errors_js_1.SessionError('bad-client-payload', `device pairing registration field ${label} must be exactly ${expected} bytes, got ${intrinsicByteLength(value)}`);
+        }
     }
     return {
         eRegid,

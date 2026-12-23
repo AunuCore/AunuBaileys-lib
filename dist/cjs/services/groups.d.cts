@@ -144,6 +144,20 @@ export declare const parseApprovalRequestRecords: (node: BinaryNode, examinedBud
     remaining: number;
 }, errorCode?: string) => Record<string, string>[];
 export declare const copyGroupMetadata: (metadata: GroupMetadata) => GroupMetadata;
+/**
+ * Parse one <group> node into metadata; throws a structured
+ * error when malformed. HB-897 addendum 8: the parse also
+ * reports whether the roster it read is truncated — the
+ * examined budget ran out mid-walk, or unique participants
+ * were seen past the storage cap — so a cache writer never
+ * stores a partial roster as a complete one.
+ */
+export declare const parseGroupNodeWithTruncation: (group: BinaryNode | undefined, participantBudget?: number, pinnedId?: string, examinedBudget?: {
+    remaining: number;
+}) => {
+    metadata: GroupMetadata;
+    rosterTruncated: boolean;
+};
 /** Parse one <group> node into metadata; throws a structured error when malformed. */
 export declare const parseGroupNode: (group: BinaryNode | undefined, participantBudget?: number, pinnedId?: string, examinedBudget?: {
     remaining: number;

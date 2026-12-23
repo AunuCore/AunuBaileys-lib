@@ -90,6 +90,34 @@ const DEFAULT_WS_ORIGIN = 'https://web.whatsapp.com'
 // TypeError once the proxy is revoked, replacing the structured
 // verdict the probe exists to produce. A value that cannot answer
 // its own shape is simply not that shape.
+/**
+ * HB-1035 addendum 62: whether a chunk is exactly one
+ * WebSocket control frame (FIN set, opcode 8 close / 9 ping
+ * / 10 pong, short-form payload length, whole chunk —
+ * masked or unmasked). Server-to-client frames are never
+ * masked, but a host transport may surface either form.
+ */
+const isWsControlFrameChunk = (data: Uint8Array): boolean => {
+	if (data.length < 2) {
+		return false
+	}
+
+	const first = data[0]!
+	const opcode = first & 0x0f
+	if ((first & 0x80) === 0 || (opcode !== 8 && opcode !== 9 && opcode !== 10)) {
+		return false
+	}
+
+	const second = data[1]!
+	const payloadLength = second & 0x7f
+	if (payloadLength >= 126) {
+		return false
+	}
+
+	const headerLength = (second & 0x80) !== 0 ? 6 : 2
+	return data.length === headerLength + payloadLength
+}
+
 const isArrayValue = (value: unknown): value is unknown[] => {
 	try {
 		return Array.isArray(value)
@@ -128,6 +156,24 @@ const isSessionErrorValue = (value: unknown): value is SessionError => {
 	} catch {
 		return false
 	}
+}
+
+/** Byte equality for two ADV secrets (HB-1050 addendum 6): the QR late-verdict hooks judge whether the secret a late save persisted is still the live one. */
+const advSecretKeyEquals = (a: Uint8Array | undefined, b: Uint8Array | undefined): boolean => {
+	if (a === undefined || b === undefined) {
+		return a === b
+	}
+
+	if (a.length !== b.length) {
+		return false
+	}
+
+	let diff = 0
+	for (let i = 0; i < a.length; i += 1) {
+		diff |= (a[i] as number) ^ (b[i] as number)
+	}
+
+	return diff === 0
 }
 
 const isErrorValue = (value: unknown): value is Error => {
@@ -1771,7 +1817,21 @@ const snapshotRawCredentials = (raw: RawCredentials): RawCredentials => {
 				continue
 			}
 
-			target[key] = hostRead(() => (record as Record<string, unknown>)[key])
+			// HB-729 addendum 53 (fix1701): define the
+			// key, never assign it — assigning
+			// "__proto__" installs the snapshot's
+			// prototype instead of creating the own
+			// key the closed-key verdict judges, so
+			// inherited me/advSecretKey loaded as a
+			// registered identity. A defined own key
+			// rides to the verdict like every other
+			// unknown key.
+			Object.defineProperty(target, key, {
+				value: hostRead(() => (record as Record<string, unknown>)[key]),
+				enumerable: true,
+				configurable: true,
+				writable: true
+			})
 			forwarded += 1
 			if (forwarded >= 64) {
 				return
@@ -5216,15 +5276,21 @@ class ClientFacade implements Client, SessionPort {
 		void this.runRegisteredHousekeeping().catch(() => {
 			// Best-effort housekeeping; nothing further to surface.
 		})
-		// HB-1035 addendum 59: NO proactive resync at
-		// registration. The recorded healthy flow syncs only
-		// on the dirty mark (and on key share); a proactive
-		// sync iq completes server-side and clears the dirty
-		// bits before the dirty stanza is delivered, so the
-		// clean never fires and establishment never completes
-		// (diag.17-22: sync 5/5, dirty absent, ping withheld).
-		// The dirty-triggered resync in handleIb carries the
-		// registration case.
+		// HB-1035 addendum 60: registration DOES resync —
+		// the recorded healthy flow syncs its collections on
+		// open. Addendum 59 removed this trigger on the
+		// theory that a proactive sync clears the server
+		// dirty bits before the dirty stanza; the seeded
+		// diag.23 field run falsified that theory (no sync
+		// iq at all, dirty still absent, ping still
+		// withheld, and unlike diag.21 no post-ping frames
+		// arrived). The open-time sync is donor behavior
+		// and partially opens establishment (diag.21:
+		// offline preview, live messages, post-ping
+		// frames); the remaining gate is frame surfacing
+		// (addendum 58). Drain completion still does not
+		// resync (addendum 59's second removal stands).
+		this.triggerAppStateResync()
 		// HB-1035 addendum 14 (facet 5): registered
 		// housekeeping has launched — replay the ib stanzas
 		// queued from the early-frame window. Addendum 22
@@ -5350,7 +5416,10 @@ class ClientFacade implements Client, SessionPort {
 	/** HB-1050 addendum 3: session-creds patches serialize on this chain (see updateSessionCreds). */
 	private sessionCredsChain: Promise<void> = Promise.resolve()
 
-	private updateSessionCreds(patch: Partial<Credentials>): Promise<void> {
+	private updateSessionCreds(
+		patch: Partial<Credentials>,
+		lateHooks?: { onLateSuccess?: () => void; onLateFailure?: () => void }
+	): Promise<void> {
 		// HB-1050 addendum 3: patches serialize. Two
 		// overlapping patches used to interleave: B read
 		// `previous` = A's unpersisted set, A's save failed
@@ -5359,12 +5428,21 @@ class ClientFacade implements Client, SessionPort {
 		// never held, breaking addendum 2's invariant on
 		// the double failure. Serialized, B reads its
 		// previous only after A's verdict lands.
-		const run = this.sessionCredsChain.then(() => this.updateSessionCredsOnce(patch))
+		// HB-1050 addendum 6 (fix1683): a caller whose
+		// decision depends on the persist verdict (the QR
+		// ADV mint/rotation) passes late hooks — a save
+		// timeout rejects this promise as an unknown
+		// outcome, and the hooks carry the late verdict
+		// the caller must decide on instead.
+		const run = this.sessionCredsChain.then(() => this.updateSessionCredsOnce(patch, lateHooks))
 		this.sessionCredsChain = run.catch(() => {})
 		return run
 	}
 
-	private async updateSessionCredsOnce(patch: Partial<Credentials>): Promise<void> {
+	private async updateSessionCredsOnce(
+		patch: Partial<Credentials>,
+		lateHooks?: { onLateSuccess?: () => void; onLateFailure?: () => void }
+	): Promise<void> {
 		if (!this.currentCreds || this.ended) {
 			return
 		}
@@ -5387,11 +5465,22 @@ class ClientFacade implements Client, SessionPort {
 						this.events.emit('creds', { creds: publicCredsView(next) })
 						this.maybeResendPresence()
 					}
+
+					// HB-1050 addendum 6 (fix1683): the
+					// caller's late verdict rides after
+					// the creds bookkeeping — the
+					// landing is proven either way, and
+					// the caller re-judges its own
+					// liveness (chain generation, the
+					// secret still live) before acting.
+					lateHooks?.onLateSuccess?.()
 				},
 				onLateFailure: () => {
 					if (this.currentCreds === next) {
 						this.currentCreds = previous
 					}
+
+					lateHooks?.onLateFailure?.()
 				}
 			})
 		} catch (err) {
@@ -5916,7 +6005,56 @@ class ClientFacade implements Client, SessionPort {
 		// observably instead of issuing an unpersisted secret.
 		if (!creds.advSecretKey) {
 			const minted = randomBytes(32)
-			void this.updateSessionCreds({ advSecretKey: minted }).then(
+			// HB-1050 addendum 6 (fix1683): a save
+			// TIMEOUT is an unknown outcome, not the
+			// unpersisted verdict — closing the
+			// attempt 500 on it burned a pairing
+			// attempt whose secret the slow store
+			// then landed, and a store consistently
+			// slower than the bound made pairing
+			// impossible against a healthy store.
+			// The timeout rejection therefore waits
+			// for the late verdict: a late landing
+			// issues the QR in this same chain
+			// generation, a real late failure (the
+			// mint rolled back out of the live
+			// creds) closes 500 as before.
+			const closeUnpersisted = (): void => {
+				if (generation !== this.qrChainGeneration) {
+					return
+				}
+
+				this.stopQrChain()
+				this.closeForServer(500, 'qr-adv-unpersisted')
+			}
+			void this.updateSessionCreds(
+				{ advSecretKey: minted },
+				{
+					onLateSuccess: () => {
+						if (generation !== this.qrChainGeneration) {
+							return
+						}
+
+						// The landing persisted this mint;
+						// emit only while it is still the
+						// live secret — a superseding
+						// rotation owns its own verdict.
+						if (advSecretKeyEquals(this.currentCreds?.advSecretKey, minted)) {
+							this.emitNextQr(first, generation)
+						}
+					},
+					onLateFailure: () => {
+						// The rollback removed the mint
+						// (or a superseding write already
+						// persisted a secret of its own,
+						// whose verdict governs): close
+						// only when no secret stands live.
+						if (this.currentCreds?.advSecretKey === undefined) {
+							closeUnpersisted()
+						}
+					}
+				}
+			).then(
 				() => {
 					if (generation !== this.qrChainGeneration) {
 						return
@@ -5924,13 +6062,12 @@ class ClientFacade implements Client, SessionPort {
 
 					this.emitNextQr(first, generation)
 				},
-				() => {
-					if (generation !== this.qrChainGeneration) {
+				(err: unknown) => {
+					if (isSessionErrorValue(err) && err.code === 'session/creds-save-timeout') {
 						return
 					}
 
-					this.stopQrChain()
-					this.closeForServer(500, 'qr-adv-unpersisted')
+					closeUnpersisted()
 				}
 			)
 			return
@@ -6162,7 +6299,41 @@ class ClientFacade implements Client, SessionPort {
 		// judged. A superseded rotation settles silently:
 		// the successor's own mint owns its secret.
 		const generation = this.qrChainGeneration
-		void this.updateSessionCreds({ advSecretKey: randomBytes(32) }).then(
+		const rotated = randomBytes(32)
+		const previousSecret = creds.advSecretKey
+		// HB-1050 addendum 6 (fix1683): the rotation
+		// takes the mint's late-verdict discipline — a
+		// save timeout waits: a late landing
+		// re-renders under the rotated secret, a real
+		// late failure (the rotation rolled back to
+		// the retired secret) closes 500.
+		const closeUnpersisted = (): void => {
+			if (this.ended || generation !== this.qrChainGeneration) {
+				return
+			}
+
+			this.stopQrChain()
+			this.closeForServer(500, 'qr-adv-unpersisted')
+		}
+		void this.updateSessionCreds(
+			{ advSecretKey: rotated },
+			{
+				onLateSuccess: () => {
+					if (generation !== this.qrChainGeneration) {
+						return
+					}
+
+					if (advSecretKeyEquals(this.currentCreds?.advSecretKey, rotated)) {
+						this.rerenderActiveQr()
+					}
+				},
+				onLateFailure: () => {
+					if (advSecretKeyEquals(this.currentCreds?.advSecretKey, previousSecret)) {
+						closeUnpersisted()
+					}
+				}
+			}
+		).then(
 			() => {
 				if (generation !== this.qrChainGeneration) {
 					return
@@ -6170,13 +6341,12 @@ class ClientFacade implements Client, SessionPort {
 
 				this.rerenderActiveQr()
 			},
-			() => {
-				if (this.ended || generation !== this.qrChainGeneration) {
+			(err: unknown) => {
+				if (isSessionErrorValue(err) && err.code === 'session/creds-save-timeout') {
 					return
 				}
 
-				this.stopQrChain()
-				this.closeForServer(500, 'qr-adv-unpersisted')
+				closeUnpersisted()
 			}
 		)
 	}
@@ -9607,6 +9777,23 @@ class ClientFacade implements Client, SessionPort {
 		// has carried this identity guard since add. 1; the data
 		// path now carries the same one (the HB-571 pattern).
 		if (transport !== this.transport) {
+			return
+		}
+
+		// HB-1035 addendum 62: a host transport that forwards
+		// WebSocket control frames as data poisons the
+		// reassembler — the pong bytes 8a 00 read as a frame
+		// length prefix (0x8a008a with the next pong), the
+		// declared size sits under the frame cap, and every
+		// later frame is silently absorbed as partial bytes
+		// (diag.25: ping result held, establishment close).
+		// At a frame boundary, a chunk that is exactly one
+		// WS control frame (FIN, opcode 8/9/10, short
+		// payload, whole chunk) is transport noise, never
+		// wire data: a legitimate chunk of that shape would
+		// be the split header of a >=9 MB frame, which the
+		// wire never carries. Drop it before the reassembler.
+		if (this.reassembler.bufferedBytes === 0 && isWsControlFrameChunk(data)) {
 			return
 		}
 

@@ -2310,7 +2310,35 @@ export class AppStatePatcher implements DomainService {
 
 	private async applyPatchOnce(spec: AppStatePatchSpec, generation: number): Promise<void> {
 		const { node, nextState, base, fold } = this.computePatch(spec)
-		const result = await adoptThenable(this.queryPort(node))
+		// HB-631 addendum 35 (fix1689): the apply query
+		// races dispose like the snapshot download
+		// (fix1310) — a query port that never settles
+		// parked this patch (and its collection queue
+		// behind it) past dispose, and the generation
+		// check below only spoke after the query
+		// answered. The race settles the caller with
+		// the disposed verdict; its handlers consume
+		// the query's late settlement, and the check
+		// below still refuses the commit.
+		let onDispose: (() => void) | undefined
+		let result: BinaryNode
+		try {
+			result = await Promise.race([
+				adoptThenable(this.queryPort(node)),
+				new Promise<never>((_resolve, reject) => {
+					onDispose = () => {
+						reject(new KernelError('service/disposed', 'the app-state patcher was disposed during a patch send', {
+							collection: spec.collection
+						}))
+					}
+					this.disposeWaiters.add(onDispose)
+				})
+			])
+		} finally {
+			if (onDispose !== undefined) {
+				this.disposeWaiters.delete(onDispose)
+			}
+		}
 		// HB-631 addendum 3: a dispose landing during the
 		// query cleared every state and bumped the
 		// generation — the accepted patch must not

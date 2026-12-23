@@ -108,12 +108,6 @@ export declare const MAX_PAIRING_ATTEMPTS = 1000;
  * SessionError, never a silent coercion.
  */
 export declare const normalizeKeyMaterial: (input: KeyMaterialInput, expectedLength: number, label: string) => Buffer;
-/**
- * THE normalization boundary. Converts host-supplied raw credentials into
- * validated Credentials, or throws a descriptive SessionError naming the
- * offending field. Partial restores fail here, loudly, instead of deep
- * inside the handshake.
- */
 export declare const normalizeCredentials: (raw: RawCredentials) => Credentials;
 /** Deep-copies validated credentials so snapshots cannot be mutated through the original. */
 export declare const snapshotCredentials: (creds: Credentials) => Credentials;

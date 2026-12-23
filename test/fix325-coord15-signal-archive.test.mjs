@@ -309,10 +309,14 @@ test('item 406: an engine-evicted entry leaves whole-chain tombstones for its ch
 	const tombstone = (tombstones ?? []).find((entry) => entry.chainId === chainId)
 	assert.ok(tombstone !== undefined, 'the evicted S1 chain left a tombstone')
 	assert.equal(tombstone.wholeChain, true)
-	assert.equal(tombstone.evictedThrough, 3, 'slots 0/1 plus the derivable next counter 3')
+	// HB-1025 addendum 5 (fix1733): a material-holding
+	// chain's derivable window runs to counter + 2000 —
+	// S1's counter is 2, so the tombstone covers through
+	// 2002 (slots 0/1 stored, 3..2002 derivable).
+	assert.equal(tombstone.evictedThrough, 2002, 'slots 0/1 plus the derivable window through counter+2000')
 	assert.deepEqual(tombstone.evictedRanges, [
 		{ from: 0, through: 1 },
-		{ from: 3, through: 3 }
+		{ from: 3, through: 2002 }
 	])
 	assert.equal(
 		await codeOf(() => rig.b.decryptFromPeer(A_PEER, m2.kind, m2.body)),

@@ -465,11 +465,14 @@ test('HB-630 WEDGE (redeliveries): 3 group redeliveries + 2 corrupted 1:1 do not
 	const rig = await counterScenario('redeliver', 3, 2)
 	const { b, port, events, service } = rig
 	assert.equal(rig.resets(), 0, 'group redeliveries must not consume the 1:1 recovery arming')
-	assert.equal(port.retryReceipts().length, 0)
+	// fix1758 amendment: each corrupted 1:1 below the threshold
+	// draws its own bundled retry receipt (no reset); the group
+	// redeliveries draw none.
+	assert.equal(port.retryReceipts().length, 2, 'one retry receipt per lost 1:1 message, none for the group channel (fix1758)')
 	const before = events.decryptFailures.length
 	port.inject(await stanzaFromB(b, 'rusak 3', 'BAD-3', true))
 	await waitFor(() => events.decryptFailures.length === before + 1, 'third corrupt 1:1')
-	await waitFor(() => port.retryReceipts().length === 1, 'recovery fires on the third genuine 1:1 failure')
+	await waitFor(() => port.retryReceipts().length === 3, 'recovery fires on the third genuine 1:1 failure')
 	assert.equal(rig.resets(), 1, 'exactly one reset')
 	service.dispose()
 })
@@ -479,11 +482,13 @@ test('HB-630 WEDGE (corrupt group): 3 group-channel failures + 2 corrupted 1:1 d
 	const { b, port, events, service } = rig
 	assert.equal(events.decryptFailures.length, 5, 'all five failures were counted — on separate channel keys')
 	assert.equal(rig.resets(), 0, 'group failures alone never reset the 1:1 session')
-	assert.equal(port.retryReceipts().length, 0)
+	// fix1758 amendment: the two corrupted 1:1 messages each drew
+	// a below-threshold bundled retry receipt; group failures none.
+	assert.equal(port.retryReceipts().length, 2, 'one retry receipt per lost 1:1 message, none for the group channel (fix1758)')
 	const before = events.decryptFailures.length
 	port.inject(await stanzaFromB(b, 'rusak 3', 'BAD-3', true))
 	await waitFor(() => events.decryptFailures.length === before + 1, 'third corrupt 1:1')
-	await waitFor(() => port.retryReceipts().length === 1, 'recovery fires on the third genuine 1:1 failure')
+	await waitFor(() => port.retryReceipts().length === 3, 'recovery fires on the third genuine 1:1 failure')
 	assert.equal(rig.resets(), 1, 'exactly one reset')
 	service.dispose()
 })
@@ -492,15 +497,19 @@ test('HB-630 PREMATURE: 2 group-channel failures + 1 corrupted 1:1 do NOT reset'
 	const rig = await counterScenario('corrupt', 2, 1)
 	const { port, service } = rig
 	assert.equal(rig.resets(), 0, 'one genuine 1:1 failure is below the 3-strike threshold')
-	assert.equal(port.retryReceipts().length, 0)
+	// fix1758 amendment: the single corrupted 1:1 drew its
+	// below-threshold bundled retry receipt; still no reset.
+	assert.equal(port.retryReceipts().length, 1, 'one retry receipt for the lost 1:1 message (fix1758)')
 	service.dispose()
 })
 
-test('HB-630 CONTROL: 3 corrupted 1:1 ciphertexts reset exactly once and publish one retry receipt', async () => {
+test('HB-630 CONTROL: 3 corrupted 1:1 ciphertexts reset exactly once and publish a retry receipt per lost message (fix1758)', async () => {
 	const rig = await counterScenario('corrupt', 0, 3)
 	const { port, service } = rig
 	assert.equal(rig.resets(), 1)
-	assert.equal(port.retryReceipts().length, 1)
+	// fix1758 amendment: receipts at failures 1 and 2 (below
+	// threshold, no reset) plus the threshold recovery receipt.
+	assert.equal(port.retryReceipts().length, 3, 'one retry receipt per lost message (fix1758)')
 	service.dispose()
 })
 
@@ -519,11 +528,14 @@ test('HB-609: the threshold recovery receipt carries a parseable bundle; the pee
 		port.inject(await stanzaFromB(b, `pesan ${id}`, id, true))
 	}
 
-	await waitFor(() => port.retryReceipts().length === 1, 'one recovery retry receipt')
+	// fix1758 amendment: FAIL-1 and FAIL-2 each drew a
+	// below-threshold bundled retry receipt; FAIL-3 draws the
+	// threshold recovery receipt after the single reset.
+	await waitFor(() => port.retryReceipts().length === 3, 'one retry receipt per lost message, threshold receipt last (fix1758)')
 	await settle()
-	assert.equal(rig.resets(), 1, 'exactly one session reset, before the receipt')
+	assert.equal(rig.resets(), 1, 'exactly one session reset, before the threshold receipt')
 	assert.equal(events.decryptFailures.length, 3)
-	const receipt = port.retryReceipts()[0]
+	const receipt = port.retryReceipts()[2]
 	assert.equal(receipt.attrs.id, 'FAIL-3')
 	assert.ok(Array.isArray(receipt.content), 'the recovery receipt is NOT bare: it carries session material')
 	const retryChild = receipt.content.find((c) => c.tag === 'retry')

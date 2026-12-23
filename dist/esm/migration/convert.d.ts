@@ -90,20 +90,5 @@ export interface MigrationApplySummary {
  * stable `migration/*` code; per-entity problems land in the report.
  */
 export declare const convertLegacyAuthState: (sourceDir: string) => Promise<MigrationResult>;
-/**
- * Apply a conversion result to caller-supplied v3 stores: credentials
- * to the CredsStore, identity/registration/pre-keys/signed pre-key/
- * sessions/peer identities/sender keys to the SignalStore, and LID
- * mappings to the IdentityMap when one is supplied. App-state sync
- * keys and versions have no v3 store slot yet and stay in the result
- * for the host (see the note on MigrationResult).
- *
- * The target stores must be EMPTY (HB-975 addendum 60): applying
- * into a store that already holds an account would overwrite its
- * creds and identity while its pre-keys, sessions, pins and
- * sender-key states survived under the new identity. A non-empty
- * target is refused with `migration/bad-targets` before the first
- * write; clear the target store first.
- */
 export declare const applyMigration: (result: MigrationResult, targets: MigrationTargets) => Promise<MigrationApplySummary>;
 //# sourceMappingURL=convert.d.ts.map

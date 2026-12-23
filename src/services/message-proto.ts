@@ -10,13 +10,14 @@
 
 import { createHash } from 'node:crypto'
 
+import { userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { parseInteropJid } from './interop.js'
-import { computeMediaMetadata } from './media-inspect.js'
-import { webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
-import { computeMediaEncSha256, DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH } from './media.js'
+import { computeMediaMetadata, jpegFrameDimensions, sniffMediaContainer } from './media-inspect.js'
+import { readSoundSha256FromWebP, webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
+import { computeMediaEncSha256, DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH, normalizeServerIssuedDirectPath } from './media.js'
 import { ProtoWriter, readProtoFields, type ProtoField } from '../kernel/session/proto.js'
 
 // ---- errors and input guards ----------------------------------------------
@@ -671,6 +672,14 @@ const stickerFactsOf = (
  * refuses structured. Bytes proving no canvas (a
  * JPEG or PNG payload, whose dimensions this tree
  * does not compute) leave caller claims standing.
+ *
+ * HB-1073 addendum 27 (fix1698): the JPEG premise
+ * lapsed when the SOF walk landed in-tree — the
+ * builder now judges a proven JPEG frame exactly
+ * like the WebP canvas (absent dimensions stamp the
+ * computed ones, a refuted claim refuses). PNG
+ * stays unjudged: the tree computes no IHDR
+ * dimensions yet.
  */
 const imageDimensionsOf = (
 	explicitWidth: unknown,
@@ -683,7 +692,7 @@ const imageDimensionsOf = (
 		return { width, height }
 	}
 
-	const canvas = webpCanvasSize(mediaBytes)
+	const canvas = webpCanvasSize(mediaBytes) ?? jpegFrameDimensions(mediaBytes)
 	if (canvas === undefined) {
 		return { width, height }
 	}
@@ -872,6 +881,15 @@ const optMentions = (value: unknown): string[] | undefined => {
 	// twice (a repeated mentionedJid field). Mentions are a
 	// set of addresses — the first copy wins and a duplicate
 	// does not spend the mentions cap either.
+	// HB-795 addendum 123 (fix1697): the set folds identity
+	// spellings — a hosted twin or a device spelling of an
+	// already-listed user is the same mention, and the
+	// verbatim dedupe encoded it twice, splitting one
+	// identity across two mentionedJid fields the send
+	// path's canonical fold would have merged. The first
+	// occurrence emits its canonical spelling (the
+	// identity key itself), and the cap counts folded
+	// entries.
 	const seenMentions = new Set<string>()
 	for (const entry of value as unknown[]) {
 		if (typeof entry !== 'string') {
@@ -897,12 +915,13 @@ const optMentions = (value: unknown): string[] | undefined => {
 			fail('invalid-mentions', 'every mention must be a user JID')
 		}
 
-		if (seenMentions.has(entry as string)) {
+		const folded = userIdentityKeyOf(entry as string)
+		if (seenMentions.has(folded)) {
 			continue
 		}
 
-		seenMentions.add(entry as string)
-		snapshot.push(entry as string)
+		seenMentions.add(folded)
+		snapshot.push(folded)
 		checkCollectionCap(snapshot.length, MAX_MENTIONS, 'invalid-mentions', 'mentions')
 	}
 
@@ -3176,17 +3195,23 @@ const parseContextInfo = (bytes: Uint8Array | undefined, depth = 0): ContextPatc
 	const seenMentions = new Set<string>()
 	for (const entry of fAllBytes(fields, 15)) {
 		const mention = new TextDecoder().decode(entry)
+		// HB-795 addendum 123 (fix1697): the parse dedupe
+		// folds identity spellings like the encoder — a
+		// hosted or device twin of a listed user is the
+		// same mention, committed once in its canonical
+		// spelling.
+		const folded = userIdentityKeyOf(mention)
 		if (
 			mention.length === 0 ||
 			/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mention) ||
 			!isDigitUserAddress(mention) ||
-			seenMentions.has(mention)
+			seenMentions.has(folded)
 		) {
 			continue
 		}
 
-		seenMentions.add(mention)
-		mentions.push(mention)
+		seenMentions.add(folded)
+		mentions.push(folded)
 		if (mentions.length >= MAX_MENTIONS) {
 			break
 		}
@@ -4679,6 +4704,11 @@ const isCallerAllowedMediaUrl = (url: string, allowedMediaHosts: ReadonlySet<str
 			parsed.port.length === 0 &&
 			parsed.username.length === 0 &&
 			parsed.password.length === 0 &&
+			// HB-878 addendum 35 (fix1737): the fragment
+			// takes the same refusal as the allowlist
+			// predicate — only the host membership
+			// differs between the two branches.
+			parsed.hash.length === 0 &&
 			allowedMediaHosts.has(parsed.hostname.toLowerCase()) &&
 			isValidMediaDirectPath(parsed.pathname)
 		)
@@ -4730,6 +4760,42 @@ const reqMediaMimetype = (value: unknown, kind: MediaCoreKind): string => {
 	}
 
 	return mimetype
+}
+
+/**
+ * HB-957 addendum 8 (fix1699): the mimetype claim is
+ * judged against the container the held bytes prove,
+ * like the hash and dimension claims beside it — the
+ * domain check alone stamped JPEG bytes as image/png
+ * and MP3 bytes as audio/ogg (with the MP3 duration),
+ * and a receiver choosing its decode path from the
+ * mimetype failed on a proto its own bytes refuted.
+ * Bytes proving no container leave the domain-checked
+ * claim standing. A document's generic
+ * application/octet-stream names no container and
+ * stands beside any proven one.
+ */
+const verifyMediaMimetypeAgreement = (mediaBytes: Uint8Array | undefined, kind: MediaCoreKind, mimetype: string): void => {
+	if (mediaBytes === undefined) {
+		return
+	}
+
+	const sniffed = sniffMediaContainer(mediaBytes)
+	if (sniffed === undefined) {
+		return
+	}
+
+	const base = ((mimetype.split(';')[0] as string).trim().toLowerCase())
+	if (kind === 'document' && base === 'application/octet-stream') {
+		return
+	}
+
+	if (!sniffed.mimetypes.includes(base)) {
+		fail('invalid-mimetype', `media.mimetype contradicts the ${sniffed.container} container computed from mediaBytes`, {
+			what: 'media.mimetype',
+			container: sniffed.container
+		})
+	}
 }
 
 // HB-982 addendum 106: the parse-side mimetype domain — wire
@@ -4909,6 +4975,7 @@ const writeMediaCore = (
 		...(mediaKey !== undefined ? { mediaKey } : {}),
 		...(fileEncSha256 !== undefined ? { fileEncSha256 } : {})
 	})
+	verifyMediaMimetypeAgreement(mediaBytesSnapshot, kind, mimetype)
 
 	writer.stringField(fields.url, url)
 	writer.stringField(fields.mimetype, mimetype)
@@ -4932,7 +4999,16 @@ const writeMediaCore = (
 	// HB-1018 addendum 85: same locator domain for the
 	// directPath — a relative or parent-segment path encoded
 	// verbatim into a proto no downloader would fetch.
-	if (directPath !== undefined && !isValidMediaDirectPath(directPath)) {
+	// HB-878 addendum 33 (fix1673): that domain is the
+	// server-issued one fix1508 widened the downloader to —
+	// the plain predicate refused the genuine auth-query
+	// locator the upload itself returned, so media the
+	// downloader accepts could not be encoded. The
+	// normalised form is what the proto carries; the
+	// server-issued predicate keeps every anti-smuggling
+	// rejection the plain one had.
+	const normalizedDirectPath = directPath !== undefined ? normalizeServerIssuedDirectPath(directPath) : undefined
+	if (directPath !== undefined && normalizedDirectPath === undefined) {
 		fail('invalid-locator', 'media.directPath must be a downloadable media direct path', { what: 'media.directPath' })
 	}
 
@@ -4945,7 +5021,11 @@ const writeMediaCore = (
 	// fetches. The pair must agree on the pathname (the
 	// query string is the url's own), judged only where
 	// the directPath is actually encoded.
-	if (directPath !== undefined && fields.directPath !== undefined) {
+	// HB-878 addendum 33 (fix1673): agreement reads the
+	// normalised directPath's pathname — the raw
+	// comparison could never match a query-carrying
+	// directPath against a url pathname.
+	if (normalizedDirectPath !== undefined && fields.directPath !== undefined) {
 		let pathname: string | undefined
 		try {
 			pathname = new URL(url).pathname
@@ -4953,13 +5033,16 @@ const writeMediaCore = (
 			pathname = undefined
 		}
 
-		if (pathname !== directPath) {
+		const directPathname = normalizedDirectPath.includes('?')
+			? normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?'))
+			: normalizedDirectPath
+		if (pathname !== directPathname) {
 			fail('invalid-locator', 'media.url and media.directPath must name the same blob', { what: 'media.directPath' })
 		}
 	}
 
-	if (fields.directPath !== undefined && directPath !== undefined) {
-		writer.stringField(fields.directPath, directPath)
+	if (fields.directPath !== undefined && normalizedDirectPath !== undefined) {
+		writer.stringField(fields.directPath, normalizedDirectPath)
 	}
 
 	if (fields.mediaKeyTimestamp !== undefined && mediaKeyTimestamp !== undefined) {
@@ -5000,8 +5083,14 @@ const readMediaCore = (
 	// it on the default media host — the fetch the
 	// downloader itself would make. A url disagreeing with
 	// the directPath loses to it, the inspector's rule.
+	// HB-878 addendum 33 (fix1673): the directPath domain is
+	// the server-issued one — the plain predicate dropped
+	// every wire locator carrying its auth query, leaving
+	// media with no locator at all or none to relay with.
+	// The normalised form is what the parse carries, and
+	// agreement reads its pathname.
 	const rawDirectPath = map.directPath !== undefined ? fString(fields, map.directPath) : undefined
-	const directPath = rawDirectPath !== undefined && isValidMediaDirectPath(rawDirectPath) ? rawDirectPath : undefined
+	const directPath = rawDirectPath !== undefined ? normalizeServerIssuedDirectPath(rawDirectPath) : undefined
 	const rawUrl = fString(fields, map.url)
 	let url = rawUrl !== undefined && isValidMediaDownloadUrl(rawUrl) ? rawUrl : undefined
 	if (url !== undefined && directPath !== undefined) {
@@ -5012,7 +5101,8 @@ const readMediaCore = (
 			pathname = undefined
 		}
 
-		if (pathname !== directPath) {
+		const directPathname = directPath.includes('?') ? directPath.slice(0, directPath.indexOf('?')) : directPath
+		if (pathname !== directPathname) {
 			url = undefined
 		}
 	}
@@ -6336,6 +6426,37 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 
 			const audioWriter = new ProtoWriter()
 			const mediaBytesSnapshot = writeMediaCore(audioWriter, audio as unknown as AudioInput, { url: 1, mimetype: 2, fileSha256: 3, fileLength: 4, mediaKey: 7, fileEncSha256: 8, directPath: 9, mediaKeyTimestamp: 10 }, allowedMediaHosts, 'audio')
+			// HB-957 addendum 9 (fix1738): the sound link
+			// is judged wherever the bytes are held. The
+			// receiver ties sticker to audio through the
+			// EXIF sound-sha256, so a sticker linked to
+			// audio A encoded beside audio B played the
+			// wrong sound (or none), and a sticker with no
+			// EXIF link encoded as a sound sticker at all.
+			// EXIF, claim and the audio hash must agree;
+			// a parseable WebP without the link refuses.
+			const audioHash = mediaBytesSnapshot === undefined ? undefined : sha256BytesHex(mediaBytesSnapshot)
+			if (soundSha256 !== undefined && audioHash !== undefined && soundSha256.toLowerCase() !== audioHash) {
+				fail('invalid-sound-sticker', 'stickerAudio.soundSha256 does not match the audio bytes')
+			}
+
+			if (stickerBytesSnapshot !== undefined) {
+				const exifHash = readSoundSha256FromWebP(stickerBytesSnapshot)
+				if (exifHash === undefined) {
+					if (webpCanvasSize(stickerBytesSnapshot) !== undefined) {
+						fail('invalid-sound-sticker', 'stickerAudio sticker carries no EXIF sound-sha256 link')
+					}
+				} else {
+					if (audioHash !== undefined && exifHash.toLowerCase() !== audioHash) {
+						fail('invalid-sound-sticker', 'stickerAudio sticker EXIF sound-sha256 does not match the audio bytes')
+					}
+
+					if (soundSha256 !== undefined && exifHash.toLowerCase() !== soundSha256.toLowerCase()) {
+						fail('invalid-sound-sticker', 'stickerAudio.soundSha256 does not match the sticker EXIF sound-sha256')
+					}
+				}
+			}
+
 			const seconds = mediaSecondsOf(audio['seconds'], mediaBytesSnapshot, 'stickerAudio.audio.seconds')
 			if (seconds !== undefined) {
 				audioWriter.varintField(5, seconds)
@@ -6540,6 +6661,18 @@ const encodeShape = (content: ContentInput, forwardPatch?: ContextPatch, depth =
 			const inner = new ProtoWriter().stringField(1, reqString(record['splitId'], 'splitPaymentUpdate.splitId'))
 			const participantJid = optString(record['participantJid'], 'splitPaymentUpdate.participantJid')
 			if (participantJid !== undefined) {
+				// HB-953 addendum 11 (fix1712): the
+				// participant is a user address like
+				// every other participant field — a
+				// group or ghost participant encoded
+				// verbatim and committed as a success
+				// no peer could resolve.
+				if (!isDigitAuthorAddress(participantJid)) {
+					fail('invalid-message-key', 'splitPaymentUpdate.participantJid must be a user address', {
+						what: 'splitPaymentUpdate.participantJid'
+					})
+				}
+
 				inner.stringField(2, participantJid)
 			}
 
@@ -7515,7 +7648,8 @@ const writeMediaPreviewCore = (
 	fields: { mimetype: number; fileLength?: number; jpegThumbnail?: number; caption?: number },
 	kind: MediaCoreKind
 ): Uint8Array | undefined => {
-	writer.stringField(fields.mimetype, reqMediaMimetype(media.mimetype, kind))
+	const mimetype = reqMediaMimetype(media.mimetype, kind)
+	writer.stringField(fields.mimetype, mimetype)
 	const caption = optMediaText(media.caption, 'media.caption')
 	if (caption !== undefined && fields.caption !== undefined) {
 		writer.stringField(fields.caption, caption)
@@ -7529,6 +7663,11 @@ const writeMediaPreviewCore = (
 	// flipping getter used to verify the length
 	// against one blob and stamp another's facts.
 	const mediaBytesSnapshot = mediaBytesOf(media)
+	// HB-957 addendum 8 (fix1699): the preview stamps
+	// the same mimetype claim the full core judges —
+	// a container the held bytes prove refutes it here
+	// too, so a relayed preview never restates it.
+	verifyMediaMimetypeAgreement(mediaBytesSnapshot, kind, mimetype)
 
 	const fileLength = optCount(media.fileLength, 'media.fileLength')
 	if (fileLength !== undefined) {

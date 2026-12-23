@@ -136,13 +136,37 @@ export const isPubliclyDerivableX25519PrivateKey = (privateKey) => {
         if (bytes.every((byte) => byte === first)) {
             return true;
         }
-        if ((first & 0xf8) !== 0)
-            return false;
-        for (let index = 1; index < 31; index += 1) {
-            if (bytes[index] !== 0)
-                return false;
+        // HB-974 addendum 86: the clamp-zero family above is
+        // only the sparsest corner of a wider enumerable
+        // space. X25519 clamps before it multiplies (byte 0
+        // loses its low three bits, byte 31 keeps only bits
+        // 254..248 with 254 set), so the scalar that
+        // actually derives the public key is the clamped
+        // form. A clamped scalar with at most four non-zero
+        // bytes, or Hamming weight at most six, sits in a
+        // candidate space a meet-in-the-middle search over
+        // byte positions covers easily — its public key
+        // names it to anyone willing to enumerate. Genuine
+        // random material lands in neither band with
+        // overwhelming probability (a random 32-byte key
+        // has ~31.9 non-zero bytes and weight ~128), so
+        // refusing the band never refuses healthy keys.
+        const clamped = copyKeyBytes(bytes);
+        clamped[0] = clamped[0] & 0xf8;
+        clamped[31] = (clamped[31] & 0x7f) | 0x40;
+        let nonZeroBytes = 0;
+        let hammingWeight = 0;
+        for (const byte of clamped) {
+            if (byte !== 0) {
+                nonZeroBytes += 1;
+            }
+            let bits = byte;
+            while (bits !== 0) {
+                bits &= bits - 1;
+                hammingWeight += 1;
+            }
         }
-        return (bytes[31] & 0x3f) === 0;
+        return nonZeroBytes <= 4 || hammingWeight <= 6;
     }
     catch {
         return false;
@@ -248,6 +272,20 @@ export const x25519SharedSecret = (own, peerPublic) => {
     }
     if (!consistent) {
         throw new SessionError('bad-key-material', 'the own X25519 private key is not the pair of its public key');
+    }
+    // HB-974 addendum 87: pair consistency alone does not
+    // make the own half private. A publicly-derivable
+    // private key (the clamp-zero twins, sparse scalars —
+    // the isPubliclyDerivableX25519PrivateKey family)
+    // produces a shared secret anyone can recompute from
+    // the peer's public key, because the clamped scalar
+    // is public knowledge. The creds boundary refuses
+    // such material, but this gate is the one every DH
+    // caller passes — including direct kernel consumers
+    // that never normalized credentials — so the refusal
+    // lives here, on the judged copy.
+    if (isPubliclyDerivableX25519PrivateKey(ownCopy.privateKey)) {
+        throw new SessionError('bad-key-material', 'the own X25519 private key is publicly derivable key material, not a private key');
     }
     // HB-974 addendum 73: the twist points u=5/325/394
     // complete DH with a non-zero secret, so the

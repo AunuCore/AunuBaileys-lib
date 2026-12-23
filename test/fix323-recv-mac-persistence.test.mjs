@@ -4,9 +4,10 @@
 // acked, with no counter, no escalation and no recovery, so the
 // channel wedged permanently. MAC-class validation failures now
 // carry per-channel persistence accounting: below three
-// consecutive failures they behave exactly like validation
-// failures (a single MAC failure is indistinguishable from
-// transit corruption), at the threshold they escalate and run
+// consecutive failures they draw the bundled retry receipt
+// without a reset (fix1758 amendment, owner order 2026-12-22 —
+// originally they behaved exactly like validation failures and
+// drew nothing), at the threshold they escalate and run
 // the strike path's recovery, and a successful decrypt breaks
 // the run.
 
@@ -203,18 +204,24 @@ test('HB-609 add.79: three consecutive MAC failures escalate, reset and draw the
 	port.inject(incomingFrom(B_JID, 'MAC-2'))
 	await waitFor(() => events.decryptFailures.length === 2, 'two MAC failure events')
 	await settle()
-	assert.equal(events.escalations.length, 0, 'below the persistence threshold a MAC failure stays a validation surface')
-	assert.equal(signal.resetPeerIds.length, 0)
-	assert.equal(port.receipts().length, 0)
+	assert.equal(events.escalations.length, 0, 'below the persistence threshold a MAC failure does not escalate')
+	assert.equal(signal.resetPeerIds.length, 0, 'below the threshold there is no reset')
+	// fix1758 amendment: each below-threshold MAC failure now
+	// draws its own bundled retry receipt (no reset), so the
+	// peer rebuilds and re-sends instead of the DM acking away.
+	assert.deepEqual(port.retryReceipts().map((node) => node.attrs.id), ['MAC-1', 'MAC-2'], 'one retry receipt per lost message below the threshold (fix1758)')
 
 	port.inject(incomingFrom(B_JID, 'MAC-3'))
-	await waitFor(() => port.retryReceipts().length === 1, 'retry receipt at the persistence crossing')
+	await waitFor(() => port.retryReceipts().length === 3, 'threshold recovery receipt after the two below-threshold receipts')
 	assert.deepEqual(signal.resetPeerIds, [`${B_ID}.0`], 'the diverged session is reset for the canonical peer id')
-	assert.deepEqual(order, ['reset', 'retry-receipt'], 'bundle-first recovery: reset completes before the receipt')
+	// fix1758 amendment: the two below-threshold receipts come
+	// first; at the threshold the bundle-first recovery still
+	// completes the reset before its receipt.
+	assert.deepEqual(order, ['retry-receipt', 'retry-receipt', 'reset', 'retry-receipt'], 'below-threshold receipts first, then reset before the threshold receipt')
 	assert.equal(events.escalations.length, 1)
 	assert.equal(events.escalations[0].code, 'signal/invalid-ciphertext')
 	assert.equal(events.escalations[0].failures, 3)
-	assert.equal(port.retryReceipts()[0].attrs.id, 'MAC-3')
+	assert.equal(port.retryReceipts()[2].attrs.id, 'MAC-3')
 	assert.equal(events.upserts.length, 0, 'no MAC-failed message was committed')
 
 	// The peer re-sends under the rebuilt session and commits.

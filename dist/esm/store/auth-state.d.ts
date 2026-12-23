@@ -162,12 +162,42 @@ export declare class SingleFileKeyValueStore implements AuthKeyValueStore {
     constructor(path: string, options?: SingleFileKeyValueStoreOptions);
     private assertOpen;
     /**
+     * HB-1036 addendum 2 (fix1702): tighten the auth
+     * file to 0600 through a no-follow handle bound to
+     * the inode at the path — a per-path chmod landed
+     * on whatever a swap had put there in between.
+     * Best-effort like every mode tightening here: a
+     * vanished file, a link, or a platform without
+     * POSIX modes leaves the mode as it is.
+     */
+    private tightenAuthFileMode;
+    /**
      * Stat the backing file: a FileStamp when it exists, null when it
      * does not, undefined when stat itself failed — in which case the
      * caller keeps trusting the cache rather than failing the
      * operation on a stat error the read/write paths would not hit.
      */
     private statStamp;
+    /**
+     * HB-982 addendum 199: the auth file read is bounded
+     * like every sibling file read — open non-blocking,
+     * prove a regular file from the handle, pull at most
+     * the text cap + 1 byte through it. A bare readFile
+     * blocked forever on a FIFO at the auth path (stat
+     * size 0 passed the pre-check, the load deadline
+     * sits between reads and was never reached, and
+     * dispose could not free the blocked read), and a
+     * file grown past the cap after the stat pre-check
+     * was pulled whole before the post-read byte check
+     * could refuse it. The stamp is taken from the same
+     * handle, so it describes the inode actually read.
+     * Filesystem errors (ENOENT above all) propagate
+     * with their errno for the caller's miss handling; a
+     * directory keeps the transient backend-failed
+     * verdict its EISDIR always took, other non-regular
+     * nodes and an over-cap pull are corrupt-file.
+     */
+    private readAuthFileBounded;
     /** Record the backing file's current stamp; an unstat-able file disables freshness checks instead of failing loads. */
     private refreshStamp;
     /**
@@ -432,6 +462,8 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
     private readonly delCommand;
     private readonly keysCommand;
     private readonly scanCommand;
+    private readonly scanRaw;
+    private readonly backendTimeoutMs;
     private readonly keyPrefix;
     /** HB-1043 addendum 39: raw write settlements, drained like the SQL backend's (addendum 24). */
     private readonly writeTracker;
@@ -441,6 +473,7 @@ export declare class RedisKeyValueStore implements AuthKeyValueStore {
      */
     drainBackendWrites(): Promise<void>;
     constructor(client: RedisAuthClient, keyPrefix?: string, backendTimeoutMs?: number);
+    private scanStep;
     get(key: string): Promise<string | undefined>;
     set(key: string, value: string): Promise<void>;
     delete(key: string): Promise<void>;

@@ -33,7 +33,7 @@ import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../ker
 import { adoptThenable } from '../kernel/thenable.js'
 import { BoundedMap } from '../store/bounded-map.js'
 import { parseInteropJid } from './interop.js'
-import { computeMediaEncSha256, isValidMediaDirectPath } from './media.js'
+import { computeMediaEncSha256, normalizeServerIssuedDirectPath } from './media.js'
 import { buildMessageProto, isDigitUserAddress, type ContentInput, type MessageKeyInput, type StickerInput } from './message-proto.js'
 import { isWebPBuffer, webpCanvasSize, webpIsAnimated } from './sticker-exif.js'
 
@@ -1364,8 +1364,17 @@ export class PhotoReactions {
 		// HB-974 addendum 2: the locator is held to the same
 		// rule the sibling descriptor guards and the downloader
 		// enforce, not a bare typeof check.
-		if (descriptor.directPath !== undefined && !isValidMediaDirectPath(descriptor.directPath)) {
-			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a malformed directPath')
+		// HB-878 addendum 34 (fix1674): that rule is the
+		// server-issued domain — the plain predicate refused
+		// the auth-query locator the upload itself returns.
+		// The normalised form is what the descriptor carries.
+		if (descriptor.directPath !== undefined) {
+			const normalizedDirectPath = normalizeServerIssuedDirectPath(descriptor.directPath)
+			if (normalizedDirectPath === undefined) {
+				fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a malformed directPath')
+			} else {
+				descriptor.directPath = normalizedDirectPath
+			}
 		}
 
 		if (!isCountShape(descriptor.mediaKeyTimestamp)) {

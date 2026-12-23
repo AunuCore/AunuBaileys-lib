@@ -112,7 +112,11 @@ test('HB-636 add. 34: an ordinary decrypt failure still waits out the threshold'
 		await settled
 		assert.equal(s.ev.escalation.length, 0, 'a non-deterministic failure does not escalate at one')
 		assert.equal(s.state.resets, 0)
-		assert.equal(retryReceipts(s.port).length, 0)
+		// fix1758 amendment: the ordinary diverged-chain verdict
+		// draws the bundled receipt at once (no escalation, no
+		// reset — that core is unchanged); only the receipt
+		// expectation moves 0 -> 1.
+		assert.equal(retryReceipts(s.port).length, 1, 'first-failure bundled receipt (fix1758)')
 	} finally {
 		s.service.dispose()
 	}

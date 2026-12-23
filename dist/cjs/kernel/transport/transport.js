@@ -186,12 +186,31 @@ class ReconnectTimer {
             // not the next attempt's delay.
             return this.pendingDelay;
         }
+        // HB-1004 addendum 378: liveness was judged only at
+        // construction — a callback revoked afterwards was
+        // scheduled, spent an attempt, threw inside the
+        // timer, and the reconnect silently never happened.
+        // A dead callback refuses here, before any attempt
+        // is spent.
+        if (!isLiveFunction(this.callback)) {
+            this.stopped = true;
+            throw new errors_js_1.TransportError('bad-options', 'ReconnectTimer callback is no longer callable');
+        }
         const delay = (0, exports.backoffDelay)(this.attempt, this.options);
         this.attempt += 1;
         this.pendingDelay = delay;
         this.timer = setTimeout(() => {
             this.timer = undefined;
             this.pendingDelay = 0;
+            // HB-1004 addendum 378: revoked between schedule
+            // and fire — refund the attempt this schedule
+            // spent and stop, instead of throwing into the
+            // timer's catch with the attempt burned.
+            if (!isLiveFunction(this.callback)) {
+                this.attempt = Math.max(0, this.attempt - 1);
+                this.stopped = true;
+                return;
+            }
             try {
                 const result = this.callback();
                 // An async callback is legal for a void type; its
@@ -250,6 +269,15 @@ class ReconnectTimer {
             clearTimeout(this.timer);
             this.timer = undefined;
             this.pendingDelay = 0;
+            // HB-930 addendum 3: cancelling a pending arm
+            // refunds its attempt — the count was spent
+            // at arm time for a reconnect that now never
+            // fires, so stop() + rearm() + schedule()
+            // used to price the replacement attempt at
+            // the cancelled one's backoff step. An arm
+            // that already fired keeps its count: that
+            // attempt really happened.
+            this.attempt = Math.max(0, this.attempt - 1);
         }
     }
 }

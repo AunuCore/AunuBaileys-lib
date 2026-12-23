@@ -2272,6 +2272,19 @@ export const convertLegacyAuthState = async (sourceDir: string): Promise<Migrati
 // ESM/CJS copies) — module-level state would not serialize
 // applies issued through the other copy.
 const APPLY_IN_FLIGHT = Symbol.for('aunucore.migration.applyInFlight')
+// HB-975 addendum 93 (fix1700): sub-stores over one
+// backend and namespace expose their shared backend
+// identity under this key (the auth-state registry's
+// chains object). The latch claims that identity when
+// present, so sibling wrappers serialize against each
+// other; a store without one is claimed by its own
+// identity, the addendum-90 shape.
+const BACKEND_IDENTITY = Symbol.for('aunucore.migration.backendIdentity')
+
+const latchIdentityOf = (ref: object): object => {
+	const identity: unknown = (ref as Record<symbol, unknown>)[BACKEND_IDENTITY]
+	return identity !== null && typeof identity === 'object' ? identity : ref
+}
 
 export const applyMigration = async (result: MigrationResult, targets: MigrationTargets): Promise<MigrationApplySummary> => {
 	// HB-975 addendum 90: two overlapping applies to the same
@@ -2289,16 +2302,25 @@ export const applyMigration = async (result: MigrationResult, targets: Migration
 		preRead = { credsRef, signalRef }
 		const refs = [credsRef, signalRef].filter((ref): ref is object => ref !== null && typeof ref === 'object')
 		if (refs.length === 2) {
-			for (const ref of refs) {
-				if ((ref as Record<symbol, unknown>)[APPLY_IN_FLIGHT] === true) {
+			// HB-975 addendum 93 (fix1700): claim the
+			// shared backend identity, deduplicated —
+			// the creds and signal sub-stores of one
+			// auth state expose the same identity, and
+			// a sibling wrapper over the same backend
+			// and namespace exposes it too, so its
+			// apply meets this latch instead of merging
+			// a second account record by record.
+			const identities = [...new Set(refs.map((ref) => latchIdentityOf(ref)))]
+			for (const identity of identities) {
+				if ((identity as Record<symbol, unknown>)[APPLY_IN_FLIGHT] === true) {
 					throw migrationError('bad-targets', 'applyMigration: another migration is already applying to these targets')
 				}
 			}
 
-			for (const ref of refs) {
-				const latch = ref as unknown as Record<symbol, unknown>
+			for (const identity of identities) {
+				const latch = identity as unknown as Record<symbol, unknown>
 				latch[APPLY_IN_FLIGHT] = true
-				claimed.push(ref)
+				claimed.push(identity)
 			}
 		}
 	} catch (error) {
@@ -2423,6 +2445,17 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 	// messages against the previous account's eviction
 	// watermark.
 	const loadSessionPruneTombstones = readTarget(() => signalStore.loadSessionPruneTombstones)
+	// HB-975 addendum 92 (fix1676): the message-secret slot
+	// joins the proof through its ids-only enumeration —
+	// the contract names migration emptiness proofs as what
+	// listIds builds on, yet the slot was never probed, so a
+	// previous account's secret survived under the migrated
+	// identity. The slot's own load/save presence is
+	// snapshotted too: a store carrying the slot without
+	// the enumeration cannot prove it empty.
+	const loadListIds = readTarget(() => signalStore.listIds)
+	const loadMessageSecretSlot = readTarget(() => signalStore.loadMessageSecret)
+	const saveMessageSecretSlot = readTarget(() => signalStore.saveMessageSecret)
 	const linkIdentity = readTarget(() =>
 		identityMapRaw && typeof identityMapRaw === 'object' && probeIsArray(identityMapRaw) === false ? identityMapRaw.link : undefined
 	)
@@ -2458,6 +2491,7 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 		(loadRetiredSenderKeyIds !== undefined && !isLiveFunction(loadRetiredSenderKeyIds)) ||
 		(loadGroupSenderKeyHolders !== undefined && !isLiveFunction(loadGroupSenderKeyHolders)) ||
 		(loadSessionPruneTombstones !== undefined && !isLiveFunction(loadSessionPruneTombstones)) ||
+		(loadListIds !== undefined && !isLiveFunction(loadListIds)) ||
 		(identityMapRaw !== undefined && !isLiveFunction(linkIdentity))
 	) {
 		badTargets()
@@ -3666,6 +3700,21 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 				nonEmptyTarget('session prune tombstones')
 			}
 		}
+	}
+
+	// HB-975 addendum 92 (fix1676): the message-secret slot
+	// is enumerated like every other collection — a
+	// partially cleared target kept the previous account's
+	// secrets loadable under the migrated identity, and
+	// the proof never asked. A store carrying the slot
+	// without the enumeration cannot prove it empty and
+	// refuses like every unprovable slot (the fix1278
+	// discipline); a store without the slot retains
+	// nothing to inherit.
+	if (loadListIds !== undefined) {
+		await probeEnumeration('message secrets', () => loadListIds.call(signalStore, 'message-secret'))
+	} else if (loadMessageSecretSlot !== undefined || saveMessageSecretSlot !== undefined) {
+		nonEmptyTarget('message secrets cannot be proven empty (the target store carries the slot without its enumeration)')
 	}
 
 	// HB-676 addendum 106: the save phase wraps every host

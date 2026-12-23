@@ -26,7 +26,7 @@
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { copyIntrinsicBytes, hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
-import { isValidMediaDirectPathWithQuery, isValidMediaDownloadUrl, type DownloadRequest, type MediaType } from './media.js'
+import { isValidMediaDownloadUrl, isValidServerIssuedDirectPath, normalizeServerIssuedDirectPath, type DownloadRequest, type MediaType } from './media.js'
 import type { StoredMessage } from './messages.js'
 import { parseMessageProto, unwrapMessageRecord } from './message-proto.js'
 import type { ImageInput, VideoInput, ViewOnceVersion } from './message-proto.js'
@@ -1375,7 +1375,14 @@ export class ViewOnceDownloader {
 		// forwarded, so an invalid directPath cannot shadow a
 		// valid url through the downloader's directPath priority.
 		let hasUrl = isValidMediaDownloadUrl(urlInput)
-		const hasDirectPath = isValidMediaDirectPathWithQuery(directPathInput) // fix1416 (HB-878 addendum 31)
+		// HB-878 addendum 32 (fix1672): the gate judges the
+		// server-issued domain fix1508 widened the download
+		// gate to — the WithQuery predicate refused the
+		// genuine base64-query locator before the download
+		// port was ever called. The normalised form is what
+		// the request forwards.
+		const normalizedDirectPath = normalizeServerIssuedDirectPath(directPathInput)
+		const hasDirectPath = normalizedDirectPath !== undefined
 		// HB-878 addendum 17: the two locators name ONE blob —
 		// a url whose pathname disagrees with the directPath
 		// used to ride to the download port beside it, so a
@@ -1384,6 +1391,10 @@ export class ViewOnceDownloader {
 		// the locator the downloader prefers, so the
 		// disagreeing url is dropped (the addendum 11
 		// discipline the inspector already applies).
+		// HB-878 addendum 32 (fix1672): agreement compares
+		// the normalised directPath's pathname — the raw
+		// comparison could never match a query-carrying
+		// directPath against a url pathname.
 		if (hasUrl && hasDirectPath) {
 			let pathname: string | undefined
 			try {
@@ -1392,7 +1403,10 @@ export class ViewOnceDownloader {
 				pathname = undefined
 			}
 
-			if (pathname !== directPathInput) {
+			const directPathname = normalizedDirectPath.includes('?')
+				? normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?'))
+				: normalizedDirectPath
+			if (pathname !== directPathname) {
 				hasUrl = false
 			}
 		}
@@ -1416,7 +1430,7 @@ export class ViewOnceDownloader {
 			...(isBytes(fileSha256) && trueByteLength(fileSha256) === 32 ? { fileSha256 } : {}),
 			...(isBytes(fileEncSha256) && trueByteLength(fileEncSha256) === 32 ? { fileEncSha256 } : {}),
 			...(hasUrl ? { url: urlInput as string } : {}),
-			...(hasDirectPath ? { directPath: directPathInput as string } : {})
+			...(hasDirectPath ? { directPath: normalizedDirectPath } : {})
 		}
 		// HB-823: a structured port failure keeps its own code; a
 		// raw rejection is wrapped — a port failure must not escape
@@ -1570,13 +1584,17 @@ const snapshotMediaCredentials = (mediaInput: ImageInput | VideoInput): MediaCre
 	const caption = read('caption')
 	const hashUsable = (value: unknown): boolean =>
 		value === undefined || (isBytes(value) && trueByteLength(value) === 32)
+	// HB-878 addendum 32 (fix1672): the credential verdicts
+	// judge the server-issued domain too — a stored
+	// base64-query locator read as uncredentialed while the
+	// downloader would have accepted it.
 	const usable =
 		((isBytes(mediaKey) &&
 			trueByteLength(mediaKey) === 32 &&
 			hashUsable(fileSha256) &&
 			hashUsable(fileEncSha256)) ||
 			isPlaintextHashPair(fileSha256, fileEncSha256)) &&
-		(isValidMediaDownloadUrl(url) || isValidMediaDirectPathWithQuery(directPath))
+		(isValidMediaDownloadUrl(url) || isValidServerIssuedDirectPath(directPath))
 	return { mediaKey, fileSha256, fileEncSha256, url, directPath, caption, usable }
 }
 
@@ -1715,7 +1733,7 @@ const isRefetchNonRegressive = (original: StoredMessage, refetched: StoredMessag
 				key:
 					(isBytes(snapshot.mediaKey) && trueByteLength(snapshot.mediaKey) === 32) ||
 					isPlaintextHashPair(snapshot.fileSha256, snapshot.fileEncSha256),
-				locator: isValidMediaDownloadUrl(snapshot.url) || isValidMediaDirectPathWithQuery(snapshot.directPath)
+				locator: isValidMediaDownloadUrl(snapshot.url) || isValidServerIssuedDirectPath(snapshot.directPath)
 			}
 		} catch {
 			return { key: false, locator: false }

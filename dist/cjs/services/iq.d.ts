@@ -77,6 +77,12 @@ export declare const stanzaErrorOf: (node: BinaryNode | undefined) => StanzaErro
 export declare const assertIqOk: (node: BinaryNode, operation: string) => void;
 /** A response that is missing or not an iq stanza is a structured failure. */
 export declare const requireIqResult: (node: BinaryNode | undefined, operation: string) => BinaryNode;
+/** HB-982 addendum 188 (fix1551): bounds on one queryIq stanza's caller-built attributes and address fields. */
+export declare const MAX_IQ_EXTRA_ATTRS = 64;
+export declare const MAX_IQ_EXTRA_ATTR_KEY_LENGTH = 128;
+export declare const MAX_IQ_EXTRA_ATTR_VALUE_LENGTH = 1024;
+export declare const MAX_IQ_TARGET_LENGTH = 512;
+export declare const MAX_IQ_XMLNS_LENGTH = 256;
 export interface IqRequest {
     to: string;
     xmlns: string;

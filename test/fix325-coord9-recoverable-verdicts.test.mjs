@@ -286,7 +286,10 @@ test('item 352 control: decrypt-failed without a recoverable record still strike
 
 		assert.equal(s.ev.escalation.length, 1, 'three genuine failures escalate')
 		assert.ok(s.state.resets.length >= 1, 'the threshold recovery resets')
-		assert.equal(retryReceipts(s.port).length, 1, 'the threshold recovery sends its receipt')
+		// fix1758 amendment: below-threshold failures draw their own
+		// bundled receipts too — three receipts, escalation + reset
+		// core unchanged.
+		assert.equal(retryReceipts(s.port).length, 3, 'one receipt per lost message incl. the threshold recovery (fix1758)')
 	} finally {
 		s.service.dispose()
 	}

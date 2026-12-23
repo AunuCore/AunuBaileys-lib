@@ -379,6 +379,12 @@ export const isValidMediaDownloadUrl = (value: unknown): value is string => {
 			parsed.port.length === 0 &&
 			parsed.username.length === 0 &&
 			parsed.password.length === 0 &&
+			// HB-878 addendum 35 (fix1737): a fragment is
+			// refused like the port and userinfo — it rode
+			// verbatim into outgoing protos and the fetch
+			// while every other locator component was
+			// judged.
+			parsed.hash.length === 0 &&
 			isAllowedMediaHost(parsed.hostname) &&
 			isValidMediaDirectPath(parsed.pathname)
 		)
@@ -1812,6 +1818,18 @@ export class MediaService implements DomainService {
 			})
 		}
 
+		// HB-878 addendum 35 (fix1737): a fragment-bearing
+		// target is refused like the port and userinfo —
+		// a fragment-only Location resolved to the current
+		// url and was followed to the hop cap, burning the
+		// download attempts on a target that names no new
+		// blob.
+		if (target.hash.length > 0) {
+			throw new KernelError('service/download-failed', 'media fetch redirect points at a URL carrying a fragment', {
+				host: target.hostname
+			})
+		}
+
 		// HB-1021 addendum 2: a redirect target whose
 		// pathname names no blob is refused like the other
 		// target facets — following it would fetch a root
@@ -1910,6 +1928,15 @@ export class MediaService implements DomainService {
 		// judged before the same-host return, like the port.
 		if (parsed.username.length > 0 || parsed.password.length > 0) {
 			throw new KernelError('service/download-failed', 'media fetch landed on a URL carrying userinfo', {
+				host: parsed.hostname
+			})
+		}
+
+		// HB-878 addendum 35 (fix1737): a fragment on the
+		// landing URL is judged before the same-host
+		// return, like the port and userinfo.
+		if (parsed.hash.length > 0) {
+			throw new KernelError('service/download-failed', 'media fetch landed on a URL carrying a fragment', {
 				host: parsed.hostname
 			})
 		}
@@ -2667,7 +2694,15 @@ export class MediaService implements DomainService {
 					// other stands, both broken stays
 					// terminal, and a valid pair that
 					// disagrees stays terminal (addendum 9).
-					const directPathUsable = directPath !== undefined && isValidMediaDirectPath(directPath)
+					// HB-878 addendum 34 (fix1674): direct_path is
+					// a server-issued locator — its genuine form
+					// carries the auth query, which the plain
+					// predicate refused, condemning a solo query
+					// answer terminal after the blob had stored.
+					// It judges the server-issued domain (fix1508)
+					// and the normalised form is what resolves.
+					const normalizedDirectPath = directPath !== undefined ? normalizeServerIssuedDirectPath(directPath) : undefined
+					const directPathUsable = normalizedDirectPath !== undefined
 
 					let parsedUrl: URL | undefined
 					let urlUsable = false
@@ -2713,6 +2748,13 @@ export class MediaService implements DomainService {
 							// outgoing protos verbatim.
 							parsedUrl.username.length === 0 &&
 							parsedUrl.password.length === 0 &&
+							// HB-878 addendum 35 (fix1737): a
+							// fragment is refused too — the
+							// response url rode into
+							// UploadResult.url verbatim while
+							// userinfo earned a clean
+							// reconstruction.
+							parsedUrl.hash.length === 0 &&
 							(isAllowedMediaHost(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname))
 					}
 
@@ -2737,10 +2779,20 @@ export class MediaService implements DomainService {
 					// held to the agreement — a dropped locator
 					// names nothing, so the surviving one
 					// resolves alone.
-					let resolvedDirectPath = directPathUsable ? (directPath as string) : ''
+					// HB-878 addendum 34 (fix1674): agreement reads
+					// the normalised directPath's pathname, and a
+					// url-only derivation keeps the url's search —
+					// the pathname-only derivation stripped the
+					// auth query, leaving a pair whose directPath
+					// the media host refuses.
+					let resolvedDirectPath = directPathUsable ? (normalizedDirectPath as string) : ''
 					let resolvedUrl = urlUsable ? (mediaUrl as string) : undefined
 					if (urlUsable && parsedUrl !== undefined) {
-						if (directPathUsable && parsedUrl.pathname !== directPath) {
+						const directPathname =
+							normalizedDirectPath !== undefined && normalizedDirectPath.includes('?')
+								? normalizedDirectPath.slice(0, normalizedDirectPath.indexOf('?'))
+								: normalizedDirectPath
+						if (directPathUsable && parsedUrl.pathname !== directPathname) {
 							throw new KernelError('service/invalid-response', 'media upload response carried a url whose path disagrees with its direct_path', {})
 						}
 
@@ -2749,7 +2801,7 @@ export class MediaService implements DomainService {
 								throw new KernelError('service/invalid-response', 'media upload response carried a url with no usable direct path', {})
 							}
 
-							resolvedDirectPath = parsedUrl.pathname
+							resolvedDirectPath = normalizeServerIssuedDirectPath(`${parsedUrl.pathname}${parsedUrl.search}`) ?? parsedUrl.pathname
 						}
 					}
 
@@ -3906,6 +3958,9 @@ export class MediaService implements DomainService {
 				parsedUrl.port.length === 0 &&
 				parsedUrl.username.length === 0 &&
 				parsedUrl.password.length === 0 &&
+				// HB-878 addendum 35 (fix1737): judged
+				// like the url branch — fragment included.
+				parsedUrl.hash.length === 0 &&
 				parsedUrl.pathname === (directPath.includes('?') ? directPath.slice(0, directPath.indexOf('?')) : directPath) &&
 				(isAllowedMediaHost(parsedUrl.hostname) || allowedHosts.has(parsedUrl.hostname.toLowerCase()))
 			) {
@@ -4180,6 +4235,16 @@ export class MediaService implements DomainService {
 			// out to `https://user:pass@host:8443/...` verbatim.
 			if (parsed.port.length > 0 || parsed.username.length > 0 || parsed.password.length > 0) {
 				throw new KernelError('service/invalid-request', 'downloadMedia refuses a download url carrying a non-default port or userinfo', {
+					host: parsed.hostname
+				})
+			}
+
+			// HB-878 addendum 35 (fix1737): a fragment on
+			// an allowlisted host is refused before any
+			// fetch, like the port and userinfo — the
+			// fragment rode into the fetch verbatim.
+			if (parsed.hash.length > 0) {
+				throw new KernelError('service/invalid-request', 'downloadMedia refuses a download url carrying a fragment', {
 					host: parsed.hostname
 				})
 			}

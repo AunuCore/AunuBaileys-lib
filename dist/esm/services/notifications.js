@@ -212,7 +212,18 @@ const canonicalUserAddressOf = (value, kinds) => {
     if (parsed === undefined || !/^(?:0|[1-9][0-9]{0,31})$/.test(parsed.user)) {
         return undefined;
     }
-    return `${parsed.user}@${parsed.server}`;
+    // HB-795 addendum 105 (fix1483): the canonical
+    // identity kept the server verbatim, so one sender
+    // stated hosted then plain emitted two chats.update
+    // ids and two contacts.update ids — a host keying
+    // on the emit id held two slots for one chat, and
+    // the hosted id fed back into chatModify inherited
+    // the addendum 102 split. Emit identity keys fold
+    // hosted into its plain class (the HB-752 addendum
+    // 6 / addendum 80 precedent for presence and
+    // receipt emits); fields that publish the stanza's
+    // own spelling do not pass through here.
+    return `${parsed.user}@${foldedUserServer(parsed.server)}`;
 };
 /**
  * HB-657 addendum 7: the sender binding was suffix-only — a
@@ -724,7 +735,14 @@ export class NotificationsService {
         // for the next dispose() to retry, and every entry is
         // attempted in this pass regardless.
         for (const off of [...this.offs]) {
-            if (typeof off !== 'function') {
+            // HB-899 addendum 21 (fix1639): a handle revoked
+            // after start answered typeof 'function', threw on
+            // every release attempt, and stayed retained —
+            // bricking every restart. A handle that is not
+            // live at release is treated as released (the
+            // groups settleUnsubscribe discipline); the
+            // generation guard keeps its handler inert.
+            if (!isLiveFunction(off)) {
                 this.offs.splice(this.offs.indexOf(off), 1);
                 continue;
             }
@@ -1264,10 +1282,19 @@ export class NotificationsService {
                         }
                     }
                 }
-                if (participant && statementOnce(`join-request:${participant}`, childTag)) {
+                // HB-795 addendum 108 (fix1503): the dedupe
+                // slot and the emitted participant fold the
+                // hosted class — the same requester stated
+                // hosted then plain in one stanza emitted
+                // twice for one fact, and a host keying on
+                // the emitted id held two slots for one
+                // person. Attribution fields (actorFields)
+                // stay verbatim by design (addendum 105).
+                const foldedParticipant = participant === undefined ? undefined : userIdentityKeyOf(participant);
+                if (participant && foldedParticipant !== undefined && statementOnce(`join-request:${foldedParticipant}`, childTag)) {
                     this.emitEvent('group.join-request', {
                         id: from,
-                        participant,
+                        participant: foldedParticipant,
                         action: childTag,
                         ...actorFields
                     }, generation);
@@ -1404,10 +1431,14 @@ export class NotificationsService {
                     }
                 }
                 participant ??= participantIdOf(child);
-                if (participant && statementOnce(`member-tag:${participant}`, 'tag')) {
+                // HB-795 addendum 108 (fix1503): slot and
+                // emitted participant fold the hosted class,
+                // like the join-request surface above.
+                const foldedParticipant = participant === undefined ? undefined : userIdentityKeyOf(participant);
+                if (participant && foldedParticipant !== undefined && statementOnce(`member-tag:${foldedParticipant}`, 'tag')) {
                     this.emitEvent('group.member-tag.update', {
                         id: from,
-                        participant
+                        participant: foldedParticipant
                     }, generation);
                 }
             }
@@ -1578,8 +1609,13 @@ export class NotificationsService {
                     // user in a device-suffixed spelling is
                     // the same delta — key and emit carry
                     // the canonical spelling the binding
-                    // above produced.
-                    if (lastBlocklistAction.get(canonicalJid) === action) {
+                    // above produced. Addendum 108
+                    // (fix1503): the hosted class folds
+                    // the same way — one user stated
+                    // hosted then plain is one delta under
+                    // one emitted id.
+                    const foldedJid = userIdentityKeyOf(canonicalJid);
+                    if (lastBlocklistAction.get(foldedJid) === action) {
                         continue;
                     }
                     if (!capSpentForChild) {
@@ -1588,11 +1624,11 @@ export class NotificationsService {
                         }
                         capSpentForChild = true;
                     }
-                    lastBlocklistAction.set(canonicalJid, action);
+                    lastBlocklistAction.set(foldedJid, action);
                     itemBudget -= 1;
                     itemsEmitted += 1;
                     this.emitEvent('blocklist.update', {
-                        blocklist: [canonicalJid],
+                        blocklist: [foldedJid],
                         action
                     }, generation);
                 }
@@ -1817,13 +1853,21 @@ export class NotificationsService {
                 if (!action && !user && !role) {
                     continue;
                 }
-                if (!statementOnce(`participant:${user ?? ''}`, JSON.stringify([action ?? '', role ?? '', author ?? '']))) {
+                // HB-795 addendum 108 (fix1503): the slot
+                // and the emitted user fold the hosted
+                // class — the same participant stated
+                // hosted then plain emitted twice for one
+                // change. The author attribution stays
+                // verbatim (addendum 105), in the statement
+                // value and the emit alike.
+                const foldedUser = user === undefined ? undefined : userIdentityKeyOf(user);
+                if (!statementOnce(`participant:${foldedUser ?? ''}`, JSON.stringify([action ?? '', role ?? '', author ?? '']))) {
                     continue;
                 }
                 this.emitEvent('newsletter-participants.update', {
                     jid: from,
                     ...(action ? { action } : {}),
-                    ...(user ? { user } : {}),
+                    ...(foldedUser ? { user: foldedUser } : {}),
                     ...(role ? { new_role: role } : {}),
                     ...(author ? { author } : {})
                 }, generation);
@@ -2096,7 +2140,16 @@ export class NotificationsService {
         // host's device cache under a ghost identity.
         // The canonical spelling names the user; a
         // non-canonical sender names nobody to update.
-        const callbackUser = canonicalUserAddressOf(from, ['user-pn', 'user-lid']);
+        // HB-657 addendum 12 (fix1504): the callback user
+        // also folds the hosted class, like the device
+        // dedupe key below — the same sender stated
+        // hosted then plain keyed the host's device
+        // cache under two user spellings, so an
+        // invalidation under one left the other's entry
+        // standing. The stated device forms still ride
+        // the callback verbatim (addendum 11).
+        const canonicalCallbackUser = canonicalUserAddressOf(from, ['user-pn', 'user-lid']);
+        const callbackUser = canonicalCallbackUser === undefined ? undefined : userIdentityKeyOf(canonicalCallbackUser);
         // HB-875: the first child's tag used to be trusted as the
         // change action whatever it was, so an <error> child that
         // happened to carry <device> elements fired the callback
