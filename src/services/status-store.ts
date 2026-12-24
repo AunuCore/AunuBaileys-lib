@@ -52,7 +52,11 @@ const probeIsArray = (value: unknown): boolean | undefined => {
 // (undefined/null/''/false/0/[]) stay lawful, and a throwing
 // definitive-field getter reads as the refusal (fail-closed).
 const isDefinitiveRefusalRecord = (value: unknown): boolean => {
-	if (value === null || typeof value !== 'object' || probeIsArray(value) === undefined) {
+	// fix2414 (HB-818 addendum 6): a lawful callable — the
+	// batch's iterator method or next function — beside a
+	// definitive field is the same refusal, so functions
+	// judge here too.
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function') || probeIsArray(value) === undefined) {
 		return false
 	}
 
@@ -70,6 +74,34 @@ const isDefinitiveRefusalRecord = (value: unknown): boolean => {
 			error !== false &&
 			error !== 0 &&
 			!(probeIsArray(error) === true && (error as unknown[]).length === 0)
+		)
+	} catch {
+		return true
+	}
+}
+
+// fix2357 (HB-818 addendum 4): the errors spelling joins
+// the batch judgement, under this file's fail-closed
+// domain — a throwing definitive-field getter reads as
+// the refusal, like the error field above.
+const hasDefinitiveRefusalFields = (value: unknown): boolean => {
+	if (isDefinitiveRefusalRecord(value)) {
+		return true
+	}
+
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function') || probeIsArray(value) === undefined) {
+		return false
+	}
+
+	try {
+		const errors = (value as Record<string, unknown>)['errors']
+		return (
+			errors !== undefined &&
+			errors !== null &&
+			errors !== '' &&
+			errors !== false &&
+			errors !== 0 &&
+			!(probeIsArray(errors) === true && (errors as unknown[]).length === 0)
 		)
 	} catch {
 		return true
@@ -136,6 +168,18 @@ const copyContentValue = (
 	budget.nodes += 1
 	if (budget.nodes > MAX_CONTENT_NODES) {
 		fail('status-invalid-entry', 'status content holds more nodes than the copy breadth cap')
+	}
+
+	// fix2413 (HB-818 addendum 5): every content node
+	// judges, not only the top record (fix2194/fix2298) —
+	// a nested record, array or byte field beside a
+	// definitive field is a refused post, never content
+	// to copy the refusal into the store. The direct save
+	// surfaces service/invalid-request; extraction reads
+	// the copy refusal as no entry, the same paths the
+	// top-record judgement already took.
+	if (typeof value === 'object' && value !== null && hasDefinitiveRefusalFields(value)) {
+		throw new KernelError('service/invalid-request', 'status content carried a definitive refusal record', {})
 	}
 
 	if (isByteArrayValue(value)) {
@@ -891,8 +935,11 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 			// fix2194 (HB-818 addendum 2): a definitive field
 			// on the batch array itself reads as an empty
 			// batch — its posts are not saved beside a
-			// declared failure.
-			if (probeIsArray(messages) === true && isDefinitiveRefusalRecord(messages)) {
+			// declared failure. fix2357 (HB-818 addendum 4):
+			// the carrier is any iterable, not only an array
+			// — a definitive Set/custom iterable/generator
+			// batch reads empty the same way, unconsumed.
+			if (hasDefinitiveRefusalFields(messages)) {
 				return []
 			}
 
@@ -918,6 +965,14 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 				return []
 			}
 
+			// fix2414 (HB-818 addendum 6): a lawful iterator
+			// method beside a definitive field declared the
+			// batch failed — it reads empty, unconsumed, like
+			// a definitive batch itself (fix2357).
+			if (hasDefinitiveRefusalFields(iterator)) {
+				return []
+			}
+
 			// HB-982 addendum 12: the batch is capped. A 50.000-entry
 			// batch was extracted, copied and retained whole in the
 			// result even though the store itself holds at most
@@ -932,12 +987,29 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 			// missing one above; a next() that throws mid-pull ends
 			// the batch with what was already saved.
 			let iterable: Iterable<StoredMessage>
+			let nextMethod: (this: Iterator<StoredMessage>) => IteratorResult<StoredMessage>
 			try {
 				const result: unknown = iterator.call(messages)
-				if (result === null || (typeof result !== 'object' && typeof result !== 'function') || typeof (result as { next?: unknown }).next !== 'function') {
+				if (result === null || (typeof result !== 'object' && typeof result !== 'function')) {
 					return []
 				}
 
+				// fix2414: the iterator itself and its next
+				// function judge like the method above — a
+				// definitive carrier reads as an empty batch
+				// before the first pull. The judged next is
+				// pinned, so a changing getter cannot swap in
+				// an unjudged one mid-walk.
+				if (hasDefinitiveRefusalFields(result)) {
+					return []
+				}
+
+				const next: unknown = (result as { next?: unknown }).next
+				if (typeof next !== 'function' || hasDefinitiveRefusalFields(next)) {
+					return []
+				}
+
+				nextMethod = next as (this: Iterator<StoredMessage>) => IteratorResult<StoredMessage>
 				iterable = { [Symbol.iterator]: () => result as Iterator<StoredMessage> }
 			} catch {
 				return []
@@ -968,6 +1040,12 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 			// see it again. The manual walk pulls only while
 			// both budgets still have room.
 			const pullIterator = iterable[Symbol.iterator]()
+			// fix2414: a definitive step mid-walk refuses the
+			// whole batch — posts already saved from it roll
+			// back to this snapshot, so the batch reads empty
+			// in the store as well as in the result.
+			const entriesBeforeFetch = new Map(entries)
+			let refusedBatch = false
 			// HB-676 addendum 147: a walk that leaves before
 			// the iterator reports done — the cap break, a
 			// malformed step, a throwing next() — must close
@@ -985,8 +1063,16 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 						break
 					}
 
-					const step = pullIterator.next()
+					const step = nextMethod.call(pullIterator)
 					if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+						break
+					}
+
+					// fix2414: a lawful step beside a definitive
+					// field refuses the batch (see the snapshot
+					// above), even a done step.
+					if (hasDefinitiveRefusalFields(step)) {
+						refusedBatch = true
 						break
 					}
 
@@ -1070,6 +1156,15 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 						// Cleanup is best-effort; the walk's verdict stands.
 					}
 				}
+			}
+
+			if (refusedBatch) {
+				entries.clear()
+				for (const [key, entry] of entriesBeforeFetch) {
+					entries.set(key, entry)
+				}
+
+				return []
 			}
 
 			// HB-631 addendum 29: the walk above runs host

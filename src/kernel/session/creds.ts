@@ -1571,6 +1571,13 @@ const sameByteField = (a: Uint8Array | undefined, b: Uint8Array | undefined): bo
 		return a === b
 	}
 
+	// fix2379 (HB-729 addendum 64): lawful bytes carrying a
+	// definitive field are a failed read, equal to nothing —
+	// not even to identical lawful bytes.
+	if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
+		return false
+	}
+
 	if (!isByteArray(a) || !isByteArray(b)) {
 		return false
 	}
@@ -1590,7 +1597,15 @@ const sameByteField = (a: Uint8Array | undefined, b: Uint8Array | undefined): bo
 }
 
 const sameKeyPair = (a: KeyPairBytes | undefined, b: KeyPairBytes | undefined): boolean =>
-	a !== undefined && b !== undefined && sameByteField(a.publicKey, b.publicKey) && sameByteField(a.privateKey, b.privateKey)
+	// fix2379 (HB-729 addendum 64): a lawful pair record
+	// carrying a definitive field is equal to nothing; its
+	// key bytes take the same judgement in sameByteField.
+	a !== undefined &&
+	b !== undefined &&
+	!isDefinitiveMaterial(a) &&
+	!isDefinitiveMaterial(b) &&
+	sameByteField(a.publicKey, b.publicKey) &&
+	sameByteField(a.privateKey, b.privateKey)
 
 /** HB-1035 addendum 14: content equality over the app-state key records (order is part of the record). */
 const sameAppStateSyncKeys = (a: AppStateSyncKeyRecord[] | undefined, b: AppStateSyncKeyRecord[] | undefined): boolean => {
@@ -1599,6 +1614,11 @@ const sameAppStateSyncKeys = (a: AppStateSyncKeyRecord[] | undefined, b: AppStat
 	}
 
 	if (!isArrayValue(a) || !isArrayValue(b)) {
+		return false
+	}
+
+	// fix2379 (HB-729 addendum 64): see sameByteField.
+	if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
 		return false
 	}
 
@@ -1618,6 +1638,8 @@ const sameAppStateSyncKeys = (a: AppStateSyncKeyRecord[] | undefined, b: AppStat
 		if (
 			!left ||
 			!right ||
+			isDefinitiveMaterial(left) ||
+			isDefinitiveMaterial(right) ||
 			left.keyId !== right.keyId ||
 			left.keyData !== right.keyData ||
 			left.fingerprint !== right.fingerprint ||
@@ -1643,6 +1665,11 @@ const sameAppStateCollections = (
 		return false
 	}
 
+	// fix2379 (HB-729 addendum 64): see sameByteField.
+	if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
+		return false
+	}
+
 	const aNames = Object.keys(a)
 	if (aNames.length !== Object.keys(b).length) {
 		return false
@@ -1651,13 +1678,27 @@ const sameAppStateCollections = (
 	for (const name of aNames) {
 		const left = a[name]
 		const right = b[name]
-		if (!left || !right || left.version !== right.version || left.hash !== right.hash) {
+		if (
+			!left ||
+			!right ||
+			isDefinitiveMaterial(left) ||
+			isDefinitiveMaterial(right) ||
+			left.version !== right.version ||
+			left.hash !== right.hash
+		) {
 			return false
 		}
 
 		const leftMap = left.indexValueMap
 		const rightMap = right.indexValueMap
-		if (!leftMap || typeof leftMap !== 'object' || !rightMap || typeof rightMap !== 'object') {
+		if (
+			!leftMap ||
+			typeof leftMap !== 'object' ||
+			!rightMap ||
+			typeof rightMap !== 'object' ||
+			isDefinitiveMaterial(leftMap) ||
+			isDefinitiveMaterial(rightMap)
+		) {
 			return false
 		}
 
@@ -1694,6 +1735,14 @@ const sameAppStateCollections = (
 export const sameCredentialsSnapshot = (a: Credentials, b: Credentials): boolean => {
 	try {
 		if (!a || typeof a !== 'object' || isArrayValue(a) || !b || typeof b !== 'object' || isArrayValue(b)) {
+			return false
+		}
+
+		// fix2379 (HB-729 addendum 64): a lawful snapshot record
+		// carrying a definitive field is a failed read, equal
+		// to nothing; the nested me/pair/byte judgements below
+		// take the same verdict.
+		if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
 			return false
 		}
 
@@ -1737,7 +1786,13 @@ export const sameCredentialsSnapshot = (a: Credentials, b: Credentials): boolean
 			return false
 		}
 
-		if ((aMe === undefined) !== (bMe === undefined) || aMe?.id !== bMe?.id || aMe?.name !== bMe?.name) {
+		if (
+			(aMe === undefined) !== (bMe === undefined) ||
+			isDefinitiveMaterial(aMe) ||
+			isDefinitiveMaterial(bMe) ||
+			aMe?.id !== bMe?.id ||
+			aMe?.name !== bMe?.name
+		) {
 			return false
 		}
 

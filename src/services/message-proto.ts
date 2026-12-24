@@ -218,6 +218,40 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+/**
+ * fix2429 (HB-795 addendum 161): whether lawful message
+ * material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so the parse site gives it the
+ * empty-message verdict malformed bytes already take
+ * there and the record unwrap answers the empty record a
+ * non-record already earns. The empty spellings (0, '',
+ * []) stay non-definitive, and an unreadable field is no
+ * data, not a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		const errors = record.errors
+		return (
+			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+			(errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0))
+		)
+	} catch {
+		return false
+	}
+}
+
 const reqRecord = (value: unknown, what: string): Record<string, unknown> => {
 	if (!isRecord(value)) {
 		fail('invalid-shape', `${what} must be an object`, { what })
@@ -8230,11 +8264,26 @@ export const unwrapMessageRecord = (input: unknown): UnwrappedMessageRecord => {
 	const visited = new Set<object>()
 	let current: unknown = input
 	while (isRecord(current) && !visited.has(current) && envelopes.length <= MAX_CONTENT_DEPTH) {
+		// fix2429: a record layer carrying the definitive
+		// failure fields unwraps to the empty record, never
+		// to the content beside the fields.
+		if (hasDefinitiveFailureFields(current)) {
+			return { record: {}, envelopes }
+		}
+
 		visited.add(current)
 		let descended = false
 		for (const envelopeKey of MESSAGE_ENVELOPE_KEYS) {
 			const value = current[envelopeKey]
 			if (isRecord(value)) {
+				// fix2429: an envelope value carrying the
+				// definitive failure fields is not descended
+				// into — the empty record stands, with the
+				// envelopes traversed before it.
+				if (hasDefinitiveFailureFields(value)) {
+					return { record: {}, envelopes }
+				}
+
 				envelopes.push(envelopeKey)
 				current = isRecord(value['message']) ? value['message'] : value
 				descended = true
@@ -10859,7 +10908,10 @@ export const parseMessageProto = (bytes: Uint8Array, depth = 0): ParsedMessage =
 	// HB-1004 addendum 241: the probe itself is guarded — a
 	// revoked value threw raw out of `instanceof` before
 	// the length gate could refuse it.
-	if (!isBytesValue(bytes) || trueByteLength(bytes) <= 0) {
+	// fix2429: plaintext bytes carrying the definitive
+	// failure fields are a decrypt read marked failed and
+	// take the empty-message verdict malformed bytes take.
+	if (!isBytesValue(bytes) || trueByteLength(bytes) <= 0 || hasDefinitiveFailureFields(bytes)) {
 		fail('empty-message', 'message proto bytes must be a non-empty Uint8Array')
 	}
 

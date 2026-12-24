@@ -58,6 +58,37 @@ const isLiveFunction = (value) => {
         return false;
     }
 };
+/**
+ * fix2425/fix2426 (HB-744 addendum 1, HB-833 addendum 1):
+ * whether lawful anti-delete material carries the
+ * definitive failure fields — acknowledged false, or a
+ * non-empty error/errors — beside the material itself.
+ * Such material is a read its port marked failed, so each
+ * site below gives it the verdict malformed material
+ * already takes there instead of wiring a watcher on it
+ * or re-sending from it. A callable handler is judged
+ * like any other material. The empty spellings (0, '',
+ * []) stay non-definitive, and an unreadable field is no
+ * data, not a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 /** Recorded default retention: 2,000 messages. */
 export const ANTI_DELETE_DEFAULT_MAX_MESSAGES = 2_000;
 /** Recorded default retention: 6 hours. */
@@ -236,6 +267,12 @@ export class AntiDeleteWatcher {
     messages;
     stopped = false;
     constructor(messages, handler, options = {}) {
+        // fix2426: messages, handler or options carrying the
+        // definitive failure fields are wiring reads marked
+        // failed — no watcher is installed on them.
+        if (hasDefinitiveFailureFields(messages) || hasDefinitiveFailureFields(handler) || hasDefinitiveFailureFields(options)) {
+            fail('anti-delete-invalid-options', 'AntiDeleteWatcher wiring carrying definitive failure fields cannot be installed');
+        }
         if (!messages || typeof messages !== 'object') {
             fail('anti-delete-invalid-options', 'AntiDeleteWatcher requires a MessagesService');
         }
@@ -421,6 +458,12 @@ export const resendTargetForDeleted = (info) => {
     if (!info || typeof info !== 'object') {
         fail('anti-delete-invalid-info', 'a deleted-message info object is required');
     }
+    // fix2425: an info record carrying the definitive
+    // failure fields is an info read marked failed, not a
+    // deletion to restore from.
+    if (hasDefinitiveFailureFields(info)) {
+        fail('anti-delete-invalid-info', 'deleted-message info carrying definitive failure fields cannot be re-sent');
+    }
     const record = info;
     // Snapshot each caller field once (HB-1004 addenda 10/40): the
     // chat used for validation, the cross-check and the return must
@@ -431,6 +474,14 @@ export const resendTargetForDeleted = (info) => {
         fail('anti-delete-invalid-info', 'deleted-message info needs the chat the message was deleted in', { what: 'chat' });
     }
     const message = record['message'];
+    // fix2425: a retained copy carrying the definitive
+    // failure fields is a copy read marked failed — it
+    // takes the unavailable verdict a missing copy takes.
+    if (hasDefinitiveFailureFields(message)) {
+        fail('anti-delete-message-unavailable', 'the retained copy carries definitive failure fields, so there is nothing to re-send', {
+            chat: chat
+        });
+    }
     if (!message || typeof message !== 'object') {
         fail('anti-delete-message-unavailable', 'the deleted message was not retained by the watcher, so there is nothing to re-send', {
             chat: chat
@@ -445,7 +496,14 @@ export const resendTargetForDeleted = (info) => {
         });
     }
     const storedContent = stored.content;
-    if (typeof storedContent !== 'object' || storedContent === null || Array.isArray(storedContent) || Object.keys(storedContent).length === 0) {
+    // fix2425: content carrying the definitive failure
+    // fields takes the unavailable verdict empty content
+    // already takes here.
+    if (hasDefinitiveFailureFields(storedContent) ||
+        typeof storedContent !== 'object' ||
+        storedContent === null ||
+        Array.isArray(storedContent) ||
+        Object.keys(storedContent).length === 0) {
         fail('anti-delete-message-unavailable', 'the retained copy carries no content object to re-send', { chat: chat });
     }
     return { chat: chat, content: copyRetainedValue(storedContent) };

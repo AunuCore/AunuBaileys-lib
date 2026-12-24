@@ -21,6 +21,32 @@ const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`content/${code}`, message, context);
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// fix2408 (HB-982 addendum 261): an options record
+// carrying a definitive refusal field — acknowledged:false
+// or a present, non-empty error/errors — states its own
+// failure; only a record without those fields (or with
+// empty ones) is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value) => {
+    try {
+        if (value === null || typeof value !== 'object') {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (Boolean(error) && !(Array.isArray(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record['errors'];
+        return Boolean(errors) && !(Array.isArray(errors) && errors.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 137: a throwing options getter takes the
 // structured refusal, never a raw escape.
 const hostRead = (read, key) => {
@@ -97,6 +123,13 @@ const optBool = (record, key) => {
 const buildExternalAdReplyContext = (options) => {
     if (!isRecord(options)) {
         fail('invalid-external-ad-reply', 'externalAdReply options must be an object');
+    }
+    // fix2408 (HB-982 addendum 261): lawful options beside
+    // a definitive refusal field build no card — the
+    // invalid-external-ad-reply verdict error-only options
+    // already earn.
+    if (hasDefinitiveRefusal(options)) {
+        fail('invalid-external-ad-reply', 'externalAdReply options carried a definitive refusal');
     }
     const record = options;
     const adReply = {};

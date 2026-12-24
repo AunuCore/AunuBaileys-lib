@@ -17,6 +17,35 @@ import { parseMessageProto } from './message-proto.js';
 const fail = (code, message, context) => {
     throw new KernelError(`content/${code}`, message, context);
 };
+/**
+ * fix2423 (HB-990 addendum 1): whether lawful history
+ * material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so each site below gives it the verdict
+ * malformed material already takes there instead of
+ * decoding or converting it. The empty spellings (0, '',
+ * []) stay non-definitive, and an unreadable field is no
+ * data, not a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 /** History-sync types (recorded enum values). */
 export const HISTORY_SYNC_TYPES = {
     INITIAL_BOOTSTRAP: 0,
@@ -106,6 +135,12 @@ const decodeMessageKey = (bytes) => {
 };
 /** Convert a decoded history key to the message layer's key shape. */
 export const historyKeyToMessageKey = (key) => {
+    // fix2423: a key carrying the definitive failure fields
+    // is a key read marked failed, not an identity to
+    // convert; a non-record key takes the same refusal.
+    if (!key || typeof key !== 'object' || hasDefinitiveFailureFields(key)) {
+        fail('invalid-history-sync', 'a history message key carrying definitive failure fields cannot be converted');
+    }
     const out = { chat: key.remoteJid, id: key.id };
     if (key.fromMe !== undefined) {
         out.fromMe = key.fromMe;
@@ -249,7 +284,10 @@ const decodeConversation = (bytes, budget) => {
  * (its structured SessionError propagates unchanged).
  */
 export const decodeHistorySync = (bytes) => {
-    if (!(bytes instanceof Uint8Array)) {
+    // fix2423: document bytes carrying the definitive
+    // failure fields are a document read marked failed,
+    // not a HistorySync payload to decode.
+    if (!(bytes instanceof Uint8Array) || hasDefinitiveFailureFields(bytes)) {
         fail('invalid-history-sync', 'a history-sync payload must be a Uint8Array of wire bytes', {
             received: bytes === null ? 'null' : typeof bytes
         });

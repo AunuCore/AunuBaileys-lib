@@ -333,13 +333,26 @@ const unwrapForwardContent = (content) => {
     }
 };
 const buildMemberLabelMetaNode = (content) => {
+    // fix2439 (HB-1052 addendum 4): content carrying
+    // definitive failure fields is a content read marked
+    // failed — building its member-tag meta fanned out a
+    // label the caller declared unread. It takes the same
+    // no-meta answer an error-only content earns, at the
+    // outer, unwrapped and memberLabel layers alike.
+    if (hasDefinitiveFailureFields(content)) {
+        return undefined;
+    }
     const unwrapped = unwrapForwardContent(content);
-    if (unwrapped === undefined || (0, exports.effectiveContentKindOf)(unwrapped) !== 'memberLabel') {
+    if (unwrapped === undefined || hasDefinitiveFailureFields(unwrapped) || (0, exports.effectiveContentKindOf)(unwrapped) !== 'memberLabel') {
         return undefined;
     }
     let label;
     try {
-        label = unwrapped['memberLabel']?.['label'];
+        const memberLabel = unwrapped['memberLabel'];
+        if (hasDefinitiveFailureFields(memberLabel)) {
+            return undefined;
+        }
+        label = memberLabel?.['label'];
     }
     catch {
         return undefined;
@@ -408,6 +421,14 @@ const canonicalMentionSegment = (segment) => {
     return /^(?:0|[1-9][0-9]{0,31})$/.test(canonical) && canonical !== '0' ? canonical : undefined;
 };
 const buildStatusMentionedUsersNode = (mentions) => {
+    // fix2366 (HB-1082 addendum 10): a mentions array carrying
+    // the definitive failure fields is a mentions read marked
+    // failed — building the meta from it named targets the
+    // caller declared unread. It takes the same
+    // invalid-status-mention verdict as a malformed array.
+    if (hasDefinitiveFailureFields(mentions)) {
+        throw new errors_js_1.KernelError('content/invalid-status-mention', 'a status mentions array carrying definitive failure fields cannot be built', {});
+    }
     if (!isArrayValue(mentions) || mentions.length === 0 || mentions.length > 256) {
         throw new errors_js_1.KernelError('content/invalid-status-mention', 'a status mention needs 1..256 mentioned addresses', {});
     }
@@ -445,10 +466,13 @@ exports.buildStatusMentionedUsersNode = buildStatusMentionedUsersNode;
  * acknowledged false, or a non-empty error — beside its
  * material (fix2203). Local copy of the messages-service
  * judgement: this builder must not import that service.
- * A throwing accessor is a failure verdict.
+ * A throwing accessor is a failure verdict. fix2440
+ * (HB-1004 addendum 403): a callable carrier (an identity
+ * lookup, a refresh or clock slot) is judged like any
+ * other material.
  */
 const hasDefinitiveFailureFields = (value) => {
-    if (value === null || typeof value !== 'object') {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
         return false;
     }
     try {
@@ -504,6 +528,14 @@ const buildOutgoing = (content, options = {}) => {
         throw new errors_js_1.KernelError('content/invalid-options', 'buildOutgoing options must be an object when supplied', {
             received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
+    }
+    // fix2365 (HB-502 addendum 2): options carrying the
+    // definitive failure fields are an options read marked
+    // failed — building under them shipped a message whose
+    // build options the caller declared unread. They take
+    // the same invalid-options verdict as malformed options.
+    if (hasDefinitiveFailureFields(options)) {
+        throw new errors_js_1.KernelError('content/invalid-options', 'buildOutgoing options carrying definitive failure fields cannot be used', {});
     }
     // Snapshot every option exactly once (HB-1004 addendum 28 /
     // HB-960 addendum 3): a getter-backed options object used to
@@ -703,6 +735,18 @@ const relayOutgoing = (existingProtoBytes, options = {}) => {
             received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
         });
     }
+    // fix2365 (HB-502 addendum 2): the relay judgement mirrors
+    // the builder's — definitive options refuse
+    // invalid-options, and definitive proto bytes refuse the
+    // parser's empty-message verdict an error-only value
+    // already earns, instead of relaying material the caller
+    // declared unread.
+    if (hasDefinitiveFailureFields(options)) {
+        throw new errors_js_1.KernelError('content/invalid-options', 'relayOutgoing options carrying definitive failure fields cannot be used', {});
+    }
+    if (hasDefinitiveFailureFields(existingProtoBytes)) {
+        throw new errors_js_1.KernelError('content/empty-message', 'message proto bytes carrying definitive failure fields cannot be relayed', {});
+    }
     const parsed = (0, message_proto_js_1.parseMessageProto)(existingProtoBytes);
     const merged = {};
     let secret;
@@ -848,6 +892,14 @@ const withMediaSpoiler = (content) => {
     if (!MEDIA_CONTENT_KINDS.has(kind)) {
         throw new errors_js_1.KernelError('content/not-media', `the spoiler flag applies to media content only, not "${kind}"`, { kind });
     }
+    // fix2439: media content carrying definitive failure
+    // fields is a content read marked failed — marking it
+    // spoiler copied the definitive field into the marked
+    // value. The invalid-content verdict an error-only
+    // content earns, at the content and inner layers.
+    if (hasDefinitiveFailureFields(content)) {
+        throw new errors_js_1.KernelError('content/invalid-content', 'media content carrying definitive failure fields cannot be marked spoiler', { kind });
+    }
     // HB-1004 addendum 152: the inner read is guarded — a
     // throwing slot getter escaped raw instead of a structured
     // content verdict.
@@ -857,6 +909,9 @@ const withMediaSpoiler = (content) => {
     }
     catch {
         throw new errors_js_1.KernelError('content/invalid-content', `the spoiler flag needs a readable "${kind}" media value`, { kind });
+    }
+    if (hasDefinitiveFailureFields(inner)) {
+        throw new errors_js_1.KernelError('content/invalid-content', `the "${kind}" media value carrying definitive failure fields cannot be marked spoiler`, { kind });
     }
     // HB-1004 addendum 198: the spread itself is guarded —
     // an enumerable getter on the inner record threw raw
@@ -914,6 +969,14 @@ exports.mediaSpoilerOf = mediaSpoilerOf;
  */
 const withGroupStatus = (content) => {
     const kind = (0, message_proto_js_1.contentKindOf)(content);
+    // fix2439: content carrying definitive failure fields
+    // is a content read marked failed — marking it a group
+    // status copied the definitive field into the marked
+    // value. The invalid-group-status verdict of this
+    // surface, at the content and inner layers.
+    if (hasDefinitiveFailureFields(content)) {
+        throw new errors_js_1.KernelError('content/invalid-group-status', 'content carrying definitive failure fields cannot be marked a group status', { kind });
+    }
     if (kind === 'text') {
         let text;
         try {
@@ -936,6 +999,9 @@ const withGroupStatus = (content) => {
     }
     catch {
         throw new errors_js_1.KernelError('content/invalid-group-status', `the group status flag needs a readable "${kind}" content value`, { kind });
+    }
+    if (hasDefinitiveFailureFields(inner)) {
+        throw new errors_js_1.KernelError('content/invalid-group-status', `the "${kind}" content value carrying definitive failure fields cannot be marked a group status`, { kind });
     }
     if (!isRecord(inner)) {
         throw new errors_js_1.KernelError('content/invalid-group-status', `the group status flag needs a content input object, not "${kind}" with a non-object value`, { kind });
@@ -1101,6 +1167,15 @@ const MENTION_TEXT_FIELDS = {
     a2ui: ['text']
 };
 const reqIdentity = (identity) => {
+    // fix2440 (HB-1004 addendum 403): an identity map or
+    // lookup slot carrying definitive failure fields is a
+    // foundation declared failed — reconciling through it
+    // rewrote mentions on a mapping the caller declared
+    // unread. The invalid-identity verdict an error-only
+    // identity already earns.
+    if (hasDefinitiveFailureFields(identity)) {
+        throw new errors_js_1.KernelError('content/invalid-identity', 'mention reconciliation identity map carrying definitive failure fields cannot be used');
+    }
     const candidate = identity;
     let pnFor;
     let lidFor;
@@ -1113,6 +1188,9 @@ const reqIdentity = (identity) => {
     }
     if (typeof identity !== 'object' || identity === null || isArrayValue(identity) || typeof pnFor !== 'function' || typeof lidFor !== 'function') {
         throw new errors_js_1.KernelError('content/invalid-identity', 'mention reconciliation needs an identity map exposing pnFor/lidFor');
+    }
+    if (hasDefinitiveFailureFields(pnFor) || hasDefinitiveFailureFields(lidFor)) {
+        throw new errors_js_1.KernelError('content/invalid-identity', 'mention reconciliation identity lookup carrying definitive failure fields cannot be used');
     }
     return identity;
 };
@@ -1765,6 +1843,14 @@ class MentionReconciler {
         }
         if (now !== undefined && (typeof now !== 'function' || !isLivePort(now))) {
             throw new errors_js_1.ConfigError('invalid-mention-reconciler', 'now must be a function when present');
+        }
+        // fix2440: a refresh or clock slot carrying
+        // definitive failure fields is a foundation declared
+        // failed — the invalid-mention-reconciler verdict an
+        // error-only options record earns, before either
+        // slot is bound.
+        if (hasDefinitiveFailureFields(refreshGroupParticipants) || hasDefinitiveFailureFields(now)) {
+            throw new errors_js_1.ConfigError('invalid-mention-reconciler', 'refreshGroupParticipants/now carrying definitive failure fields cannot be used');
         }
         // HB-775 addendum 10 (fix1808): bind the host callbacks
         // to their options object — snapshotted bare, a

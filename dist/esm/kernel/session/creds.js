@@ -1281,6 +1281,12 @@ const sameByteField = (a, b) => {
     if (a === undefined || b === undefined) {
         return a === b;
     }
+    // fix2379 (HB-729 addendum 64): lawful bytes carrying a
+    // definitive field are a failed read, equal to nothing —
+    // not even to identical lawful bytes.
+    if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
+        return false;
+    }
     if (!isByteArray(a) || !isByteArray(b)) {
         return false;
     }
@@ -1295,13 +1301,26 @@ const sameByteField = (a, b) => {
     }
     return true;
 };
-const sameKeyPair = (a, b) => a !== undefined && b !== undefined && sameByteField(a.publicKey, b.publicKey) && sameByteField(a.privateKey, b.privateKey);
+const sameKeyPair = (a, b) => 
+// fix2379 (HB-729 addendum 64): a lawful pair record
+// carrying a definitive field is equal to nothing; its
+// key bytes take the same judgement in sameByteField.
+a !== undefined &&
+    b !== undefined &&
+    !isDefinitiveMaterial(a) &&
+    !isDefinitiveMaterial(b) &&
+    sameByteField(a.publicKey, b.publicKey) &&
+    sameByteField(a.privateKey, b.privateKey);
 /** HB-1035 addendum 14: content equality over the app-state key records (order is part of the record). */
 const sameAppStateSyncKeys = (a, b) => {
     if (a === undefined || b === undefined) {
         return a === b;
     }
     if (!isArrayValue(a) || !isArrayValue(b)) {
+        return false;
+    }
+    // fix2379 (HB-729 addendum 64): see sameByteField.
+    if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
         return false;
     }
     // HB-924 addendum 4: pin both lengths once — reading
@@ -1318,6 +1337,8 @@ const sameAppStateSyncKeys = (a, b) => {
         const right = b[index];
         if (!left ||
             !right ||
+            isDefinitiveMaterial(left) ||
+            isDefinitiveMaterial(right) ||
             left.keyId !== right.keyId ||
             left.keyData !== right.keyData ||
             left.fingerprint !== right.fingerprint ||
@@ -1335,6 +1356,10 @@ const sameAppStateCollections = (a, b) => {
     if (!a || typeof a !== 'object' || isArrayValue(a) || !b || typeof b !== 'object' || isArrayValue(b)) {
         return false;
     }
+    // fix2379 (HB-729 addendum 64): see sameByteField.
+    if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
+        return false;
+    }
     const aNames = Object.keys(a);
     if (aNames.length !== Object.keys(b).length) {
         return false;
@@ -1342,12 +1367,22 @@ const sameAppStateCollections = (a, b) => {
     for (const name of aNames) {
         const left = a[name];
         const right = b[name];
-        if (!left || !right || left.version !== right.version || left.hash !== right.hash) {
+        if (!left ||
+            !right ||
+            isDefinitiveMaterial(left) ||
+            isDefinitiveMaterial(right) ||
+            left.version !== right.version ||
+            left.hash !== right.hash) {
             return false;
         }
         const leftMap = left.indexValueMap;
         const rightMap = right.indexValueMap;
-        if (!leftMap || typeof leftMap !== 'object' || !rightMap || typeof rightMap !== 'object') {
+        if (!leftMap ||
+            typeof leftMap !== 'object' ||
+            !rightMap ||
+            typeof rightMap !== 'object' ||
+            isDefinitiveMaterial(leftMap) ||
+            isDefinitiveMaterial(rightMap)) {
             return false;
         }
         const leftKeys = Object.keys(leftMap);
@@ -1380,6 +1415,13 @@ const sameAppStateCollections = (a, b) => {
 export const sameCredentialsSnapshot = (a, b) => {
     try {
         if (!a || typeof a !== 'object' || isArrayValue(a) || !b || typeof b !== 'object' || isArrayValue(b)) {
+            return false;
+        }
+        // fix2379 (HB-729 addendum 64): a lawful snapshot record
+        // carrying a definitive field is a failed read, equal
+        // to nothing; the nested me/pair/byte judgements below
+        // take the same verdict.
+        if (isDefinitiveMaterial(a) || isDefinitiveMaterial(b)) {
             return false;
         }
         // HB-924 addendum 3: pin every compared field exactly
@@ -1417,7 +1459,11 @@ export const sameCredentialsSnapshot = (a, b) => {
         if (!sameAppStateSyncKeys(a.appStateSyncKeys, b.appStateSyncKeys) || !sameAppStateCollections(a.appStateCollections, b.appStateCollections)) {
             return false;
         }
-        if ((aMe === undefined) !== (bMe === undefined) || aMe?.id !== bMe?.id || aMe?.name !== bMe?.name) {
+        if ((aMe === undefined) !== (bMe === undefined) ||
+            isDefinitiveMaterial(aMe) ||
+            isDefinitiveMaterial(bMe) ||
+            aMe?.id !== bMe?.id ||
+            aMe?.name !== bMe?.name) {
             return false;
         }
         if (!sameKeyPair(aIdentityKey, bIdentityKey) || !sameKeyPair(aNoiseKey, bNoiseKey)) {

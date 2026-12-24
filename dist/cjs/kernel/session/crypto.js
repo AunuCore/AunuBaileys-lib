@@ -392,6 +392,13 @@ const ed25519Sign = (pair, data) => {
 };
 exports.ed25519Sign = ed25519Sign;
 const ed25519Verify = (pub, data, signature) => {
+    // fix2373 (HB-1004 addendum 401): lawful key, data or
+    // signature bytes carrying a definitive field verify
+    // nothing — the material was declared failed, so the
+    // answer is the same false a bad signature takes.
+    if (hasDefinitiveRefusalFields(pub) || hasDefinitiveRefusalFields(data) || hasDefinitiveRefusalFields(signature)) {
+        return false;
+    }
     if (intrinsicLength(pub) !== 32 || intrinsicLength(signature) !== 64) {
         return false;
     }
@@ -405,6 +412,14 @@ const ed25519Verify = (pub, data, signature) => {
 exports.ed25519Verify = ed25519Verify;
 const GCM_TAG_LENGTH = 16;
 const requireCipherParams = (key, iv) => {
+    // fix2374 (HB-1004 addendum 402): lawful key or IV bytes
+    // carrying a definitive field cipher nothing.
+    if (hasDefinitiveRefusalFields(key)) {
+        throw new errors_js_1.SessionError('bad-cipher-key', 'AES-256-GCM key carries a definitive refusal');
+    }
+    if (hasDefinitiveRefusalFields(iv)) {
+        throw new errors_js_1.SessionError('bad-cipher-iv', 'AES-GCM IV carries a definitive refusal');
+    }
     const keyLength = intrinsicLength(key);
     if (keyLength !== 32) {
         throw new errors_js_1.SessionError('bad-cipher-key', `AES-256-GCM key must be 32 bytes, got ${keyLength}`);
@@ -424,6 +439,11 @@ const aadBytes = (aad) => {
     if (aad === undefined) {
         return undefined;
     }
+    // fix2374 (HB-1004 addendum 402): lawful associated data
+    // carrying a definitive field authenticates nothing.
+    if (hasDefinitiveRefusalFields(aad)) {
+        throw new errors_js_1.SessionError('bad-cipher-aad', 'AES-GCM associated data carries a definitive refusal');
+    }
     const length = intrinsicLength(aad);
     if (length < 0) {
         throw new errors_js_1.SessionError('bad-cipher-aad', 'AES-GCM associated data is not a usable byte view');
@@ -432,6 +452,11 @@ const aadBytes = (aad) => {
 };
 /** AES-256-GCM encrypt; output is ciphertext with the 16-byte tag appended. */
 const aesGcmEncrypt = (key, iv, plaintext, aad) => {
+    // fix2374 (HB-1004 addendum 402): lawful plaintext bytes
+    // carrying a definitive field encrypt to nothing.
+    if (hasDefinitiveRefusalFields(plaintext)) {
+        throw new errors_js_1.SessionError('gcm-encrypt-failed', 'AES-GCM encryption failed — the plaintext carries a definitive refusal');
+    }
     requireCipherParams(key, iv);
     const aadBuffer = aadBytes(aad);
     try {
@@ -452,6 +477,11 @@ const aesGcmEncrypt = (key, iv, plaintext, aad) => {
 exports.aesGcmEncrypt = aesGcmEncrypt;
 /** AES-256-GCM decrypt of ciphertext with appended tag. Throws SessionError on authentication failure. */
 const aesGcmDecrypt = (key, iv, ciphertext, aad) => {
+    // fix2374 (HB-1004 addendum 402): lawful ciphertext bytes
+    // carrying a definitive field decrypt to nothing.
+    if (hasDefinitiveRefusalFields(ciphertext)) {
+        throw new errors_js_1.SessionError('gcm-auth-failed', 'AES-GCM authentication failed — the ciphertext carries a definitive refusal');
+    }
     requireCipherParams(key, iv);
     const ciphertextLength = intrinsicLength(ciphertext);
     if (ciphertextLength < GCM_TAG_LENGTH) {
@@ -474,6 +504,11 @@ const aesGcmDecrypt = (key, iv, ciphertext, aad) => {
 };
 exports.aesGcmDecrypt = aesGcmDecrypt;
 const sha256 = (data) => {
+    // fix2374 (HB-1004 addendum 402): lawful bytes carrying a
+    // definitive field hash to nothing.
+    if (hasDefinitiveRefusalFields(data)) {
+        throw new errors_js_1.SessionError('sha256-failed', 'SHA-256 hashing failed — the input carries a definitive refusal');
+    }
     // HB-1004 addendum 150: a Proxy-wrapped view reached
     // node:crypto unguarded and surfaced its raw
     // ERR_INVALID_ARG_TYPE — unusable input is a session
@@ -495,6 +530,11 @@ const hkdfSha256 = (ikm, salt, info, length = 64) => {
         // length whose toString throws escaped raw from inside
         // the structured refusal itself.
         throw new errors_js_1.SessionError('bad-hkdf-length', `HKDF output length must be an integer in [1, ${255 * 32}], got ${(0, errors_js_1.safeStringify)(length)}`);
+    }
+    // fix2374 (HB-1004 addendum 402): lawful IKM, salt or info
+    // bytes carrying a definitive field derive nothing.
+    if (hasDefinitiveRefusalFields(ikm) || hasDefinitiveRefusalFields(salt) || hasDefinitiveRefusalFields(info)) {
+        throw new errors_js_1.SessionError('hkdf-failed', 'HKDF-SHA256 derivation failed — key material, salt, or info carries a definitive refusal');
     }
     try {
         return Buffer.from((0, node_crypto_1.hkdfSync)('sha256', ikm, salt, info, length));
@@ -652,6 +692,12 @@ const sha512 = (data) => (0, node_crypto_1.createHash)('sha512').update(data).di
  * top bit carries the Edwards sign bit.
  */
 const xeddsaVerify = (publicKey, message, signature) => {
+    // fix2373 (HB-1004 addendum 401): lawful key, message or
+    // signature bytes carrying a definitive field verify
+    // nothing, like the Ed25519 judgement above.
+    if (hasDefinitiveRefusalFields(publicKey) || hasDefinitiveRefusalFields(message) || hasDefinitiveRefusalFields(signature)) {
+        return false;
+    }
     if (intrinsicLength(publicKey) !== 32 || intrinsicLength(signature) !== 64) {
         return false;
     }
@@ -683,11 +729,22 @@ const xeddsaSign = (pair, message) => {
     // message must be a measurable byte view, and every
     // failure leaves as sign-failed.
     let privateKey;
+    let publicKey;
     try {
         privateKey = pair.privateKey;
+        publicKey = pair.publicKey;
     }
     catch {
         throw new errors_js_1.SessionError('sign-failed', 'XEdDSA signing failed — the signing key pair could not be read');
+    }
+    // fix2373 (HB-1004 addendum 401): a lawful pair record, its
+    // key bytes, or the message bytes carrying a definitive
+    // field sign nothing, like ed25519Sign above.
+    if (hasDefinitiveRefusalFields(pair) ||
+        hasDefinitiveRefusalFields(publicKey) ||
+        hasDefinitiveRefusalFields(privateKey) ||
+        hasDefinitiveRefusalFields(message)) {
+        throw new errors_js_1.SessionError('sign-failed', 'XEdDSA signing failed — the signing material carries a definitive refusal');
     }
     const privateKeyLength = intrinsicLength(privateKey);
     if (privateKeyLength !== 32) {

@@ -127,6 +127,26 @@ const refuseDefinitiveRecord = (value: unknown, what: string): void => {
 	}
 }
 
+// fix2376/2377 (HB-513 addenda 6/7): the same judgement for
+// lawful bytes at a decoder boundary, taking that decoder's
+// own verdict code instead of the encoder's.
+const refuseDefinitiveBytes = (value: unknown, code: string, what: string): void => {
+	if (value === null || typeof value !== 'object') {
+		return
+	}
+
+	let definitive: boolean
+	try {
+		definitive = hasDefinitiveRefusalField(value)
+	} catch {
+		throw new SessionError(code, `${what} could not be read (an accessor threw)`)
+	}
+
+	if (definitive) {
+		throw new SessionError(code, `${what} carries a definitive refusal field`)
+	}
+}
+
 // ---- generic writer -------------------------------------------------------
 
 /** Largest single length-delimited field the writer emits — aligned with the session frame cap. */
@@ -234,6 +254,11 @@ export class ProtoWriter {
 			throw new SessionError('bad-protobuf-value', `bytes field ${safeStringify(field)} requires a Uint8Array, got ${typeof data}`)
 		}
 
+		// fix2375 (HB-513 addendum 5): lawful bytes carrying a
+		// definitive field are declared-failed material and
+		// must not be written to the wire.
+		refuseDefinitiveRecord(data, `bytes field ${safeStringify(field)}`)
+
 		// HB-1004 addendum 193: the declared length, the cap
 		// check, and the payload walk all read the intrinsic
 		// view — the shadowable `length` let the prefix and
@@ -314,6 +339,10 @@ export const readProtoFields = (data: Uint8Array): ProtoField[] => {
 			received: data === null ? 'null' : typeof data
 		})
 	}
+
+	// fix2377 (HB-513 addendum 7): lawful payload bytes
+	// carrying a definitive field decode to nothing.
+	refuseDefinitiveBytes(data, 'bad-protobuf', 'a protobuf payload')
 
 	const byteLength = intrinsicByteLength(data)
 	if (byteLength < 0) {
@@ -506,6 +535,10 @@ export const encodeClientHello = (ephemeral: Uint8Array): Uint8Array => {
 }
 
 export const encodeServerHello = (hello: ServerHello): Uint8Array => {
+	// fix2375 (HB-513 addendum 5): a lawful hello record
+	// carrying a definitive field encodes no flight; its
+	// bytes take the same judgement in bytesField.
+	refuseDefinitiveRecord(hello, 'server hello')
 	// HB-1004 addendum 252: snapshot each host field once
 	// under hostRead before encoding (see the helper).
 	const ephemeral = hostRead(() => hello.ephemeral)
@@ -520,6 +553,8 @@ export const encodeServerHello = (hello: ServerHello): Uint8Array => {
 }
 
 export const encodeClientFinish = (finish: ClientFinish): Uint8Array => {
+	// fix2375 (HB-513 addendum 5): see encodeServerHello.
+	refuseDefinitiveRecord(finish, 'client finish')
 	const encryptedStatic = hostRead(() => finish.encryptedStatic)
 	const encryptedPayload = hostRead(() => finish.encryptedPayload)
 	const body = new ProtoWriter().bytesField(1, encryptedStatic).bytesField(2, encryptedPayload).finish()
@@ -613,12 +648,19 @@ export interface CertChain {
 }
 
 const encodeCertificate = (cert: NoiseCertificate): Uint8Array => {
+	// fix2376 (HB-513 addendum 6): a lawful certificate
+	// record carrying a definitive field encodes nothing;
+	// its details/signature bytes judge in bytesField.
+	refuseDefinitiveRecord(cert, 'noise certificate')
 	const details = hostRead(() => cert.details)
 	const signature = hostRead(() => cert.signature)
 	return new ProtoWriter().bytesField(1, details).bytesField(2, signature).finish()
 }
 
 const decodeCertificate = (data: Uint8Array): NoiseCertificate => {
+	// fix2376 (HB-513 addendum 6): lawful certificate bytes
+	// carrying a definitive field decode to nothing.
+	refuseDefinitiveBytes(data, 'bad-certificate', 'noise certificate')
 	const fields = readProtoFields(data)
 	// HB-609 addendum 130 (fix1299): the certificate
 	// decoders take the handshake envelope's wire
@@ -642,12 +684,18 @@ const decodeCertificate = (data: Uint8Array): NoiseCertificate => {
 }
 
 export const encodeCertChain = (chain: CertChain): Uint8Array => {
+	// fix2376 (HB-513 addendum 6): a lawful chain record
+	// carrying a definitive field encodes nothing.
+	refuseDefinitiveRecord(chain, 'certificate chain')
 	const leaf = hostRead(() => chain.leaf)
 	const intermediate = hostRead(() => chain.intermediate)
 	return new ProtoWriter().bytesField(1, encodeCertificate(leaf)).bytesField(2, encodeCertificate(intermediate)).finish()
 }
 
 export const decodeCertChain = (data: Uint8Array): CertChain => {
+	// fix2376 (HB-513 addendum 6): lawful chain bytes
+	// carrying a definitive field decode to nothing.
+	refuseDefinitiveBytes(data, 'bad-certificate', 'certificate chain')
 	const fields = readProtoFields(data)
 	// fix1299: duplicate leaf/intermediate fields are
 	// malformed, not first-wins (see decodeCertificate).
@@ -681,6 +729,10 @@ export interface CertificateDetails {
 // issuerSerial = 6) rejected every live server certificate at
 // decode time, so no real handshake could ever complete.
 export const encodeCertificateDetails = (details: CertificateDetails): Uint8Array => {
+	// fix2376 (HB-513 addendum 6): a lawful details record
+	// carrying a definitive field encodes nothing; its key
+	// bytes judge in bytesField.
+	refuseDefinitiveRecord(details, 'certificate details')
 	const serial = hostRead(() => details.serial)
 	const issuerSerial = hostRead(() => details.issuerSerial)
 	const key = hostRead(() => details.key)
@@ -701,6 +753,9 @@ export const encodeCertificateDetails = (details: CertificateDetails): Uint8Arra
 }
 
 export const decodeCertificateDetails = (data: Uint8Array): CertificateDetails => {
+	// fix2376 (HB-513 addendum 6): lawful details bytes
+	// carrying a definitive field decode to nothing.
+	refuseDefinitiveBytes(data, 'bad-certificate', 'certificate details')
 	const fields = readProtoFields(data)
 	assertFieldWire(fields, 1, 0, 'bad-certificate', 'certificate details serial has the wrong wire type')
 	assertFieldWire(fields, 2, 0, 'bad-certificate', 'certificate details issuerSerial has the wrong wire type')
@@ -1344,6 +1399,10 @@ export const encodeClientPayload = (payload: ClientPayloadData): Uint8Array => {
 }
 
 export const decodeClientPayload = (data: Uint8Array): ClientPayloadData => {
+	// fix2377 (HB-513 addendum 7): lawful payload bytes
+	// carrying a definitive field decode to nothing (the
+	// readProtoFields judgement, named at this boundary).
+	refuseDefinitiveBytes(data, 'bad-protobuf', 'client payload')
 	const fields = readProtoFields(data)
 	assertFieldWire(fields, 1, 0, 'bad-client-payload', 'client payload username has the wrong wire type')
 	assertFieldWire(fields, 3, 0, 'bad-client-payload', 'client payload passive has the wrong wire type')

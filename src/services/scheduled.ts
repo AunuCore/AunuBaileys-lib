@@ -118,6 +118,38 @@ const isKernelErrorValue = (error: unknown): error is KernelError => {
 	}
 }
 
+// fix2367/fix2368 (HB-862 addendum 1, HB-795 addendum 159):
+// material carrying a definitive refusal field —
+// acknowledged:false or a present, non-empty error/errors —
+// states its own failure, so lawful bytes or records riding
+// beside it must not encrypt, decrypt, seal or open as
+// success. This is the ack judgement applied to the
+// scheduled surfaces; an empty refusal (error 0, an empty
+// list, an empty string) states nothing, and a throwing
+// accessor is unreadable, hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 // HB-1004 addendum 347: one host field read under guard — a
 // throwing getter on a schedule input field escaped raw past
 // the structured invalid-input verdict every other malformed
@@ -196,6 +228,14 @@ const reqSafeInt = (value: unknown, what: string): number => {
 }
 
 const requireRevealKey = (value: unknown): Uint8Array => {
+	// fix2367: a reveal key carrying definitive failure fields
+	// is a key read marked failed, whatever its length.
+	if (hasDefinitiveRefusal(value)) {
+		fail('reveal-key-invalid', 'a reveal key carrying definitive failure fields cannot be used', {
+			length: isBytes(value) ? intrinsicByteLength(value) : -1
+		})
+	}
+
 	// HB-1004 addendum 89: judge the intrinsic length — a 16-byte
 	// key claiming 32 through a shadowed length passed this gate
 	// and died as a raw crypto RangeError at cipher construction.
@@ -489,7 +529,15 @@ export const encryptWithRevealKey = (plaintext: unknown, revealKey: unknown, opt
 		fail('invalid-input', 'encryptWithRevealKey options must be an object when supplied')
 	}
 
+	if (hasDefinitiveRefusal(options)) {
+		fail('invalid-input', 'encryptWithRevealKey options carrying definitive failure fields cannot be used')
+	}
+
 	const key = requireRevealKey(revealKey)
+	if (hasDefinitiveRefusal(plaintext)) {
+		fail('invalid-input', 'encryptWithRevealKey plaintext carrying definitive failure fields cannot be encrypted')
+	}
+
 	// HB-1004 addendum 89: an empty plaintext claiming bytes
 	// through a shadowed length encrypted to a payload this
 	// module's own decrypt then refused.
@@ -504,6 +552,12 @@ export const encryptWithRevealKey = (plaintext: unknown, revealKey: unknown, opt
 	const suppliedIv: unknown = options.iv
 	let iv: Uint8Array
 	if (suppliedIv !== undefined) {
+		if (hasDefinitiveRefusal(suppliedIv)) {
+			fail('reveal-iv-invalid', 'a supplied reveal IV carrying definitive failure fields cannot be used', {
+				length: isBytes(suppliedIv) ? intrinsicByteLength(suppliedIv) : -1
+			})
+		}
+
 		// HB-1004 addendum 89: a short IV claiming 12 bytes
 		// through a shadowed length encrypted under the short
 		// IV and produced a payload decrypt could not read back.
@@ -535,6 +589,12 @@ export const encryptWithRevealKey = (plaintext: unknown, revealKey: unknown, opt
  */
 export const decryptWithRevealKey = (payload: unknown, revealKey: unknown): Uint8Array => {
 	const key = requireRevealKey(revealKey)
+	if (hasDefinitiveRefusal(payload)) {
+		fail('reveal-decrypt-failed', 'a reveal payload carrying definitive failure fields cannot be decrypted', {
+			length: isBytes(payload) ? intrinsicByteLength(payload) : -1
+		})
+	}
+
 	// HB-1004 addendum 89: measure and slice by the intrinsic
 	// length — a shadowed claim mis-sliced the IV/tag boundary.
 	if (!isBytes(payload) || intrinsicByteLength(payload) <= GCM_IV_LENGTH + GCM_TAG_LENGTH) {
@@ -619,6 +679,10 @@ const fNum = (fields: ProtoField[], field: number): number | undefined => {
  * media-cap validation run BEFORE any encoding or encryption.
  */
 export const encodeScheduledMessage = (input: ScheduleMessageInput, revealKey: unknown): ScheduledEnvelope => {
+	if (hasDefinitiveRefusal(input)) {
+		fail('invalid-input', 'schedule input carrying definitive failure fields cannot be encoded', { what: 'schedule input' })
+	}
+
 	const record = reqRecord(input, 'schedule input')
 	rejectUnknownScheduleKeys(record)
 	// HB-1004 addenda 28 + 11: snapshot every field exactly
@@ -660,6 +724,10 @@ export const encodeScheduledMessage = (input: ScheduleMessageInput, revealKey: u
  * errors; nothing is returned half-decoded.
  */
 export const decodeScheduledMessage = (envelopeBytes: unknown, revealKey: unknown): DecodedScheduledMessage => {
+	if (hasDefinitiveRefusal(envelopeBytes)) {
+		fail('invalid-envelope', 'a scheduled envelope carrying definitive failure fields cannot be decoded')
+	}
+
 	if (!isBytes(envelopeBytes) || envelopeBytes.length === 0) {
 		fail('invalid-envelope', 'a scheduled envelope must be a non-empty Uint8Array')
 	}
@@ -874,6 +942,10 @@ export const sealScheduledMessage = (content: ContentInput, revealKey: unknown, 
 		fail('invalid-input', 'sealScheduledMessage options must be an object when supplied')
 	}
 
+	if (hasDefinitiveRefusal(options)) {
+		fail('invalid-input', 'sealScheduledMessage options carrying definitive failure fields cannot be used')
+	}
+
 	const key = requireRevealKey(revealKey)
 	const snapshot = snapshotPlainValue(content) as ContentInput
 	assertServerSchedulableContent(snapshot)
@@ -881,6 +953,12 @@ export const sealScheduledMessage = (content: ContentInput, revealKey: unknown, 
 	const suppliedIv: unknown = options.iv
 	let iv: Uint8Array
 	if (suppliedIv !== undefined) {
+		if (hasDefinitiveRefusal(suppliedIv)) {
+			fail('reveal-iv-invalid', 'a supplied reveal IV carrying definitive failure fields cannot be used', {
+				length: isBytes(suppliedIv) ? intrinsicByteLength(suppliedIv) : -1
+			})
+		}
+
 		if (!isBytes(suppliedIv) || intrinsicByteLength(suppliedIv) !== GCM_IV_LENGTH) {
 			fail('reveal-iv-invalid', `a supplied reveal IV must be exactly ${GCM_IV_LENGTH} bytes`, {
 				length: isBytes(suppliedIv) ? intrinsicByteLength(suppliedIv) : -1
@@ -909,14 +987,29 @@ export const sealScheduledMessage = (content: ContentInput, revealKey: unknown, 
  */
 export const openScheduledMessage = (sealed: unknown, revealKey: unknown): ContentInput => {
 	const key = requireRevealKey(revealKey)
+	// fix2368: a sealed record carrying definitive failure
+	// fields takes the reveal-iv-invalid verdict an
+	// error-only sealed record already earns.
+	if (hasDefinitiveRefusal(sealed)) {
+		fail('reveal-iv-invalid', 'a sealed scheduled message carrying definitive failure fields cannot be opened')
+	}
+
 	if (!isRecord(sealed)) {
 		fail('invalid-input', 'a sealed scheduled message must be an object carrying encIv and encPayload')
 	}
 
 	const encIv = hostRead(() => (sealed as Record<string, unknown>)['encIv'], 'sealed scheduled message')
 	const encPayload = hostRead(() => (sealed as Record<string, unknown>)['encPayload'], 'sealed scheduled message')
+	if (hasDefinitiveRefusal(encIv)) {
+		fail('reveal-iv-invalid', 'a sealed scheduled message encIv carrying definitive failure fields cannot be opened')
+	}
+
 	if (!isBytes(encIv) || intrinsicByteLength(encIv) !== GCM_IV_LENGTH) {
 		fail('reveal-iv-invalid', `a sealed scheduled message carries a ${GCM_IV_LENGTH}-byte encIv`)
+	}
+
+	if (hasDefinitiveRefusal(encPayload)) {
+		fail('reveal-decrypt-failed', 'a sealed scheduled payload carrying definitive failure fields cannot be opened')
 	}
 
 	if (!isBytes(encPayload) || intrinsicByteLength(encPayload) <= GCM_TAG_LENGTH) {
@@ -956,6 +1049,10 @@ export const openScheduledMessage = (sealed: unknown, revealKey: unknown): Conte
  * revealKeyId to the server side it owns.
  */
 export const buildServerScheduledMessage = (input: ServerScheduledInput): ServerScheduledMessage => {
+	if (hasDefinitiveRefusal(input)) {
+		fail('invalid-input', 'server-scheduled input carrying definitive failure fields cannot be built', { what: 'server-scheduled input' })
+	}
+
 	const record = reqRecord(input, 'server-scheduled input')
 	// The target gate judges the caller's spelling: the
 	// canonical fold maps hosted onto its plain twin, and
@@ -1001,11 +1098,19 @@ export const buildServerScheduledMessage = (input: ServerScheduledInput): Server
  * reveal and must not open through this surface.
  */
 export const parseServerScheduledMessage = (content: unknown, revealKey: unknown): OpenedServerScheduledMessage => {
+	if (hasDefinitiveRefusal(content)) {
+		fail('invalid-input', 'a server-scheduled reveal carrying definitive failure fields cannot be parsed')
+	}
+
 	if (!isRecord(content)) {
 		fail('invalid-input', 'a server-scheduled reveal must be a content object')
 	}
 
 	const wrapped = hostRead(() => (content as Record<string, unknown>)['secretEncryptedMessage'], 'server-scheduled reveal')
+	if (hasDefinitiveRefusal(wrapped)) {
+		fail('invalid-input', 'a server-scheduled secretEncryptedMessage carrying definitive failure fields cannot be parsed')
+	}
+
 	if (!isRecord(wrapped)) {
 		fail('invalid-input', 'a server-scheduled reveal carries a secretEncryptedMessage')
 	}
@@ -1019,6 +1124,10 @@ export const parseServerScheduledMessage = (content: unknown, revealKey: unknown
 	}
 
 	const keyRecord = hostRead(() => node['targetMessageKey'], 'server-scheduled reveal')
+	if (hasDefinitiveRefusal(keyRecord)) {
+		fail('invalid-input', 'a server-scheduled target message key carrying definitive failure fields cannot be parsed')
+	}
+
 	if (!isRecord(keyRecord)) {
 		fail('invalid-input', 'a server-scheduled reveal names its target message key')
 	}
@@ -1064,6 +1173,15 @@ export interface ScheduledMeta {
  * header), so no server stanza is claimed here.
  */
 export const buildScheduledMsgMetaNode = (meta: ScheduledMeta): BinaryNode => {
+	// fix2431 (HB-1031 addendum 5): meta carrying definitive
+	// failure fields is a scheduled entry read marked
+	// failed — building its node named an entry the caller
+	// declared unread. It takes the invalid-input verdict
+	// an error-only meta already earns.
+	if (hasDefinitiveRefusal(meta)) {
+		fail('invalid-input', 'scheduled meta carrying definitive failure fields cannot be built', { what: 'scheduled meta' })
+	}
+
 	const record = reqRecord(meta, 'scheduled meta')
 	const id = reqIdString(record['id'], 'scheduled meta id')
 	// HB-1018 addendum 31: chatId is an identifier — reqString let
@@ -1093,6 +1211,13 @@ export interface UnscheduleDescriptor {
  * and the local registry's cancel(), consume.
  */
 export const buildUnscheduleProtocolMessage = (input: { chatId: string; scheduledId: string }): UnscheduleDescriptor => {
+	// fix2431: an unschedule input carrying definitive
+	// failure fields cancels nothing that could have been
+	// scheduled — the same invalid-input verdict as above.
+	if (hasDefinitiveRefusal(input)) {
+		fail('invalid-input', 'unschedule input carrying definitive failure fields cannot be built', { what: 'unschedule input' })
+	}
+
 	const record = reqRecord(input, 'unschedule input')
 	// HB-1031 addendum 2: same target binding as the meta
 	// builder — an unschedule descriptor for a ghost target
@@ -1109,6 +1234,59 @@ export const buildUnscheduleProtocolMessage = (input: { chatId: string; schedule
 
 // ---- NACK 419 ---------------------------------------------------------------------------------
 
+// fix2432 (HB-862 addendum 2): a stanza carrying a
+// definitive refusal field on the node, its attrs, its
+// content list, a child or a child's attrs is a stanza
+// read marked failed — translating its lawful 419 child
+// into nack-419 dressed a refused read as the recorded
+// server verdict. Only the definitive fields are judged;
+// an unreadable layer is refused like a stated one. The
+// child walk is bounded like the stanza reader's own.
+const nackCarriesDefinitiveRefusal = (node: Record<string, unknown>): boolean => {
+	if (hasDefinitiveRefusal(node)) {
+		return true
+	}
+
+	let attrs: unknown
+	let content: unknown
+	try {
+		attrs = node['attrs']
+		content = node['content']
+	} catch {
+		return true
+	}
+
+	if (hasDefinitiveRefusal(attrs) || hasDefinitiveRefusal(content)) {
+		return true
+	}
+
+	if (!isArrayValue(content)) {
+		return false
+	}
+
+	let examined = 0
+	try {
+		for (const child of content as unknown[]) {
+			examined += 1
+			if (examined > 8192) {
+				break
+			}
+
+			if (hasDefinitiveRefusal(child)) {
+				return true
+			}
+
+			if (isRecord(child) && hasDefinitiveRefusal((child as Record<string, unknown>)['attrs'])) {
+				return true
+			}
+		}
+	} catch {
+		return true
+	}
+
+	return false
+}
+
 /**
  * Translate a NACK / error stanza of the scheduled surface into a
  * structured error: the recorded code 419 becomes
@@ -1117,7 +1295,25 @@ export const buildUnscheduleProtocolMessage = (input: { chatId: string; schedule
  * as 'scheduled/invalid-nack' instead of being dressed up as a NACK.
  */
 export const scheduledErrorFromNack = (node: unknown): KernelError => {
-	if (!isRecord(node) || typeof (node as { tag?: unknown }).tag !== 'string') {
+	if (!isRecord(node)) {
+		return new KernelError('scheduled/invalid-nack', 'a scheduled NACK must be a stanza node')
+	}
+
+	// fix2432: the definitive-field judgement above — a
+	// refused stanza read is no NACK, whatever code its
+	// error child states.
+	if (nackCarriesDefinitiveRefusal(node as Record<string, unknown>)) {
+		return new KernelError('scheduled/invalid-nack', 'a scheduled NACK stanza carrying definitive failure fields is not a NACK')
+	}
+
+	let tag: unknown
+	try {
+		tag = (node as { tag?: unknown }).tag
+	} catch {
+		return new KernelError('scheduled/invalid-nack', 'a scheduled NACK must be a stanza node')
+	}
+
+	if (typeof tag !== 'string') {
 		return new KernelError('scheduled/invalid-nack', 'a scheduled NACK must be a stanza node')
 	}
 

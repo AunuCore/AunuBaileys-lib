@@ -140,7 +140,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 // errors envelope beside error.
 const hasDefinitiveRefusal = (value: unknown): boolean => {
 	try {
-		if (value === null || typeof value !== 'object') {
+		// fix2347 (HB-957 addendum 23): a port function is a
+		// record for this judgement too — an upload function
+		// carrying the field states its own failure exactly
+		// as a descriptor does.
+		if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
 			return false
 		}
 
@@ -339,7 +343,7 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 		return { portTimeoutMs: DEFAULT_PORT_TIMEOUT_MS }
 	}
 
-	if (!isRecord(input)) {
+	if (!isRecord(input) || hasDefinitiveRefusal(input)) {
 		return invalid('sticker options must be an object when present')
 	}
 
@@ -361,7 +365,7 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 	}
 	const pack = read('pack')
 	if (pack !== undefined) {
-		if (!isRecord(pack)) {
+		if (!isRecord(pack) || hasDefinitiveRefusal(pack)) {
 			return invalid('sticker.pack must be a sticker EXIF metadata object')
 		}
 
@@ -388,7 +392,7 @@ const resolveBuildStickerOptions = (input?: BuildStickerOptions): ResolvedBuildS
 
 	const mentions = read('mentions')
 	if (mentions !== undefined) {
-		if (!isArrayValue(mentions)) {
+		if (!isArrayValue(mentions) || hasDefinitiveRefusal(mentions)) {
 			return invalid('sticker.mentions must be an array of JID strings')
 		}
 
@@ -486,6 +490,14 @@ const sanitizeAllowedUploadHosts = (value: unknown): string[] | undefined => {
 	// Array.isArray itself throws on a revoked proxy. The
 	// probed value is pinned into hostList so the length pin
 	// and the walk below judge one snapshot.
+	// fix2347 (HB-957 addendum 23): a host list carrying a
+	// definitive refusal field states its own failure —
+	// its lawful hostnames must not widen the upload
+	// allowlist.
+	if (hasDefinitiveRefusal(value)) {
+		return invalid('sticker uploadOptions.allowedUploadHosts carried a definitive refusal')
+	}
+
 	let hostList: unknown[]
 	try {
 		if (!Array.isArray(value)) {
@@ -840,7 +852,11 @@ export const buildSticker = async (
 	optionsInput?: BuildStickerOptions,
 	uploadOptions?: StickerUploadOptions
 ): Promise<BuiltSticker> => {
-	if (typeof upload !== 'function' || !isLiveCallable(upload)) {
+	// fix2347 (HB-957 addendum 23): an upload port carrying
+	// a definitive refusal field states its own failure —
+	// no sticker is built through it, the
+	// sticker-no-upload verdict an error-only port earns.
+	if (typeof upload !== 'function' || !isLiveCallable(upload) || hasDefinitiveRefusal(upload)) {
 		return fail('sticker-no-upload', 'buildSticker requires an upload port function')
 	}
 
@@ -849,7 +865,7 @@ export const buildSticker = async (
 	// verbatim — validate it and hand over a snapshot, so an
 	// array or a non-boolean newsletter flag cannot steer the
 	// upload while the caller believes it configured one.
-	if (uploadOptions !== undefined && !isRecord(uploadOptions)) {
+	if (uploadOptions !== undefined && (!isRecord(uploadOptions) || hasDefinitiveRefusal(uploadOptions))) {
 		return invalid('sticker uploadOptions must be an object when present')
 	}
 
@@ -891,7 +907,11 @@ export const buildSticker = async (
 	// upload await — uploading the live buffer let a mutation
 	// mid-upload send different bytes than the probed info
 	// describes, and the returned bytes aliased the caller's.
-	if (!isBytes(bytesInput) || intrinsicByteLength(bytesInput) <= 0) {
+	// fix2347 (HB-957 addendum 23): sticker bytes carrying
+	// a definitive refusal field state their own failure —
+	// the intrinsic copy below would shed the field and
+	// upload the bytes as sound material.
+	if (!isBytes(bytesInput) || intrinsicByteLength(bytesInput) <= 0 || hasDefinitiveRefusal(bytesInput)) {
 		return invalid('a sticker requires the WebP bytes as a non-empty Uint8Array')
 	}
 
@@ -1030,7 +1050,12 @@ export const sendSticker = async (
 	} catch {
 		send = undefined
 	}
-	if (typeof send !== 'function' || !isLiveCallable(send)) {
+	// fix2401 (HB-975 addendum 118): a sender record or
+	// its send function carrying a definitive refusal
+	// field states its own failure — refused before the
+	// upload lands, the sticker-no-sender verdict an
+	// error-only sender already earns.
+	if (typeof send !== 'function' || !isLiveCallable(send) || hasDefinitiveRefusal(sender) || hasDefinitiveRefusal(send)) {
 		return fail('sticker-no-sender', 'sendSticker requires a sender port with a send() method')
 	}
 

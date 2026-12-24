@@ -63,6 +63,37 @@ const isBytes = (value: unknown): value is Uint8Array => {
 	}
 }
 
+// fix2369 (HB-1066 addendum 2): material carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error/errors — states its own
+// failure, so a lawful primitive list, primitive, key or
+// edit bytes riding beside it must not compile, build or
+// parse as success. An empty refusal (error 0, an empty
+// list, an empty string) states nothing, and a throwing
+// accessor is unreadable, hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 /** Bounded collections (invariant A): a caller-built primitive list gets an explicit cap, like every other collection in the tree. */
 export const MAX_RICH_PRIMITIVES = 64
 
@@ -677,7 +708,23 @@ const buildWidgetDataJson = (viewModels: readonly { layout: RichWidgetLayout; fa
 		}))
 	})
 
+// fix2438 (HB-1066 addendum 3): one parsed-JSON widget
+// layer under the definitive-field judgement — a root,
+// view model, primitive, header, body, CTA, toast or
+// calendar event record carrying acknowledged:false or a
+// non-empty error/errors inside the JSON is a widget read
+// marked failed, and parsing it surfaced facets the
+// payload itself disowned. Every layer takes the
+// rich-invalid-primitive verdict an error-only layer
+// already earns.
+const rejectDefinitiveWidgetLayer = (value: unknown, what: string): void => {
+	if (hasDefinitiveRefusal(value)) {
+		fail('rich-invalid-primitive', `${what} carrying definitive failure fields cannot be parsed`, { what })
+	}
+}
+
 const parseWidgetPrimitiveJson = (value: unknown, what: string): RichWidgetFacetPrimitive[] => {
+	rejectDefinitiveWidgetLayer(value, what)
 	const widget = reqRecord(value, what)
 	if (widget['type'] !== 'GenAI3PExtWidgetPrimitive') {
 		fail('rich-invalid-primitive', `${what} is not a GenAI3PExtWidgetPrimitive`, { what })
@@ -686,6 +733,7 @@ const parseWidgetPrimitiveJson = (value: unknown, what: string): RichWidgetFacet
 	const facets: RichWidgetFacetPrimitive[] = []
 	const header = widget['header']
 	if (header !== undefined) {
+		rejectDefinitiveWidgetLayer(header, `${what}.header`)
 		const headerRecord = reqRecord(header, `${what}.header`)
 		if (headerRecord['type'] !== 'GenAI3PExtWidgetStandardHeader') {
 			fail('rich-invalid-primitive', `${what}.header is not a GenAI3PExtWidgetStandardHeader`, { what })
@@ -696,10 +744,12 @@ const parseWidgetPrimitiveJson = (value: unknown, what: string): RichWidgetFacet
 
 	const body = widget['body']
 	if (body !== undefined) {
+		rejectDefinitiveWidgetLayer(body, `${what}.body`)
 		const bodyRecord = reqRecord(body, `${what}.body`)
 		let ctaFacet: RichWidgetCtaPrimitive | undefined
 		const cta = bodyRecord['cta']
 		if (cta !== undefined) {
+			rejectDefinitiveWidgetLayer(cta, `${what}.body.cta`)
 			const ctaRecord = reqRecord(cta, `${what}.body.cta`)
 			if (ctaRecord['type'] !== 'GenAI3PExtWidgetCTA') {
 				fail('rich-invalid-primitive', `${what}.body.cta is not a GenAI3PExtWidgetCTA`, { what })
@@ -709,6 +759,16 @@ const parseWidgetPrimitiveJson = (value: unknown, what: string): RichWidgetFacet
 		}
 
 		if (bodyRecord['type'] === 'GenAI3PExtCalendarEventList') {
+			// fix2438: the calendar event entries are parsed
+			// JSON layers too, judged before the facet
+			// validator reads them (bounded by its own cap).
+			const eventsRaw = bodyRecord['events']
+			if (isArrayValue(eventsRaw)) {
+				for (const entry of (eventsRaw as unknown[]).slice(0, MAX_WIDGET_EVENTS + 1)) {
+					rejectDefinitiveWidgetLayer(entry, `${what}.body.events entry`)
+				}
+			}
+
 			// A kind/state-bearing CTA is a standalone widgetCta
 			// facet; a label-only CTA is the calendar's ctaLabel.
 			const standaloneCta = ctaFacet !== undefined && (ctaFacet.ctaKind !== undefined || ctaFacet.state !== undefined)
@@ -731,6 +791,7 @@ const parseWidgetPrimitiveJson = (value: unknown, what: string): RichWidgetFacet
 
 	const toast = widget['toast']
 	if (toast !== undefined) {
+		rejectDefinitiveWidgetLayer(toast, `${what}.toast`)
 		const toastRecord = reqRecord(toast, `${what}.toast`)
 		if (toastRecord['type'] !== 'GenAI3PExtWidgetToast') {
 			fail('rich-invalid-primitive', `${what}.toast is not a GenAI3PExtWidgetToast`, { what })
@@ -764,9 +825,11 @@ export const parseRich3pWidgetData = (data: unknown): RichPrimitive[] => {
 		fail('rich-invalid-primitive', 'a rich 3P-widget payload is not readable JSON')
 	}
 
+	rejectDefinitiveWidgetLayer(parsed, 'rich 3P-widget payload')
 	const root = reqRecord(parsed, 'rich 3P-widget payload')
 	const primitives: RichPrimitive[] = []
 	for (const entry of reqList(root['viewModels'], 'rich 3P-widget payload.viewModels', MAX_RICH_PRIMITIVES)) {
+		rejectDefinitiveWidgetLayer(entry, 'rich 3P-widget payload.viewModels entry')
 		const viewModel = reqRecord(entry, 'rich 3P-widget payload.viewModels entry')
 		const layoutType = viewModel['type']
 		let layout: RichWidgetLayout
@@ -805,6 +868,12 @@ export const parseRich3pWidgetData = (data: unknown): RichPrimitive[] => {
  */
 export const compileRichMessage = (primitives: readonly RichPrimitive[]): CompiledRichMessage => {
 	const raw: unknown = primitives
+	if (hasDefinitiveRefusal(raw)) {
+		fail('rich-invalid-primitives', 'a rich primitive list carrying definitive failure fields cannot be compiled', {
+			count: isArrayValue(raw) ? raw.length : -1
+		})
+	}
+
 	if (!isArrayValue(raw) || raw.length === 0) {
 		fail('rich-invalid-primitives', `a rich message needs 1..${MAX_RICH_PRIMITIVES} primitives`, {
 			count: isArrayValue(raw) ? raw.length : -1
@@ -841,6 +910,10 @@ export const compileRichMessage = (primitives: readonly RichPrimitive[]): Compil
 	for (let index = 0; index < list.length; index += 1) {
 		const what = `primitives[${index}]`
 		const record = reqRecord(list[index], what)
+		if (hasDefinitiveRefusal(record)) {
+			fail('rich-invalid-primitive', `${what} carrying definitive failure fields cannot be compiled`, { what })
+		}
+
 		const kind = record['kind']
 		if (typeof kind !== 'string' || kind.length === 0) {
 			fail('rich-invalid-primitive', `${what}.kind must be a non-empty string`, { what })
@@ -957,6 +1030,10 @@ const isDigitUserKeyAddress = (value: string): boolean => {
 }
 
 const validateKey = (value: unknown): MessageKeyInput => {
+	if (hasDefinitiveRefusal(value)) {
+		fail('rich-invalid-key', 'a rich edit target message key carrying definitive failure fields cannot be used')
+	}
+
 	if (!isRecord(value)) {
 		fail('rich-invalid-key', 'a rich edit needs the target message key as an object')
 	}
@@ -1057,6 +1134,10 @@ export const buildRichEdit = (keyInput: MessageKeyInput, primitives: readonly Ri
 
 /** Inverse of buildRichEdit: rejects anything that is not an edit protocol message carrying an embedded message. */
 export const parseRichEdit = (bytes: Uint8Array): ParsedRichEdit => {
+	if (hasDefinitiveRefusal(bytes)) {
+		fail('rich-edit-invalid', 'rich edit bytes carrying definitive failure fields cannot be parsed')
+	}
+
 	// HB-1004 addendum 92: judge the intrinsic length — an
 	// empty array claiming bytes through a shadowed length
 	// passed this gate and died as a generic protobuf failure.

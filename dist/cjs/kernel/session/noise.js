@@ -418,6 +418,12 @@ class FrameReassembler {
         if (onPartialFrameTimeout !== undefined && !isLiveFunction(onPartialFrameTimeout)) {
             throw new errors_js_1.SessionError('bad-frame-options', 'onPartialFrameTimeout must be a function when supplied');
         }
+        // fix2380 (HB-527 addendum 11): a lawful expiry callback
+        // carrying a definitive field is a foundation declared
+        // failed — it must not be bound as the expiry handler.
+        if (onPartialFrameTimeout !== undefined && hasDefinitiveFields(onPartialFrameTimeout)) {
+            throw new errors_js_1.SessionError('bad-frame-options', 'onPartialFrameTimeout carries a definitive refusal field');
+        }
         this.partialTimeoutMs = sanitizePartialFrameTimeoutMs(partialFrameTimeoutMs);
         // HB-775 addendum 22 (fix1850): bind the callback to
         // the options it was read from — a method callback

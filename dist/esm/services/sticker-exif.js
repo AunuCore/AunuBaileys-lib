@@ -99,6 +99,14 @@ const isLiveCallable = (value) => {
 // ---- WebP byte helpers -----------------------------------------------------------
 /** RIFF/WEBP magic check: 'RIFF' at 0 and 'WEBP' at 8, at least the 12-byte header. */
 export const isWebPBuffer = (bytes) => {
+    // fix2344 (HB-957 addendum 22): bytes carrying a
+    // definitive refusal field state their own failure —
+    // they are not a WebP buffer however lawful the
+    // RIFF/WEBP magic beside the field reads, the false
+    // verdict error-only bytes already earn.
+    if (hasDefinitiveRefusal(bytes)) {
+        return false;
+    }
     // HB-838: a non-bytes input is simply not a WebP buffer — this
     // predicate is the root guard for webpCanvasSize /
     // webpIsAnimated, which used to inherit a raw TypeError on
@@ -774,6 +782,17 @@ const serializeExifValue = (state, value, key, depth, applyToJson) => {
         state.failed = true;
         return undefined;
     }
+    // fix2402 (HB-957 addendum 26): a document record — or
+    // a nested record/array inside it — carrying a
+    // definitive refusal field states its own failure; no
+    // EXIF chunk is minted from it and the refusal field
+    // never serialises into one. The invalid-request
+    // verdict below speaks, as for an unserialisable
+    // document; empty refusal fields serialise as before.
+    if (typeof value === 'object' && value !== null && hasDefinitiveRefusal(value)) {
+        state.failed = true;
+        return undefined;
+    }
     if (applyToJson &&
         ((typeof value === 'object' && value !== null) || typeof value === 'bigint' || typeof value === 'function')) {
         const toJson = value.toJSON;
@@ -998,6 +1017,13 @@ export const buildStickerExifPayload = (input) => {
     if (!isRecord(input)) {
         return invalid('sticker EXIF metadata must be an object');
     }
+    // fix2343 (HB-957 addendum 21): a metadata record
+    // carrying a definitive refusal field states its own
+    // failure — no EXIF payload is minted from it, the
+    // invalid-request verdict an error-only record earns.
+    if (hasDefinitiveRefusal(input)) {
+        return invalid('sticker EXIF metadata carried a definitive refusal');
+    }
     // HB-1004 addendum 31: snapshot every field exactly once,
     // the emojis elements included, before validating — a
     // getter element answering a string at validation and a
@@ -1034,6 +1060,12 @@ export const buildStickerExifPayload = (input) => {
     if (emojisInput !== undefined) {
         if (!isArrayValue(emojisInput)) {
             return invalid('sticker EXIF emojis must be an array of strings');
+        }
+        // fix2343 (HB-957 addendum 21): the emojis array
+        // takes the same judgement — a list declared
+        // failed writes no emoji facet into the document.
+        if (hasDefinitiveRefusal(emojisInput)) {
+            return invalid('sticker EXIF emojis carried a definitive refusal');
         }
         // HB-1004 addendum 166: the length pin and the walk are
         // guarded — a throwing length/element getter or a
@@ -1146,7 +1178,11 @@ export const writeWebpExif = (webp, exif) => {
     // below too small for the real bytes and the chunk
     // copy threw a raw RangeError. An unmeasurable view
     // reports -1 and is refused here.
-    if (!isBytes(exif) || intrinsicByteLength(exif) <= 0) {
+    // fix2344 (HB-957 addendum 22): EXIF bytes carrying a
+    // definitive refusal field state their own failure —
+    // the intrinsic copy below would shed the field and
+    // stamp the chunk as sound metadata.
+    if (!isBytes(exif) || intrinsicByteLength(exif) <= 0 || hasDefinitiveRefusal(exif)) {
         return invalid('the EXIF chunk data must be a non-empty Uint8Array');
     }
     // HB-982 addendum 132: the chunk takes the document

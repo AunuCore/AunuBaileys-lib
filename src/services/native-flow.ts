@@ -189,6 +189,35 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 }
 
+// fix2370-fix2372 (HB-975 addenda 114-115, HB-1074
+// addendum 1): the same definitive-field judgement over
+// lawful material — a params record, an array, an entry or
+// a params object carrying acknowledged false or a
+// non-empty error states its own failure, so the material
+// beside it must not validate, build or relay. Unlike the
+// ack judgement above, an array is lawful material here,
+// so only the fields judge; the empty domain and the
+// throwing-accessor refusal mirror isRefusedAck exactly.
+// fix2436 (HB-975 addendum 121): a callable carrier (a
+// sender's send slot) is judged like any other material.
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		return error !== undefined && error !== null && error !== '' && error !== false
+	} catch {
+		return true
+	}
+}
+
 // HB-1004 addendum 243: the record probe runs Array.isArray
 // directly inside its own guard — routing through the
 // false-on-throw array probe answered TRUE for a revoked
@@ -264,6 +293,10 @@ export interface NativeFlowAmount {
 }
 
 const readAmount = (value: unknown, what: string): { amount: NativeFlowAmount; big: bigint } => {
+	if (hasDefinitiveFailureFields(value)) {
+		fail('review-pay-invalid-amount', `${what} carrying definitive failure fields cannot be used`, { what })
+	}
+
 	const record = reqRecord(value, 'review-pay-invalid-amount', what)
 	const rawValue = record['value']
 	const rawOffset = record['offset']
@@ -338,12 +371,20 @@ const checkIdentifier = (value: unknown, what: string): string => {
 }
 
 const readPaymentSettings = (value: unknown): { identifier: string }[] => {
+	if (hasDefinitiveFailureFields(value)) {
+		fail('review-pay-invalid-payment-settings', 'payment_settings carrying definitive failure fields cannot be used')
+	}
+
 	if (isRecord(value)) {
 		return [{ identifier: checkIdentifier((value as Record<string, unknown>)['identifier'], 'payment_settings.identifier') }]
 	}
 
 	if (isArrayValue(value) && value.length > 0) {
 		return boundedSnapshot(value as unknown[], MAX_PAYMENT_SETTINGS, 'review-pay-invalid-payment-settings', 'payment_settings').map((entry, index) => {
+			if (hasDefinitiveFailureFields(entry)) {
+				fail('review-pay-invalid-payment-settings', `payment_settings[${index}] carrying definitive failure fields cannot be used`, { index })
+			}
+
 			const record = reqRecord(entry, 'review-pay-invalid-payment-settings', `payment_settings[${index}]`)
 			return { identifier: checkIdentifier(record['identifier'], `payment_settings[${index}].identifier`) }
 		})
@@ -358,6 +399,13 @@ const readPaymentSettings = (value: unknown): { identifier: string }[] => {
  * for the optional order amounts filled in). All sums are BigInt.
  */
 export const validateReviewAndPayParams = (value: unknown): ReviewAndPayPayload => {
+	// fix2370: definitive params take the
+	// review-pay-invalid-currency verdict an error-only
+	// params record already earns.
+	if (hasDefinitiveFailureFields(value)) {
+		fail('review-pay-invalid-currency', 'review_and_pay params carrying definitive failure fields cannot be used', {})
+	}
+
 	const record = reqRecord(value, 'review-pay-invalid-payload', 'review_and_pay params')
 	const currency = record['currency']
 	if (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency)) {
@@ -370,8 +418,16 @@ export const validateReviewAndPayParams = (value: unknown): ReviewAndPayPayload 
 		fail('review-pay-invalid-type', 'review_and_pay type must be "physical" or "digital-goods"', { type: String(type) })
 	}
 
+	if (hasDefinitiveFailureFields(record['order'])) {
+		fail('review-pay-invalid-order', 'review_and_pay order carrying definitive failure fields cannot be used')
+	}
+
 	const order = reqRecord(record['order'], 'review-pay-invalid-order', 'review_and_pay order')
 	const itemsRaw = order['items']
+	if (hasDefinitiveFailureFields(itemsRaw)) {
+		fail('review-pay-invalid-order', 'review_and_pay order.items carrying definitive failure fields cannot be used')
+	}
+
 	if (!isArrayValue(itemsRaw) || itemsRaw.length === 0) {
 		fail('review-pay-invalid-order', 'review_and_pay order.items must be a non-empty array')
 	}
@@ -392,6 +448,10 @@ export const validateReviewAndPayParams = (value: unknown): ReviewAndPayPayload 
 
 	let itemSum = 0n
 	const items: ReviewAndPayItem[] = boundedSnapshot(itemsRaw as unknown[], MAX_REVIEW_PAY_ITEMS, 'review-pay-invalid-order', 'order.items').map((entry, index) => {
+		if (hasDefinitiveFailureFields(entry)) {
+			fail('review-pay-invalid-order', `order.items[${index}] carrying definitive failure fields cannot be used`, { index })
+		}
+
 		const itemRecord = reqRecord(entry, 'review-pay-invalid-order', `order.items[${index}]`)
 		const { amount, big } = readAmount(itemRecord['amount'], `order.items[${index}].amount`)
 		checkOffset(amount.offset, `order.items[${index}].amount`)
@@ -503,6 +563,10 @@ export interface BottomSheetParams {
 const MAX_BOTTOM_SHEET_TITLE_CHARS = 256
 
 const validateBottomSheetButtons = (value: unknown, what: string): Array<Record<string, unknown>> => {
+	if (hasDefinitiveFailureFields(value)) {
+		fail('bottom-sheet-invalid', `${what} carrying definitive failure fields cannot be used`, { what })
+	}
+
 	if (!isArrayValue(value) || value.length === 0) {
 		fail('bottom-sheet-invalid', `${what} must be a non-empty array of folded buttons`, { what })
 	}
@@ -511,6 +575,10 @@ const validateBottomSheetButtons = (value: unknown, what: string): Array<Record<
 	const dividers = new Set<number>()
 	const snapshot = boundedSnapshot(value as unknown[], MAX_FLOW_BUTTONS, 'bottom-sheet-invalid', what)
 	for (let index = 0; index < snapshot.length; index += 1) {
+		if (hasDefinitiveFailureFields(snapshot[index])) {
+			fail('bottom-sheet-invalid', `${what}[${index}] carrying definitive failure fields cannot be used`, { what, index })
+		}
+
 		const entry = reqRecord(snapshot[index], 'bottom-sheet-invalid', `${what}[${index}]`)
 		const divider = entry['divider_index']
 		if (typeof divider !== 'number' || !Number.isSafeInteger(divider) || divider < 0) {
@@ -530,6 +598,10 @@ const validateBottomSheetButtons = (value: unknown, what: string): Array<Record<
 
 /** Validate one parsed bottom_sheet params object against the recorded keys (HB-1074). */
 export const validateBottomSheetParams = (value: unknown): BottomSheetParams => {
+	if (hasDefinitiveFailureFields(value)) {
+		fail('bottom-sheet-invalid', 'bottom_sheet params carrying definitive failure fields cannot be used')
+	}
+
 	const record = reqRecord(value, 'bottom-sheet-invalid', 'bottom_sheet params')
 	const listTitle = reqText(record['list_title'], 'bottom-sheet-invalid', 'bottom_sheet.list_title')
 	const buttonTitle = reqText(record['button_title'], 'bottom-sheet-invalid', 'bottom_sheet.button_title')
@@ -559,6 +631,10 @@ export interface BottomSheetBuildResult {
 
 /** Build the canonical bottom_sheet messageParamsJson from typed input (HB-1074). */
 export const buildBottomSheetParams = (input: BottomSheetInput): BottomSheetBuildResult => {
+	if (hasDefinitiveFailureFields(input)) {
+		fail('bottom-sheet-invalid', 'bottom_sheet input carrying definitive failure fields cannot be used')
+	}
+
 	const record = reqRecord(input, 'bottom-sheet-invalid', 'bottom_sheet input')
 	const listTitle = reqText(record['listTitle'], 'bottom-sheet-invalid', 'bottom_sheet.listTitle')
 	const buttonTitle = reqText(record['buttonTitle'], 'bottom-sheet-invalid', 'bottom_sheet.buttonTitle')
@@ -567,6 +643,10 @@ export const buildBottomSheetParams = (input: BottomSheetInput): BottomSheetBuil
 	}
 
 	const rawButtons = record['buttons']
+	if (hasDefinitiveFailureFields(rawButtons)) {
+		fail('bottom-sheet-invalid', 'bottom_sheet.buttons carrying definitive failure fields cannot be used')
+	}
+
 	if (!isArrayValue(rawButtons) || rawButtons.length === 0) {
 		fail('bottom-sheet-invalid', 'a bottom_sheet needs at least one folded button')
 	}
@@ -574,7 +654,15 @@ export const buildBottomSheetParams = (input: BottomSheetInput): BottomSheetBuil
 	const snapshot = boundedSnapshot(rawButtons as unknown[], MAX_FLOW_BUTTONS, 'bottom-sheet-invalid', 'bottom_sheet.buttons')
 	const buttons: Array<Record<string, unknown>> = []
 	for (let index = 0; index < snapshot.length; index += 1) {
+		if (hasDefinitiveFailureFields(snapshot[index])) {
+			fail('bottom-sheet-invalid', `bottom_sheet.buttons[${index}] carrying definitive failure fields cannot be used`, { index })
+		}
+
 		const entry = reqRecord(snapshot[index], 'bottom-sheet-invalid', `bottom_sheet.buttons[${index}]`)
+		if (hasDefinitiveFailureFields(entry['params'])) {
+			fail('bottom-sheet-invalid', `bottom_sheet.buttons[${index}].params carrying definitive failure fields cannot be used`, { index })
+		}
+
 		const params = reqRecord(entry['params'], 'bottom-sheet-invalid', `bottom_sheet.buttons[${index}].params`)
 		const divider = entry['dividerIndex']
 		if (divider !== undefined && (typeof divider !== 'number' || !Number.isSafeInteger(divider) || divider < 0)) {
@@ -676,6 +764,12 @@ const parseJsonObjectParam = (value: unknown, what: string): { json: string; par
 	if (typeof value === 'string') {
 		json = value
 	} else if (isRecord(value)) {
+		// fix2372: definitive button params must not serialize
+		// into buttonParamsJson as if they were lawful params.
+		if (hasDefinitiveFailureFields(value)) {
+			return fail('native-flow-invalid-button-params', `${what} carrying definitive failure fields cannot be used`, { what })
+		}
+
 		json = stringifyParams(value, what)
 	} else {
 		return fail('native-flow-invalid-button-params', `${what} must be a JSON string or an object`, { what })
@@ -700,7 +794,15 @@ const parseJsonObjectParam = (value: unknown, what: string): { json: string; par
 }
 
 const validateFlow = (flow: Record<string, unknown>, wrappers: string[]): ValidatedNativeFlow => {
+	if (hasDefinitiveFailureFields(flow)) {
+		fail('native-flow-not-found', 'a native-flow message carrying definitive failure fields cannot be relayed')
+	}
+
 	const buttonsRaw = flow['buttons']
+	if (hasDefinitiveFailureFields(buttonsRaw)) {
+		fail('native-flow-buttons-empty', 'a native-flow buttons array carrying definitive failure fields cannot be relayed')
+	}
+
 	if (!isArrayValue(buttonsRaw) || buttonsRaw.length === 0) {
 		fail('native-flow-buttons-empty', 'a native-flow message must carry a non-empty buttons array')
 	}
@@ -726,6 +828,10 @@ const validateFlow = (flow: Record<string, unknown>, wrappers: string[]): Valida
 
 		messageParamsJson = rawParams
 	} else if (isRecord(rawParams)) {
+		if (hasDefinitiveFailureFields(rawParams)) {
+			fail('native-flow-invalid-message-params', 'messageParamsJson carrying definitive failure fields cannot be relayed')
+		}
+
 		messageParamsJson = stringifyParams(rawParams, 'messageParamsJson')
 		if (byteLength(messageParamsJson) > MAX_NATIVE_FLOW_PARAMS_BYTES) {
 			fail('native-flow-params-too-large', 'messageParamsJson exceeds the 64 KB params guard', {
@@ -749,6 +855,10 @@ const validateFlow = (flow: Record<string, unknown>, wrappers: string[]): Valida
 	}
 
 	const buttons: ValidatedNativeFlowButton[] = boundedSnapshot(buttonsRaw as unknown[], MAX_FLOW_BUTTONS, 'native-flow-invalid-button', 'buttons').map((entry, index) => {
+		if (hasDefinitiveFailureFields(entry)) {
+			fail('native-flow-invalid-button', `buttons[${index}] carrying definitive failure fields cannot be relayed`, { index })
+		}
+
 		const button = reqRecord(entry, 'native-flow-invalid-button', `buttons[${index}]`)
 		const name = reqIdText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`)
 		const rawButtonParams = button['buttonParamsJson'] ?? button['paramsJson']
@@ -820,6 +930,10 @@ export const prepareNativeFlowMessageForRelay = (input: unknown): ValidatedNativ
 	for (;;) {
 		if (!isRecord(current)) {
 			return fail('native-flow-not-found', 'the relayed value carries no native-flow message')
+		}
+
+		if (hasDefinitiveFailureFields(current)) {
+			return fail('native-flow-not-found', 'a relayed value carrying definitive failure fields carries no native-flow message')
 		}
 
 		if (visited.has(current as object)) {
@@ -914,6 +1028,18 @@ const builderAmount = (value: unknown, what: string): { amount: NativeFlowAmount
  * UI-only: the result is a payment-request payload, never a charge.
  */
 export const buildReviewAndPayMessage = (input: ReviewAndPayInput): ReviewAndPayBuildResult => {
+	// fix2435 (HB-975 addendum 120): builder input carrying
+	// definitive failure fields is an order read marked
+	// failed — building it shipped a payment request the
+	// caller declared unread, definitive field and all.
+	// The input takes the invalid-currency verdict an
+	// error-only input already earns; items and entries
+	// take the order verdict of their path, amounts the
+	// amount verdict through readAmount.
+	if (hasDefinitiveFailureFields(input)) {
+		fail('review-pay-invalid-currency', 'reviewAndPay input carrying definitive failure fields cannot be built')
+	}
+
 	const record = reqRecord(input, 'review-pay-invalid-input', 'reviewAndPay')
 	const currencyRaw = reqText(record['currency'], 'review-pay-invalid-currency', 'reviewAndPay.currency')
 	if (!/^[A-Za-z]{3}$/.test(currencyRaw)) {
@@ -921,6 +1047,10 @@ export const buildReviewAndPayMessage = (input: ReviewAndPayInput): ReviewAndPay
 	}
 
 	const itemsRaw = record['items']
+	if (hasDefinitiveFailureFields(itemsRaw)) {
+		fail('review-pay-invalid-order', 'reviewAndPay.items carrying definitive failure fields cannot be built')
+	}
+
 	if (!isArrayValue(itemsRaw) || itemsRaw.length === 0) {
 		fail('review-pay-invalid-order', 'reviewAndPay.items must be a non-empty array')
 	}
@@ -939,6 +1069,10 @@ export const buildReviewAndPayMessage = (input: ReviewAndPayInput): ReviewAndPay
 
 	let itemSum = 0n
 	const items: ReviewAndPayItem[] = boundedSnapshot(itemsRaw as unknown[], MAX_REVIEW_PAY_ITEMS, 'review-pay-invalid-order', 'reviewAndPay.items').map((entry, index) => {
+		if (hasDefinitiveFailureFields(entry)) {
+			fail('review-pay-invalid-order', `reviewAndPay.items[${index}] carrying definitive failure fields cannot be built`, { index })
+		}
+
 		const itemRecord = reqRecord(entry, 'review-pay-invalid-order', `reviewAndPay.items[${index}]`)
 		const { amount, big } = builderAmount(itemRecord['amount'], `reviewAndPay.items[${index}].amount`)
 		takeOffset(amount.offset, `reviewAndPay.items[${index}].amount`)
@@ -994,6 +1128,14 @@ export const buildReviewAndPayMessage = (input: ReviewAndPayInput): ReviewAndPay
 	// string passes through, anything else is the gate's
 	// structured rejection.
 	const rawMessageParams = record['messageParamsJson']
+	// fix2435: a messageParamsJson record carrying
+	// definitive failure fields used to serialize whole
+	// into the wire params — the relay gate's own
+	// invalid-message-params verdict, at build time.
+	if (hasDefinitiveFailureFields(rawMessageParams)) {
+		fail('native-flow-invalid-message-params', 'reviewAndPay.messageParamsJson carrying definitive failure fields cannot be built')
+	}
+
 	const interactive: Record<string, unknown> = {
 		buttons: [{ name: REVIEW_AND_PAY, paramsJson }],
 		messageParamsJson: isRecord(rawMessageParams) ? stringifyParams(rawMessageParams, 'messageParamsJson') : (rawMessageParams ?? '{}')
@@ -1035,6 +1177,15 @@ export const sendReviewAndPay = async (sender: NativeFlowSender, chatJid: string
 
 	if (!isLiveFunction(send)) {
 		return fail('native-flow-no-sender', 'sendReviewAndPay needs a sender port with a send method')
+	}
+
+	// fix2436 (HB-975 addendum 121): a sender or send slot
+	// carrying definitive failure fields is a foundation
+	// declared failed — refused with the no-sender verdict
+	// an error-only sender earns, before anything is built
+	// or sent.
+	if (hasDefinitiveFailureFields(sender) || hasDefinitiveFailureFields(send)) {
+		return fail('native-flow-no-sender', 'sendReviewAndPay sender port carrying definitive failure fields cannot be used')
 	}
 
 	// HB-1018 addendum 11: ' @s.whatsapp.net' passed the
@@ -1135,6 +1286,17 @@ const reqLegacyRecord = (value: unknown, what: string): Record<string, unknown> 
 	return value as Record<string, unknown>
 }
 
+// fix2437 (HB-982 addendum 264): one legacy layer under
+// the definitive-field judgement — input, array and entry
+// layers take the legacy-interactive-invalid verdict an
+// error-only layer already earns; the content layer
+// itself takes invalid-content in convertLegacyInteractive.
+const rejectDefinitiveLegacyLayer = (value: unknown, what: string): void => {
+	if (hasDefinitiveFailureFields(value)) {
+		fail('legacy-interactive-invalid', `${what} carrying definitive failure fields cannot be converted`, { what })
+	}
+}
+
 /**
  * Context facets ride the conversion unchanged: a converted card
  * keeps its mentions and quote. groupStatus / spoiler ride along
@@ -1166,14 +1328,17 @@ const copyLegacyContext = (source: Record<string, unknown>, target: Record<strin
 }
 
 const convertButtons = (input: ButtonsInput): InteractiveInput => {
+	rejectDefinitiveLegacyLayer(input, 'buttons')
 	const record = input as unknown as Record<string, unknown>
 	const contentText = reqLegacyText(record['contentText'], 'buttons.contentText')
 	const buttonsRaw = record['buttons']
+	rejectDefinitiveLegacyLayer(buttonsRaw, 'buttons.buttons')
 	if (!isArrayValue(buttonsRaw) || buttonsRaw.length === 0) {
 		fail('legacy-interactive-invalid', 'buttons.buttons must be a non-empty array', { what: 'buttons.buttons' })
 	}
 
 	const buttons: InteractiveButtonInput[] = boundedSnapshot(buttonsRaw as unknown[], MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'buttons.buttons').map((entry, index) => {
+		rejectDefinitiveLegacyLayer(entry, `buttons.buttons[${index}]`)
 		const button = reqLegacyRecord(entry, `buttons.buttons[${index}]`)
 		const displayText = reqLegacyText(button['displayText'], `buttons.buttons[${index}].displayText`)
 		const buttonId = reqLegacyIdText(button['buttonId'], `buttons.buttons[${index}].buttonId`)
@@ -1190,10 +1355,12 @@ const convertButtons = (input: ButtonsInput): InteractiveInput => {
 }
 
 const convertList = (input: ListInput): InteractiveInput => {
+	rejectDefinitiveLegacyLayer(input, 'list')
 	const record = input as unknown as Record<string, unknown>
 	const title = reqLegacyText(record['title'], 'list.title')
 	const buttonText = reqLegacyText(record['buttonText'], 'list.buttonText')
 	const sectionsRaw = record['sections']
+	rejectDefinitiveLegacyLayer(sectionsRaw, 'list.sections')
 	if (!isArrayValue(sectionsRaw) || sectionsRaw.length === 0) {
 		fail('legacy-interactive-invalid', 'list.sections must be a non-empty array', { what: 'list.sections' })
 	}
@@ -1203,8 +1370,10 @@ const convertList = (input: ListInput): InteractiveInput => {
 	// (4.096 rows) build a 247 KB card whole.
 	let totalRows = 0
 	const sections = boundedSnapshot(sectionsRaw as unknown[], MAX_FLOW_BUTTONS, 'legacy-interactive-invalid', 'list.sections').map((sectionEntry, sectionIndex) => {
+		rejectDefinitiveLegacyLayer(sectionEntry, `list.sections[${sectionIndex}]`)
 		const section = reqLegacyRecord(sectionEntry, `list.sections[${sectionIndex}]`)
 		const rowsRaw = section['rows']
+		rejectDefinitiveLegacyLayer(rowsRaw, `list.sections[${sectionIndex}].rows`)
 		if (!isArrayValue(rowsRaw) || rowsRaw.length === 0) {
 			fail('legacy-interactive-invalid', `list.sections[${sectionIndex}].rows must be a non-empty array`, {
 				what: `list.sections[${sectionIndex}].rows`
@@ -1220,6 +1389,7 @@ const convertList = (input: ListInput): InteractiveInput => {
 		}
 
 		const rows = rowsSnapshot.map((rowEntry, rowIndex) => {
+			rejectDefinitiveLegacyLayer(rowEntry, `list.sections[${sectionIndex}].rows[${rowIndex}]`)
 			const row = reqLegacyRecord(rowEntry, `list.sections[${sectionIndex}].rows[${rowIndex}]`)
 			const rowTitle = reqLegacyText(row['title'], `list.sections[${sectionIndex}].rows[${rowIndex}].title`)
 			const rowId = reqLegacyIdText(row['rowId'], `list.sections[${sectionIndex}].rows[${rowIndex}].rowId`)
@@ -1366,6 +1536,10 @@ export interface NativeFlowButtonCheck {
  * 'content/*' rejection.
  */
 export const checkNativeFlowButtons = (buttons: unknown): NativeFlowButtonCheck => {
+	if (hasDefinitiveFailureFields(buttons)) {
+		fail('native-flow-invalid-button', 'a native-flow button list carrying definitive failure fields cannot be checked', {})
+	}
+
 	if (!isArrayValue(buttons) || buttons.length === 0) {
 		fail('native-flow-invalid-button', 'a native-flow button list must be a non-empty array', {})
 	}
@@ -1383,6 +1557,10 @@ export const checkNativeFlowButtons = (buttons: unknown): NativeFlowButtonCheck 
 	const names: string[] = []
 	const counts = new Map<string, number>()
 	for (const [index, raw] of snapshot.entries()) {
+		if (hasDefinitiveFailureFields(raw)) {
+			fail('native-flow-invalid-button', `buttons[${index}] carrying definitive failure fields cannot be checked`, { index })
+		}
+
 		const button = reqRecord(raw, 'native-flow-invalid-button', `buttons[${index}]`)
 		const name = reqText(button['name'], 'native-flow-invalid-button', `buttons[${index}].name`)
 		if (!NATIVE_FLOW_BUTTON_NAMES_INTERNAL.has(name)) {
@@ -1422,6 +1600,16 @@ export const checkNativeFlowButtons = (buttons: unknown): NativeFlowButtonCheck 
  */
 export const convertLegacyInteractive = (content: ContentInput): ContentInput => {
 	const kind = contentKindOf(content)
+	// fix2437: legacy content carrying definitive failure
+	// fields is a content read marked failed — converting
+	// it shipped a card the caller declared unread. The
+	// content layer takes the invalid-content verdict an
+	// error-only content already earns; non-legacy kinds
+	// keep passing through untouched below.
+	if ((kind === 'buttons' || kind === 'list') && hasDefinitiveFailureFields(content)) {
+		fail('invalid-content', 'legacy interactive content carrying definitive failure fields cannot be converted')
+	}
+
 	if (kind === 'buttons') {
 		return { interactive: convertButtons((content as { buttons: ButtonsInput }).buttons) }
 	}

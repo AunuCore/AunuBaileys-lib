@@ -55,11 +55,45 @@ const isRefusedAck = (ack) => {
         return true;
     }
 };
+// fix2433/fix2434 (HB-982 addendum 263, HB-975 addendum
+// 119): the same definitive-field judgement isRefusedAck
+// applies to acks, over lawful material — a spec layer, a
+// sender or a send slot carrying acknowledged:false or a
+// present, non-empty error states its own failure, so the
+// material beside it must not build or send as success.
+// Unlike the ack judgement, an array is lawful material
+// here, so only the fields judge; a callable carrier is
+// judged like any other material, and a throwing accessor
+// is unreadable, hence refused.
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('rich-menu-invalid-spec', `${what} must be an object`, { what });
     }
     return value;
+};
+// fix2433: one spec layer under the definitive-field
+// judgement — every layer takes the invalid-spec verdict
+// an error-only layer already earns.
+const rejectDefinitiveSpecLayer = (value, what) => {
+    if (hasDefinitiveFailureFields(value)) {
+        fail('rich-menu-invalid-spec', `${what} carrying definitive failure fields cannot be built`, { what });
+    }
 };
 const reqText = (value, what) => {
     // HB-1018 addendum 41: blank text names nothing, and the
@@ -158,11 +192,13 @@ const reqUrl = (value, what) => {
 // ---- compile -------------------------------------------------------------------------
 /** Validates the whole spec and compiles it into the interactive card shape. */
 export const buildRichMenu = (specInput) => {
+    rejectDefinitiveSpecLayer(specInput, 'spec');
     const spec = reqRecord(specInput, 'spec');
     const deferred = [];
     const interactive = {};
     const headerRaw = spec['header'];
     if (headerRaw !== undefined) {
+        rejectDefinitiveSpecLayer(headerRaw, 'header');
         const header = reqRecord(headerRaw, 'header');
         const disclaimer = header['disclaimer'];
         if (disclaimer !== undefined && typeof disclaimer !== 'boolean') {
@@ -182,9 +218,11 @@ export const buildRichMenu = (specInput) => {
             deferred.push({ index: -1, kind: 'headerImage', reason: DEFERRED_REASON });
         }
     }
+    rejectDefinitiveSpecLayer(spec['body'], 'body');
     const body = reqRecord(spec['body'], 'body');
     interactive.bodyText = reqText(body['title'], 'body.title');
     const buttonsRaw = body['buttons'];
+    rejectDefinitiveSpecLayer(buttonsRaw, 'body.buttons');
     if (!Array.isArray(buttonsRaw) || buttonsRaw.length === 0) {
         fail('rich-menu-invalid-spec', `body.buttons must be an array of 1..${MAX_RICH_MENU_BUTTONS} strings`, { what: 'body.buttons' });
     }
@@ -204,6 +242,7 @@ export const buildRichMenu = (specInput) => {
     });
     const footerRaw = spec['footer'];
     if (footerRaw !== undefined) {
+        rejectDefinitiveSpecLayer(footerRaw, 'footer');
         const footer = reqRecord(footerRaw, 'footer');
         interactive.footerText = reqText(footer['text'], 'footer.text');
         reqUrl(footer['url'], 'footer.url');
@@ -213,6 +252,7 @@ export const buildRichMenu = (specInput) => {
     }
     const cardsRaw = spec['cards'];
     if (cardsRaw !== undefined) {
+        rejectDefinitiveSpecLayer(cardsRaw, 'cards');
         if (!Array.isArray(cardsRaw)) {
             fail('rich-menu-invalid-spec', `cards must be an array of at most ${MAX_RICH_MENU_CARDS} card records`, { what: 'cards' });
         }
@@ -227,6 +267,7 @@ export const buildRichMenu = (specInput) => {
         // is validated as a record and reported deferred with its
         // index — accepted-then-ignored would be a silent drop.
         cardsSnapshot.forEach((entry, index) => {
+            rejectDefinitiveSpecLayer(entry, `cards[${index}]`);
             reqRecord(entry, `cards[${index}]`);
             deferred.push({ index, kind: 'carouselCard', reason: DEFERRED_REASON });
         });
@@ -299,6 +340,13 @@ export class RichMenuBuilder {
         if (typeof send !== 'function') {
             return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port that has no send() method');
         }
+        // fix2434: a sender or send slot carrying definitive
+        // failure fields is a foundation declared failed —
+        // refused before anything is built or sent, with the
+        // invalid-sender verdict an error-only sender earns.
+        if (hasDefinitiveFailureFields(this.sender) || hasDefinitiveFailureFields(send)) {
+            return fail('rich-menu-invalid-sender', 'this rich menu builder was created with a sender port carrying definitive failure fields');
+        }
         const built = this.build();
         const ack = await send.call(this.sender, jid, built.content);
         // HB-676 addendum 201 (fix1964): the builder send arm
@@ -336,6 +384,11 @@ export const sendRichMenu = async (sender, jid, spec) => {
     }
     if (typeof send !== 'function') {
         fail('rich-menu-invalid-sender', 'sendRichMenu requires a sender port with a send() method');
+    }
+    // fix2434: the same definitive-field judgement on the
+    // one-call surface, before the menu is built or sent.
+    if (hasDefinitiveFailureFields(sender) || hasDefinitiveFailureFields(send)) {
+        fail('rich-menu-invalid-sender', 'sendRichMenu sender port carrying definitive failure fields cannot be used');
     }
     const built = buildRichMenu(spec);
     reqSendTarget(jid);

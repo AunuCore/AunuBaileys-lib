@@ -207,9 +207,46 @@ const discardBody = async (response: WaVersionFetchResponse, timeoutMs: number):
 }
 
 const readBodyCapped = async (response: WaVersionFetchResponse, timeoutMs: number): Promise<string | undefined> => {
+	// fix2441 (HB-872 addendum 11): every nested layer of
+	// the fetch answer — body, getReader, reader, read,
+	// chunk, chunk value, text — carrying a definitive
+	// refusal field is a body read marked failed, so the
+	// lawful version bytes beside it state nothing and
+	// the bundled floor stands, exactly as for an
+	// error-only response. Slots are pinned from one read
+	// so the judged callable is the one invoked.
 	const body = response.body
-	if (body && typeof body.getReader === 'function') {
-		const reader = body.getReader()
+	if (hasDefinitiveRefusalFields(body)) {
+		return undefined
+	}
+
+	let getReader: (() => WaVersionFetchReader) | undefined
+	try {
+		getReader = body?.getReader
+	} catch {
+		return undefined
+	}
+
+	if (body && typeof getReader === 'function') {
+		if (hasDefinitiveRefusalFields(getReader)) {
+			return undefined
+		}
+
+		const reader = getReader.call(body)
+		if (hasDefinitiveRefusalFields(reader)) {
+			return undefined
+		}
+
+		let read: WaVersionFetchReader['read']
+		try {
+			read = reader.read
+		} catch {
+			return undefined
+		}
+
+		if (typeof read !== 'function' || hasDefinitiveRefusalFields(read)) {
+			return undefined
+		}
 		// HB-1012 addendum 1: the whole read phase rides the same
 		// bound; on timeout the reader is cancelled best-effort
 		// (never awaited — a cancel that itself stalls must not
@@ -240,7 +277,14 @@ const readBodyCapped = async (response: WaVersionFetchResponse, timeoutMs: numbe
 						return undefined
 					}
 
-					const chunk = await adoptThenable(reader.read())
+					const chunk = await adoptThenable(read.call(reader))
+					// fix2441: a chunk carrying definitive
+					// refusal fields ends the read as
+					// unreadable, done or not.
+					if (hasDefinitiveRefusalFields(chunk)) {
+						return undefined
+					}
+
 					// HB-729 addendum 9: only a literal true ends
 					// the body — a truthy non-boolean done (the
 					// string 'false') truncated the read at the
@@ -250,6 +294,10 @@ const readBodyCapped = async (response: WaVersionFetchResponse, timeoutMs: numbe
 					}
 
 					const value = chunk.value
+					if (hasDefinitiveRefusalFields(value)) {
+						return undefined
+					}
+
 					if (!isByteArray(value) || intrinsicByteLength(value) < 0) {
 						return undefined
 					}
@@ -298,7 +346,18 @@ const readBodyCapped = async (response: WaVersionFetchResponse, timeoutMs: numbe
 		return bodyText
 	}
 
-	const text = await raceBodyBound(response.text(), timeoutMs)
+	let textSlot: WaVersionFetchResponse['text']
+	try {
+		textSlot = response.text
+	} catch {
+		return undefined
+	}
+
+	if (typeof textSlot !== 'function' || hasDefinitiveRefusalFields(textSlot)) {
+		return undefined
+	}
+
+	const text = await raceBodyBound(textSlot.call(response), timeoutMs)
 	if (typeof text !== 'string') {
 		return undefined
 	}
@@ -693,6 +752,13 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
 
 	if (fetchImplOption !== undefined && !fetchImplLive) {
 		throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`)
+	}
+
+	// fix2381 (HB-872 addendum 9): a lawful fetchImpl carrying
+	// a definitive field is a foundation declared failed — it
+	// must not be bound and used to read the version.
+	if (fetchImplOption !== undefined && hasDefinitiveRefusalFields(fetchImplOption)) {
+		throw new SessionError('bad-version-options', 'fetchImpl carries a definitive refusal field')
 	}
 
 	if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {

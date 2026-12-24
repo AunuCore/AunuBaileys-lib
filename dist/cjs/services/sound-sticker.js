@@ -130,7 +130,12 @@ const isRecord = (value) => {
 // errors envelope beside error.
 const hasDefinitiveRefusal = (value) => {
     try {
-        if (value === null || typeof value !== 'object') {
+        // fix2400 (HB-957 addendum 25) + fix2401 (HB-975
+        // addendum 118): a port function is a record for
+        // this judgement too — an upload or send function
+        // carrying the field states its own failure exactly
+        // as a descriptor does.
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
             return false;
         }
         const record = value;
@@ -320,7 +325,12 @@ const resolveSoundStickerOptions = (input) => {
     }
     const mentions = read('mentions');
     if (mentions !== undefined) {
-        if (!isArrayValue(mentions)) {
+        // fix2400 (HB-957 addendum 25): a mentions list
+        // carrying a definitive refusal field states its
+        // own failure — its lawful JIDs must not ride
+        // into the proto, the invalid-request verdict an
+        // error-only list already earns.
+        if (!isArrayValue(mentions) || hasDefinitiveRefusal(mentions)) {
             return invalid('stickerAudio.mentions must be an array of JID strings');
         }
         let mentionLength;
@@ -444,6 +454,13 @@ const sanitizeAllowedUploadHosts = (value) => {
     // sticker surface — a lying iterator walked 200 hosts past
     // the pre-read length cap, and 65 copies of one host were
     // refused although the list names one.
+    // fix2400 (HB-957 addendum 25): an allowedUploadHosts
+    // list carrying a definitive refusal field states its
+    // own failure — its lawful hosts must not widen the
+    // upload allowlist, as on the plain sticker surface.
+    if (hasDefinitiveRefusal(hostList)) {
+        return invalid('sound sticker uploadOptions.allowedUploadHosts carried a definitive refusal');
+    }
     let pinnedLength;
     try {
         pinnedLength = hostList.length;
@@ -730,7 +747,12 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes, med
  * exactly what the sender path will deliver.
  */
 const buildSoundSticker = async (upload, stickerInput, audioInput, optionsInput, uploadOptions) => {
-    if (typeof upload !== 'function' || !isLiveCallable(upload)) {
+    // fix2400 (HB-957 addendum 25): an upload port
+    // carrying a definitive refusal field states its own
+    // failure — nothing uploads through it, the
+    // sound-sticker-no-upload verdict an error-only port
+    // already earns.
+    if (typeof upload !== 'function' || !isLiveCallable(upload) || hasDefinitiveRefusal(upload)) {
         return fail('sound-sticker-no-upload', 'buildSoundSticker requires an upload port function');
     }
     const options = resolveSoundStickerOptions(optionsInput);
@@ -1020,7 +1042,12 @@ const sendSoundSticker = async (sender, jidInput, stickerInput, audioInput, uplo
     catch {
         send = undefined;
     }
-    if (typeof send !== 'function' || !isLiveCallable(send)) {
+    // fix2401 (HB-975 addendum 118): a sender record or
+    // its send function carrying a definitive refusal
+    // field states its own failure — refused before any
+    // upload lands, the sound-sticker-no-sender verdict
+    // an error-only sender already earns.
+    if (typeof send !== 'function' || !isLiveCallable(send) || hasDefinitiveRefusal(sender) || hasDefinitiveRefusal(send)) {
         return fail('sound-sticker-no-sender', 'sendSoundSticker requires a sender port with a send() method');
     }
     if (typeof jidInput !== 'string' || jidInput.length === 0 || CONTROL_OR_SPACE.test(jidInput)) {

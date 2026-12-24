@@ -52,6 +52,22 @@ const hasDefinitiveRefusalFields = (value: unknown): boolean => {
 }
 
 /**
+ * fix2386 (HB-625 addendum 41): the fail callback is itself
+ * a judged carrier at every consistency guard below — a
+ * lawful callback beside a definitive field was accepted
+ * and invoked on the failure path, and an error-only
+ * callback escaped as a raw TypeError. The tainted callback
+ * must not run the guard or report its verdict, so the
+ * refusal is the structured invalid-record verdict itself,
+ * raised before the guard reads anything else.
+ */
+const assertFailCallbackNotDefinitive = (fail: (reason: string) => never): void => {
+	if (hasDefinitiveRefusalFields(fail)) {
+		throw new SignalError('invalid-record', 'a consistency fail callback carries a definitive refusal')
+	}
+}
+
+/**
  * The view's real byte length, immune to own-property shadowing.
  * HB-1004 addendum 146: the intrinsic getter throws a raw
  * TypeError on a Proxy-wrapped view (incompatible receiver);
@@ -153,6 +169,12 @@ const LOW_ORDER_VERDICT_CACHE_MAX = 8192
 const lowOrderVerdictCache = new Map<string, boolean>()
 
 export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
+	// fix2382 (HB-609 addendum 168): this predicate's refusal
+	// verdict is true, like isZeroOrErasedFillBytes below —
+	// definitive bytes answer true explicitly, not only via
+	// the measure below throwing into the catch. A non-bytes
+	// error-only value keeps its true through that catch.
+	if (uCoordinate instanceof Uint8Array && hasDefinitiveRefusalFields(uCoordinate)) return true
 	try {
 		if (intrinsicByteLength(uCoordinate) !== 32) return true
 		// HB-1004 addenda 263/271: judge an intrinsic copy.
@@ -278,7 +300,14 @@ export const isZeroOrErasedFillBytes = (bytes: Uint8Array): boolean => {
  * boundary (addendum 70) so every boundary refuses the
  * same family.
  */
-export const isPubliclyDerivablePrivateKey = (privateKey: Uint8Array): boolean => isPubliclyDerivableX25519PrivateKey(privateKey)
+export const isPubliclyDerivablePrivateKey = (privateKey: Uint8Array): boolean =>
+	// fix2382 (HB-609 addendum 168): definitive private bytes
+	// answer true, the refusal verdict every caller acts on,
+	// instead of laundering declared-failed material into an
+	// accepted false. A non-bytes error-only value keeps its
+	// false: shape guards judge it elsewhere.
+	(privateKey instanceof Uint8Array && hasDefinitiveRefusalFields(privateKey)) ||
+	isPubliclyDerivableX25519PrivateKey(privateKey)
 
 export interface StoredIdentityKeyPair {
 	publicKey: Uint8Array
@@ -762,6 +791,7 @@ export const assertSenderKeyStateConsistent = (
 	state: SenderKeyState,
 	fail: (reason: string) => never
 ): void => {
+	assertFailCallbackNotDefinitive(fail)
 	// fix2330 (HB-695 addendum 24): the state record, its
 	// chainKey and signingPrivateKey bytes, and the
 	// skippedMessageKeys array are judged here at the save
@@ -781,6 +811,31 @@ export const assertSenderKeyStateConsistent = (
 	if (hasDefinitiveRefusalFields(state.skippedMessageKeys)) {
 		fail('skippedMessageKeys carries a definitive refusal')
 	}
+	// fix2383 (HB-695 addendum 25): the nested arms fix2330
+	// left unjudged — signingPublicKey and distributionMessage
+	// bytes beside a definitive field were accepted here (the
+	// public key only failed incidentally when a private half
+	// forced the pair proof), as were a definitive skipped
+	// entry and its messageKey bytes.
+	if (hasDefinitiveRefusalFields(state.signingPublicKey)) {
+		fail('signingPublicKey carries a definitive refusal')
+	}
+	if (state.distributionMessage !== undefined && hasDefinitiveRefusalFields(state.distributionMessage)) {
+		fail('distributionMessage carries a definitive refusal')
+	}
+	// fix2384 (HB-627 addendum 42): a definitive evicted-ranges
+	// array or entry is judged here by name — it previously
+	// failed only as a watermark-coherence mismatch, so the
+	// replay-vs-evicted classification rested on ranges the
+	// record itself declared failed to read.
+	if (
+		state.skippedEvictedRanges !== undefined &&
+		(hasDefinitiveRefusalFields(state.skippedEvictedRanges) ||
+			(Array.isArray(state.skippedEvictedRanges) &&
+				state.skippedEvictedRanges.some((range) => hasDefinitiveRefusalFields(range))))
+	) {
+		fail('skippedEvictedRanges carries a definitive refusal')
+	}
 	// HB-627 addendum 11: the list is oldest-first by
 	// contract (SenderKeyState documents it, every eviction
 	// takes the front). An unsorted list made shift()
@@ -798,6 +853,12 @@ export const assertSenderKeyStateConsistent = (
 
 	let previousSkippedIteration = -1
 	for (const entry of state.skippedMessageKeys) {
+		// fix2383 (HB-695 addendum 25): the entry record and
+		// its messageKey bytes are judged before the fill
+		// verdict below can answer for them.
+		if (hasDefinitiveRefusalFields(entry) || hasDefinitiveRefusalFields(entry.messageKey)) {
+			fail('a skipped message key entry carries a definitive refusal')
+		}
 		// HB-974 addendum 66: a skipped slot IS the message
 		// key — an all-zero slot decrypts under keys derived
 		// from a public constant, so a forged body with a
@@ -1140,6 +1201,7 @@ export const assertKeyPairConsistent = (
 	fail: (reason: string) => never,
 	what: string
 ): void => {
+	assertFailCallbackNotDefinitive(fail)
 	if (!isKeyPairConsistent(publicKey, privateKey)) {
 		fail(`${what} private key is not the pair of its public key`)
 	}
@@ -1160,6 +1222,7 @@ export const assertSignedPreKeySignatureConsistent = (
 	identityPublicKey: Uint8Array | undefined,
 	fail: (reason: string) => never
 ): void => {
+	assertFailCallbackNotDefinitive(fail)
 	// fix2329 (HB-625 addendum 35): definitive bytes on any
 	// arm fail here, before the no-identity early return —
 	// material declared failed is not left for a later load
@@ -1210,6 +1273,7 @@ export const assertSerializedSessionConsistent = (
 	parsed: unknown,
 	fail: (reason: string) => never
 ): void => {
+	assertFailCallbackNotDefinitive(fail)
 	const isRecord = (value: unknown): value is Record<string, unknown> =>
 		typeof value === 'object' && value !== null && !Array.isArray(value)
 	const rec = (value: unknown, reason: string): Record<string, unknown> => {
@@ -1278,6 +1342,39 @@ export const assertSerializedSessionConsistent = (
 	for (const entryValue of Object.values(envelopeSessions)) {
 		if (hasDefinitiveRefusalFields(entryValue)) {
 			fail('a session entry carries a definitive refusal')
+		}
+		// fix2385 (HB-1015 addendum 137): the nested records
+		// fix2332 left unjudged — indexInfo, currentRatchet,
+		// its ephemeralKeyPair, pendingPreKey, each chain
+		// entry and its chainKey record — are judged on the
+		// parsed map too, before deserialisation drops the
+		// foreign field and the record saves as lawful. An
+		// unreadable nested shape keeps the deserialisation
+		// verdict below, not a definitive one.
+		let nestedDefinitive = false
+		try {
+			if (isRecord(entryValue)) {
+				const ratchet = entryValue['currentRatchet']
+				const nested: unknown[] = [
+					entryValue['indexInfo'],
+					ratchet,
+					isRecord(ratchet) ? ratchet['ephemeralKeyPair'] : undefined,
+					entryValue['pendingPreKey']
+				]
+				const chains = entryValue['_chains']
+				if (isRecord(chains)) {
+					for (const chain of Object.values(chains)) {
+						nested.push(chain)
+						if (isRecord(chain)) nested.push(chain['chainKey'])
+					}
+				}
+				nestedDefinitive = nested.some((value) => hasDefinitiveRefusalFields(value))
+			}
+		} catch {
+			fail('a session record is not a usable session record')
+		}
+		if (nestedDefinitive) {
+			fail('a nested session record carries a definitive refusal')
 		}
 	}
 

@@ -2996,7 +2996,12 @@ export class MediaService {
         // invalid-request verdict.
         const allowedDownloadHosts = new Set(this.customUploadHosts);
         if (request.allowedMediaHosts !== undefined) {
-            if (!isArrayValue(request.allowedMediaHosts)) {
+            // fix2350 (HB-876 addendum 6): a host list carrying
+            // a definitive refusal field states its own
+            // failure — its lawful hostnames must not widen
+            // the download allowlist, the invalid-request
+            // verdict an error-only list already earns.
+            if (!isArrayValue(request.allowedMediaHosts) || hasDefinitiveRefusal(request.allowedMediaHosts)) {
                 throw new KernelError('service/invalid-request', 'downloadMedia allowedMediaHosts must be an array of at most 64 hostnames', {});
             }
             try {

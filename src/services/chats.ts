@@ -2949,6 +2949,25 @@ export class TcTokenManager {
 	}
 
 	private async storeFromResultForms(result: BinaryNode, forms: readonly string[]): Promise<boolean> {
+		// fix2398 (HB-1069 addendum 31): the result node
+		// itself, or the content array it carries, bearing
+		// a definitive refusal field stated no token was
+		// issued, however lawful the containers under it
+		// read (fix2182 judged those inner levels) —
+		// nothing stores, like an unreadable result. An
+		// unreadable content states nothing either way;
+		// the scan below already reads it as no children.
+		let resultContent: unknown
+		try {
+			resultContent = result?.content
+		} catch {
+			resultContent = undefined
+		}
+
+		if (hasDefinitiveRefusalField(result) || hasDefinitiveRefusalField(resultContent)) {
+			return false
+		}
+
 		// HB-609 addendum 152 (fix1759): only the FIRST
 		// <tokens> container was scanned — an empty or junk
 		// first container shadowed the live token in the

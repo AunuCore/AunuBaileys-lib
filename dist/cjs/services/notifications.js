@@ -898,7 +898,27 @@ class NotificationsService {
             // a stanza with no sender. The ack itself is the client
             // core's (HB-1035 addendum 1); see the file header.
             if (isNonBlankId(from) && isNonBlankId(id)) {
-                this.parse(node, from, generation);
+                // fix2399 (HB-657 addendum 17): the stanza
+                // itself, or the content array it carries,
+                // bearing a definitive refusal field stated
+                // the notification never landed, however
+                // lawful its children read (fix2184/fix2338
+                // judged those inner levels) — the stanza is
+                // skipped with no emit or callback, while
+                // the core ack that follows the handlers
+                // still applies. An unreadable content
+                // states nothing either way; the parsers
+                // already read it as no children.
+                let nodeContent;
+                try {
+                    nodeContent = node.content;
+                }
+                catch {
+                    nodeContent = undefined;
+                }
+                if (!hasDefinitiveRefusalField(node) && !hasDefinitiveRefusalField(nodeContent)) {
+                    this.parse(node, from, generation);
+                }
             }
         }
         catch {

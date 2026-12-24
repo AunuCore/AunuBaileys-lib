@@ -117,7 +117,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 // raw escape.
 const hasDefinitiveRefusal = (value: unknown): boolean => {
 	try {
-		if (value === null || typeof value !== 'object') {
+		// fix2346 (HB-631 addendum 38): a port function is a
+		// record for this judgement too — a download,
+		// getMessage, or clock function carrying the field
+		// states its own failure exactly as bytes do.
+		if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
 			return false
 		}
 
@@ -501,11 +505,17 @@ export class ViewOnceDownloader {
 		private readonly download: ViewOnceDownloadPort,
 		options: ViewOnceDownloaderOptions = {}
 	) {
-		if (typeof download !== 'function' || !isLiveCallable(download)) {
+		// fix2346 (HB-631 addendum 38): a download port or
+		// options record carrying a definitive refusal
+		// field states its own failure — lawful wiring
+		// beside it must not construct, the
+		// view-once-invalid-options verdict an error-only
+		// port already earns.
+		if (typeof download !== 'function' || !isLiveCallable(download) || hasDefinitiveRefusal(download)) {
 			fail('view-once-invalid-options', 'ViewOnceDownloader requires a download port function')
 		}
 
-		if (options === null || typeof options !== 'object' || isArrayValue(options)) {
+		if (options === null || typeof options !== 'object' || isArrayValue(options) || hasDefinitiveRefusal(options)) {
 			fail('view-once-invalid-options', 'ViewOnceDownloader options must be an object when supplied')
 		}
 
@@ -539,11 +549,11 @@ export class ViewOnceDownloader {
 			}
 		}
 
-		if (!recentStoreUsable) {
+		if (!recentStoreUsable || hasDefinitiveRefusal(recentMessages)) {
 			fail('view-once-invalid-options', 'ViewOnceDownloader recentMessages must be a RecentMessageStore when supplied')
 		}
 
-		if (getMessage !== undefined && (typeof getMessage !== 'function' || !isLiveCallable(getMessage))) {
+		if (getMessage !== undefined && (typeof getMessage !== 'function' || !isLiveCallable(getMessage) || hasDefinitiveRefusal(getMessage))) {
 			fail('view-once-invalid-options', 'ViewOnceDownloader getMessage must be a function when supplied')
 		}
 
@@ -983,6 +993,22 @@ export class ViewOnceDownloader {
 			(!quotedContent || typeof quotedContent !== 'object' || isArrayValue(quotedContent))
 		) {
 			fail('view-once-invalid-input', 'downloadViewOnce requires the quoted message, when supplied, to be a stored message')
+		}
+
+		// fix2407 (HB-909 addendum 11): a message record,
+		// its content, or the quoted record/content
+		// carrying a definitive refusal field states its
+		// own failure — the direct download takes the
+		// judgement the credential predicate already took
+		// (fix2189), refused up front with the invalid-input
+		// verdict an error-only record earns, before the
+		// copy is remembered or any branch downloads.
+		if (
+			hasDefinitiveRefusal(message) ||
+			hasDefinitiveRefusal(messageContent) ||
+			(quoted !== undefined && (hasDefinitiveRefusal(quoted) || hasDefinitiveRefusal(quotedContent)))
+		) {
+			fail('view-once-invalid-input', 'downloadViewOnce requires a stored message carrying no definitive refusal')
 		}
 
 		// HB-1004 addendum 179: pin each identity once at the
@@ -2258,7 +2284,7 @@ export class RecentMessageStore {
 	private generation = 0
 
 	constructor(options: RecentMessageStoreOptions = {}) {
-		if (options === null || typeof options !== 'object' || isArrayValue(options)) {
+		if (options === null || typeof options !== 'object' || isArrayValue(options) || hasDefinitiveRefusal(options)) {
 			fail('recent-store-invalid-options', 'RecentMessageStore options must be an object when supplied')
 		}
 
@@ -2298,7 +2324,7 @@ export class RecentMessageStore {
 		// the construction verdict takes the liveness
 		// probe; a live clock that throws or leaves the
 		// epoch domain keeps the clockNow call-site verdict.
-		if (nowInput !== undefined && (typeof nowInput !== 'function' || !isLiveCallable(nowInput))) {
+		if (nowInput !== undefined && (typeof nowInput !== 'function' || !isLiveCallable(nowInput) || hasDefinitiveRefusal(nowInput))) {
 			fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied')
 		}
 

@@ -453,14 +453,29 @@ const unwrapForwardContent = (content: ContentInput): ContentInput | undefined =
 }
 
 export const buildMemberLabelMetaNode = (content: ContentInput): BinaryNode | undefined => {
+	// fix2439 (HB-1052 addendum 4): content carrying
+	// definitive failure fields is a content read marked
+	// failed — building its member-tag meta fanned out a
+	// label the caller declared unread. It takes the same
+	// no-meta answer an error-only content earns, at the
+	// outer, unwrapped and memberLabel layers alike.
+	if (hasDefinitiveFailureFields(content)) {
+		return undefined
+	}
+
 	const unwrapped = unwrapForwardContent(content)
-	if (unwrapped === undefined || effectiveContentKindOf(unwrapped) !== 'memberLabel') {
+	if (unwrapped === undefined || hasDefinitiveFailureFields(unwrapped) || effectiveContentKindOf(unwrapped) !== 'memberLabel') {
 		return undefined
 	}
 
 	let label: unknown
 	try {
-		label = ((unwrapped as Record<string, unknown>)['memberLabel'] as Record<string, unknown> | undefined)?.['label']
+		const memberLabel = (unwrapped as Record<string, unknown>)['memberLabel']
+		if (hasDefinitiveFailureFields(memberLabel)) {
+			return undefined
+		}
+
+		label = (memberLabel as Record<string, unknown> | undefined)?.['label']
 	} catch {
 		return undefined
 	}
@@ -534,6 +549,15 @@ const canonicalMentionSegment = (segment: string): string | undefined => {
 }
 
 export const buildStatusMentionedUsersNode = (mentions: readonly string[]): BinaryNode => {
+	// fix2366 (HB-1082 addendum 10): a mentions array carrying
+	// the definitive failure fields is a mentions read marked
+	// failed — building the meta from it named targets the
+	// caller declared unread. It takes the same
+	// invalid-status-mention verdict as a malformed array.
+	if (hasDefinitiveFailureFields(mentions)) {
+		throw new KernelError('content/invalid-status-mention', 'a status mentions array carrying definitive failure fields cannot be built', {})
+	}
+
 	if (!isArrayValue(mentions) || mentions.length === 0 || mentions.length > 256) {
 		throw new KernelError('content/invalid-status-mention', 'a status mention needs 1..256 mentioned addresses', {})
 	}
@@ -579,10 +603,13 @@ export const buildStatusMentionedUsersNode = (mentions: readonly string[]): Bina
  * acknowledged false, or a non-empty error — beside its
  * material (fix2203). Local copy of the messages-service
  * judgement: this builder must not import that service.
- * A throwing accessor is a failure verdict.
+ * A throwing accessor is a failure verdict. fix2440
+ * (HB-1004 addendum 403): a callable carrier (an identity
+ * lookup, a refresh or clock slot) is judged like any
+ * other material.
  */
 const hasDefinitiveFailureFields = (value: unknown): boolean => {
-	if (value === null || typeof value !== 'object') {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
 		return false
 	}
 
@@ -642,6 +669,15 @@ export const buildOutgoing = (content: ContentInput, options: BuildOutgoingOptio
 		throw new KernelError('content/invalid-options', 'buildOutgoing options must be an object when supplied', {
 			received: options === null ? 'null' : isArrayValue(options) ? 'array' : typeof options
 		})
+	}
+
+	// fix2365 (HB-502 addendum 2): options carrying the
+	// definitive failure fields are an options read marked
+	// failed — building under them shipped a message whose
+	// build options the caller declared unread. They take
+	// the same invalid-options verdict as malformed options.
+	if (hasDefinitiveFailureFields(options)) {
+		throw new KernelError('content/invalid-options', 'buildOutgoing options carrying definitive failure fields cannot be used', {})
 	}
 
 	// Snapshot every option exactly once (HB-1004 addendum 28 /
@@ -847,6 +883,20 @@ export const relayOutgoing = (existingProtoBytes: Uint8Array, options: BuildOutg
 		})
 	}
 
+	// fix2365 (HB-502 addendum 2): the relay judgement mirrors
+	// the builder's — definitive options refuse
+	// invalid-options, and definitive proto bytes refuse the
+	// parser's empty-message verdict an error-only value
+	// already earns, instead of relaying material the caller
+	// declared unread.
+	if (hasDefinitiveFailureFields(options)) {
+		throw new KernelError('content/invalid-options', 'relayOutgoing options carrying definitive failure fields cannot be used', {})
+	}
+
+	if (hasDefinitiveFailureFields(existingProtoBytes)) {
+		throw new KernelError('content/empty-message', 'message proto bytes carrying definitive failure fields cannot be relayed', {})
+	}
+
 	const parsed = parseMessageProto(existingProtoBytes)
 	const merged: BuildOutgoingOptions = {}
 	let secret: BuildOutgoingOptions['messageSecret']
@@ -1003,6 +1053,15 @@ export const withMediaSpoiler = (content: ContentInput): ContentInput => {
 		throw new KernelError('content/not-media', `the spoiler flag applies to media content only, not "${kind}"`, { kind })
 	}
 
+	// fix2439: media content carrying definitive failure
+	// fields is a content read marked failed — marking it
+	// spoiler copied the definitive field into the marked
+	// value. The invalid-content verdict an error-only
+	// content earns, at the content and inner layers.
+	if (hasDefinitiveFailureFields(content)) {
+		throw new KernelError('content/invalid-content', 'media content carrying definitive failure fields cannot be marked spoiler', { kind })
+	}
+
 	// HB-1004 addendum 152: the inner read is guarded — a
 	// throwing slot getter escaped raw instead of a structured
 	// content verdict.
@@ -1011,6 +1070,10 @@ export const withMediaSpoiler = (content: ContentInput): ContentInput => {
 		inner = (content as Record<string, unknown>)[kind] as Record<string, unknown>
 	} catch {
 		throw new KernelError('content/invalid-content', `the spoiler flag needs a readable "${kind}" media value`, { kind })
+	}
+
+	if (hasDefinitiveFailureFields(inner)) {
+		throw new KernelError('content/invalid-content', `the "${kind}" media value carrying definitive failure fields cannot be marked spoiler`, { kind })
 	}
 
 	// HB-1004 addendum 198: the spread itself is guarded —
@@ -1069,6 +1132,15 @@ export const mediaSpoilerOf = (content: ContentInput): boolean => {
  */
 export const withGroupStatus = (content: ContentInput): ContentInput => {
 	const kind = contentKindOf(content)
+	// fix2439: content carrying definitive failure fields
+	// is a content read marked failed — marking it a group
+	// status copied the definitive field into the marked
+	// value. The invalid-group-status verdict of this
+	// surface, at the content and inner layers.
+	if (hasDefinitiveFailureFields(content)) {
+		throw new KernelError('content/invalid-group-status', 'content carrying definitive failure fields cannot be marked a group status', { kind })
+	}
+
 	if (kind === 'text') {
 		let text: unknown
 		try {
@@ -1091,6 +1163,10 @@ export const withGroupStatus = (content: ContentInput): ContentInput => {
 		inner = (content as Record<string, unknown>)[kind]
 	} catch {
 		throw new KernelError('content/invalid-group-status', `the group status flag needs a readable "${kind}" content value`, { kind })
+	}
+
+	if (hasDefinitiveFailureFields(inner)) {
+		throw new KernelError('content/invalid-group-status', `the "${kind}" content value carrying definitive failure fields cannot be marked a group status`, { kind })
 	}
 
 	if (!isRecord(inner)) {
@@ -1319,6 +1395,16 @@ interface ReconcileOutcome {
 }
 
 const reqIdentity = (identity: IdentityMap): IdentityMap => {
+	// fix2440 (HB-1004 addendum 403): an identity map or
+	// lookup slot carrying definitive failure fields is a
+	// foundation declared failed — reconciling through it
+	// rewrote mentions on a mapping the caller declared
+	// unread. The invalid-identity verdict an error-only
+	// identity already earns.
+	if (hasDefinitiveFailureFields(identity)) {
+		throw new KernelError('content/invalid-identity', 'mention reconciliation identity map carrying definitive failure fields cannot be used')
+	}
+
 	const candidate = identity as unknown as { pnFor?: unknown; lidFor?: unknown }
 	let pnFor: unknown
 	let lidFor: unknown
@@ -1331,6 +1417,10 @@ const reqIdentity = (identity: IdentityMap): IdentityMap => {
 
 	if (typeof identity !== 'object' || identity === null || isArrayValue(identity) || typeof pnFor !== 'function' || typeof lidFor !== 'function') {
 		throw new KernelError('content/invalid-identity', 'mention reconciliation needs an identity map exposing pnFor/lidFor')
+	}
+
+	if (hasDefinitiveFailureFields(pnFor) || hasDefinitiveFailureFields(lidFor)) {
+		throw new KernelError('content/invalid-identity', 'mention reconciliation identity lookup carrying definitive failure fields cannot be used')
 	}
 
 	return identity
@@ -2114,6 +2204,15 @@ export class MentionReconciler {
 
 		if (now !== undefined && (typeof now !== 'function' || !isLivePort(now))) {
 			throw new ConfigError('invalid-mention-reconciler', 'now must be a function when present')
+		}
+
+		// fix2440: a refresh or clock slot carrying
+		// definitive failure fields is a foundation declared
+		// failed — the invalid-mention-reconciler verdict an
+		// error-only options record earns, before either
+		// slot is bound.
+		if (hasDefinitiveFailureFields(refreshGroupParticipants) || hasDefinitiveFailureFields(now)) {
+			throw new ConfigError('invalid-mention-reconciler', 'refreshGroupParticipants/now carrying definitive failure fields cannot be used')
 		}
 
 		// HB-775 addendum 10 (fix1808): bind the host callbacks

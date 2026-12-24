@@ -74,6 +74,34 @@ const isDefinitiveRefusalRecord = (ack) => {
         return false;
     }
 };
+// fix2355/fix2356 (HB-872 addendum 8, HB-975 addendum
+// 113): the same definitive fields riding on lawful
+// material — a version array, a storage port object, a
+// read/write/fetchLatest function — are the same refusal
+// beside the material, and the errors spelling joins the
+// judgement. The empty spellings stay lawful and a
+// throwing definitive-field getter is no-data, exactly
+// this file's ack domain above.
+const hasDefinitiveRefusalFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    if (isDefinitiveRefusalRecord(value)) {
+        return true;
+    }
+    try {
+        const errors = value['errors'];
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== false &&
+            errors !== '' &&
+            errors !== 0 &&
+            !(probeIsArray(errors) === true && errors.length === 0));
+    }
+    catch {
+        return false;
+    }
+};
 // A primitive or array ack is the same definitive refusal
 // false/null already were; only a void or plain-object ack
 // is lawful at the judged sites below.
@@ -151,8 +179,56 @@ const sanitizeVersion = (value, what) => {
         fail('version-invalid', `${what} must be an array of 1..${MAX_VERSION_COMPONENTS} version components`, { what });
     }
     const out = [];
+    // fix2419 (HB-872 addendum 10): a lawful version array
+    // whose iterator method, iterator, next function or
+    // step carried a definitive field was accepted here —
+    // the array itself was judged (fix2355), its carriers
+    // were not. The walk is manual so each carrier judges
+    // before its material is read, under this file's
+    // no-data getter domain; the judged next is pinned.
+    let iterator;
+    let walkFinished = false;
     try {
-        for (const part of value) {
+        const iteratorMethod = value[Symbol.iterator];
+        if (typeof iteratorMethod !== 'function') {
+            fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
+        }
+        if (hasDefinitiveRefusalFields(iteratorMethod)) {
+            fail('version-invalid', `${what} iterator carried a definitive refusal record`, { what });
+        }
+        const acquired = iteratorMethod.call(value);
+        if (acquired === null || (typeof acquired !== 'object' && typeof acquired !== 'function')) {
+            fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
+        }
+        iterator = acquired;
+        if (hasDefinitiveRefusalFields(iterator)) {
+            fail('version-invalid', `${what} iterator carried a definitive refusal record`, { what });
+        }
+        const nextMethod = iterator.next;
+        if (typeof nextMethod !== 'function') {
+            fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
+        }
+        if (hasDefinitiveRefusalFields(nextMethod)) {
+            fail('version-invalid', `${what} iterator next carried a definitive refusal record`, { what });
+        }
+        const judgedNext = nextMethod;
+        for (;;) {
+            const step = judgedNext.call(iterator);
+            if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+                fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
+            }
+            if (hasDefinitiveRefusalFields(step)) {
+                fail('version-invalid', `${what} iterator step carried a definitive refusal record`, { what });
+            }
+            const stepDone = step.done;
+            if (stepDone !== undefined && typeof stepDone !== 'boolean') {
+                fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
+            }
+            if (stepDone === true) {
+                walkFinished = true;
+                break;
+            }
+            const part = step.value;
             // HB-1004 addendum 95: cap during iteration — a Proxy
             // answering a small length with a long iterator passed
             // the length check and materialised whole.
@@ -186,6 +262,22 @@ const sanitizeVersion = (value, what) => {
         }
         fail('version-invalid', `${what} could not be read (an accessor threw)`, { what });
     }
+    finally {
+        // An early exit closes the iterator like the for..of
+        // walk did; the close is guarded and its answer
+        // settled, never replacing the walk's verdict.
+        if (!walkFinished && iterator !== undefined) {
+            try {
+                const close = iterator.return;
+                if (typeof close === 'function') {
+                    (0, thenable_js_1.settleThenable)(close.call(iterator));
+                }
+            }
+            catch {
+                // Cleanup is best-effort; the verdict stands.
+            }
+        }
+    }
     return out;
 };
 const trySanitizeVersion = (value) => {
@@ -196,8 +288,20 @@ const trySanitizeVersion = (value) => {
         return undefined;
     }
 };
+// fix2355 (HB-872 addendum 8): a lawful version array
+// beside a definitive field on the array itself is a
+// refused version, never components to compare — the
+// public helpers judge the carrier like the fetch
+// answer already was (fix2195).
+const assertVersionArrayNotDefinitive = (value, what) => {
+    if (probeIsArray(value) === true && hasDefinitiveRefusalFields(value)) {
+        fail('version-invalid', `${what} carried a definitive refusal record`, { what });
+    }
+};
 /** Lexicographic per-component comparison; missing components count as 0. Returns a negative, zero, or positive number. */
 const compareVersions = (a, b) => {
+    assertVersionArrayNotDefinitive(a, 'left version');
+    assertVersionArrayNotDefinitive(b, 'right version');
     const left = sanitizeVersion(a, 'left version');
     const right = sanitizeVersion(b, 'right version');
     const length = Math.max(left.length, right.length);
@@ -212,6 +316,8 @@ const compareVersions = (a, b) => {
 exports.compareVersions = compareVersions;
 /** The newer of two versions (the first wins ties). */
 const newerVersion = (a, b) => {
+    assertVersionArrayNotDefinitive(a, 'left version');
+    assertVersionArrayNotDefinitive(b, 'right version');
     // HB-1004 add. 32: return the SANITIZED snapshot, never a spread
     // of the caller's array — a getter element that changed between
     // compareVersions' validation read and the spread used to smuggle
@@ -466,6 +572,13 @@ const releaseFileChain = (shared) => {
 const resolveStorage = (options) => {
     const storageOption = hostRead(() => options.storage);
     if (storageOption !== undefined) {
+        // fix2356 (HB-975 addendum 113): a lawful storage
+        // port beside a definitive field is a port declared
+        // failed — it must not become the memory versions
+        // are read through, like an error-only port.
+        if (hasDefinitiveRefusalFields(storageOption)) {
+            fail('version-invalid-options', 'storage carried a definitive refusal record');
+        }
         // HB-802: an injected storage port is shape-validated at
         // construction, exactly like fetchLatest below — a null or
         // method-less port used to pass construction and throw a
@@ -503,6 +616,12 @@ const resolveStorage = (options) => {
         };
         if (!isLiveFunction(read) || !isLiveFunction(write)) {
             fail('version-invalid-options', 'storage must be a port with read/write functions when present');
+        }
+        // fix2356 (HB-975 addendum 113): a lawful read/write
+        // function beside a definitive field is the same
+        // declared-failed port, one level down.
+        if (hasDefinitiveRefusalFields(read) || hasDefinitiveRefusalFields(write)) {
+            fail('version-invalid-options', 'storage read/write carried a definitive refusal record');
         }
         const readFn = read;
         const writeFn = write;
@@ -582,6 +701,13 @@ class VersionStoreImpl {
             }
             if (!live) {
                 fail('version-invalid-options', 'fetchLatest must be a function when present');
+            }
+            // fix2356 (HB-975 addendum 113): a lawful
+            // fetchLatest function beside a definitive field
+            // is a fetch port declared failed, never a port
+            // to resolve through.
+            if (hasDefinitiveRefusalFields(fetchLatest)) {
+                fail('version-invalid-options', 'fetchLatest carried a definitive refusal record');
             }
         }
         // HB-775 addendum 26 (fix1875): fetchLatest binds to

@@ -49,6 +49,35 @@ const isLiveFunction = (value) => {
         return false;
     }
 };
+// fix2391/fix2392 (HB-975 addendum 117 / HB-899 addendum
+// 23): a lawful bus, slot or unsubscribe handle carrying a
+// definitive refusal field — acknowledged === false, or a
+// non-empty error/errors field — beside its lawful
+// material declared itself failed, yet was accepted, bound
+// or committed (the batch 3.1.4 judgement). Only those
+// definitive fields judge; an empty error
+// (undefined/null/false/''/0/[]) states nothing, and a
+// throwing getter proves nothing.
+const hasDefinitiveFields = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return false;
+    }
+};
 export class ClientEventBridge {
     clientBus;
     name = 'event-bridge';
@@ -91,6 +120,11 @@ export class ClientEventBridge {
         if (!isLiveFunction(onSlot)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a client bus with on()', {});
         }
+        // fix2391: the client bus and its on slot take the
+        // definitive judgement before anything subscribes.
+        if (hasDefinitiveFields(clientBus) || hasDefinitiveFields(onSlot)) {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge client bus carried a definitive refusal field', {});
+        }
         if (!serviceBus || typeof serviceBus !== 'object' || isArrayValue(serviceBus)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
         }
@@ -103,6 +137,11 @@ export class ClientEventBridge {
         }
         if (!isLiveFunction(emitSlot)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge requires a service bus with emit()', {});
+        }
+        // fix2391: the service bus and its emit slot take
+        // the same judgement before the slot is bound.
+        if (hasDefinitiveFields(serviceBus) || hasDefinitiveFields(emitSlot)) {
+            throw new KernelError('service/invalid-request', 'ClientEventBridge service bus carried a definitive refusal field', {});
         }
         // HB-775 addendum 35 (fix1973): a bind that throws
         // escaped construction raw; it takes the structured
@@ -151,7 +190,11 @@ export class ClientEventBridge {
         // left dispose() unable to release the subscription, so
         // the next start() stacked a second one. Refuse it
         // before the handle is committed.
-        if (!isLiveFunction(off)) {
+        // fix2392: a handle carrying a definitive refusal
+        // field declared the subscription failed — it takes
+        // the same refusal as an unlawful handle, before
+        // the handle is committed.
+        if (!isLiveFunction(off) || hasDefinitiveFields(off)) {
             throw new KernelError('service/invalid-request', 'ClientEventBridge client bus on must return an unsubscribe function', {});
         }
         return off;

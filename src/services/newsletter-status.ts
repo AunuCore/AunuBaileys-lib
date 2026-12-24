@@ -99,6 +99,35 @@ const isRefusedAck = (ack: unknown): boolean => {
 // HB-1004 addendum 226: instanceof runs getPrototypeOf on the
 // caught value, which throws afresh on a revoked proxy inside
 // the catch that exists to produce the structured verdict.
+// fix2409 (HB-982 addendum 262): an input record
+// carrying a definitive refusal field — acknowledged:false
+// or a present, non-empty error/errors — states its own
+// failure; only a record without those fields (or with
+// empty ones) is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 const isKernelErrorValue = (error: unknown): error is KernelError => {
 	try {
 		return error instanceof KernelError
@@ -240,6 +269,13 @@ export interface NewsletterStatusInput {
  */
 export const buildNewsletterStatusNode = (input: NewsletterStatusInput): BinaryNode => {
 	const record = reqRecord(input, 'newsletter status input')
+	// fix2409 (HB-982 addendum 262): a lawful input beside
+	// a definitive refusal field builds no node — the
+	// invalid-input verdict an error-only input earns.
+	if (hasDefinitiveRefusal(record)) {
+		fail('invalid-input', 'newsletter status input carried a definitive refusal', { what: 'newsletter status input' })
+	}
+
 	const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'))
 	// HB-1004 addendum 114: pin content once — the presence check
 	// read it and the encoder re-read it, so a changing getter

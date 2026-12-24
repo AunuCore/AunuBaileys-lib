@@ -125,6 +125,33 @@ const isDefinitiveRefusalRecord = (value) => {
         return true;
     }
 };
+// fix2351-fix2354 (HB-625 addenda 37-40): save material —
+// lawful key bytes or a lawful save array beside a
+// definitive field — is judged at the adapter save
+// boundary, mirroring the in-memory store (fix2271-
+// fix2273, fix2222): the errors spelling joins the
+// judgement, the empty spellings (undefined/null/''/
+// false/0/[]) stay lawful, and a throwing definitive-
+// field getter is no-data, never the refusal — the
+// save-material domain the intrinsicByteLength root
+// (fix2331) already judges bytes by, kept distinct from
+// the fail-closed backend-answer predicate above.
+const hasDefinitiveSaveMaterialFields = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        const error = record.error;
+        const errors = record.errors;
+        return (record.acknowledged === false ||
+            (error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(probeIsArray(error) === true && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(probeIsArray(errors) === true && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 const isByteArrayValue = (value) => {
     try {
         return value instanceof Uint8Array;
@@ -151,6 +178,114 @@ const isLiveFunction = (value) => {
     }
     catch {
         return false;
+    }
+};
+// fix2415-fix2418, fix2420 (HB-1015 addenda 138-142): the
+// errors spelling joins the backend-answer judgement for
+// the iterator carriers and the trim accept below, under
+// this file's fail-closed backend domain — a throwing
+// definitive-field getter reads as the refusal, like the
+// error field in isDefinitiveRefusalRecord above. The
+// empty spellings stay lawful.
+const hasDefinitiveBackendFields = (value) => {
+    if (isDefinitiveRefusalRecord(value)) {
+        return true;
+    }
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function') || probeIsArray(value) === undefined) {
+        return false;
+    }
+    try {
+        const errors = value['errors'];
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== '' &&
+            errors !== false &&
+            errors !== 0 &&
+            !(probeIsArray(errors) === true && errors.length === 0));
+    }
+    catch {
+        return true;
+    }
+};
+// fix2415-fix2418 (HB-1015 addenda 138-141): a lawful
+// backend answer array whose iterator method, iterator or
+// next function carried a definitive field still drove
+// the walk — the array itself was judged (fix2191/
+// fix2192), its carriers were not. Acquisition judges
+// each carrier before the first pull and pins the next
+// function it judged, so a changing getter cannot swap
+// in an unjudged one; a refused iterator is closed like
+// any early walk exit. Steps judge in judgeIteratorStep.
+const acquireJudgedIterator = (value, what) => {
+    let iteratorMethod;
+    try {
+        iteratorMethod = value[Symbol.iterator];
+    }
+    catch {
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    if (typeof iteratorMethod !== 'function') {
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    if (hasDefinitiveBackendFields(iteratorMethod)) {
+        fail('corrupt-record', `${what} iterator carried a definitive refusal record`, { what });
+    }
+    let iterator;
+    try {
+        iterator = iteratorMethod.call(value);
+    }
+    catch {
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    if (hasDefinitiveBackendFields(iterator)) {
+        closeIterator(iterator);
+        fail('corrupt-record', `${what} iterator carried a definitive refusal record`, { what });
+    }
+    let nextMethod;
+    try {
+        nextMethod = iterator.next;
+    }
+    catch {
+        closeIterator(iterator);
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    if (typeof nextMethod !== 'function') {
+        closeIterator(iterator);
+        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
+    }
+    if (hasDefinitiveBackendFields(nextMethod)) {
+        closeIterator(iterator);
+        fail('corrupt-record', `${what} iterator next carried a definitive refusal record`, { what });
+    }
+    const judgedIterator = iterator;
+    const judgedNext = nextMethod;
+    return { iterator: judgedIterator, next: () => judgedNext.call(judgedIterator) };
+};
+// fix2415-fix2418: a lawful step beside a definitive
+// field is a refused walk, even a done step — the answer
+// declared itself failed before the walk could stand on
+// it. Judged before done/value are read.
+const judgeIteratorStep = (step, what) => {
+    if (hasDefinitiveBackendFields(step)) {
+        fail('corrupt-record', `${what} iterator step carried a definitive refusal record`, { what });
+    }
+};
+// fix2420 (HB-1015 addendum 142): a lawful listForTrim
+// accept function beside a definitive field declared
+// itself failed and must not choose trim victims; an
+// error-only (non-function) accept took a raw TypeError
+// at its first call. Both refuse corrupt-record at the
+// head of each backend's listForTrim, before any backend
+// call, so the trim deletes nothing from either.
+const assertTrimAccept = (accept, what) => {
+    if (typeof accept === 'function' && hasDefinitiveBackendFields(accept)) {
+        fail('corrupt-record', `${what} trim accept carried a definitive refusal record`, { what });
+    }
+    if (typeof accept !== 'function' || !isLiveFunction(accept)) {
+        fail('corrupt-record', `${what} trim accept must be a function`, { what });
     }
 };
 /**
@@ -551,6 +686,12 @@ const validateEvictedRanges = (raw, what, maxThrough) => {
     if (probeIsArray(raw) !== true) {
         fail('invalid-record', `${what} must be an array of evicted ranges`);
     }
+    // fix2353/fix2354 (HB-625 addenda 39/40): a lawful
+    // evicted-ranges array beside a definitive field is a
+    // refused save, never ranges to persist.
+    if (hasDefinitiveSaveMaterialFields(raw)) {
+        fail('invalid-record', `${what} carried a definitive refusal record`, { what });
+    }
     const validated = [];
     let previousThrough = -1;
     try {
@@ -791,23 +932,18 @@ const snapshotBackendKeys = (value, what) => {
     // same verdict — only next() was guarded, so a throwing
     // Symbol.iterator getter (or a step that is not an object)
     // escaped raw past the verdict the comment promised.
-    let iterator;
-    try {
-        iterator = value[Symbol.iterator]();
-    }
-    catch {
-        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
-    }
+    const { iterator: iterator, next: iteratorNext } = acquireJudgedIterator(value, what);
     let walkFinished = false;
     try {
         for (;;) {
             let step = { done: true, value: undefined };
             let entry;
             try {
-                step = iterator.next();
+                step = iteratorNext();
                 if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                     fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
                 }
+                judgeIteratorStep(step, what);
                 // HB-676 addendum 107: IteratorResult.done is a
                 // boolean in the contract. A present non-boolean
                 // (done: 1) is a malformed listing, not a finished
@@ -914,23 +1050,18 @@ const snapshotBackendKeysBounded = (value, what, accept) => {
     let acceptedTotal = 0;
     let walked = 0;
     let truncated = false;
-    let iterator;
-    try {
-        iterator = value[Symbol.iterator]();
-    }
-    catch {
-        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
-    }
+    const { iterator: iterator, next: iteratorNext } = acquireJudgedIterator(value, what);
     let walkFinished = false;
     try {
         for (;;) {
             let step = { done: true, value: undefined };
             let entry;
             try {
-                step = iterator.next();
+                step = iteratorNext();
                 if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                     fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
                 }
+                judgeIteratorStep(step, what);
                 const stepDone = step.done;
                 if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                     fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
@@ -1022,23 +1153,18 @@ const validateTrimListing = (value, what, accept) => {
     }
     const keys = [];
     const seen = new Set();
-    let iterator;
-    try {
-        iterator = keysRaw[Symbol.iterator]();
-    }
-    catch {
-        return fail('corrupt-record', `${what} trim listing could not be read (an accessor threw)`, { what });
-    }
+    const { iterator: iterator, next: iteratorNext } = acquireJudgedIterator(keysRaw, `${what} trim listing`);
     let walkFinished = false;
     try {
         for (;;) {
             let step = { done: true, value: undefined };
             let entry;
             try {
-                step = iterator.next();
+                step = iteratorNext();
                 if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                     fail('corrupt-record', `${what} trim listing could not be read (an accessor threw)`, { what });
                 }
+                judgeIteratorStep(step, `${what} trim listing`);
                 const stepDone = step.done;
                 if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                     fail('corrupt-record', `${what} trim listing could not be read (an accessor threw)`, { what });
@@ -1107,23 +1233,18 @@ const snapshotBackendKeysForEnumeration = (value, what, accept) => {
     const keys = [];
     const seen = new Set();
     let walked = 0;
-    let iterator;
-    try {
-        iterator = value[Symbol.iterator]();
-    }
-    catch {
-        return fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
-    }
+    const { iterator: iterator, next: iteratorNext } = acquireJudgedIterator(value, what);
     let walkFinished = false;
     try {
         for (;;) {
             let step = { done: true, value: undefined };
             let entry;
             try {
-                step = iterator.next();
+                step = iteratorNext();
                 if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                     fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
                 }
+                judgeIteratorStep(step, what);
                 const stepDone = step.done;
                 if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                     fail('corrupt-record', `${what} could not be read (an accessor threw)`, { what });
@@ -1569,6 +1690,17 @@ const reqKeyBytes = (value, what, exactLength, publicKey = false, maxLength) => 
     if (!isByteArrayValue(value)) {
         fail('invalid-record', `${what} must be a byte array`, { what });
     }
+    // fix2351/fix2352 (HB-625 addenda 37/38): lawful bytes
+    // beside a definitive field are material declared
+    // failed, never key material to persist — the explicit
+    // save-boundary gate for every byte field this helper
+    // guards (identity, pre-key, signed pre-key, secret,
+    // peer pin, sender-key arms), mirroring the in-memory
+    // store instead of relying on the measurement root's
+    // refusal alone.
+    if (hasDefinitiveSaveMaterialFields(value)) {
+        fail('invalid-record', `${what} carried a definitive refusal record`, { what });
+    }
     // Zero-length key material is rejected at the same boundary
     // (HB-717): it would encode to an empty base64 string, which the
     // load-side decoder refuses as `auth-state/corrupt-record`, so a
@@ -1767,6 +1899,12 @@ const encodeSenderKeyState = (state) => {
     }
     if (probeIsArray(skippedMessageKeys) !== true) {
         fail('invalid-record', 'a sender-key state needs a skippedMessageKeys array');
+    }
+    // fix2353 (HB-625 addendum 39): a lawful
+    // skippedMessageKeys array beside a definitive field
+    // is a refused save, never skipped keys to persist.
+    if (hasDefinitiveSaveMaterialFields(skippedMessageKeys)) {
+        fail('invalid-record', 'a sender-key state skippedMessageKeys carried a definitive refusal record');
     }
     // HB-625 addendum 8: the skipped-key cap the in-memory store
     // enforces (200) applies here too — the adapter persisted
@@ -4448,6 +4586,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             if (probeIsArray(keyIds) !== true) {
                 fail('invalid-record', 'retired sender-key ids must be an array');
             }
+            // fix2354 (HB-625 addendum 40): a lawful retired-id
+            // array beside a definitive field is a refused
+            // save, never ids to persist.
+            if (hasDefinitiveSaveMaterialFields(keyIds)) {
+                fail('invalid-record', 'retired sender-key ids carried a definitive refusal record');
+            }
             // HB-625 addendum 8: the per-state retired-id cap the
             // in-memory store enforces (64) applies here too.
             // HB-982 addendum 38: dedupe during the walk and cap
@@ -4640,6 +4784,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 if (probeIsArray(raw) !== true) {
                     fail('invalid-record', `${what} must be an array`);
                 }
+                // fix2353 (HB-625 addendum 39): a lawful holders
+                // array beside a definitive field is a refused
+                // save, never a snapshot to persist.
+                if (hasDefinitiveSaveMaterialFields(raw)) {
+                    fail('invalid-record', `${what} carried a definitive refusal record`, { what });
+                }
                 const copied = [];
                 const seen = new Set();
                 let examined = 0;
@@ -4804,6 +4954,12 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
             // HB-1004 addendum 214: guarded shape probe (see probeIsArray).
             if (probeIsArray(tombstones) !== true) {
                 fail('invalid-record', 'session prune tombstones must be an array');
+            }
+            // fix2354 (HB-625 addendum 40): a lawful tombstone
+            // array beside a definitive field is a refused
+            // save, never tombstones to persist.
+            if (hasDefinitiveSaveMaterialFields(tombstones)) {
+                fail('invalid-record', 'session prune tombstones carried a definitive refusal record');
             }
             const entries = [];
             const indexByChainId = new Map();
@@ -5024,11 +5180,22 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                 // is collected the same way — it threw raw before
                 // the sweep could report anything.
                 let listedIterator;
+                let listedNext;
                 try {
-                    listedIterator = listed[Symbol.iterator]();
+                    // fix2415 (HB-1015 addendum 138): the sweep's
+                    // list carriers judge like the snapshot walks'
+                    // (see acquireJudgedIterator) — a definitive
+                    // iterator method, iterator or next collects
+                    // the corrupt-record failure and sweeps no
+                    // collection key.
+                    const judged = acquireJudgedIterator(listed, 'a backend key list');
+                    listedIterator = judged.iterator;
+                    listedNext = judged.next;
                 }
-                catch {
-                    noteFailure(new errors_js_1.KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'));
+                catch (error) {
+                    noteFailure(isKernelError(error)
+                        ? error
+                        : new errors_js_1.KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'));
                 }
                 let walkFinished = false;
                 try {
@@ -5039,9 +5206,16 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
                         let step = { done: true, value: undefined };
                         let entry;
                         try {
-                            step = listedIterator.next();
+                            step = listedNext();
                             if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                                 noteFailure(new errors_js_1.KernelError('auth-state/corrupt-record', 'a backend key list could not be read (an accessor threw)'));
+                                break;
+                            }
+                            // fix2415: a definitive step collects the
+                            // corrupt-record failure and stops the
+                            // sweep, like a malformed step above.
+                            if (hasDefinitiveBackendFields(step)) {
+                                noteFailure(new errors_js_1.KernelError('auth-state/corrupt-record', 'a backend key list iterator step carried a definitive refusal record'));
                                 break;
                             }
                             // HB-676 addendum 107: a present non-boolean
@@ -6905,22 +7079,17 @@ class SqlKeyValueStore {
         // throwing k/v getter is the corrupt-record verdict.
         let row;
         let rowCount = 0;
-        let rowIterator;
-        try {
-            rowIterator = rows[Symbol.iterator]();
-        }
-        catch {
-            return fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
-        }
+        const { iterator: rowIterator, next: rowIteratorNext } = acquireJudgedIterator(rows, 'a SQL auth-state query answer');
         let walkFinished = false;
         try {
             for (;;) {
                 let step = { done: true, value: undefined };
                 try {
-                    step = rowIterator.next();
+                    step = rowIteratorNext();
                     if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                         fail('corrupt-record', 'a SQL auth-state query answer could not be read (an accessor threw)');
                     }
+                    judgeIteratorStep(step, 'a SQL auth-state query answer');
                     // HB-676 addendum 112: a present non-boolean done
                     // is a malformed answer, not a finished one —
                     // walking past it read a truncated row set as
@@ -7071,23 +7240,18 @@ class SqlKeyValueStore {
         let walked = 0;
         // HB-1004 addendum 153: the iterator acquisition
         // takes the corrupt-record verdict next() already had.
-        let rowIterator;
-        try {
-            rowIterator = rows[Symbol.iterator]();
-        }
-        catch {
-            return fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
-        }
+        const { iterator: rowIterator, next: rowIteratorNext } = acquireJudgedIterator(rows, 'a SQL auth-state key list');
         let walkFinished = false;
         try {
             for (;;) {
                 let step = { done: true, value: undefined };
                 let row;
                 try {
-                    step = rowIterator.next();
+                    step = rowIteratorNext();
                     if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                         fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
                     }
+                    judgeIteratorStep(step, 'a SQL auth-state key list');
                     // HB-676 addendum 107: a present non-boolean done
                     // is a malformed listing, not a finished one.
                     const stepDone = step.done;
@@ -7180,6 +7344,7 @@ class SqlKeyValueStore {
      * converges across saves.
      */
     async listForTrim(prefix, accept) {
+        assertTrimAccept(accept, 'a SQL auth-state key list');
         checkListPrefix(prefix);
         await this.ensureTable();
         const likePattern = `${prefix.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')}%`;
@@ -7199,23 +7364,18 @@ class SqlKeyValueStore {
         let acceptedTotal = 0;
         let walked = 0;
         let truncated = false;
-        let rowIterator;
-        try {
-            rowIterator = rows[Symbol.iterator]();
-        }
-        catch {
-            return fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
-        }
+        const { iterator: rowIterator, next: rowIteratorNext } = acquireJudgedIterator(rows, 'a SQL auth-state key list');
         let walkFinished = false;
         try {
             for (;;) {
                 let step = { done: true, value: undefined };
                 let row;
                 try {
-                    step = rowIterator.next();
+                    step = rowIteratorNext();
                     if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                         fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
                     }
+                    judgeIteratorStep(step, 'a SQL auth-state key list');
                     const stepDone = step.done;
                     if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                         fail('corrupt-record', 'a SQL auth-state key list could not be read (an accessor threw)');
@@ -7758,23 +7918,18 @@ class MongoKeyValueStore {
                 }
                 // HB-1004 addendum 153: the iterator acquisition
                 // takes the corrupt-record verdict next() already had.
-                let docIterator;
-                try {
-                    docIterator = docs[Symbol.iterator]();
-                }
-                catch {
-                    return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-                }
+                const { iterator: docIterator, next: docIteratorNext } = acquireJudgedIterator(docs, 'a document auth-state key list');
                 let walkFinished = false;
                 try {
                     for (;;) {
                         let step = { done: true, value: undefined };
                         let doc;
                         try {
-                            step = docIterator.next();
+                            step = docIteratorNext();
                             if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                                 fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
                             }
+                            judgeIteratorStep(step, 'a document auth-state key list');
                             // HB-676 addendum 107: a present non-boolean done
                             // is a malformed listing, not a finished one.
                             const stepDone = step.done;
@@ -7816,6 +7971,7 @@ class MongoKeyValueStore {
      * counting accepted ids past the enumeration cap.
      */
     async listForTrim(prefix, accept) {
+        assertTrimAccept(accept, 'a document auth-state key list');
         checkListPrefix(prefix);
         const filter = prefix.length > 0 ? { _id: { $regex: `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` } } : {};
         let cursor;
@@ -7941,23 +8097,18 @@ class MongoKeyValueStore {
                 if (isDefinitiveRefusalRecord(docs)) {
                     fail('corrupt-record', 'a document auth-state query answer carried a definitive refusal record');
                 }
-                let docIterator;
-                try {
-                    docIterator = docs[Symbol.iterator]();
-                }
-                catch {
-                    return fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
-                }
+                const { iterator: docIterator, next: docIteratorNext } = acquireJudgedIterator(docs, 'a document auth-state key list');
                 let walkFinished = false;
                 try {
                     for (;;) {
                         let step = { done: true, value: undefined };
                         let doc;
                         try {
-                            step = docIterator.next();
+                            step = docIteratorNext();
                             if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                                 fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
                             }
+                            judgeIteratorStep(step, 'a document auth-state key list');
                             const stepDone = step.done;
                             if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                                 fail('corrupt-record', 'a document auth-state key list could not be read (an accessor threw)');
@@ -8226,6 +8377,7 @@ class RedisKeyValueStore {
      * adapter's key form (this store's prefix stripped).
      */
     async listForTrim(prefix, accept) {
+        assertTrimAccept(accept, 'a redis key list');
         checkListPrefix(prefix);
         const escaped = prefix.replace(/[*?[\]\\]/g, '\\$&');
         const pattern = `${this.keyPrefix}${escaped}*`;
@@ -8316,13 +8468,7 @@ class RedisKeyValueStore {
                 if (isDefinitiveRefusalRecord(batchRaw)) {
                     fail('corrupt-record', 'a redis scan batch carried a definitive refusal record');
                 }
-                let batchIterator;
-                try {
-                    batchIterator = batchRaw[Symbol.iterator]();
-                }
-                catch {
-                    return fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
-                }
+                const { iterator: batchIterator, next: batchIteratorNext } = acquireJudgedIterator(batchRaw, 'a redis key list');
                 let walkFinished = false;
                 let keepWalking = true;
                 try {
@@ -8330,10 +8476,11 @@ class RedisKeyValueStore {
                         let step = { done: true, value: undefined };
                         let entry;
                         try {
-                            step = batchIterator.next();
+                            step = batchIteratorNext();
                             if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                                 fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
                             }
+                            judgeIteratorStep(step, 'a redis key list');
                             const stepDone = step.done;
                             if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                                 fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
@@ -8389,23 +8536,18 @@ class RedisKeyValueStore {
             if (isDefinitiveRefusalRecord(rawKeys)) {
                 fail('corrupt-record', 'a redis key list carried a definitive refusal record');
             }
-            let keysIterator;
-            try {
-                keysIterator = rawKeys[Symbol.iterator]();
-            }
-            catch {
-                return fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
-            }
+            const { iterator: keysIterator, next: keysIteratorNext } = acquireJudgedIterator(rawKeys, 'a redis key list');
             let walkFinished = false;
             try {
                 for (;;) {
                     let step = { done: true, value: undefined };
                     let entry;
                     try {
-                        step = keysIterator.next();
+                        step = keysIteratorNext();
                         if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                             fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
                         }
+                        judgeIteratorStep(step, 'a redis key list');
                         const stepDone = step.done;
                         if (stepDone !== undefined && typeof stepDone !== 'boolean') {
                             fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
@@ -8493,23 +8635,18 @@ class RedisKeyValueStore {
             // counts every entry stepped over; the
             // enumeration cap rides the accept predicate
             // over unique own keys (fix1767/fix1832).
-            let batchIterator;
-            try {
-                batchIterator = batchRaw[Symbol.iterator]();
-            }
-            catch {
-                return fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
-            }
+            const { iterator: batchIterator, next: batchIteratorNext } = acquireJudgedIterator(batchRaw, 'a redis key list');
             let walkFinished = false;
             try {
                 for (;;) {
                     let step = { done: true, value: undefined };
                     let entry;
                     try {
-                        step = batchIterator.next();
+                        step = batchIteratorNext();
                         if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
                             fail('corrupt-record', 'a redis key list could not be read (an accessor threw)');
                         }
+                        judgeIteratorStep(step, 'a redis key list');
                         // HB-676 addendum 112: a present non-boolean
                         // done is a malformed listing, not a
                         // finished one.
@@ -8714,6 +8851,7 @@ class ObjectStorageKeyValueStore {
     }
     /** HB-725 addendum 9 shape: the trim listing over the object walk, prefix stripped. */
     async listForTrim(prefix, accept) {
+        assertTrimAccept(accept, 'an object-storage key list');
         checkListPrefix(prefix);
         // fix2192 (HB-1015 addendum 121): a definitive field
         // on the listObjects answer array refuses the trim

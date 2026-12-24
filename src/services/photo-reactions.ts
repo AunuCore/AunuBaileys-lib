@@ -463,6 +463,15 @@ const requireKey = (key: unknown): MessageKeyInput => {
 		fail('photo-reaction-invalid-key', 'a sticker reaction needs the target message key object')
 	}
 
+	// fix2349 (HB-676 addendum 267): a key record carrying
+	// a definitive refusal field states its own failure —
+	// its lawful chat/id must not target a reaction, the
+	// photo-reaction-invalid-key verdict an error-only
+	// record already earns.
+	if (hasDefinitiveRefusal(key)) {
+		fail('photo-reaction-invalid-key', 'the target message key carried a definitive refusal')
+	}
+
 	// HB-1004 addendum 1: snapshot the key fields exactly once
 	// and return the snapshot. Returning the caller's live
 	// object let a mutation during the prepare await retarget
@@ -716,6 +725,48 @@ const snapshotMentions = (value: unknown, budget: DescriptorCloneBudget): unknow
 	return out
 }
 
+// fix2404 (HB-957 addendum 28): a descriptor field value
+// — bytes, an array, or a nested record — carrying a
+// definitive refusal field states the upload failed,
+// however lawful the locator beside it reads. The walk
+// mirrors the snapshot clone's own bounds (depth, keys,
+// byte fields judged whole, never by index); a value past
+// those bounds answers false here and takes the clone's
+// refusal instead. An unreadable nested value is not
+// judged here either — the snapshot's guarded reads keep
+// their verdict.
+const descriptorValueCarriesDefinitiveRefusal = (value: unknown, depth: number, seen: Set<object>): boolean => {
+	if (value === null || typeof value !== 'object') {
+		return false
+	}
+
+	if (hasDefinitiveRefusal(value)) {
+		return true
+	}
+
+	if (isBytes(value) || depth > MAX_DESCRIPTOR_CLONE_DEPTH || seen.has(value)) {
+		return false
+	}
+
+	seen.add(value)
+	try {
+		const keys = Object.keys(value as Record<string, unknown>)
+		if (keys.length > MAX_DESCRIPTOR_CLONE_KEYS) {
+			return false
+		}
+
+		for (const key of keys) {
+			if (descriptorValueCarriesDefinitiveRefusal((value as Record<string, unknown>)[key], depth + 1, seen)) {
+				return true
+			}
+		}
+	} catch {
+		return false
+	}
+
+	return false
+}
+
 const snapshotDescriptor = (descriptor: StickerInput): StickerInput => {
 	const record = descriptor as unknown as Record<string, unknown>
 	const copy: Record<string, unknown> = {}
@@ -908,6 +959,15 @@ export class PhotoReactions {
 			stickersIsArray = Array.isArray(stickers)
 		} catch {
 			fail('photo-reaction-invalid-input', 'the sticker list could not be read (an accessor threw)')
+		}
+
+		// fix2349 (HB-676 addendum 267): a sticker list
+		// carrying a definitive refusal field states its
+		// own failure — its lawful buffers must not be
+		// prepared or sent, the photo-reaction-invalid-input
+		// verdict an error-only list already earns.
+		if (stickersIsArray && hasDefinitiveRefusal(stickers)) {
+			fail('photo-reaction-invalid-input', 'the sticker list carried a definitive refusal')
 		}
 
 		const list: Uint8Array[] = stickersIsArray ? (stickers as Uint8Array[]) : [stickers as Uint8Array]
@@ -1406,6 +1466,31 @@ export class PhotoReactions {
 			fail('photo-reaction-invalid-upload', 'the upload port answered with a malformed sticker input')
 		}
 
+		// fix2404 (HB-957 addendum 28): a descriptor — or
+		// a nested byte/array/record field of it — carrying
+		// a definitive refusal field states the upload
+		// failed; it is refused before the snapshot, so
+		// the credentials beside the field are neither
+		// sent nor cached for the reuse window, the
+		// invalid-upload verdict an error-only answer
+		// already earns.
+		const descriptorSeen = new Set<object>()
+		if (
+			hasDefinitiveRefusal(uploaded) ||
+			DESCRIPTOR_FIELDS.some((field) => {
+				let fieldValue: unknown
+				try {
+					fieldValue = (uploaded as unknown as Record<string, unknown>)[field]
+				} catch {
+					return false
+				}
+
+				return descriptorValueCarriesDefinitiveRefusal(fieldValue, 0, descriptorSeen)
+			})
+		) {
+			fail('photo-reaction-invalid-upload', 'the upload port answered with a sticker input carrying a definitive refusal')
+		}
+
 		// HB-1004 addendum 1: validate and cache a snapshot, so
 		// the port's object cannot change under the cache.
 		uploaded = snapshotDescriptor(uploaded)
@@ -1701,7 +1786,21 @@ export class ReactionTapWatcher {
 			source && typeof source === 'object' && !sourceIsArray
 				? hostRead(() => (source as ReactionTapSource).onReaction, 'reaction-tap-invalid-options', 'ReactionTapWatcher source could not be read (an accessor threw)')
 				: undefined
-		if (typeof onReaction !== 'function' || !isLiveCallable(onReaction) || typeof handler !== 'function' || !isLiveCallable(handler)) {
+		// fix2345 (HB-975 addendum 21): a source record, its
+		// onReaction port, or the handler carrying a
+		// definitive refusal field states its own failure —
+		// lawful wiring beside it must not construct, the
+		// reaction-tap-invalid-options verdict an error-only
+		// port already earns.
+		if (
+			hasDefinitiveRefusal(source) ||
+			typeof onReaction !== 'function' ||
+			!isLiveCallable(onReaction) ||
+			hasDefinitiveRefusal(onReaction) ||
+			typeof handler !== 'function' ||
+			!isLiveCallable(handler) ||
+			hasDefinitiveRefusal(handler)
+		) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher requires an event source and a handler')
 		}
 
@@ -1715,7 +1814,7 @@ export class ReactionTapWatcher {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
 		}
 
-		if (!options || typeof options !== 'object' || optionsIsArray) {
+		if (!options || typeof options !== 'object' || optionsIsArray || hasDefinitiveRefusal(options)) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher options must be an object when present')
 		}
 
@@ -1726,7 +1825,7 @@ export class ReactionTapWatcher {
 		const allow = hostRead(() => options.allow, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
 		const cooldownMs = hostRead(() => options.cooldownMs, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
 		const nowOption = hostRead(() => options.now, 'reaction-tap-invalid-options', 'ReactionTapWatcher options could not be read (an accessor threw)')
-		if (allow !== undefined && (typeof allow !== 'function' || !isLiveCallable(allow))) {
+		if (allow !== undefined && (typeof allow !== 'function' || !isLiveCallable(allow) || hasDefinitiveRefusal(allow))) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher allow must be a function when present')
 		}
 
@@ -1742,7 +1841,7 @@ export class ReactionTapWatcher {
 		// allow port takes binds the clock too; a live
 		// clock that throws or leaves the domain keeps the
 		// safeNow call-site hardening.
-		if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
+		if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption) || hasDefinitiveRefusal(nowOption))) {
 			fail('reaction-tap-invalid-options', 'ReactionTapWatcher now must be a function when present')
 		}
 
@@ -1796,7 +1895,12 @@ export class ReactionTapWatcher {
 			// throws passed tryReadThen, was stored
 			// verbatim, and stop() could never release
 			// the handler from the source.
-			if (!isLiveCallable(subscribed)) {
+			// fix2406 (HB-899 addendum 24): an unsubscribe
+			// handle carrying a definitive refusal field
+			// states its own failure — it takes the
+			// invalid-options path a non-function answer
+			// takes, and is never stored or called.
+			if (!isLiveCallable(subscribed) || hasDefinitiveRefusal(subscribed)) {
 				this.stopped = true
 				fail('reaction-tap-invalid-options', 'ReactionTapWatcher source onReaction must return an unsubscribe function')
 			}
@@ -1818,7 +1922,11 @@ export class ReactionTapWatcher {
 			// rejection from the subscribe thenable.
 			void adoptThenable(subscribed as PromiseLike<unknown>).then(
 				(resolved) => {
-					if (typeof resolved !== 'function' || !isLiveCallable(resolved)) {
+					// fix2406 (HB-899 addendum 24): the async
+					// answer's handle takes the same judgement
+					// — a definitive handle leaves the watcher
+					// stopped inert, like a non-function one.
+					if (typeof resolved !== 'function' || !isLiveCallable(resolved) || hasDefinitiveRefusal(resolved)) {
 						// HB-899 addendum 9: an async answer that is
 						// not an unsubscribe leaves the handler
 						// registered with no way to release it —
@@ -1938,6 +2046,14 @@ export class ReactionTapWatcher {
 			return
 		}
 
+		// fix2405 (HB-676 addendum 268): a tap event
+		// carrying a definitive refusal field states its
+		// own failure — dropped like a malformed event,
+		// never forwarded to the handler.
+		if (hasDefinitiveRefusal(event)) {
+			return
+		}
+
 		// HB-1004 addendum 171: the event fields are host
 		// reads — a throwing removed/timestampMs getter
 		// escaped handle() raw into the event source. An
@@ -1965,6 +2081,13 @@ export class ReactionTapWatcher {
 				keyFromMe = record['fromMe']
 			}
 		} catch {
+			return
+		}
+
+		// fix2405 (HB-676 addendum 268): the key record
+		// takes the same judgement — a definitive key
+		// drops the tap like a malformed one.
+		if (hasDefinitiveRefusal(key)) {
 			return
 		}
 

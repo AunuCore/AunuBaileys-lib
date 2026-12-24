@@ -88,6 +88,35 @@ const isArrayValue = (value) => {
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !isArrayValue(value);
 /**
+ * fix2363 (HB-950 addendum 8): whether lawful poll
+ * material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so each site below gives it the verdict
+ * malformed material already takes there instead of
+ * registering or decrypting it. The empty spellings (0,
+ * '', []) stay non-definitive, and an unreadable field is
+ * no data, not a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
+/**
  * HB-1004 addendum 155: a host accessor that throws while a
  * poll boundary reads its snapshot takes that boundary's
  * structured refusal, never a raw throw.
@@ -486,6 +515,12 @@ export class PollManager {
         if (!isRecord(poll)) {
             throw new KernelError('messages/invalid-poll', 'registerPoll requires a poll object');
         }
+        // fix2363: a poll record carrying the definitive
+        // failure fields is a read marked failed, not a
+        // poll to register.
+        if (hasDefinitiveFailureFields(poll)) {
+            throw new KernelError('messages/invalid-poll', 'registerPoll poll record carrying definitive failure fields cannot be registered');
+        }
         // HB-1004 addendum 155: every record field is snapshot
         // through a guarded read — a throwing getter takes the
         // structured refusal instead of escaping raw.
@@ -531,7 +566,11 @@ export class PollManager {
         else {
             optionHashes = options.map((option) => sha256HexOf(option));
         }
-        if (secretRaw !== undefined && (!(secretRaw instanceof Uint8Array) || intrinsicByteLength(secretRaw) !== 32)) {
+        // fix2363: secret bytes carrying the definitive
+        // failure fields are a secret read marked failed —
+        // registering them would plant refused material as
+        // the vote-decryption key.
+        if (secretRaw !== undefined && (!(secretRaw instanceof Uint8Array) || intrinsicByteLength(secretRaw) !== 32 || hasDefinitiveFailureFields(secretRaw))) {
             throw new KernelError('messages/invalid-poll', 'registerPoll secret must be a 32-byte Uint8Array when supplied', {
                 length: secretRaw instanceof Uint8Array ? intrinsicByteLength(secretRaw) : -1
             });
@@ -577,6 +616,13 @@ export class PollManager {
         const pollId = hostReadVote(() => input?.pollId, unreadable);
         const voter = hostReadVote(() => input?.voter, unreadable);
         const selectedHashes = hostReadVote(() => input?.selectedHashes, unreadable);
+        // fix2427 (HB-950 addendum 9): an input record or a
+        // selectedHashes list carrying the definitive
+        // failure fields is a vote read marked failed, not
+        // a selection to aggregate.
+        if (hasDefinitiveFailureFields(input) || hasDefinitiveFailureFields(selectedHashes)) {
+            throw new KernelError('messages/invalid-vote', 'ingestDecodedVote input carrying definitive failure fields cannot be ingested');
+        }
         if (typeof pollId !== 'string' || typeof voter !== 'string' || !isArrayValue(selectedHashes)) {
             throw new KernelError('messages/invalid-vote', 'ingestDecodedVote requires pollId, voter and a selectedHashes array');
         }
@@ -669,6 +715,14 @@ export class PollManager {
         const pollId = hostReadVote(() => input.pollId, unreadable);
         const voter = hostReadVote(() => input.voter, unreadable);
         const selectedOptions = hostReadVote(() => input.selectedOptions, unreadable);
+        // fix2428 (HB-950 addendum 10): an input record or a
+        // selectedOptions list carrying the definitive
+        // failure fields is a vote read marked failed, not
+        // a selection to aggregate — judged here, before
+        // the option names are mapped to hashes.
+        if (hasDefinitiveFailureFields(input) || hasDefinitiveFailureFields(selectedOptions)) {
+            throw new KernelError('messages/invalid-vote', 'ingestVoteByOptions input carrying definitive failure fields cannot be ingested');
+        }
         const poll = this.pollOf(pollId);
         const selectedHashes = this.hashesForOptions(poll, selectedOptions);
         this.ingestDecodedVote({ pollId: poll.id, voter, selectedHashes });
@@ -734,6 +788,12 @@ export class PollManager {
         if (!enc || typeof enc !== 'object') {
             throw new KernelError('messages/invalid-vote', 'decryptVote requires an encrypted vote object');
         }
+        // fix2363: an enc record carrying the definitive
+        // failure fields is a vote read marked failed, the
+        // invalid-vote verdict an error-only enc takes.
+        if (hasDefinitiveFailureFields(enc)) {
+            throw new KernelError('messages/invalid-vote', 'decryptVote encrypted vote carrying definitive failure fields cannot be decrypted');
+        }
         // HB-1018 addendum 82: the poll id takes the register
         // boundary's identifier predicate, not a bare non-empty
         // check (see isPollId).
@@ -751,6 +811,12 @@ export class PollManager {
         }
         const encPayload = enc.encPayload;
         const encIv = enc.encIv;
+        // fix2363: the payload and IV bytes take the same
+        // judgement as the enc record — either one marked
+        // failed refuses the vote before any decryption.
+        if (hasDefinitiveFailureFields(encPayload) || hasDefinitiveFailureFields(encIv)) {
+            throw new KernelError('messages/invalid-vote', 'decryptVote vote payload or IV carrying definitive failure fields cannot be decrypted');
+        }
         const poll = this.polls.get(pollId);
         if (poll === undefined) {
             throw new KernelError('messages/poll-not-found', `no poll is recorded under id "${pollId}"`, { pollId });

@@ -43,6 +43,34 @@ const isLiveFunction = (value) => {
         return false;
     }
 };
+// fix2390 (HB-975 addendum 116): a lawful hook or handler
+// carrying a definitive refusal field — acknowledged ===
+// false, or a non-empty error/errors field — beside its
+// callable material declared itself failed, yet was
+// accepted and really called (the batch 3.1.4 judgement,
+// extended to the core bus). Only those definitive fields
+// judge; an empty error (undefined/null/false/''/0/[])
+// states nothing, and a throwing getter proves nothing.
+const hasDefinitiveFields = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return false;
+    }
+};
 export class TypedBus {
     onListenerError;
     handlers = new Map();
@@ -58,7 +86,7 @@ export class TypedBus {
         // addendum 215: the verdict probes liveness too — a
         // revoked callable Proxy is a dead hook wearing a
         // function's typeof.
-        if (onListenerError !== undefined && !isLiveFunction(onListenerError)) {
+        if (onListenerError !== undefined && (!isLiveFunction(onListenerError) || hasDefinitiveFields(onListenerError))) {
             throw new KernelError('bus/invalid-argument', 'TypedBus onListenerError must be a function when supplied', {
                 received: onListenerError === null ? 'null' : typeof onListenerError
             });
@@ -83,7 +111,7 @@ export class TypedBus {
     /** HB-975 addendum 11: an event name is a non-empty string and a handler is a function — anything else registered a dead listener that listenerCount reported as live. HB-1004 addendum 215: the handler verdict probes liveness — a revoked callable Proxy registered as a listener that never ran while listenerCount reported it live. */
     assertRegistration(event, handler) {
         this.assertEvent(event);
-        if (!isLiveFunction(handler)) {
+        if (!isLiveFunction(handler) || hasDefinitiveFields(handler)) {
             throw new KernelError('bus/invalid-argument', 'TypedBus handler must be a function', {
                 received: handler === null ? 'null' : typeof handler
             });

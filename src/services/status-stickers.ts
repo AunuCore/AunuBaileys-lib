@@ -89,6 +89,35 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// fix2342 (HB-878 addendum 45): a record or array carrying
+// a definitive refusal field — acknowledged:false or a
+// present, non-empty error/errors — states its own
+// failure, so lawful material riding beside it must not
+// be read as success. A throwing accessor is unreadable,
+// hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 const isKernelError = (value: unknown): value is KernelError => {
 	try {
 		return value instanceof KernelError
@@ -320,6 +349,15 @@ export const buildMusicAllowlist = (hosts: readonly string[]): readonly string[]
 
 	if (!hostsIsArray) {
 		fail('music-invalid-allowlist', `a music allowlist must hold 1..${MAX_MUSIC_ALLOWED_HOSTS} hostnames`, { count: -1 })
+	}
+
+	// fix2342 (HB-878 addendum 45): an allowlist array
+	// carrying a definitive refusal field states its own
+	// failure — its lawful entries must not allow a host,
+	// the music-invalid-allowlist verdict an error-only
+	// list already earns.
+	if (hasDefinitiveRefusal(hosts)) {
+		fail('music-invalid-allowlist', 'a music allowlist carried a definitive refusal', { count: -1 })
 	}
 
 	// HB-1004 addendum 171: the length pin and the walk

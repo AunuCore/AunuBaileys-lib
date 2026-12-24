@@ -90,6 +90,39 @@ const isRecord = (value: unknown): value is RecordLike => {
 	}
 }
 
+/**
+ * fix2364 (HB-795 addendum 158): whether lawful edit
+ * material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so each site below gives it the verdict
+ * malformed material already takes there instead of
+ * decrypting it. The empty spellings (0, '', []) stay
+ * non-definitive, and an unreadable field is no data, not
+ * a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		const errors = record.errors
+		return (
+			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+			(errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0))
+		)
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addendum 325: read one field of a host-supplied
 // node or input record under a guard — a throwing getter
 // (or a proxy trap) used to escape these public surfaces
@@ -142,6 +175,14 @@ const extractNode = (message: unknown): RecordLike | undefined => {
 		return undefined
 	}
 
+	// fix2364: a message or bare node carrying the
+	// definitive failure fields is a read marked failed —
+	// it carries no add-on node here, so decryptMessageEdit
+	// raises its payload-missing refusal.
+	if (hasDefinitiveFailureFields(message)) {
+		return undefined
+	}
+
 	// HB-1004 addendum 325: the wrapper read and the
 	// bare-node probes run under a guard — a throwing
 	// getter or `in` trap answers "no node" here:
@@ -151,7 +192,9 @@ const extractNode = (message: unknown): RecordLike | undefined => {
 	try {
 		const wrapped = message['secretEncryptedMessage']
 		if (isRecord(wrapped)) {
-			return wrapped
+			// fix2364: the wrapped node takes the same
+			// judgement as the bare node above.
+			return hasDefinitiveFailureFields(wrapped) ? undefined : wrapped
 		}
 
 		if ('encPayload' in message || 'secretEncType' in message || 'targetMessageKey' in message) {
@@ -169,7 +212,11 @@ const requireSecret = (secret: unknown): Uint8Array => {
 	// 16-byte secret claiming 32 through a shadowed length
 	// derived a key from the wrong material instead of
 	// refusing as message-edit-secret-invalid.
-	if (!isBytes(secret) || intrinsicByteLength(secret) !== MESSAGE_SECRET_LENGTH) {
+	// fix2364: secret bytes carrying the definitive
+	// failure fields are a secret read marked failed and
+	// take the same refusal, in decryptMessageEdit and in
+	// deriveMessageEditKey alike.
+	if (!isBytes(secret) || intrinsicByteLength(secret) !== MESSAGE_SECRET_LENGTH || hasDefinitiveFailureFields(secret)) {
 		throw new KernelError('messages/message-edit-secret-invalid', 'decrypting a message edit requires the original message secret as exactly 32 bytes', {
 			length: isBytes(secret) ? intrinsicByteLength(secret) : -1
 		})
@@ -268,6 +315,13 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 		throw new KernelError('messages/message-edit-payload-missing', 'decryptMessageEdit requires an input object carrying the edit add-on')
 	}
 
+	// fix2364: a decrypt input carrying the definitive
+	// failure fields is a read marked failed, not an edit
+	// to decrypt.
+	if (hasDefinitiveFailureFields(input)) {
+		throw new KernelError('messages/message-edit-payload-missing', 'decryptMessageEdit input carrying definitive failure fields cannot be decrypted')
+	}
+
 	// HB-1004 addendum 325: pin every input and node read
 	// under the guard — a throwing getter on the input
 	// record or the add-on node refuses with the
@@ -303,7 +357,10 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 			throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on payload could not be read (an accessor threw)')
 		}
 	)
-	if (!isBytes(payloadRaw) || intrinsicByteLength(payloadRaw) === 0) {
+	// fix2364: payload bytes carrying the definitive
+	// failure fields are a payload read marked failed and
+	// take the payload-missing refusal.
+	if (!isBytes(payloadRaw) || intrinsicByteLength(payloadRaw) === 0 || hasDefinitiveFailureFields(payloadRaw)) {
 		throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload')
 	}
 
@@ -328,7 +385,9 @@ export const decryptMessageEdit = (input: DecryptMessageEditInput): DecryptedMes
 			throw new KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV could not be read (an accessor threw)')
 		}
 	)
-	if (!isBytes(ivRaw) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH) {
+	// fix2364: IV bytes carrying the definitive failure
+	// fields take the same iv-invalid refusal.
+	if (!isBytes(ivRaw) || intrinsicByteLength(ivRaw) !== GCM_IV_LENGTH || hasDefinitiveFailureFields(ivRaw)) {
 		throw new KernelError('messages/message-edit-iv-invalid', 'the edit add-on IV must be exactly 12 bytes', {
 			length: isBytes(ivRaw) ? intrinsicByteLength(ivRaw) : -1
 		})

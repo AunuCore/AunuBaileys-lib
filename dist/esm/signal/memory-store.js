@@ -393,8 +393,16 @@ const copyEvictedRanges = (raw, what, maxThrough) => {
     // fix2273 (HB-625 addendum 33): a lawful ranges array
     // carrying a definitive field is a list declared
     // failed, not an eviction record to store.
-    if (!isArrayValue(raw) || hasDefinitiveRefusalFields(raw)) {
+    // fix2387/fix2388 (HB-625 addenda 42/43): the array is
+    // refused by its definitive name, and each entry is
+    // judged below — an entry's definitive field previously
+    // refused only as an unknown key when enumerable, and
+    // saved cleanly when it was not.
+    if (!isArrayValue(raw)) {
         throw new SignalError('invalid-record', `${what} must be an array of evicted ranges`);
+    }
+    if (hasDefinitiveRefusalFields(raw)) {
+        throw new SignalError('invalid-record', `${what} carry a definitive refusal`);
     }
     const copied = [];
     let previousThrough = -1;
@@ -405,6 +413,9 @@ const copyEvictedRanges = (raw, what, maxThrough) => {
             }
             if (!entry || typeof entry !== 'object' || isArrayValue(entry)) {
                 throw new SignalError('invalid-record', `${what} entries must be objects`);
+            }
+            if (hasDefinitiveRefusalFields(entry)) {
+                throw new SignalError('invalid-record', `${what} entry carries a definitive refusal`);
             }
             assertSaveRecordKeys(entry, EVICTED_RANGE_SAVE_KEYS, `${what} entry`);
             const from = reqId(hostRead(() => entry.from), `${what} range start`, 0, maxThrough);
@@ -1443,8 +1454,14 @@ export class InMemorySignalStore {
             // fix2273 (HB-625 addendum 33): a lawful holders
             // list carrying a definitive field is a list
             // declared failed, not a departure baseline.
-            if (!isArrayValue(raw) || hasDefinitiveRefusalFields(raw)) {
+            // fix2388 (HB-625 addendum 43): refused by its
+            // definitive name on every arm, previousHolders
+            // and holderAccounts included.
+            if (!isArrayValue(raw)) {
                 throw new SignalError('invalid-record', `${what} must be an array`);
+            }
+            if (hasDefinitiveRefusalFields(raw)) {
+                throw new SignalError('invalid-record', `${what} carry a definitive refusal`);
             }
             const copied = [];
             const seen = new Set();

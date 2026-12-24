@@ -86,10 +86,15 @@ test('fix1405: a revoked uploadMedia takes the invalid-request verdict', async (
 })
 
 test('fix1405: a revoked convert port reads as no conversion port', async () => {
+	// Amended batch 3.1.7 (suite koordinator): fix2348 judges
+	// the ports record for definitive failure fields before
+	// liveness, and a revoked proxy reads definitive there,
+	// so the verdict is now invalid-request, not
+	// invalid-sticker.
 	const nonWebP = { ...request(), stickers: [{ bytes: new Uint8Array([1, 2, 3, 4]) }], cover: new Uint8Array([5, 6, 7, 8]) }
 	assert.equal(
 		await codeOf(() => buildStickerPack(nonWebP, { upload: fakeUpload(), convert: revoked(() => {}) })),
-		'sticker-pack/invalid-sticker'
+		'sticker-pack/invalid-request'
 	)
 })
 

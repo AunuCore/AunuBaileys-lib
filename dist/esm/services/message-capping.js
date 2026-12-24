@@ -17,6 +17,36 @@ export const MESSAGE_CAPPING_QUERY_ID = '27910975521856601';
 export const MESSAGE_CAPPING_FETCH_PATH = 'xwa2_message_capping_info';
 export const MESSAGE_CAPPING_INPUT_TYPE = 'INDIVIDUAL_NEW_CHAT_THREAD';
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// fix2430 (HB-795 addendum 162): material carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error/errors — states its own
+// failure, so a lawful quota payload, session port, query
+// slot, bus or emit slot riding beside it must not parse
+// or construct as success (the notifications judgement).
+// An empty refusal (error 0, an empty list, an empty
+// string) states nothing, and a throwing accessor is
+// unreadable, hence refused, never a raw escape. A
+// callable carrier is judged like any other material.
+const hasDefinitiveRefusalField = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 /**
  * One quota field, strict like the notifications parse
  * (HB-874): a safe non-negative integer, as a number or a
@@ -83,6 +113,15 @@ const parseCycleTimestampMs = (payload) => {
  * computed only from two stated quotas.
  */
 export const parseMessageCappingPayload = (payload) => {
+    // fix2430: a payload carrying definitive failure fields
+    // is a quota read marked failed — deriving CAPPED from
+    // it reported a cap the payload itself disowned. It
+    // takes the same invalid-response verdict as a
+    // malformed payload, never the NONE an error-only
+    // payload used to resolve as.
+    if (hasDefinitiveRefusalField(payload)) {
+        throw new KernelError('service/invalid-response', 'a message-capping payload carrying definitive failure fields cannot be read', {});
+    }
     if (!isRecord(payload)) {
         throw new KernelError('service/invalid-response', 'a message-capping payload must be an object', {});
     }
@@ -114,14 +153,40 @@ export class MessageCappingService {
     disposedFlag = false;
     busEmit;
     constructor(port, bus) {
+        // fix2430: a port or query slot carrying definitive
+        // failure fields is a foundation declared failed —
+        // it must not be bound and queried through. The
+        // invalid-port verdict is the bus guard's own below;
+        // a malformed (non-definitive) port keeps the Mex
+        // transport's verdict, so an unreadable query slot
+        // is left for that guard to name.
+        if (hasDefinitiveRefusalField(port)) {
+            throw new KernelError('service/invalid-port', 'MessageCappingService port carrying definitive failure fields cannot be used', {});
+        }
+        let querySlot;
+        try {
+            querySlot = port?.query;
+        }
+        catch {
+            querySlot = undefined;
+        }
+        if (hasDefinitiveRefusalField(querySlot)) {
+            throw new KernelError('service/invalid-port', 'MessageCappingService port.query carrying definitive failure fields cannot be used', {});
+        }
         this.mex = new MexTransportService(port);
         if (bus !== undefined) {
+            if (hasDefinitiveRefusalField(bus)) {
+                throw new KernelError('service/invalid-port', 'MessageCappingService bus carrying definitive failure fields cannot be used', {});
+            }
             let emit;
             try {
                 emit = bus.emit;
             }
             catch {
                 throw new KernelError('service/invalid-port', 'MessageCappingService bus.emit could not be read', {});
+            }
+            if (hasDefinitiveRefusalField(emit)) {
+                throw new KernelError('service/invalid-port', 'MessageCappingService bus.emit carrying definitive failure fields cannot be used', {});
             }
             if (typeof emit !== 'function') {
                 throw new KernelError('service/invalid-port', 'MessageCappingService bus must be an event bus with an emit() method', {});

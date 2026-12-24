@@ -100,7 +100,12 @@ test('HB-1004 addendum 243: review-and-pay probes answer structurally on revoked
 		items: [{ name: 'item', amount: { value: 1000, offset: 100 } }],
 		paymentSettings: { identifier: 'pay-1' }
 	}
-	await expectRejectCode(sendReviewAndPay(sender, '628111@s.whatsapp.net', revoked()), 'content/review-pay-invalid-input', 'revoked input')
+	// Amended batch 3.1.7 (suite koordinator): fix2435 judges
+	// the builder input for definitive failure fields before
+	// the record shape, and a revoked proxy reads definitive
+	// there, so the verdict is now invalid-currency (the
+	// params-record verdict), not invalid-input.
+	await expectRejectCode(sendReviewAndPay(sender, '628111@s.whatsapp.net', revoked()), 'content/review-pay-invalid-currency', 'revoked input')
 	await expectRejectCode(
 		sendReviewAndPay(sender, '628111@s.whatsapp.net', { ...input, items: revoked([]) }),
 		'content/review-pay-invalid-order',

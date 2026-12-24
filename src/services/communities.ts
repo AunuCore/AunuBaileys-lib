@@ -1903,6 +1903,15 @@ const inviteCodeOf = (result: BinaryNode): string | undefined => {
 			continue
 		}
 
+		// fix2394 (HB-939 addendum 3): an invite child
+		// carrying a definitive refusal field stated its
+		// code was never issued — it is skipped like an
+		// unrecorded child, and a lawful coded invite
+		// behind it may still answer.
+		if (hasDefinitiveFields(node)) {
+			continue
+		}
+
 		const code = nonBlankId(attrOf(node, 'code'))
 		if (code !== undefined && INVITE_CODE_PATTERN.test(code)) {
 			return code
@@ -2807,6 +2816,17 @@ export class CommunitiesService implements DomainService {
 				continue
 			}
 
+			// fix2397 (HB-795 addendum 160): a container
+			// carrying a definitive refusal field stated
+			// no listing was issued — it counts as no
+			// container at all, so a response carrying
+			// only definitive containers takes the
+			// invalid-response refusal below and a lawful
+			// container behind it may still answer.
+			if (hasDefinitiveFields(subGroupsNode)) {
+				continue
+			}
+
 			sawSubGroups = true
 			// HB-982 addendum 56: the cap counts entries that pass id
 			// validation — capping the raw scan first let 2048
@@ -2829,6 +2849,16 @@ export class CommunitiesService implements DomainService {
 					continue
 				}
 				sawGroupElement = true
+				// fix2397: an entry carrying a definitive
+				// refusal field stated no linked group —
+				// it is skipped like an unrecorded entry,
+				// and when no entry parses the zero-parse
+				// refusal below answers instead of a
+				// fabricated empty listing.
+				if (hasDefinitiveFields(groupNode)) {
+					continue
+				}
+
 				const rawId = attrOf(groupNode, 'id')
 				if (!rawId) {
 					continue
@@ -3483,6 +3513,15 @@ export class CommunitiesService implements DomainService {
 			}
 
 			if (candidateTag !== 'community') {
+				continue
+			}
+
+			// fix2396 (HB-851 addendum 10): a candidate
+			// carrying a definitive refusal field stated
+			// no join landed — it is skipped like an
+			// unrecorded candidate, and the recovery
+			// error below answers when none remains.
+			if (hasDefinitiveFields(candidate)) {
 				continue
 			}
 

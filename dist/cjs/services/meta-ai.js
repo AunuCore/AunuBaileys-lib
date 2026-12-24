@@ -64,11 +64,43 @@ const isArrayValue = (value) => {
         return false;
     }
 };
+/**
+ * fix2421/fix2422 (HB-1038 addenda 21/22): whether lawful
+ * msmsg material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so each site below gives it the verdict
+ * malformed material already takes there instead of
+ * decrypting or parsing it. The empty spellings (0, '',
+ * []) stay non-definitive, and an unreadable field is no
+ * data, not a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 const requireSecret = (secret) => {
     // HB-1004 addendum 91: judge the intrinsic length — a
     // 16-byte secret claiming 32 through a shadowed length
     // derived a bot key from the wrong material.
-    if (!isBytesValue(secret) || (0, safe_render_js_1.intrinsicByteLength)(secret) !== SECRET_LENGTH) {
+    // fix2421: secret bytes carrying the definitive failure
+    // fields are a secret read marked failed, not key
+    // material to derive from.
+    if (!isBytesValue(secret) || (0, safe_render_js_1.intrinsicByteLength)(secret) !== SECRET_LENGTH || hasDefinitiveFailureFields(secret)) {
         fail('invalid-secret', `a bot message secret must be a ${SECRET_LENGTH}-byte Uint8Array`, {
             length: isBytesValue(secret) ? (0, safe_render_js_1.intrinsicByteLength)(secret) : -1
         });
@@ -89,6 +121,12 @@ const sanitiseCandidates = (candidates) => {
     // consumption is budgeted in raw entries examined —
     // the accepted-string cap never fired on an endless
     // stream of non-strings.
+    // fix2421: a candidate list carrying the definitive
+    // failure fields is a candidate read marked failed —
+    // its entries name no salt or associated data to try.
+    if (hasDefinitiveFailureFields(candidates)) {
+        fail('invalid-input', 'msmsg candidates carrying definitive failure fields cannot be tried');
+    }
     if (typeof candidates === 'string' || candidates === null || typeof candidates !== 'object') {
         fail('invalid-input', 'msmsg candidates must be a list of strings when present');
     }
@@ -149,6 +187,12 @@ const decryptMsmsgBotMessage = (input) => {
     if (!input || typeof input !== 'object') {
         fail('invalid-input', 'an msmsg decrypt input must be an object');
     }
+    // fix2421: a decrypt input carrying the definitive
+    // failure fields is an input read marked failed, not
+    // material to decrypt.
+    if (hasDefinitiveFailureFields(input)) {
+        fail('invalid-input', 'an msmsg decrypt input carrying definitive failure fields cannot be decrypted');
+    }
     let secretRaw;
     let encryptedRaw;
     let messageIdCandidates;
@@ -166,7 +210,10 @@ const decryptMsmsgBotMessage = (input) => {
         fail('invalid-input', 'an msmsg decrypt input could not be read (an accessor threw)');
     }
     const secret = requireSecret(secretRaw);
-    if (!isBytesValue(encryptedRaw) || (0, safe_render_js_1.intrinsicByteLength)(encryptedRaw) < GCM_IV_LENGTH + GCM_TAG_LENGTH + 1) {
+    // fix2421: encrypted bytes carrying the definitive
+    // failure fields take the same refusal as a body too
+    // short to frame.
+    if (!isBytesValue(encryptedRaw) || (0, safe_render_js_1.intrinsicByteLength)(encryptedRaw) < GCM_IV_LENGTH + GCM_TAG_LENGTH + 1 || hasDefinitiveFailureFields(encryptedRaw)) {
         fail('payload-too-short', 'an msmsg body must carry a 12-byte IV, at least one ciphertext byte, and the 16-byte GCM tag', {
             length: isBytesValue(encryptedRaw) ? (0, safe_render_js_1.intrinsicByteLength)(encryptedRaw) : -1
         });
@@ -251,7 +298,10 @@ const encryptMsmsgBotMessage = (input) => {
 exports.encryptMsmsgBotMessage = encryptMsmsgBotMessage;
 /** Decode a decrypted msmsg body as an ordinary message proto. */
 const decodeDecryptedMsmsgMessage = (plaintext) => {
-    if (!isBytesValue(plaintext) || (0, safe_render_js_1.intrinsicByteLength)(plaintext) === 0) {
+    // fix2422: plaintext bytes carrying the definitive
+    // failure fields are a decrypt read marked failed,
+    // not a bot body to decode.
+    if (!isBytesValue(plaintext) || (0, safe_render_js_1.intrinsicByteLength)(plaintext) === 0 || hasDefinitiveFailureFields(plaintext)) {
         fail('invalid-plaintext', 'a decrypted msmsg body must be a non-empty Uint8Array');
     }
     try {
@@ -462,6 +512,11 @@ exports.extractBotMessageText = extractBotMessageText;
  * document; any other text is the response text itself.
  */
 const parseMsmsgBotMessage = (input) => {
+    // fix2422: the parse surface judges its input itself,
+    // before the decrypt step it composes.
+    if (hasDefinitiveFailureFields(input)) {
+        fail('invalid-input', 'an msmsg parse input carrying definitive failure fields cannot be parsed');
+    }
     const decrypted = (0, exports.decryptMsmsgBotMessage)(input);
     const parsed = (0, exports.decodeDecryptedMsmsgMessage)(decrypted.plaintext);
     const rawText = (0, exports.extractBotMessageText)(parsed);

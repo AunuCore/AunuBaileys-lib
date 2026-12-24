@@ -96,7 +96,11 @@ const isBytesValue = (value) => {
 // hence refused, never a raw escape.
 const hasDefinitiveRefusal = (value) => {
     try {
-        if (value === null || typeof value !== 'object') {
+        // fix2348 (HB-957 addendum 24): a port function is a
+        // record for this judgement too — an upload, convert,
+        // thumbnail, or clock function carrying the field
+        // states its own failure exactly as bytes do.
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
             return false;
         }
         const record = value;
@@ -180,6 +184,13 @@ const STICKER_PACK_SOURCE_KEYS = new Set(['bytes', 'emojis']);
  * the existing liveness verdicts keep their codes.
  */
 const bindPackPort = (port, owner) => {
+    // fix2348 (HB-957 addendum 24): a convert, thumbnail,
+    // or clock port carrying a definitive refusal field
+    // states its own failure — it is not bound or called,
+    // the invalid-request verdict an error-only port earns.
+    if (hasDefinitiveRefusal(port)) {
+        return fail('invalid-request', 'a stickerPack port carried a definitive refusal');
+    }
     if (!isLiveFunction(port)) {
         return port;
     }
@@ -514,7 +525,7 @@ const snapshotPackEmojis = (value, what) => {
     if (value === undefined) {
         return undefined;
     }
-    if (!isArrayValue(value)) {
+    if (!isArrayValue(value) || hasDefinitiveRefusal(value)) {
         return fail('invalid-request', `${what} must be an array of strings`);
     }
     const pinnedLength = value.length;
@@ -724,7 +735,7 @@ const thumbnailHeaderDimensions = (bytes) =>
  * pack's media key when the host supplies the port.
  */
 const buildStickerPack = async (request, ports) => {
-    if (!request || typeof request !== 'object') {
+    if (!request || typeof request !== 'object' || hasDefinitiveRefusal(request)) {
         return fail('invalid-request', 'buildStickerPack requires a request object');
     }
     rejectUnknownPackKeys(request, STICKER_PACK_REQUEST_KEYS, 'stickerPack request');
@@ -739,7 +750,16 @@ const buildStickerPack = async (request, ports) => {
     // upload callable is no upload port.
     const uploadPort = hostRead(() => ports?.upload, 'stickerPack ports');
     const uploadMedia = hostRead(() => (uploadPort && typeof uploadPort === 'object' ? uploadPort.uploadMedia : undefined), 'stickerPack ports');
-    if (!ports || typeof ports !== 'object' || !isLiveFunction(uploadMedia)) {
+    // fix2348 (HB-957 addendum 24): the ports record, the
+    // upload object, or its uploadMedia function carrying
+    // a definitive refusal field states its own failure —
+    // no pack is built or uploaded through it.
+    if (!ports ||
+        typeof ports !== 'object' ||
+        hasDefinitiveRefusal(ports) ||
+        hasDefinitiveRefusal(uploadPort) ||
+        !isLiveFunction(uploadMedia) ||
+        hasDefinitiveRefusal(uploadMedia)) {
         return fail('invalid-request', 'buildStickerPack requires an upload port');
     }
     const pinnedUpload = uploadMedia;
@@ -757,7 +777,7 @@ const buildStickerPack = async (request, ports) => {
     const packDescription = reqPackMediaText(hostRead(() => request.packDescription, 'stickerPack request'), 'stickerPack.packDescription');
     const caption = reqPackMediaText(hostRead(() => request.caption, 'stickerPack request'), 'stickerPack.caption');
     const stickersInput = hostRead(() => request.stickers, 'stickerPack request');
-    if (!isArrayValue(stickersInput)) {
+    if (!isArrayValue(stickersInput) || hasDefinitiveRefusal(stickersInput)) {
         return fail('invalid-request', 'stickerPack.stickers must be a non-empty array');
     }
     // HB-982 addendum 191: the sticker count is
@@ -777,7 +797,11 @@ const buildStickerPack = async (request, ports) => {
         });
     }
     const coverInput = hostRead(() => request.cover, 'stickerPack request');
-    if (!isBytesValue(coverInput) || (0, safe_render_js_1.intrinsicByteLength)(coverInput) === 0) {
+    // fix2403 (HB-957 addendum 27): cover bytes carrying
+    // a definitive refusal field state their own failure
+    // — judged before the snapshot sheds the field, the
+    // invalid-request verdict an error-only cover earns.
+    if (!isBytesValue(coverInput) || (0, safe_render_js_1.intrinsicByteLength)(coverInput) === 0 || hasDefinitiveRefusal(coverInput)) {
         return fail('invalid-request', 'stickerPack.cover (the tray icon) is required');
     }
     // HB-1004 addendum 342: every source is snapshotted
@@ -831,8 +855,15 @@ const buildStickerPack = async (request, ports) => {
         // them. An over-cap source is an unusable sticker
         // (skipped, like an over-cap conversion), never a
         // whole-pack refusal.
+        // fix2403 (HB-957 addendum 27): source bytes
+        // carrying a definitive refusal field are an
+        // unusable sticker, like error-only bytes — the
+        // snapshot copy must not shed the field and bundle
+        // the source as sound pack material.
         stickerSources.push({
-            bytes: isBytesValue(sourceBytes) && (0, safe_render_js_1.intrinsicByteLength)(sourceBytes) <= exports.STICKER_PACK_MAX_COVER_BYTES
+            bytes: isBytesValue(sourceBytes) &&
+                !hasDefinitiveRefusal(sourceBytes) &&
+                (0, safe_render_js_1.intrinsicByteLength)(sourceBytes) <= exports.STICKER_PACK_MAX_COVER_BYTES
                 ? (0, safe_render_js_1.copyIntrinsicBytes)(sourceBytes)
                 : undefined,
             emojis: sourceEmojis

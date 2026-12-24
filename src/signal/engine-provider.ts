@@ -14634,7 +14634,13 @@ export class EngineSignalProvider implements SignalProvider {
 									break
 								}
 
+								// fix2389 (HB-627 addendum 43): a lawful tombstone
+								// entry beside a definitive field is a classification
+								// record the store declared failed — it drops like the
+								// error-only entry, seam and heal included, instead of
+								// hydrating as a lawful prune verdict.
 								if (
+									hasDefinitiveRefusalFields(entry) ||
 									!isRecord(entry) ||
 									typeof entry['chainId'] !== 'string' ||
 									entry['chainId'].length === 0 ||
@@ -14667,7 +14673,10 @@ export class EngineSignalProvider implements SignalProvider {
 								let evictedRanges: EvictedIterationRange[] | undefined
 								const rangesRaw: unknown = entry['evictedRanges']
 								if (rangesRaw !== undefined) {
-									if (!isArrayValue(rangesRaw)) {
+									// fix2389 (HB-627 addendum 43): the ranges array and
+									// each range entry take the same judgement — a
+									// definitive eviction record proves no counter was shed.
+									if (!isArrayValue(rangesRaw) || hasDefinitiveRefusalFields(rangesRaw)) {
 										droppedEntries = true
 										continue
 									}
@@ -14685,6 +14694,7 @@ export class EngineSignalProvider implements SignalProvider {
 											break
 										}
 										if (
+											hasDefinitiveRefusalFields(rangeEntry) ||
 											!isRecord(rangeEntry) ||
 											!isIntegerInRange(rangeEntry['from'], 0, MAX_WIRE_COUNTER) ||
 											!isIntegerInRange(rangeEntry['through'], 0, MAX_WIRE_COUNTER) ||

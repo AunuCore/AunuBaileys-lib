@@ -142,6 +142,36 @@ const hostRead = (read, code) => {
     }
 };
 /**
+ * fix2424 (HB-1086 addendum 2): whether lawful history
+ * material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so the document site below gives it the
+ * invalid-history-sync verdict malformed material already
+ * takes there instead of processing it into chats and
+ * messages. The empty spellings (0, '', []) stay
+ * non-definitive, and an unreadable field is no data, not
+ * a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
+/**
  * HB-1018 addendum 101: an address form binds only as a
  * capped digit segment in its own domain — the suffix
  * alone let a swapped-domain pair, a non-JID string, a
@@ -295,7 +325,19 @@ const toHistoryChat = (conversation) => {
  * and conversation semantics are testable without the download path.
  */
 const processHistoryDocument = (document) => {
+    // fix2424: a document carrying the definitive failure
+    // fields is a document read marked failed, not a
+    // history chunk to process.
+    if (hasDefinitiveFailureFields(document)) {
+        fail('invalid-history-sync', 'a history document carrying definitive failure fields cannot be processed');
+    }
     const conversationsRaw = isRecord(document) ? hostRead(() => document.conversations, 'invalid-history-sync') : undefined;
+    // fix2424: the conversations list itself is judged on
+    // the raw array — the snapshot spreads below would
+    // drop its failure fields.
+    if (hasDefinitiveFailureFields(conversationsRaw)) {
+        fail('invalid-history-sync', 'a conversations list carrying definitive failure fields cannot be processed');
+    }
     // HB-1004 addendum 269: the array probe is guarded too
     // — a revoked conversations value threw raw here,
     // before the structured refusal below could answer.
@@ -508,6 +550,13 @@ const processHistoryDocument = (document) => {
     // above).
     const seenChatIds = new Set();
     for (const conversationEntry of snapshotList(() => conversationsRaw)) {
+        // fix2424: a conversation carrying the definitive
+        // failure fields refuses the document whole, like
+        // the document and list judgements above, instead
+        // of surfacing as a chat and its messages.
+        if (hasDefinitiveFailureFields(conversationEntry)) {
+            fail('invalid-history-sync', 'a conversation carrying definitive failure fields cannot be processed');
+        }
         const conversationId = isRecord(conversationEntry) ? hostRead(() => conversationEntry.id, 'invalid-history-sync') : undefined;
         if (!isRecord(conversationEntry) || typeof conversationId !== 'string' || conversationId.length === 0) {
             continue;

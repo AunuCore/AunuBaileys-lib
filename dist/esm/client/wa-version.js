@@ -163,9 +163,43 @@ const discardBody = async (response, timeoutMs) => {
     }
 };
 const readBodyCapped = async (response, timeoutMs) => {
+    // fix2441 (HB-872 addendum 11): every nested layer of
+    // the fetch answer — body, getReader, reader, read,
+    // chunk, chunk value, text — carrying a definitive
+    // refusal field is a body read marked failed, so the
+    // lawful version bytes beside it state nothing and
+    // the bundled floor stands, exactly as for an
+    // error-only response. Slots are pinned from one read
+    // so the judged callable is the one invoked.
     const body = response.body;
-    if (body && typeof body.getReader === 'function') {
-        const reader = body.getReader();
+    if (hasDefinitiveRefusalFields(body)) {
+        return undefined;
+    }
+    let getReader;
+    try {
+        getReader = body?.getReader;
+    }
+    catch {
+        return undefined;
+    }
+    if (body && typeof getReader === 'function') {
+        if (hasDefinitiveRefusalFields(getReader)) {
+            return undefined;
+        }
+        const reader = getReader.call(body);
+        if (hasDefinitiveRefusalFields(reader)) {
+            return undefined;
+        }
+        let read;
+        try {
+            read = reader.read;
+        }
+        catch {
+            return undefined;
+        }
+        if (typeof read !== 'function' || hasDefinitiveRefusalFields(read)) {
+            return undefined;
+        }
         // HB-1012 addendum 1: the whole read phase rides the same
         // bound; on timeout the reader is cancelled best-effort
         // (never awaited — a cancel that itself stalls must not
@@ -195,7 +229,13 @@ const readBodyCapped = async (response, timeoutMs) => {
                         }
                         return undefined;
                     }
-                    const chunk = await adoptThenable(reader.read());
+                    const chunk = await adoptThenable(read.call(reader));
+                    // fix2441: a chunk carrying definitive
+                    // refusal fields ends the read as
+                    // unreadable, done or not.
+                    if (hasDefinitiveRefusalFields(chunk)) {
+                        return undefined;
+                    }
                     // HB-729 addendum 9: only a literal true ends
                     // the body — a truthy non-boolean done (the
                     // string 'false') truncated the read at the
@@ -204,6 +244,9 @@ const readBodyCapped = async (response, timeoutMs) => {
                         break;
                     }
                     const value = chunk.value;
+                    if (hasDefinitiveRefusalFields(value)) {
+                        return undefined;
+                    }
                     if (!isByteArray(value) || intrinsicByteLength(value) < 0) {
                         return undefined;
                     }
@@ -248,7 +291,17 @@ const readBodyCapped = async (response, timeoutMs) => {
         }
         return bodyText;
     }
-    const text = await raceBodyBound(response.text(), timeoutMs);
+    let textSlot;
+    try {
+        textSlot = response.text;
+    }
+    catch {
+        return undefined;
+    }
+    if (typeof textSlot !== 'function' || hasDefinitiveRefusalFields(textSlot)) {
+        return undefined;
+    }
+    const text = await raceBodyBound(textSlot.call(response), timeoutMs);
     if (typeof text !== 'string') {
         return undefined;
     }
@@ -597,6 +650,12 @@ const resolveFetchOptions = (options) => {
     }
     if (fetchImplOption !== undefined && !fetchImplLive) {
         throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`);
+    }
+    // fix2381 (HB-872 addendum 9): a lawful fetchImpl carrying
+    // a definitive field is a foundation declared failed — it
+    // must not be bound and used to read the version.
+    if (fetchImplOption !== undefined && hasDefinitiveRefusalFields(fetchImplOption)) {
+        throw new SessionError('bad-version-options', 'fetchImpl carries a definitive refusal field');
     }
     if (timeoutMsOption !== undefined && (!Number.isInteger(timeoutMsOption) || timeoutMsOption < 1 || timeoutMsOption > 60_000)) {
         throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${sliceWellFormed(safeStringify(timeoutMsOption), 512)}`);

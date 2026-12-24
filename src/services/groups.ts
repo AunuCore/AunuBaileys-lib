@@ -2729,6 +2729,15 @@ const inviteCodeOf = (result: BinaryNode): string | undefined => {
 			continue
 		}
 
+		// fix2393 (HB-939 addendum 2): an invite child
+		// carrying a definitive refusal field stated its
+		// code was never issued — it is skipped like an
+		// unrecorded child, and a lawful coded invite
+		// behind it may still answer.
+		if (hasDefinitiveFields(node)) {
+			continue
+		}
+
 		const code = nonBlankId(attrOf(node, 'code'))
 		// HB-939 addendum 1: a present code outside the
 		// recorded charset states no usable code — the
@@ -5906,6 +5915,15 @@ export class GroupsService implements DomainService {
 				continue
 			}
 
+			// fix2395 (HB-851 addendum 9): a candidate
+			// carrying a definitive refusal field stated
+			// no join landed — it is skipped like an
+			// unrecorded candidate, and the recovery
+			// error below answers when none remains.
+			if (hasDefinitiveFields(candidate)) {
+				continue
+			}
+
 			const rawJoined = nonBlankId(attrOf(candidate, 'jid'))
 			if (rawJoined === undefined) {
 				continue
@@ -5968,6 +5986,12 @@ export class GroupsService implements DomainService {
 				continue
 			}
 
+			// fix2395: a definitive candidate states no
+			// joined verdict, with or without a jid.
+			if (hasDefinitiveFields(candidate)) {
+				continue
+			}
+
 			// HB-914 addendum 8: attrOf mapped a present
 			// jid="" to absent, so the candidate took the
 			// jid-less fallback and resolved 'joined'
@@ -6008,6 +6032,12 @@ export class GroupsService implements DomainService {
 			}
 
 			if (candidateTag !== 'membership_approval_request') {
+				continue
+			}
+
+			// fix2395: a definitive approval candidate
+			// states no pending verdict either.
+			if (hasDefinitiveFields(candidate)) {
 				continue
 			}
 

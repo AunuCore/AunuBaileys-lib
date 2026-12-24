@@ -962,6 +962,14 @@ export const hasProvisionalPairingMarkers = (creds) => {
     if (!creds || typeof creds !== 'object' || isArrayValue(creds)) {
         throw new SessionError('bad-credentials', 'credentials must be an object to judge provisional pairing markers');
     }
+    // fix2378 (HB-611 addendum 4): a lawful creds record
+    // carrying a definitive field is a failed read, not a
+    // clean registration — answering false here read it as
+    // registered. The definitive judgement is the one the
+    // manager's method functions already take.
+    if (hasDefinitiveFields(creds)) {
+        throw new SessionError('bad-credentials', 'credentials carry a definitive refusal field');
+    }
     try {
         return (creds.pairingCode !== undefined ||
             creds.pairingEphemeralKeyPair !== undefined ||

@@ -83,6 +83,35 @@ const isLiveFunction = (value) => {
         return false;
     }
 };
+/**
+ * fix2358–fix2362 (HB-1063 addenda 9–13): whether lawful
+ * PDO material carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors — beside
+ * the material itself. Such material is a read its port
+ * marked failed, so each site below gives it the verdict
+ * malformed material already takes there instead of
+ * trusting it. The empty spellings (0, '', []) stay
+ * non-definitive, and an unreadable field is no data, not
+ * a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 // HB-953 addendum 2: candidate keys name stored messages —
 // a remote chat must be a known digit chat domain and a
 // participant (or own identity) a digit user address, the
@@ -239,6 +268,12 @@ export const buildPdoResendKeys = (input) => {
     if (!input || typeof input !== 'object') {
         throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration needs a non-empty targetId', {});
     }
+    // fix2358: an enumeration input carrying the definitive
+    // failure fields is a read marked failed, not material
+    // to enumerate keys from.
+    if (hasDefinitiveFailureFields(input)) {
+        throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration input carrying definitive failure fields cannot be enumerated', {});
+    }
     // Snapshot every caller field once (HB-1004 addendum 40):
     // validating one read and using a later one let a getter-backed
     // input smuggle an empty id, a string ownJids (raw TypeError)
@@ -271,6 +306,14 @@ export const buildPdoResendKeys = (input) => {
             throw error;
         }
         throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration input could not be read (an accessor threw)', {});
+    }
+    // fix2358: the ownJids array and the resolveAltJid
+    // function take the same judgement as the input record
+    // itself — either one marked failed refuses the whole
+    // enumeration instead of computing a direction or an
+    // alternate form from refused material.
+    if (hasDefinitiveFailureFields(ownJidsInput) || hasDefinitiveFailureFields(resolveAltJid)) {
+        throw new KernelError('pdo-resend/invalid-input', 'a PDO resend key enumeration ownJids or resolveAltJid carrying definitive failure fields cannot be used', {});
     }
     // HB-1018 addendum 10: a whitespace-bearing target id is no
     // id — the length-only check enumerated keys under a ghost.
@@ -542,6 +585,13 @@ const snapshotOwnIdentities = (ownJids) => {
     if (ownJids === undefined || ownJids === null) {
         return [];
     }
+    // fix2359: an ownJids array carrying the definitive
+    // failure fields is an identity read marked failed —
+    // it proves no primary, and takes the invalid-input
+    // verdict a malformed ownJids already takes.
+    if (hasDefinitiveFailureFields(ownJids)) {
+        throw new KernelError('pdo-resend/invalid-input', 'ownJids carrying definitive failure fields cannot prove a primary device', {});
+    }
     if (!isArrayValue(ownJids)) {
         throw new KernelError('pdo-resend/invalid-input', 'ownJids must be an array of JID strings when present', {});
     }
@@ -605,6 +655,12 @@ export const correlatePdoResponse = (requestId, pending) => {
     if (typeof requestId !== 'string' || requestId.length === 0 || requestId.length > 1024 || PDO_REQUEST_ID_MALFORMED.test(requestId)) {
         return undefined;
     }
+    // fix2360: a pending map carrying the definitive
+    // failure fields is a table read marked failed — it
+    // correlates to nothing, like a malformed request id.
+    if (hasDefinitiveFailureFields(pending)) {
+        return undefined;
+    }
     let key;
     try {
         key = pending.get(requestId);
@@ -625,6 +681,14 @@ export const correlatePdoResponse = (requestId, pending) => {
  */
 const snapshotPdoResendKey = (value) => {
     if (value === null || typeof value !== 'object' || isArrayValue(value)) {
+        return undefined;
+    }
+    // fix2360: a pending key carrying the definitive
+    // failure fields correlates to nothing, like an
+    // error-only key; buildPdoUnrecoverableEvent inherits
+    // the same judgement as its malformed-key refusal
+    // (fix2362).
+    if (hasDefinitiveFailureFields(value)) {
         return undefined;
     }
     let remoteJid;
@@ -709,6 +773,12 @@ export const classifyPdoResponse = (input) => {
     if (!input || typeof input !== 'object') {
         throw new KernelError('pdo-resend/invalid-input', 'a PDO response classification needs an input object', {});
     }
+    // fix2361: a classification input carrying the
+    // definitive failure fields is a response read marked
+    // failed, not a response to accept.
+    if (hasDefinitiveFailureFields(input)) {
+        throw new KernelError('pdo-resend/invalid-input', 'a PDO response classification input carrying definitive failure fields cannot be classified', {});
+    }
     let responseFrom;
     let ownJids;
     let requestId;
@@ -751,6 +821,13 @@ export const classifyPdoResponse = (input) => {
     if (payloadBytes === undefined || payloadBytes === null) {
         return { kind: 'unrecoverable', reason: 'empty-response', key };
     }
+    // fix2361: payload bytes carrying the definitive
+    // failure fields are a payload read marked failed —
+    // unrecoverable as decode-failed, the verdict an
+    // error-only payload already takes below.
+    if (hasDefinitiveFailureFields(payloadBytes)) {
+        return { kind: 'unrecoverable', reason: 'decode-failed', key };
+    }
     // HB-1063 addenda 6+7: the payload is judged and
     // copied intrinsically — a shadowed length claim
     // fabricated an accepted verdict over zero bytes (or
@@ -789,6 +866,12 @@ export const classifyPdoResponse = (input) => {
 export const buildPdoUnrecoverableEvent = (verdict, requestId) => {
     if (!verdict || typeof verdict !== 'object') {
         throw new KernelError('pdo-resend/invalid-input', 'only an unrecoverable PDO verdict builds an unrecoverable event', {});
+    }
+    // fix2362: a verdict carrying the definitive failure
+    // fields is a verdict read marked failed — it builds
+    // no event, like an error-only verdict.
+    if (hasDefinitiveFailureFields(verdict)) {
+        throw new KernelError('pdo-resend/invalid-input', 'a PDO verdict carrying definitive failure fields builds no unrecoverable event', {});
     }
     // HB-1063 addendum 1: the reason and key ride the same
     // boundary validation as the correlation — a garbage

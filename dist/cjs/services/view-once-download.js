@@ -102,7 +102,11 @@ const isRecord = (value) => {
 // raw escape.
 const hasDefinitiveRefusal = (value) => {
     try {
-        if (value === null || typeof value !== 'object') {
+        // fix2346 (HB-631 addendum 38): a port function is a
+        // record for this judgement too — a download,
+        // getMessage, or clock function carrying the field
+        // states its own failure exactly as bytes do.
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
             return false;
         }
         const record = value;
@@ -407,10 +411,16 @@ class ViewOnceDownloader {
     disposedWaiters = new Set();
     constructor(download, options = {}) {
         this.download = download;
-        if (typeof download !== 'function' || !isLiveCallable(download)) {
+        // fix2346 (HB-631 addendum 38): a download port or
+        // options record carrying a definitive refusal
+        // field states its own failure — lawful wiring
+        // beside it must not construct, the
+        // view-once-invalid-options verdict an error-only
+        // port already earns.
+        if (typeof download !== 'function' || !isLiveCallable(download) || hasDefinitiveRefusal(download)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader requires a download port function');
         }
-        if (options === null || typeof options !== 'object' || isArrayValue(options)) {
+        if (options === null || typeof options !== 'object' || isArrayValue(options) || hasDefinitiveRefusal(options)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader options must be an object when supplied');
         }
         rejectUnknownViewOnceKeys(options, VIEW_ONCE_DOWNLOADER_OPTION_KEYS, 'ViewOnceDownloader options', 'view-once-invalid-options');
@@ -443,10 +453,10 @@ class ViewOnceDownloader {
                 recentStoreUsable = false;
             }
         }
-        if (!recentStoreUsable) {
+        if (!recentStoreUsable || hasDefinitiveRefusal(recentMessages)) {
             fail('view-once-invalid-options', 'ViewOnceDownloader recentMessages must be a RecentMessageStore when supplied');
         }
-        if (getMessage !== undefined && (typeof getMessage !== 'function' || !isLiveCallable(getMessage))) {
+        if (getMessage !== undefined && (typeof getMessage !== 'function' || !isLiveCallable(getMessage) || hasDefinitiveRefusal(getMessage))) {
             fail('view-once-invalid-options', 'ViewOnceDownloader getMessage must be a function when supplied');
         }
         this.recentMessages = recentMessages ?? new RecentMessageStore();
@@ -849,6 +859,19 @@ class ViewOnceDownloader {
         if (quoted !== undefined &&
             (!quotedContent || typeof quotedContent !== 'object' || isArrayValue(quotedContent))) {
             fail('view-once-invalid-input', 'downloadViewOnce requires the quoted message, when supplied, to be a stored message');
+        }
+        // fix2407 (HB-909 addendum 11): a message record,
+        // its content, or the quoted record/content
+        // carrying a definitive refusal field states its
+        // own failure — the direct download takes the
+        // judgement the credential predicate already took
+        // (fix2189), refused up front with the invalid-input
+        // verdict an error-only record earns, before the
+        // copy is remembered or any branch downloads.
+        if (hasDefinitiveRefusal(message) ||
+            hasDefinitiveRefusal(messageContent) ||
+            (quoted !== undefined && (hasDefinitiveRefusal(quoted) || hasDefinitiveRefusal(quotedContent)))) {
+            fail('view-once-invalid-input', 'downloadViewOnce requires a stored message carrying no definitive refusal');
         }
         // HB-1004 addendum 179: pin each identity once at the
         // entry — lookup, remember, re-fetch, and recovery below
@@ -1997,7 +2020,7 @@ class RecentMessageStore {
      */
     generation = 0;
     constructor(options = {}) {
-        if (options === null || typeof options !== 'object' || isArrayValue(options)) {
+        if (options === null || typeof options !== 'object' || isArrayValue(options) || hasDefinitiveRefusal(options)) {
             fail('recent-store-invalid-options', 'RecentMessageStore options must be an object when supplied');
         }
         rejectUnknownViewOnceKeys(options, RECENT_STORE_OPTION_KEYS, 'RecentMessageStore options', 'recent-store-invalid-options');
@@ -2034,7 +2057,7 @@ class RecentMessageStore {
         // the construction verdict takes the liveness
         // probe; a live clock that throws or leaves the
         // epoch domain keeps the clockNow call-site verdict.
-        if (nowInput !== undefined && (typeof nowInput !== 'function' || !isLiveCallable(nowInput))) {
+        if (nowInput !== undefined && (typeof nowInput !== 'function' || !isLiveCallable(nowInput) || hasDefinitiveRefusal(nowInput))) {
             fail('recent-store-invalid-options', 'RecentMessageStore now must be a function when supplied');
         }
         // HB-982 addendum 181: the byte budget takes the
