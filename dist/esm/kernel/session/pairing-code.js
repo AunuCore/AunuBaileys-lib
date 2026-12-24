@@ -13,7 +13,7 @@ import { KernelError, safeErrorMessage, SessionError } from '../errors.js';
 import { hasLoneSurrogate, sliceWellFormed } from '../safe-render.js';
 import { adoptThenable } from '../thenable.js';
 import { sameCredentialsSnapshot, snapshotCredentials } from './creds.js';
-import { generateX25519KeyPair } from './crypto.js';
+import { generateX25519KeyPair, x25519SharedSecret } from './crypto.js';
 const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
 // HB-1004 addendum 149: the intrinsic getter throws a raw
 // TypeError on a Proxy-wrapped view (incompatible receiver).
@@ -67,7 +67,34 @@ const isArrayValue = (value) => {
 // gate charge, or send it was asked for, so the ack
 // takes the same path a false/null refusal already
 // took at each site instead of resolving as success.
-const isRefusedAck = (ack) => ack !== undefined && (typeof ack !== 'object' || ack === null || isArrayValue(ack));
+// fix2102 (HB-1015 addendum 106): a result record carrying
+// acknowledged:false or a non-empty error field is the same
+// definitive refusal in record form — it used to read as a
+// stored creds set/save, so a pairing code issued over
+// provisional credentials that never landed. Only those
+// definitive fields judge; no per-dialect count is guessed.
+// A throwing field getter proves nothing and is guarded.
+const isDefinitiveRefusalRecord = (ack) => {
+    try {
+        const record = ack;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (error === undefined || error === null || error === false || error === '') {
+            return false;
+        }
+        if (typeof error === 'object') {
+            return !(Array.isArray(error) && error.length === 0);
+        }
+        return error !== 0;
+    }
+    catch {
+        return false;
+    }
+};
+const isRefusedAck = (ack) => ack !== undefined &&
+    (typeof ack !== 'object' || ack === null || isArrayValue(ack) || isDefinitiveRefusalRecord(ack));
 const isByteArray = (value) => {
     try {
         return value instanceof Uint8Array;
@@ -383,6 +410,45 @@ export const buildPairingCompanionHelloNode = (input) => {
     if (!isByteArray(ephemeralPublicKey) || intrinsicByteLength(ephemeralPublicKey) !== 32) {
         throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a 32-byte Uint8Array');
     }
+    // fix2069 (HB-945 addendum 4): shape is not point validity —
+    // an all-zero, low-order (u=1) or non-canonical (0xff..)
+    // ephemeral composed into a companion-hello stanza the
+    // server cannot use, burning a pairing attempt on an opaque
+    // failure. Judge the owned copy: canonical u (below
+    // p = 2^255-19, top bit clear), then a DH probe through
+    // the kernel primitive, whose blacklist + low-order
+    // rejection is the tree's one point verdict. The judged
+    // copy is the copy that ships.
+    const ephemeralCopy = copyBytesOwned(ephemeralPublicKey);
+    const top = ephemeralCopy[31];
+    let canonical = top <= 0x7f;
+    if (canonical && top === 0x7f) {
+        canonical = false;
+        for (let index = 30; index >= 1; index -= 1) {
+            if (ephemeralCopy[index] < 0xff) {
+                canonical = true;
+                break;
+            }
+        }
+        if (!canonical) {
+            canonical = ephemeralCopy[0] < 0xed;
+        }
+    }
+    if (!canonical) {
+        throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a canonical curve point');
+    }
+    try {
+        const shared = x25519SharedSecret(generateX25519KeyPair(), ephemeralCopy);
+        if (shared.every((byte) => byte === 0)) {
+            throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must not be a low-order curve point');
+        }
+    }
+    catch (error) {
+        if (error instanceof SessionError && error.code === 'session/bad-pairing-ephemeral') {
+            throw error;
+        }
+        throw new SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must not be a low-order curve point');
+    }
     return {
         tag: 'iq',
         attrs: { type: 'set' },
@@ -394,7 +460,7 @@ export const buildPairingCompanionHelloNode = (input) => {
                     { tag: 'link_code_pairing_nonce', attrs: {}, content: Buffer.from([0]) },
                     { tag: 'phone', attrs: {}, content: phone },
                     { tag: 'pairing_code', attrs: {}, content: code },
-                    { tag: 'ephemeral', attrs: {}, content: copyBytesOwned(ephemeralPublicKey) }
+                    { tag: 'ephemeral', attrs: {}, content: ephemeralCopy }
                 ]
             }
         ]

@@ -14,6 +14,7 @@ const identity_js_1 = require("../identity/identity.js");
 const jid_js_1 = require("../kernel/codec/jid.js");
 const errors_js_1 = require("../kernel/errors.js");
 const safe_render_js_1 = require("../kernel/safe-render.js");
+const thenable_js_1 = require("../kernel/thenable.js");
 exports.STATUS_BROADCAST_JID = 'status@broadcast';
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
@@ -883,12 +884,14 @@ const makeStatusStore = (options) => {
                         const close = pullIterator.return;
                         if (typeof close === 'function') {
                             const closed = close.call(pullIterator);
-                            // A thenable answer is adopted so a
-                            // rejecting async close cannot surface
-                            // as an orphan rejection.
-                            if (closed !== null && (typeof closed === 'object' || typeof closed === 'function') && typeof closed.then === 'function') {
-                                void Promise.resolve(closed).catch(() => undefined);
-                            }
+                            // fix2126 (HB-676 addendum 251): the
+                            // close answer is settled, not adopted
+                            // through Promise.resolve — adoption
+                            // discards whatever then() itself
+                            // returns, so a thenable close whose
+                            // then() handed back a rejected promise
+                            // orphaned that rejection.
+                            (0, thenable_js_1.settleThenable)(closed);
                         }
                     }
                     catch {

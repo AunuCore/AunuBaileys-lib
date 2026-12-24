@@ -70,6 +70,8 @@ const sanitizePartialFrameTimeoutMs = (value) => {
 const MAX_SEND_BUFFER_BYTES = 16 * 1024 * 1024;
 /** HB-982 addendum 48: upgrade-header budgets — 10.001 headers (one value 100.000 chars) were snapshotted and re-sent whole on every reconnect. */
 const MAX_WS_HEADERS = 64;
+/** fix2049 (HB-982 addendum 229): url length cap, aligned with the client surface — the snapshot is retained for the transport's life and re-parsed per reconnect. */
+const MAX_WS_URL_LENGTH = 8192;
 const MAX_WS_HEADER_NAME_LENGTH = 256;
 const MAX_WS_HEADER_VALUE_LENGTH = 8192;
 const MAX_WS_HEADERS_TOTAL_LENGTH = 32_768;
@@ -491,7 +493,7 @@ export class WsTransport {
         // fail only inside the socket library at connect time,
         // as an opaque raw throw instead of a structured
         // bad-options refusal.
-        if (typeof url !== 'string' || url.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(url) || hasLoneSurrogate(url)) {
+        if (typeof url !== 'string' || url.length > MAX_WS_URL_LENGTH || url.trim().length === 0 || /[\s\u0000-\u001f\u007f]/.test(url) || hasLoneSurrogate(url)) {
             throw new TransportError('bad-options', 'WsTransport requires a non-empty url string');
         }
         // HB-982 addendum 71: the scheme is part of the
@@ -559,6 +561,21 @@ export class WsTransport {
         }
         catch {
             throw new TransportError('bad-options', 'WsTransport options could not be read');
+        }
+        // fix2068 (HB-729 addendum 58): the numeric options take
+        // a type verdict at construction — an env-string
+        // keepAliveMs silently disabled ping, and a string
+        // partialFrameTimeoutMs silently became the 30 s
+        // default. Range stays sanitised at the use sites; a
+        // present non-finite/non-number value is bad-options.
+        for (const [name, value] of [
+            ['connectTimeoutMs', connectTimeoutMs],
+            ['keepAliveMs', keepAliveMs],
+            ['partialFrameTimeoutMs', partialFrameTimeoutMs]
+        ]) {
+            if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) {
+                throw new TransportError('bad-options', `WsTransport ${name} must be a finite number of milliseconds when supplied`);
+            }
         }
         // HB-729 addendum 7: a truthy non-object reconnect (the
         // string 'false' from an env/JSON config) used to arm the

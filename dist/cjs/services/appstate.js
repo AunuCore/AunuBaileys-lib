@@ -63,7 +63,34 @@ const isArrayValue = (value) => {
 // A provider answer is lawful only as undefined (absent) or
 // a non-array object; a primitive or array answer is a
 // provider verdict, never an absent value.
-const isProviderRefusal = (value) => value !== undefined && (typeof value !== 'object' || value === null || isArrayValue(value));
+// fix2127 (HB-1015 addendum 111): a definitive record —
+// { acknowledged: false } or a non-empty error field — is
+// that same verdict, not present material; it used to read
+// as hasKeys=true and misdiagnose as requires-app-state-keys.
+// A throwing definitive-field getter is guarded and reads
+// as the refusal (fail-closed), never a raw escape.
+const isDefinitiveRefusalRecord = (value) => {
+    if (value === null || typeof value !== 'object' || isArrayValue(value)) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        return (error !== undefined &&
+            error !== null &&
+            error !== '' &&
+            error !== false &&
+            error !== 0 &&
+            !(isArrayValue(error) && error.length === 0));
+    }
+    catch {
+        return true;
+    }
+};
+const isProviderRefusal = (value) => value !== undefined && (typeof value !== 'object' || value === null || isArrayValue(value) || isDefinitiveRefusalRecord(value));
 const isByteArray = (value) => {
     try {
         return value instanceof Uint8Array;

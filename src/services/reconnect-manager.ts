@@ -69,6 +69,35 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// fix2103 (HB-676 addendum 244): a result record carrying
+// acknowledged:false or a non-empty error field is the same
+// definitive refusal in record form — a refused connect
+// read as connected and parked the loop, a refused sleep
+// read as slept and skipped the backoff. Only those
+// definitive fields judge; no per-dialect count is guessed.
+// A throwing field getter proves nothing and is guarded.
+const isDefinitiveRefusalRecord = (ack: object): boolean => {
+	try {
+		const record = ack as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (error === undefined || error === null || error === false || error === '') {
+			return false
+		}
+
+		if (typeof error === 'object') {
+			return !(Array.isArray(error) && error.length === 0)
+		}
+
+		return error !== 0
+	} catch {
+		return false
+	}
+}
+
 // A primitive or array ack is the same definitive refusal
 // false/null already were; only a void or plain-object ack
 // is lawful at the judged sites below.
@@ -82,7 +111,7 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 
 	try {
-		return Array.isArray(ack)
+		return Array.isArray(ack) || isDefinitiveRefusalRecord(ack)
 	} catch {
 		return true
 	}

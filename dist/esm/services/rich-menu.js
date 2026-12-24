@@ -31,6 +31,30 @@ const MAX_RICH_MENU_TEXT_LENGTH = 65536;
 const DEFERRED_REASON = 'this facet is recorded in the rich menu description but no wire shape for it is recorded in spec/content-catalog.md; encoding it would require inventing wire fields';
 // ---- input guards -----------------------------------------------------------------
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// fix2135 (HB-676 addendum 254): a record ack carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error — is the same "not sent" verdict
+// false/null already were; only a void ack or a record
+// without those fields is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    try {
+        if (!isRecord(ack)) {
+            return true;
+        }
+        if (ack['acknowledged'] === false) {
+            return true;
+        }
+        const error = ack['error'];
+        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 const reqRecord = (value, what) => {
     if (!isRecord(value)) {
         fail('rich-menu-invalid-spec', `${what} must be an object`, { what });
@@ -282,7 +306,10 @@ export class RichMenuBuilder {
         // primitive/array ack (false/null included) is the
         // sender's definitive "not sent" verdict, not a
         // delivered menu; a void or object ack stays lawful.
-        if (ack !== undefined && !isRecord(ack)) {
+        // fix2135 (HB-676 addendum 254): a definitive-refusal
+        // record is refused too, never echoed to the caller
+        // as the send result.
+        if (isRefusedAck(ack)) {
             fail('rich-menu-send-failed', 'the rich menu sender refused the send');
         }
         return ack;
@@ -320,7 +347,9 @@ export const sendRichMenu = async (sender, jid, spec) => {
     // or object ack stays lawful.
     // HB-676 addendum 226 (fix2025): every other
     // primitive/array ack is the same refusal.
-    if (ack !== undefined && !isRecord(ack)) {
+    // fix2135 (HB-676 addendum 254): a definitive-refusal
+    // record (acknowledged:false or a non-empty error) too.
+    if (isRefusedAck(ack)) {
         fail('rich-menu-send-failed', 'the rich menu sender refused the send');
     }
     return built;

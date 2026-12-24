@@ -36,6 +36,19 @@ const fBytes = (num, bytes) => Buffer.concat([varint(num * 8 + 2), varint(bytes.
 const fStr = (num, text) => fBytes(num, Buffer.from(text, 'utf8'))
 const cat = (...parts) => Buffer.concat(parts)
 
+// Fixture amendment (fix2122): re-encoding now requires the
+// thumbnail to prove a readable JPEG frame, so the wire
+// thumbnail carries a real SOI + SOF0 frame padded out to
+// the requested length instead of uniform filler (the
+// over-cap case still drops on length alone at parse).
+const jpegThumbnailOfLength = (thumbnailBytes) => {
+	const thumbnail = new Uint8Array(thumbnailBytes).fill(0xff)
+	thumbnail.set([
+		0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+	])
+	return thumbnail
+}
+
 const imageProto = (thumbnailBytes) =>
 	cat(
 		fBytes(
@@ -48,7 +61,7 @@ const imageProto = (thumbnailBytes) =>
 				fBytes(8, new Uint8Array(32).fill(9)),
 				fBytes(9, new Uint8Array(32).fill(11)),
 				fStr(11, '/v/t62.7118-24/thumb-parity'),
-				fBytes(16, new Uint8Array(thumbnailBytes).fill(0xff))
+				fBytes(16, jpegThumbnailOfLength(thumbnailBytes))
 			)
 		)
 	)

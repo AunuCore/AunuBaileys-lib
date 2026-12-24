@@ -13,7 +13,7 @@ import { parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeStringify } from '../kernel/errors.js';
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js';
 import { parseInteropJid } from './interop.js';
-import { computeMediaMetadata, jpegFrameDimensions, sniffMediaContainer } from './media-inspect.js';
+import { computeMediaMetadata, gifImageDimensions, jpegFrameDimensions, pngImageDimensions, sniffMediaContainer } from './media-inspect.js';
 import { readSoundSha256FromWebP, webpCanvasSize, webpIsAnimated } from './sticker-exif.js';
 import { computeMediaEncSha256, DEFAULT_MEDIA_HOST, isValidMediaDirectPath, isValidMediaDownloadUrl, MAX_MEDIA_LOCATOR_LENGTH, normalizeServerIssuedDirectPath } from './media.js';
 import { ProtoWriter, readProtoFields } from '../kernel/session/proto.js';
@@ -343,6 +343,15 @@ const optThumbnailBytes = (value, what) => {
             length: trueByteLength(thumbnail)
         });
     }
+    // fix2122 (HB-957 addendum 13): the cap alone stamped
+    // any bytes under it — plain text or another container
+    // rode in as the jpegThumbnail and only the receiver's
+    // JPEG decoder refused it. The field names a JPEG, so
+    // the held bytes must prove a readable JPEG frame (the
+    // in-tree SOF walk) before they encode.
+    if (thumbnail !== undefined && jpegFrameDimensions(thumbnail) === undefined) {
+        fail('invalid-bytes', `${what} must be JPEG bytes with a readable frame`, { what });
+    }
     return thumbnail;
 };
 const optCount = (value, what) => {
@@ -574,6 +583,13 @@ const stickerFactsOf = (explicitWidth, explicitHeight, explicitAnimated, mediaBy
  * computed ones, a refuted claim refuses). PNG
  * stays unjudged: the tree computes no IHDR
  * dimensions yet.
+ *
+ * fix2119 (HB-1073 addendum 29) / fix2120 (HB-1073
+ * addendum 30): the PNG IHDR and the GIF logical
+ * screen descriptor are judged the same way — both
+ * were sniffed (or, for GIF, not even sniffed) while
+ * their proven dimensions stamped nothing and a
+ * refuted claim stamped verbatim.
  */
 const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
     const width = optDimension(explicitWidth, 'image.width');
@@ -581,7 +597,7 @@ const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
     if (mediaBytes === undefined) {
         return { width, height };
     }
-    const canvas = webpCanvasSize(mediaBytes) ?? jpegFrameDimensions(mediaBytes);
+    const canvas = webpCanvasSize(mediaBytes) ?? jpegFrameDimensions(mediaBytes) ?? pngImageDimensions(mediaBytes) ?? gifImageDimensions(mediaBytes);
     if (canvas === undefined) {
         return { width, height };
     }

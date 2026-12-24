@@ -136,10 +136,14 @@ test('WsTransport rejects an invalid URL with a TransportError, not a raw Syntax
 	assert.throws(() => new WsTransport({ url: '::not a url::' }), isTransportError('transport/bad-options'))
 })
 
-test('WsTransport connects despite a NaN connect timeout option', async () => {
+test('WsTransport connects despite a non-positive connect timeout option', async () => {
+	// fix2068 (batch 3.1.4): a present numeric option must be
+	// finite, so NaN now refuses bad-options at construction;
+	// range sanitisation is exercised with 0 (default applies).
 	const rig = await startRawServer()
 	try {
-		const transport = new WsTransport({ url: rig.url, connectTimeoutMs: NaN })
+		assert.throws(() => new WsTransport({ url: rig.url, connectTimeoutMs: NaN }), isTransportError('transport/bad-options'))
+		const transport = new WsTransport({ url: rig.url, connectTimeoutMs: 0 })
 		await transport.connect()
 		assert.equal(transport.state, 'open')
 		await transport.close()
@@ -149,7 +153,10 @@ test('WsTransport connects despite a NaN connect timeout option', async () => {
 	}
 })
 
-test('WsTransport sends no keepalive pings for a NaN keepalive interval', async () => {
+test('WsTransport sends no keepalive pings for a zero keepalive interval', async () => {
+	// fix2068 (batch 3.1.4): NaN keepAliveMs now refuses
+	// bad-options at construction instead of silently
+	// disabling ping; the no-ping behaviour is pinned with 0.
 	let pings = 0
 	const rig = await startRawServer((socket) => {
 		socket.on('ping', () => {
@@ -157,7 +164,8 @@ test('WsTransport sends no keepalive pings for a NaN keepalive interval', async 
 		})
 	})
 	try {
-		const transport = new WsTransport({ url: rig.url, keepAliveMs: NaN })
+		assert.throws(() => new WsTransport({ url: rig.url, keepAliveMs: NaN }), isTransportError('transport/bad-options'))
+		const transport = new WsTransport({ url: rig.url, keepAliveMs: 0 })
 		await transport.connect()
 		await sleep(150)
 		assert.equal(pings, 0)

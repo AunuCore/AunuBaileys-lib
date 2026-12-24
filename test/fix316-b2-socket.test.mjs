@@ -67,7 +67,10 @@ test('HB-1018 add. 7: classifyNodeError trims code/text before comparing', () =>
 })
 
 test('HB-1018 add. 7: pairing builders refuse whitespace phone/code/ref, normal input builds', () => {
-	const key = new Uint8Array(32)
+	// fix2069 (HB-945 addendum 4): the ephemeral point is judged,
+	// so the normal-input control uses a genuine curve point, not
+	// the all-zero low-order one.
+	const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
 	assert.throws(
 		() => buildPairingCompanionHelloNode({ phone: ' ', code: 'ABCD1234', ephemeralPublicKey: key }),
 		isCode('session/bad-pairing-phone')

@@ -94,15 +94,21 @@ const parseStatus = (value: unknown): MessageCappingStatus => {
  * guessed — the quotas and status carry the verdict.
  */
 const parseCycleTimestampMs = (payload: Record<string, unknown>): number | undefined => {
+	// fix2061 (HB-795 addendum 146): the seconds value is
+	// capped to the domain whose ×1000 stays a safe integer
+	// — a maximal safe-integer stamp surfaced as an unsafe,
+	// out-of-Date-range millisecond value. Outside the
+	// domain it is dropped like an unreadable value.
+	const maxCycleSeconds = Math.floor(Number.MAX_SAFE_INTEGER / 1000)
 	for (const field of ['cycle_timestamp', 'timestamp']) {
 		const value = payload[field]
-		if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+		if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= maxCycleSeconds) {
 			return value * 1000
 		}
 
 		if (typeof value === 'string' && /^\d+$/.test(value)) {
 			const parsed = Number(value)
-			if (Number.isSafeInteger(parsed) && parsed > 0) {
+			if (Number.isSafeInteger(parsed) && parsed > 0 && parsed <= maxCycleSeconds) {
 				return parsed * 1000
 			}
 		}

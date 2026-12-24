@@ -57,7 +57,7 @@ import type {
 	ServiceEventMap
 } from './events-config.js'
 import { decodeHistorySync, type HistoryConversation, type HistorySyncDocument, type HistoryWebMessage } from './history-proto.js'
-import type { DownloadRequest } from './media.js'
+import { MAX_MEDIA_LOCATOR_LENGTH, type DownloadRequest } from './media.js'
 import type { HistorySyncNotificationInput } from './message-proto.js'
 
 /** Sync types the pipeline processes (recorded list, in recorded order). */
@@ -212,10 +212,31 @@ const hostRead = <T>(read: () => T, code: string): T => {
 const isCappedDigitSegment = (segment: string): boolean =>
 	/^\d+$/.test(segment) && /^(?:0|[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''))
 
-const isBoundUserJid = (jid: string, domain: string): boolean => {
-	const match = new RegExp(`^(\\d+)(?::\\d+)?@${domain}$`).exec(jid)
-	return match !== null && isCappedDigitSegment(match[1] as string)
+// fix2063 (HB-1018 addendum 127): the binding verdict is
+// canonical — leading zeros in the user part named the same
+// account under a second string, so conflicting mappings for
+// one LID both surfaced, and a device suffix past the keyable
+// 0..255 range surfaced as an identity fact no frame can
+// address. The canonical form strips the zeros and the
+// device suffix (a mapping binds accounts, not devices).
+const canonicalBoundUserJid = (jid: string, domain: string): string | undefined => {
+	const match = new RegExp(`^(\\d+)(?::(\\d+))?@${domain}$`).exec(jid)
+	if (match === null || !isCappedDigitSegment(match[1] as string)) {
+		return undefined
+	}
+
+	if (match[2] !== undefined) {
+		const device = (match[2] as string).replace(/^0+(?=\d)/, '')
+		if (device.length > 3 || Number(device) > 255) {
+			return undefined
+		}
+	}
+
+	const user = (match[1] as string).replace(/^0+(?=\d)/, '')
+	return `${user}@${domain.replace(/\\\./g, '.')}`
 }
+
+const isBoundUserJid = (jid: string, domain: string): boolean => canonicalBoundUserJid(jid, domain) !== undefined
 
 const isLidJid = (jid: string): boolean => isBoundUserJid(jid, 'lid')
 const isPnJid = (jid: string): boolean => isBoundUserJid(jid, 's\\.whatsapp\\.net')
@@ -472,8 +493,14 @@ export const processHistoryDocument = (document: HistorySyncDocument): Processed
 	// pick between. First binding wins.
 	const pnByLid = new Map<string, string>()
 	const lidByPn = new Map<string, string>()
-	const addMapping = (lid: string, pn: string): void => {
-		if (!isLidJid(lid) || !isPnJid(pn)) {
+	const addMapping = (lidInput: string, pnInput: string): void => {
+		// fix2063 (HB-1018 addendum 127): conflict and dedupe
+		// judge the canonical spelling, and the emitted
+		// mapping carries it — a leading-zero respelling of
+		// one account used to bind a second, conflicting PN.
+		const lid = canonicalBoundUserJid(lidInput, 'lid')
+		const pn = canonicalBoundUserJid(pnInput, 's\\.whatsapp\\.net')
+		if (lid === undefined || pn === undefined) {
 			return
 		}
 
@@ -761,7 +788,18 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 				fail('invalid-request', `HistorySyncService ${name} must be a positive finite number of milliseconds when supplied`)
 			}
 		}
-		this.busEmit = (busEmit as TypedBus<ServiceEventMap>['emit']).bind(bus as TypedBus<ServiceEventMap>)
+		// fix2062 (HB-775 addendum 36): a live emit whose bind
+		// throws escaped raw with no code — the bind takes the
+		// same structured invalid-request verdict as the
+		// liveness gate above it.
+		let boundBusEmit: TypedBus<ServiceEventMap>['emit']
+		try {
+			boundBusEmit = (busEmit as TypedBus<ServiceEventMap>['emit']).bind(bus as TypedBus<ServiceEventMap>)
+		} catch {
+			throw new KernelError('service/invalid-request', 'HistorySyncService requires options with a service bus')
+		}
+
+		this.busEmit = boundBusEmit
 		this.downloader =
 			downloader === undefined
 				? undefined
@@ -1110,9 +1148,20 @@ export class HistorySyncService implements HistorySyncRouteTarget {
 		const mediaKeyBytes = credential(mediaKey, 'mediaKey')
 		const fileSha256Bytes = credential(fileSha256, 'fileSha256')
 		const fileEncSha256Bytes = credential(fileEncSha256, 'fileEncSha256')
+		// fix2134 (HB-982 addendum 252): a present directPath
+		// is held to the media locator domain at this
+		// boundary, like the credential fields above — an
+		// overlong locator rode verbatim into the downloader
+		// request, and a non-string one was silently dropped
+		// so the download ran without its locator. Absent
+		// stays absent; present-but-malformed refuses.
+		if (directPath !== undefined && (typeof directPath !== 'string' || directPath.length === 0 || directPath.length > MAX_MEDIA_LOCATOR_LENGTH)) {
+			fail('invalid-history-sync', `the history notification directPath must be a non-empty string of at most ${MAX_MEDIA_LOCATOR_LENGTH} chars when present`, { field: 'directPath' })
+		}
+
 		const request: DownloadRequest = {
 			mediaType: 'md-msg-hist',
-			...(typeof directPath === 'string' && directPath.length > 0 ? { directPath } : {}),
+			...(directPath !== undefined ? { directPath } : {}),
 			...(mediaKeyBytes !== undefined ? { mediaKey: mediaKeyBytes } : {}),
 			...(fileSha256Bytes !== undefined ? { fileSha256: fileSha256Bytes } : {}),
 			...(fileEncSha256Bytes !== undefined ? { fileEncSha256: fileEncSha256Bytes } : {})

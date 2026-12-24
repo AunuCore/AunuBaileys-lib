@@ -26,6 +26,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.onMessageDeleted = exports.resendTargetForDeleted = exports.AntiDeleteWatcher = exports.ANTI_DELETE_DEFAULT_TTL_MS = exports.ANTI_DELETE_DEFAULT_MAX_MESSAGES = void 0;
 const errors_js_1 = require("../kernel/errors.js");
+const safe_render_js_1 = require("../kernel/safe-render.js");
 const bounded_map_js_1 = require("../store/bounded-map.js");
 const fail = (code, message, context) => {
     throw new errors_js_1.KernelError(`runtime/${code}`, message, context);
@@ -79,14 +80,19 @@ const settleThenable = (result, onFulfilled, onRejected) => {
 const isThenable = (value) => value !== null &&
     (typeof value === 'object' || typeof value === 'function') &&
     typeof value.then === 'function';
-const sanitizePositive = (value, fallback, what) => {
+// fix2094 (HB-729 addendum 60): the range verdict lives
+// here, in this class's own invalid-options code — a
+// fraction floored to zero or a value past the store's
+// written ceilings used to escape as the generic config
+// verdicts from the BoundedMap constructor instead.
+const sanitizePositive = (value, fallback, what, max) => {
     if (value === undefined) {
         return fallback;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-        fail('anti-delete-invalid-options', `${what} must be a positive finite number`, { [what]: String(value) });
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > max) {
+        fail('anti-delete-invalid-options', `${what} must be an integer between 1 and ${max}`, { [what]: String(value) });
     }
-    return Math.floor(value);
+    return value;
 };
 const storeKey = (chat, id) => `${chat}\u0000${id}`;
 // Cycle-safe deep copy of plain retained data (HB-1004 addendum 3):
@@ -94,9 +100,53 @@ const storeKey = (chat, id) => `${chat}\u0000${id}`;
 // mutating the upserted message after commit rewrote the retained
 // copy — and handing the live retained object out let callers do
 // the same from the other side.
-const copyRetainedValue = (value, seen = new Map()) => {
-    if (value instanceof Uint8Array) {
-        return new Uint8Array(value);
+// fix2045 (HB-982 addendum 227): the copy carries the stored-value
+// copy discipline (depth/node/byte budgets, guarded reads) —
+// unbounded recursion turned deeply nested content into a raw
+// RangeError with no code, and wide content copied without limit.
+const MAX_RETAINED_DEPTH = 64;
+const MAX_RETAINED_NODES = 10_000;
+const MAX_RETAINED_BYTES = 1024 * 1024;
+const copyRetainedValue = (value, seen = new Map(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
+    if (depth > MAX_RETAINED_DEPTH) {
+        fail('anti-delete-copy-budget', 'retained value nests deeper than the copy depth cap');
+    }
+    budget.nodes += 1;
+    if (budget.nodes > MAX_RETAINED_NODES) {
+        fail('anti-delete-copy-budget', 'retained value holds more nodes than the copy breadth cap');
+    }
+    let isBytes = false;
+    try {
+        isBytes = value instanceof Uint8Array;
+    }
+    catch {
+        fail('anti-delete-copy-budget', 'retained value could not be read (an accessor threw)');
+    }
+    if (isBytes) {
+        let byteLength = -1;
+        try {
+            byteLength = (0, safe_render_js_1.intrinsicByteLength)(value);
+        }
+        catch {
+            fail('anti-delete-copy-budget', 'retained value carries an unmeasurable byte field');
+        }
+        budget.bytes += byteLength;
+        if (budget.bytes > MAX_RETAINED_BYTES) {
+            fail('anti-delete-copy-budget', 'retained value holds more bytes than the copy breadth cap');
+        }
+        try {
+            return (0, safe_render_js_1.copyIntrinsicBytes)(value);
+        }
+        catch {
+            return fail('anti-delete-copy-budget', 'retained byte field could not be copied');
+        }
+    }
+    if (typeof value === 'string') {
+        budget.bytes += value.length;
+        if (budget.bytes > MAX_RETAINED_BYTES) {
+            fail('anti-delete-copy-budget', 'retained value holds more bytes than the copy breadth cap');
+        }
+        return value;
     }
     if (value === null || typeof value !== 'object') {
         return value;
@@ -105,18 +155,66 @@ const copyRetainedValue = (value, seen = new Map()) => {
     if (existing !== undefined) {
         return existing;
     }
-    if (Array.isArray(value)) {
+    let isArray = false;
+    try {
+        isArray = Array.isArray(value);
+    }
+    catch {
+        fail('anti-delete-copy-budget', 'retained value could not be read (an accessor threw)');
+    }
+    if (isArray) {
+        let arrayLength = -1;
+        try {
+            arrayLength = value.length;
+        }
+        catch {
+            fail('anti-delete-copy-budget', 'retained value could not be read (an accessor threw)');
+        }
+        if (arrayLength > MAX_RETAINED_NODES) {
+            fail('anti-delete-copy-budget', 'retained value holds more nodes than the copy breadth cap');
+        }
         const copy = [];
         seen.set(value, copy);
-        for (const entry of value) {
-            copy.push(copyRetainedValue(entry, seen));
+        try {
+            for (const entry of value) {
+                copy.push(copyRetainedValue(entry, seen, depth + 1, budget));
+            }
+        }
+        catch (error) {
+            if (error instanceof errors_js_1.KernelError) {
+                throw error;
+            }
+            fail('anti-delete-copy-budget', 'retained value could not be read (an accessor threw)');
         }
         return copy;
     }
     const copy = {};
     seen.set(value, copy);
-    for (const [key, entry] of Object.entries(value)) {
-        copy[key] = copyRetainedValue(entry, seen);
+    let keys;
+    try {
+        keys = Object.keys(value);
+    }
+    catch {
+        return fail('anti-delete-copy-budget', 'retained value could not be read (an accessor threw)');
+    }
+    for (const key of keys) {
+        budget.bytes += key.length;
+        if (budget.bytes > MAX_RETAINED_BYTES) {
+            fail('anti-delete-copy-budget', 'retained value holds more bytes than the copy breadth cap');
+        }
+        let entry;
+        try {
+            entry = value[key];
+        }
+        catch {
+            fail('anti-delete-copy-budget', 'retained value could not be read (an accessor threw)');
+        }
+        Object.defineProperty(copy, key, {
+            value: copyRetainedValue(entry, seen, depth + 1, budget),
+            enumerable: true,
+            writable: true,
+            configurable: true
+        });
     }
     return copy;
 };
@@ -169,8 +267,8 @@ class AntiDeleteWatcher {
         this.messages = messages;
         this.handler = handler;
         this.store = new bounded_map_js_1.BoundedMap({
-            maxEntries: sanitizePositive(maxMessages, exports.ANTI_DELETE_DEFAULT_MAX_MESSAGES, 'maxMessages'),
-            ttlMs: sanitizePositive(ttlMs, exports.ANTI_DELETE_DEFAULT_TTL_MS, 'ttlMs'),
+            maxEntries: sanitizePositive(maxMessages, exports.ANTI_DELETE_DEFAULT_MAX_MESSAGES, 'maxMessages', 1_000_000),
+            ttlMs: sanitizePositive(ttlMs, exports.ANTI_DELETE_DEFAULT_TTL_MS, 'ttlMs', 365 * 24 * 60 * 60 * 1000),
             ...(now !== undefined ? { now } : {})
         });
         this.previous = previous;
@@ -298,7 +396,16 @@ class AntiDeleteWatcher {
         // Retain a deep copy so later mutation of the pipeline's
         // object cannot rewrite what the watcher reports
         // (HB-1004 addendum 3).
-        this.store.set(storeKey(info.message.chatId, info.message.id), copyStoredMessage(info.message));
+        // fix2045 (HB-982 addendum 227): content past the copy
+        // budget is not retained, and the skip is observable
+        // (counted) instead of a raw throw blinding the watcher
+        // inside the pipeline hook.
+        try {
+            this.store.set(storeKey(info.message.chatId, info.message.id), copyStoredMessage(info.message));
+        }
+        catch {
+            this.handlerErrorCount += 1;
+        }
     }
 }
 exports.AntiDeleteWatcher = AntiDeleteWatcher;

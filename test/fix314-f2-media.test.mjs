@@ -515,7 +515,12 @@ test('HB-1004 add. 17: an inspect hash getter flipping to a plain object does no
 })
 
 test('HB-1004 add. 17: a jpegThumbnail getter flipping to empty still builds the preview', () => {
-	const thumb = new Uint8Array([1, 2, 3])
+	// fix2122 (HB-957 addendum 13): jpegThumbnail bytes must prove a
+	// readable JPEG frame, so the fixture is a real SOI+SOF0+EOI.
+	const thumb = new Uint8Array([
+		0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03,
+		0x11, 0x01, 0xff, 0xd9
+	])
 	const input = flip({ text: 'hi', url: 'https://example.test/x' }, 'jpegThumbnail', thumb, new Uint8Array(0), 1)
 	const built = buildSocialPreview(input)
 	assert.deepEqual(built.content.extendedText.jpegThumbnail, thumb)

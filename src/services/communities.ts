@@ -19,7 +19,7 @@ import { parseJid } from '../kernel/codec/jid.js'
 import type { BinaryNode } from '../kernel/codec/node.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
-import { settleThenable } from '../kernel/thenable.js'
+import { judgeAck, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseGroupNodeWithTruncation, parseParticipantOutcomes, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
 import type { DomainService } from './host.js'
@@ -1875,6 +1875,8 @@ export class CommunitiesService implements DomainService {
 	private unsubscribeParticipatingSync: (() => void) | undefined
 	/** HB-1035 addendum 36: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
 	private participatingSyncGeneration = 0
+	/** Participating handle whose async release ack has not settled yet (fix2117). */
+	private pendingParticipatingRelease: (() => void) | undefined
 
 	private assertLive(): void {
 		if (this.disposedFlag) {
@@ -1954,9 +1956,78 @@ export class CommunitiesService implements DomainService {
 	 * without the optional subscription simply never
 	 * delivers a core result, as before.
 	 */
+	/**
+	 * fix2117 (HB-676 addendum 249): release the participating
+	 * handle, clearing it only on a released verdict — dispose
+	 * used to empty the handle and settle the unsubscribe
+	 * without judging its ack, so even a false/null (or, after
+	 * fix2113, a definitive-record) refusal dropped the handle
+	 * and a restart registered a second handler over the
+	 * leaked one, one leaked registration per dispose/start
+	 * cycle. The groups participating-sync discipline: a
+	 * refused or still-pending ack retains the handle, and
+	 * start retries the release before subscribing fresh. A
+	 * throwing or dead handle keeps the legacy released
+	 * verdict; the generation guard silences its handler.
+	 */
+	private releaseParticipatingSync(): boolean {
+		const unsubscribe = this.unsubscribeParticipatingSync
+		if (unsubscribe === undefined) {
+			return true
+		}
+
+		if (this.pendingParticipatingRelease === unsubscribe) {
+			return false
+		}
+
+		if (!isLiveCallable(unsubscribe)) {
+			this.unsubscribeParticipatingSync = undefined
+			return true
+		}
+
+		let returned: unknown
+		try {
+			returned = unsubscribe()
+		} catch {
+			this.unsubscribeParticipatingSync = undefined
+			return true
+		}
+
+		const verdict = judgeAck(returned, (asyncVerdict) => {
+			if (this.pendingParticipatingRelease === unsubscribe) {
+				this.pendingParticipatingRelease = undefined
+			}
+
+			if (asyncVerdict !== 'refused' && this.unsubscribeParticipatingSync === unsubscribe) {
+				this.unsubscribeParticipatingSync = undefined
+			}
+		})
+		if (verdict === 'pending') {
+			this.pendingParticipatingRelease = unsubscribe
+			return false
+		}
+
+		if (verdict === 'released' && this.unsubscribeParticipatingSync === unsubscribe) {
+			this.unsubscribeParticipatingSync = undefined
+		}
+
+		return verdict === 'released'
+	}
+
 	private subscribeParticipatingSync(): void {
 		if (this.unsubscribeParticipatingSync !== undefined) {
-			return
+			if (!this.disposedFlag) {
+				return
+			}
+
+			// fix2117: a handle retained by a refused dispose
+			// ack is released before subscribing fresh; a
+			// still-refused (or unsettled) ack refuses the
+			// start rather than stacking a second handler.
+			this.participatingSyncGeneration += 1
+			if (!this.releaseParticipatingSync()) {
+				throw new KernelError('service/invalid-request', 'CommunitiesService previous participating subscription could not be released', {})
+			}
 		}
 
 		let slot: unknown
@@ -2107,15 +2178,11 @@ export class CommunitiesService implements DomainService {
 		// handler a dead handle strands is inert from
 		// here on.
 		this.participatingSyncGeneration += 1
-		const unsubscribeParticipatingSync = this.unsubscribeParticipatingSync
-		this.unsubscribeParticipatingSync = undefined
-		if (unsubscribeParticipatingSync !== undefined) {
-			try {
-				settleThenable(unsubscribeParticipatingSync())
-			} catch {
-				// The generation guard still silences the handler.
-			}
-		}
+		// fix2117 (HB-676 addendum 249): the unsubscribe ack is
+		// judged (judgeAck, post-fix2113) — a refused ack
+		// retains the handle for the start-time retry instead
+		// of dropping it over the leaked registration.
+		this.releaseParticipatingSync()
 	}
 
 	private communityQuery(jid: string, type: 'get' | 'set', children: BinaryNode[]): Promise<BinaryNode> {

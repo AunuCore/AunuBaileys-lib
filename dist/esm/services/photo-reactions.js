@@ -162,6 +162,31 @@ const isKernelError = (value) => {
         return false;
     }
 };
+// fix2140 (HB-676 addendum 259): a record ack carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error — is the same "not sent" verdict
+// false/null already were; only a void ack or a record
+// without those fields is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    try {
+        if (typeof ack !== 'object' || ack === null || isArrayValue(ack)) {
+            return true;
+        }
+        const record = ack;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addenda 218/235 + HB-899 addendum 12: typeof answers
 // 'function' for a revoked callable, yet every call throws — a
 // dead port or unsubscribe handle must fail its verdict at
@@ -895,7 +920,12 @@ export class PhotoReactions {
                 // all; a void or object ack stays lawful.
                 // HB-676 addendum 211 (fix1997): every other
                 // primitive/array ack is the same refusal.
-                if (ack !== undefined && (typeof ack !== 'object' || ack === null || isArrayValue(ack))) {
+                // fix2140 (HB-676 addendum 259): a
+                // definitive-refusal record
+                // (acknowledged:false or a non-empty
+                // error) is refused too, partial
+                // progress and all.
+                if (isRefusedAck(ack)) {
                     throw new KernelError('service/photo-reaction-send-failed', 'the photo-reaction send port refused the send', {});
                 }
             }

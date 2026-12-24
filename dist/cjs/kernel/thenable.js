@@ -209,6 +209,15 @@ exports.settleThenable = settleThenable;
 // already were — every unsubscribe consumer of judgeAck
 // (notifications, groups, event-bridge) used to drop its
 // handle over a handler that never detached.
+// fix2113 (HB-676 addendum 246): a record ack carrying a
+// definitive refusal field — acknowledged === false, or a
+// non-empty error field — is that same refusal, not a
+// release: unsubscribe consumers dropped their handle over
+// a handler that never detached and a restart stacked a
+// second handler over the leaked one. Only the definitive
+// fields are judged; no per-dialect count is guessed. A
+// throwing field getter proves nothing either way and
+// reads as released, like the throwing then getter below.
 const isRefusedAckValue = (value) => {
     if (value === undefined) {
         return false;
@@ -217,10 +226,23 @@ const isRefusedAckValue = (value) => {
         return true;
     }
     try {
-        return Array.isArray(value);
+        if (Array.isArray(value)) {
+            return true;
+        }
     }
     catch {
         return true;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return false;
     }
 };
 const judgeAck = (result, onAsync) => {

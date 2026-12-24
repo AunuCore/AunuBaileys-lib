@@ -1,7 +1,7 @@
 import type { TypedBus } from '../bus/bus.js';
 import type { MessagingHistoryChat, MessagingHistoryContact, MessagingHistoryLidPnMapping, MessagingHistoryMessage, ServiceEventMap } from './events-config.js';
 import { type HistorySyncDocument } from './history-proto.js';
-import type { DownloadRequest } from './media.js';
+import { type DownloadRequest } from './media.js';
 import type { HistorySyncNotificationInput } from './message-proto.js';
 /** Sync types the pipeline processes (recorded list, in recorded order). */
 export declare const PROCESSABLE_HISTORY_TYPES: readonly number[];

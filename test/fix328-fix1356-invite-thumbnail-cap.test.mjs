@@ -22,7 +22,14 @@ test('fix1356: invite/statusQuoted thumbnails over the cap refuse at encode', ()
 })
 
 test('fix1356: at-cap thumbnails still encode and round-trip', () => {
+	// fix2122 (batch 3.1.4): the thumbnail must also prove a
+	// readable JPEG frame, so the at-cap fixture opens with
+	// a real SOI + SOF0 (16x16) + EOI frame and pads to
+	// exactly the cap; the cap-boundary assertion is unchanged.
 	const atCap = new Uint8Array(CAP).fill(7)
+	atCap.set([
+		0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+	])
 	const parsed = parseMessageProto(buildMessageProto({ newsletterFollowerInvite: { newsletterJid: CHANNEL, jpegThumbnail: atCap } }))
 	assert.equal(parsed.content.newsletterFollowerInvite.jpegThumbnail.length, CAP)
 })

@@ -1032,7 +1032,12 @@ class AntiTeleGuard {
                         // It takes the throw path below (the cooldown
                         // stamp stands, exactly as on a throw); a
                         // void ack stays lawful.
-                        if (ack === false || ack === null) {
+                        // fix2046 (HB-676 addendum 235): the contract
+                        // is Promise<void>, so only an undefined ack
+                        // is lawful — every other non-void ack
+                        // (0/''/'ERR'/true/NaN/[]/{}) is the same
+                        // not-sent verdict and takes the throw path.
+                        if (ack !== undefined) {
                             throw new errors_js_1.KernelError('service/send-failed', 'the auto-reply sender refused the reply', {});
                         }
                         replied = true;

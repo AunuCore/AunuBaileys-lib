@@ -239,19 +239,34 @@ export const mergeEvictedRanges = (ranges) => {
             merged.push({ from: range.from, through: range.through });
         }
     }
-    while (merged.length > MAX_EVICTED_RANGES) {
-        let best = 0;
-        let bestGap = Number.POSITIVE_INFINITY;
-        for (let index = 0; index < merged.length - 1; index += 1) {
-            const gap = merged[index + 1].from - merged[index].through;
-            if (gap < bestGap) {
-                bestGap = gap;
-                best = index;
+    if (merged.length > MAX_EVICTED_RANGES) {
+        // fix2072 (HB-982 addendum 240): the coarsening used to
+        // rescan and splice once per reduction — quadratic in
+        // the input count, so a foreign sparse range list
+        // (20.000 disjoint ranges ~1s, 40.000 ~10,6s) froze the
+        // event loop. Bridging a pair never changes the gaps
+        // beside it, so the repeated closest-pair merge is
+        // exactly "bridge the smallest gaps, lowest index
+        // first on ties" — one gap sort decides every bridge
+        // and the result is identical, in linearithmic time.
+        const gaps = merged.slice(0, -1).map((range, index) => ({
+            index,
+            gap: merged[index + 1].from - range.through
+        }));
+        gaps.sort((a, b) => a.gap - b.gap || a.index - b.index);
+        const bridged = new Set(gaps.slice(0, merged.length - MAX_EVICTED_RANGES).map((entry) => entry.index));
+        const coarsened = [];
+        for (let index = 0; index < merged.length; index += 1) {
+            const range = merged[index];
+            const last = coarsened[coarsened.length - 1];
+            if (last !== undefined && bridged.has(index - 1)) {
+                last.through = range.through;
+            }
+            else {
+                coarsened.push({ from: range.from, through: range.through });
             }
         }
-        ;
-        merged[best].through = merged[best + 1].through;
-        merged.splice(best + 1, 1);
+        return coarsened;
     }
     return merged;
 };

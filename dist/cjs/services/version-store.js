@@ -48,6 +48,32 @@ const probeIsArray = (value) => {
         return undefined;
     }
 };
+// fix2105 (HB-1015 addendum 107): a result record carrying
+// acknowledged:false or a non-empty error field is the same
+// definitive refusal in record form — an unwritten storage
+// write read as a durable commit, clearing floorPending so
+// no repair ever retried. Only those definitive fields
+// judge; no per-dialect count is guessed. A throwing field
+// getter proves nothing and is guarded.
+const isDefinitiveRefusalRecord = (ack) => {
+    try {
+        const record = ack;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (error === undefined || error === null || error === false || error === '') {
+            return false;
+        }
+        if (typeof error === 'object') {
+            return !(Array.isArray(error) && error.length === 0);
+        }
+        return error !== 0;
+    }
+    catch {
+        return false;
+    }
+};
 // A primitive or array ack is the same definitive refusal
 // false/null already were; only a void or plain-object ack
 // is lawful at the judged sites below.
@@ -59,7 +85,7 @@ const isRefusedAck = (ack) => {
         return true;
     }
     try {
-        return Array.isArray(ack);
+        return Array.isArray(ack) || isDefinitiveRefusalRecord(ack);
     }
     catch {
         return true;
@@ -486,6 +512,13 @@ const resolveStorage = (options) => {
         };
     }
     const file = hostRead(() => options.file);
+    // fix2059 (HB-982 addendum 237): the file path is capped
+    // like the auth store's — a megabyte path was stored
+    // whole and copied by canonicalisation and temp naming
+    // on every write and repair.
+    if (typeof file === 'string' && file.length > 4096) {
+        return fail('version-invalid-options', 'createVersionStore file path exceeds the length cap');
+    }
     if (typeof file === 'string' && file.length > 0) {
         // HB-1000 addendum 5: storage and chain both take the
         // canonical spelling, so every alias of one file reads,

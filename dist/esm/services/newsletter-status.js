@@ -59,6 +59,31 @@ const isRecord = (value) => {
         return false;
     }
 };
+// fix2139 (HB-676 addendum 258) + fix2141 (HB-676
+// addendum 260): a record ack carrying a definitive
+// refusal field — acknowledged:false or a present,
+// non-empty error — is the same "not sent" verdict
+// false/null already were; only a void ack or a record
+// without those fields is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    try {
+        if (!isRecord(ack)) {
+            return true;
+        }
+        if (ack['acknowledged'] === false) {
+            return true;
+        }
+        const error = ack['error'];
+        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 226: instanceof runs getPrototypeOf on the
 // caught value, which throws afresh on a revoked proxy inside
 // the catch that exists to produce the structured verdict.
@@ -249,6 +274,12 @@ export const buildNewsletterStatusRevokeNode = (input) => {
     const record = reqRecord(input, 'newsletter status revoke input');
     const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'));
     const serverId = reqString(hostRead(() => record['serverId'], 'invalid-input'), 'newsletter status serverId');
+    // fix2052 (HB-982 addendum 230): the revoke serverId takes
+    // the same identifier cap the reaction builder enforces —
+    // an overlong id rode whole as the stanza's server_id.
+    if (serverId.length > MAX_NEWSLETTER_STATUS_SERVER_ID_LENGTH) {
+        fail('invalid-input', 'newsletter status serverId must be within the identifier length cap', { what: 'serverId' });
+    }
     return {
         tag: 'message',
         attrs: { to: jid, server_id: serverId },
@@ -318,6 +349,13 @@ export const buildChannelStatusPublishNode = (input) => {
     rejectUnknownChannelStatusKeys(record, CHANNEL_STATUS_PUBLISH_KEYS, 'channel status publish input');
     const jid = reqNewsletterJid(hostRead(() => record['jid'], 'invalid-input'));
     const id = reqString(hostRead(() => record['id'], 'invalid-input'), 'channel status id');
+    // fix2053 (HB-982 addendum 231): the stamped id and type
+    // take the clean-identifier binding mediaId/mediaType
+    // already take — overlong values rode whole on the stanza
+    // (and type returned whole to the postStatus caller).
+    if (!isCleanIdentifier(id)) {
+        fail('invalid-input', 'channel status id must be a clean identifier', { what: 'id' });
+    }
     const contentRaw = hostRead(() => record['content'], 'invalid-input');
     if (contentRaw === undefined) {
         fail('invalid-input', 'a channel status needs content');
@@ -351,6 +389,10 @@ export const buildChannelStatusPublishNode = (input) => {
     let type;
     if (typeRaw !== undefined) {
         type = reqString(typeRaw, 'channel status type');
+        // fix2053 (HB-982 addendum 231): see the id binding above.
+        if (!isCleanIdentifier(type)) {
+            fail('invalid-input', 'channel status type must be a clean identifier', { what: 'type' });
+        }
     }
     else if (mediaId !== undefined) {
         type = 'media';
@@ -886,7 +928,12 @@ export class ChannelStatusReceiver {
                     // HB-676 addendum 232 (fix2035): every other
                     // primitive/array ack is the same refusal; a
                     // non-array object ack stays lawful.
-                    if (ack !== undefined && !isRecord(ack)) {
+                    // fix2141 (HB-676 addendum 260): a
+                    // definitive-refusal record
+                    // (acknowledged:false or a non-empty
+                    // error) is refused too — no mark, no
+                    // ack, the redelivery re-emits.
+                    if (isRefusedAck(ack)) {
                         throw new Error('the channel-status emit was refused');
                     }
                 }
@@ -941,7 +988,11 @@ export class ChannelStatusReceiver {
                 // HB-676 addendum 233 (fix2036): every other
                 // primitive/array ack is the same refusal; a
                 // non-array object ack stays lawful.
-                if (ackResult !== undefined && !isRecord(ackResult)) {
+                // fix2141 (HB-676 addendum 260): a
+                // definitive-refusal record
+                // (acknowledged:false or a non-empty error)
+                // is refused too — the mark is released.
+                if (isRefusedAck(ackResult)) {
                     throw new Error('the channel-status ack send was refused');
                 }
             }
@@ -1166,7 +1217,11 @@ export class ChannelStatusService {
             // HB-676 addendum 222 (fix2017): every other
             // primitive/array ack is the same refusal; a
             // non-array object ack stays lawful.
-            if (ack !== undefined && !isRecord(ack)) {
+            // fix2139 (HB-676 addendum 258): a
+            // definitive-refusal record
+            // (acknowledged:false or a non-empty error)
+            // is refused too, before any emit.
+            if (isRefusedAck(ack)) {
                 return fail('send-failed', 'the channel status handoff to the session port was refused', { jid });
             }
         }
@@ -1260,7 +1315,12 @@ export const parseNewsletterStatusAck = (node) => {
     // names no message — the length-only read surfaced ' ' as the
     // ack identity. It counts as absent, like the empty string,
     // so an ack carrying nothing else is still refused below.
-    const nonBlankAttr = (value) => typeof value === 'string' && value.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) && !hasLoneSurrogate(value) ? value : undefined;
+    // fix2054 (HB-982 addendum 232): the ack attrs take the
+    // clean-identifier binding (cap 256) the inbound parser
+    // and ack builder enforce — an overlong id/server_id/echo/
+    // code surfaced whole and echoed whole in the ack-error
+    // context. Overlong counts as absent, like blank.
+    const nonBlankAttr = (value) => (isCleanIdentifier(value) ? value : undefined);
     const id = nonBlankAttr(hostRead(() => attrs['id'], 'invalid-ack'));
     const serverId = nonBlankAttr(hostRead(() => attrs['server_id'], 'invalid-ack'));
     // D-1704-C addendum 2: the recorded ack layout also

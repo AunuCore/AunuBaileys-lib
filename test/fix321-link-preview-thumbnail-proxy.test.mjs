@@ -13,7 +13,12 @@ import { KernelError } from '../dist/esm/kernel/errors.js'
 import { buildSocialPreview } from '../dist/esm/services/link-preview.js'
 
 const hasCode = (code) => (err) => err instanceof KernelError && err.code === code
-const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+// Fixture amendment (fix2122): SOI + EOI alone no longer
+// encodes — the thumbnail must prove a readable JPEG frame,
+// so this is a real SOI + SOF0 (16x16) + EOI frame.
+const JPEG = new Uint8Array([
+	0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+])
 const input = (jpegThumbnail) => ({ text: 'see', url: 'https://example.com/page', jpegThumbnail })
 
 test('item 16: a Proxy-wrapped thumbnail meets the structured verdict, not a raw TypeError', () => {

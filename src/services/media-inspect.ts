@@ -734,7 +734,18 @@ const MIMETYPE_DOMAINS: Readonly<Record<string, string>> = {
 	ptt: 'audio/',
 	product: 'image/',
 	'thumbnail-image': 'image/',
-	'thumbnail-video': 'video/'
+	'thumbnail-video': 'video/',
+	// fix2084 (HB-633 addendum 12): a sticker pack's blob is a
+	// zip archive (its plain default below), so its domain is
+	// the exact zip type — without an entry it fell through
+	// the undefined-domain arm like a document and a complete
+	// pack carrying text/html or image/png reported ready
+	// with that mimetype verbatim.
+	'sticker-pack': 'application/zip',
+	// fix2084 (HB-633 addendum 12): the pack thumbnail is an
+	// image (its plain default below is image/jpeg) and takes
+	// the image domain like every other thumbnail type.
+	'thumbnail-sticker-pack': 'image/'
 }
 // HB-974 addendum 54: the plain default per media type,
 // mirroring the proto parse's substitution — a ready
@@ -780,7 +791,11 @@ const mimetypeFitsMediaType = (mimetype: string, mediaType: MediaType): boolean 
 	}
 
 	const domain = MIMETYPE_DOMAINS[mediaType]
-	return domain === undefined || base.startsWith(domain)
+	// fix2084 (HB-633 addendum 12): a domain ending in '/'
+	// names a type family (prefix); a domain without it
+	// names one exact type, so application/zipx does not
+	// fit the sticker-pack zip domain by prefix alone.
+	return domain === undefined || (domain.endsWith('/') ? base.startsWith(domain) : base === domain)
 }
 
 const extractMedia = (record: RecordLike, mediaType: MediaType): ExtractedMedia => {
@@ -2350,6 +2365,79 @@ export const jpegFrameDimensions = (input: unknown): { width: number; height: nu
 }
 
 /**
+ * fix2119 (HB-1073 addendum 29): the dimensions a PNG IHDR
+ * chunk proves — the 8-byte signature, then the first chunk
+ * must be a 13-byte IHDR whose width/height are u32BE. PNG
+ * was sniffed and its mimetype judged, but the IHDR was
+ * never read, so absent dimensions stamped nothing and a
+ * claim the bytes refuted stamped verbatim. Width/height
+ * must be positive and within the PNG domain (at most
+ * 2^31-1, inside the uint32 stamp domain the JPEG/WebP
+ * judgements share); anything else proves nothing and
+ * leaves caller claims standing, like a frame-less JPEG.
+ */
+export const pngImageDimensions = (input: unknown): { width: number; height: number } | undefined => {
+	try {
+		const bytes = metadataBytes(input)
+		if (bytes === undefined || bytes.length < 8 + 4 + 4 + 13) {
+			return undefined
+		}
+
+		const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+		if (!signature.every((byte, index) => bytes[index] === byte)) {
+			return undefined
+		}
+
+		// First chunk: length 13, type IHDR, then width/height.
+		if (readU32BE(bytes, 8) !== 13 || fourCCBE(bytes, 12) !== 'IHDR') {
+			return undefined
+		}
+
+		const width = readU32BE(bytes, 16)
+		const height = readU32BE(bytes, 20)
+		if (width <= 0 || height <= 0 || width > 0x7f_ff_ff_ff || height > 0x7f_ff_ff_ff) {
+			return undefined
+		}
+
+		return { width, height }
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * fix2120 (HB-1073 addendum 30): the dimensions a GIF
+ * logical screen descriptor proves — the GIF87a/GIF89a
+ * header, then canvas width/height as u16LE. GIF bytes
+ * were not sniffed at all, so neither a wrong mimetype
+ * claim nor a refuted dimension claim was ever judged.
+ * A zero canvas dimension proves nothing.
+ */
+export const gifImageDimensions = (input: unknown): { width: number; height: number } | undefined => {
+	try {
+		const bytes = metadataBytes(input)
+		if (bytes === undefined || bytes.length < 13) {
+			return undefined
+		}
+
+		const header = String.fromCharCode(bytes[0] as number, bytes[1] as number, bytes[2] as number, bytes[3] as number, bytes[4] as number, bytes[5] as number)
+		if (header !== 'GIF87a' && header !== 'GIF89a') {
+			return undefined
+		}
+
+		const width = (bytes[6] as number) | ((bytes[7] as number) << 8)
+		const height = (bytes[8] as number) | ((bytes[9] as number) << 8)
+		if (width <= 0 || height <= 0) {
+			return undefined
+		}
+
+		return { width, height }
+	} catch {
+		return undefined
+	}
+}
+
+/**
  * HB-957 addendum 8 (fix1699): the container the held
  * bytes prove, with the base mimetypes that name it.
  * Only proof-grade signatures answer — the image
@@ -2382,6 +2470,14 @@ export const sniffMediaContainer = (input: unknown): { container: string; mimety
 			return { container: 'jpeg', mimetypes: ['image/jpeg'] }
 		}
 
+		// fix2120 (HB-1073 addendum 30): the GIF header +
+		// logical screen descriptor prove the container —
+		// without this branch a GIF claimed as image/png
+		// was never refuted.
+		if (gifImageDimensions(bytes) !== undefined) {
+			return { container: 'gif', mimetypes: ['image/gif'] }
+		}
+
 		if (startsWith([0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a])) {
 			return { container: 'amr-wb', mimetypes: ['audio/amr-wb'] }
 		}
@@ -2408,9 +2504,39 @@ export const sniffMediaContainer = (input: unknown): { container: string; mimety
 					return { container: 'quicktime', mimetypes: ['video/quicktime'] }
 				}
 
-				return brand.startsWith('M4A')
-					? { container: 'm4a', mimetypes: ['audio/mp4', 'audio/x-m4a'] }
-					: { container: 'mp4', mimetypes: ['video/mp4'] }
+				// fix2121 (HB-957 addendum 12): the brand table
+				// names the non-MP4 families an ftyp box can
+				// carry — audio (M4B/M4P beside M4A), still
+				// images (heic/heix/mif1/mif2, avif/avis) and
+				// 3GPP video (3gp*/3g2*) all answered mp4, so
+				// an honest claim refused invalid-mimetype
+				// and a video/mp4 claim stamped a non-MP4
+				// container. An unknown brand keeps the mp4
+				// fallback (batch decision): the ftyp box is
+				// still an ISO-BMFF container, and answering
+				// undefined would leave every claim standing.
+				if (brand.startsWith('M4A') || brand.startsWith('M4B') || brand.startsWith('M4P')) {
+					const family = brand.slice(0, 3).toLowerCase()
+					return { container: family, mimetypes: ['audio/mp4', `audio/x-${family}`] }
+				}
+
+				if (brand === 'heic' || brand === 'heix' || brand === 'mif1' || brand === 'mif2') {
+					return { container: 'heic', mimetypes: ['image/heic', 'image/heif'] }
+				}
+
+				if (brand === 'avif' || brand === 'avis') {
+					return { container: 'avif', mimetypes: ['image/avif'] }
+				}
+
+				if (brand.startsWith('3gp')) {
+					return { container: '3gpp', mimetypes: ['video/3gpp'] }
+				}
+
+				if (brand.startsWith('3g2')) {
+					return { container: '3gpp2', mimetypes: ['video/3gpp2'] }
+				}
+
+				return { container: 'mp4', mimetypes: ['video/mp4'] }
 			}
 		}
 

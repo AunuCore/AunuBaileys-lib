@@ -85,6 +85,34 @@ export declare const jpegFrameDimensions: (input: unknown) => {
     height: number;
 } | undefined;
 /**
+ * fix2119 (HB-1073 addendum 29): the dimensions a PNG IHDR
+ * chunk proves — the 8-byte signature, then the first chunk
+ * must be a 13-byte IHDR whose width/height are u32BE. PNG
+ * was sniffed and its mimetype judged, but the IHDR was
+ * never read, so absent dimensions stamped nothing and a
+ * claim the bytes refuted stamped verbatim. Width/height
+ * must be positive and within the PNG domain (at most
+ * 2^31-1, inside the uint32 stamp domain the JPEG/WebP
+ * judgements share); anything else proves nothing and
+ * leaves caller claims standing, like a frame-less JPEG.
+ */
+export declare const pngImageDimensions: (input: unknown) => {
+    width: number;
+    height: number;
+} | undefined;
+/**
+ * fix2120 (HB-1073 addendum 30): the dimensions a GIF
+ * logical screen descriptor proves — the GIF87a/GIF89a
+ * header, then canvas width/height as u16LE. GIF bytes
+ * were not sniffed at all, so neither a wrong mimetype
+ * claim nor a refuted dimension claim was ever judged.
+ * A zero canvas dimension proves nothing.
+ */
+export declare const gifImageDimensions: (input: unknown) => {
+    width: number;
+    height: number;
+} | undefined;
+/**
  * HB-957 addendum 8 (fix1699): the container the held
  * bytes prove, with the base mimetypes that name it.
  * Only proof-grade signatures answer — the image

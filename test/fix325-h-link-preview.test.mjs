@@ -44,12 +44,18 @@ test('item 39: a revoked-proxy thumbnail takes the structured verdict', () => {
 })
 
 test('item 39 control: an honest preview still builds', () => {
+	// fix2122 (batch 3.1.4): a jpegThumbnail must prove a
+	// readable JPEG frame, so the control carries a real
+	// SOI + SOF0 (16x16) + EOI thumbnail, not bare SOI bytes.
+	const jpegThumbnail = new Uint8Array([
+		0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+	])
 	const result = buildSocialPreview({
 		text: 'see https://example.com/page',
 		url: 'https://example.com/page',
 		title: 'Example',
-		jpegThumbnail: new Uint8Array([0xff, 0xd8, 0xff])
+		jpegThumbnail
 	})
 	assert.equal(result.content.extendedText.matchedText, 'https://example.com/page')
-	assert.deepEqual([...result.content.extendedText.jpegThumbnail], [0xff, 0xd8, 0xff])
+	assert.deepEqual([...result.content.extendedText.jpegThumbnail], [...jpegThumbnail])
 })

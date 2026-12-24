@@ -331,9 +331,17 @@ test('hb982-add81-thumbnail-cap: an oversize jpegThumbnail refuses at the encode
 	)
 
 	// Control: a thumbnail at the cap, a small one, and none
-	// at all encode as before.
-	assert.ok(buildMessageProto({ image: imageInput({ jpegThumbnail: new Uint8Array(256 * 1024).fill(3) }) }).length > 0)
-	assert.ok(buildMessageProto({ image: imageInput({ jpegThumbnail: new Uint8Array([1, 2, 3]) }) }).length > 0)
-	assert.ok(buildMessageProto({ extendedText: { text: 'halo', jpegThumbnail: new Uint8Array([1, 2, 3]) } }).length > 0)
+	// at all encode as before. Fixture amendment (fix2122):
+	// the held bytes must now prove a readable JPEG frame, so
+	// the controls carry a real SOI + SOF0 frame (the at-cap
+	// one padded out to exactly the cap) instead of filler.
+	const jpegFrame = new Uint8Array([
+		0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+	])
+	const atCap = new Uint8Array(256 * 1024).fill(3)
+	atCap.set(jpegFrame)
+	assert.ok(buildMessageProto({ image: imageInput({ jpegThumbnail: atCap }) }).length > 0)
+	assert.ok(buildMessageProto({ image: imageInput({ jpegThumbnail: jpegFrame }) }).length > 0)
+	assert.ok(buildMessageProto({ extendedText: { text: 'halo', jpegThumbnail: jpegFrame } }).length > 0)
 	assert.ok(buildMessageProto({ image: imageInput() }).length > 0)
 })

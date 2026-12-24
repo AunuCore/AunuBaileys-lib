@@ -347,6 +347,15 @@ const optThumbnailBytes = (value, what) => {
             length: trueByteLength(thumbnail)
         });
     }
+    // fix2122 (HB-957 addendum 13): the cap alone stamped
+    // any bytes under it — plain text or another container
+    // rode in as the jpegThumbnail and only the receiver's
+    // JPEG decoder refused it. The field names a JPEG, so
+    // the held bytes must prove a readable JPEG frame (the
+    // in-tree SOF walk) before they encode.
+    if (thumbnail !== undefined && (0, media_inspect_js_1.jpegFrameDimensions)(thumbnail) === undefined) {
+        fail('invalid-bytes', `${what} must be JPEG bytes with a readable frame`, { what });
+    }
     return thumbnail;
 };
 const optCount = (value, what) => {
@@ -578,6 +587,13 @@ const stickerFactsOf = (explicitWidth, explicitHeight, explicitAnimated, mediaBy
  * computed ones, a refuted claim refuses). PNG
  * stays unjudged: the tree computes no IHDR
  * dimensions yet.
+ *
+ * fix2119 (HB-1073 addendum 29) / fix2120 (HB-1073
+ * addendum 30): the PNG IHDR and the GIF logical
+ * screen descriptor are judged the same way — both
+ * were sniffed (or, for GIF, not even sniffed) while
+ * their proven dimensions stamped nothing and a
+ * refuted claim stamped verbatim.
  */
 const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
     const width = optDimension(explicitWidth, 'image.width');
@@ -585,7 +601,7 @@ const imageDimensionsOf = (explicitWidth, explicitHeight, mediaBytes) => {
     if (mediaBytes === undefined) {
         return { width, height };
     }
-    const canvas = (0, sticker_exif_js_1.webpCanvasSize)(mediaBytes) ?? (0, media_inspect_js_1.jpegFrameDimensions)(mediaBytes);
+    const canvas = (0, sticker_exif_js_1.webpCanvasSize)(mediaBytes) ?? (0, media_inspect_js_1.jpegFrameDimensions)(mediaBytes) ?? (0, media_inspect_js_1.pngImageDimensions)(mediaBytes) ?? (0, media_inspect_js_1.gifImageDimensions)(mediaBytes);
     if (canvas === undefined) {
         return { width, height };
     }

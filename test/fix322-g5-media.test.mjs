@@ -70,7 +70,11 @@ const uploadOkResp = () => {
 // ---- item 55 (HB-1004 addendum 197): shadow-length thumbnail gate -------------
 
 test('item 55: a thumbnail view with a shadowed length of 0 still builds from its true bytes', () => {
-	const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+	// fix2122: the thumbnail must prove a readable JPEG frame
+	// (SOI + SOF0 16x16 + EOI), not bare SOI/EOI markers.
+	const jpeg = new Uint8Array([
+		0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+	])
 	const shadowed = new Uint8Array(jpeg)
 	Object.defineProperty(shadowed, 'length', { value: 0 })
 	const built = buildSocialPreview({ text: 'see', url: 'https://example.com/page', jpegThumbnail: shadowed })

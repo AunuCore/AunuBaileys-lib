@@ -40,7 +40,10 @@ test('HB-1004 add.231: onWhatsApp refuses a revoked numbers array structured', a
 	await assert.rejects(() => contacts.onWhatsApp('628123'), hasCode('service/invalid-request'))
 })
 
-test('HB-1004 add.231: a revoked key-material record takes the requires-app-state-keys verdict', () => {
+// fix2127: an unreadable key-material record (the definitive-field
+// read throws on the revoked proxy) now takes the fail-closed
+// provider-failed verdict, not requires-app-state-keys.
+test('HB-1004 add.231: a revoked key-material record takes the provider-failed verdict', () => {
 	const patcher = new AppStatePatcher(port(), { keys: () => revoked({}) })
 	assert.throws(
 		() =>
@@ -52,7 +55,7 @@ test('HB-1004 add.231: a revoked key-material record takes the requires-app-stat
 				actionField: 56,
 				actionInner: new Uint8Array([1])
 			}),
-		hasCode('service/requires-app-state-keys')
+		hasCode('service/app-state-provider-failed')
 	)
 })
 

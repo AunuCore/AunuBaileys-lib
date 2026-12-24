@@ -33,6 +33,16 @@ const GCM_TAG_LENGTH = 16;
 const MAX_POLL_OPTIONS = 64;
 const MAX_POLL_ID_LENGTH = 1024;
 const MAX_VOTE_HASHES_EXAMINED = MAX_POLL_OPTIONS * 64;
+// fix2092 (HB-950 addendum 7): the lawful vote IV is the
+// 12-byte value encryptVote always mints; any other length
+// is not a shape a lawful sender produces.
+// fix2093 (HB-982 addendum 247): a vote payload is capped
+// well past the largest ingestible selection (256 distinct
+// 32-byte hashes) yet far below the message proto cap, and
+// the decrypted distinct-hash count takes the ingest cap.
+const VOTE_IV_LENGTH = 12;
+const MAX_VOTE_PAYLOAD_BYTES = 65_536;
+const MAX_DECRYPTED_VOTE_HASHES = 256;
 const IDENTIFIER_FORBIDDEN = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 /**
  * HB-1018 addendum 82: one poll-id predicate for every boundary
@@ -189,13 +199,26 @@ const utf8 = (text) => new TextEncoder().encode(text);
  * domains (user/group), creators and voters the user domains,
  * always with a digit user part.
  */
+// fix2066 (HB-950 addendum 6): the poll predicates mirror the
+// send gate's segment discipline — a bare digit test stored
+// ghost identities (user 0, a 40-digit user, an unkeyable
+// :999 device, a device-suffixed group) canonicalised into
+// chat/creator/voter facts no wire spelling can match, while
+// a lawful dash group was refused. Segments are non-zero and
+// capped at 32 significant digits; a user device must be
+// keyable (0..255), a group carries device 0 at most, and a
+// group id is at most two dash segments.
+const isNonZeroCappedSegment = (segment) => /^\d+$/.test(segment) && /^(?:[1-9][0-9]{0,31})$/.test(segment.replace(/^0+(?=\d)/, ''));
 const isDigitUserAddress = (value) => {
     if (typeof value !== 'string') {
         return false;
     }
     const kind = classifyAddress(value);
     const parsed = parseJid(value);
-    return (kind === 'user-pn' || kind === 'user-lid') && parsed !== undefined && /^\d+$/.test(parsed.user);
+    return ((kind === 'user-pn' || kind === 'user-lid') &&
+        parsed !== undefined &&
+        isNonZeroCappedSegment(parsed.user) &&
+        (parsed.device === undefined || parsed.device <= 255));
 };
 const isDigitChatAddress = (value) => {
     if (typeof value !== 'string') {
@@ -203,7 +226,17 @@ const isDigitChatAddress = (value) => {
     }
     const kind = classifyAddress(value);
     const parsed = parseJid(value);
-    return (kind === 'user-pn' || kind === 'user-lid' || kind === 'group') && parsed !== undefined && /^\d+$/.test(parsed.user);
+    if (parsed === undefined) {
+        return false;
+    }
+    if (kind === 'user-pn' || kind === 'user-lid') {
+        return isNonZeroCappedSegment(parsed.user) && (parsed.device === undefined || parsed.device <= 255);
+    }
+    if (kind === 'group') {
+        const segments = parsed.user.split('-');
+        return segments.length <= 2 && segments.every(isNonZeroCappedSegment) && (parsed.device === undefined || parsed.device === 0);
+    }
+    return false;
 };
 /**
  * Observe a host thenable without orphaning either rejection
@@ -734,11 +767,17 @@ export class PollManager {
         // HB-1004 addendum 92: the decrypt gates and the tag
         // slicing share one intrinsic copy — a shadowed length
         // mis-sliced the GCM tag boundary.
+        // fix2092 (HB-950 addendum 7) + fix2093 (HB-982
+        // addendum 247): the IV is exactly 12 bytes and the
+        // payload is length-capped before either is copied or
+        // decrypted, so an off-shape or oversized vote takes
+        // the invalid-vote verdict instead of a full decrypt.
         if (!(encPayload instanceof Uint8Array) ||
             intrinsicByteLength(encPayload) <= GCM_TAG_LENGTH ||
+            intrinsicByteLength(encPayload) > MAX_VOTE_PAYLOAD_BYTES ||
             !(encIv instanceof Uint8Array) ||
-            intrinsicByteLength(encIv) === 0) {
-            throw new KernelError('messages/invalid-vote', 'an encrypted vote needs a payload longer than its GCM tag and a non-empty IV');
+            intrinsicByteLength(encIv) !== VOTE_IV_LENGTH) {
+            throw new KernelError('messages/invalid-vote', `an encrypted vote needs a payload longer than its GCM tag and at most ${MAX_VOTE_PAYLOAD_BYTES} bytes, with a ${VOTE_IV_LENGTH}-byte IV`);
         }
         const votePayload = copyIntrinsicBytes(encPayload);
         const voteIv = copyIntrinsicBytes(encIv);
@@ -779,6 +818,13 @@ export class PollManager {
             }
             const hash = Buffer.from(field.bytes).toString('hex');
             if (!seenHashes.has(hash)) {
+                // fix2093 (HB-982 addendum 247): the distinct
+                // count is capped during the walk at the
+                // ingest selection cap, not after an
+                // unbounded result list has been built.
+                if (hashes.length >= MAX_DECRYPTED_VOTE_HASHES) {
+                    throw new KernelError('messages/invalid-vote', `a decrypted vote selects at most ${MAX_DECRYPTED_VOTE_HASHES} distinct hashes`);
+                }
                 seenHashes.add(hash);
                 hashes.push(hash);
             }

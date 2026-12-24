@@ -660,7 +660,22 @@ test('HB-1022 add. 1: media wire numbers stay in their semantic domain', () => {
 test('HB-729 add. 14: media fields without a slot refuse instead of dropping', () => {
 	const audio = { url: 'https://mmg.whatsapp.net/v/a1', mimetype: 'audio/ogg; codecs=opus', fileSha256: sha(new Uint8Array([1])), mediaKey: KEY32 }
 	assert.throws(() => buildMessageProto({ audio: { ...audio, caption: 'SECRET_CAPTION' } }), hasCode('content/invalid-media-field'))
-	assert.throws(() => buildMessageProto({ audio: { ...audio, jpegThumbnail: new Uint8Array([0xff, 0xd8, 1, 0xff, 0xd9]) } }), hasCode('content/invalid-media-field'))
+	// Fixture amendment (fix2122): the thumbnail bytes must
+	// prove a readable JPEG frame or invalid-bytes fires
+	// before the slot verdict judged here, so carry a real
+	// SOI + SOF0 frame.
+	assert.throws(
+		() =>
+			buildMessageProto({
+				audio: {
+					...audio,
+					jpegThumbnail: new Uint8Array([
+						0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+					])
+				}
+			}),
+		hasCode('content/invalid-media-field')
+	)
 	assert.throws(
 		() => buildMessageProto({ sticker: { url: 'https://mmg.whatsapp.net/v/s1', mimetype: 'image/webp', fileSha256: sha(WEBP), mediaKey: KEY32, caption: 'STICKER_CAPTION' } }),
 		hasCode('content/invalid-media-field')

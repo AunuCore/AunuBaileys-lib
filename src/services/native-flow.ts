@@ -65,7 +65,20 @@ const isNonZeroDigitSegment = (segment: string): boolean =>
 const isDigitChatTarget = (value: string): boolean => {
 	const interop = parseInteropJid(value)
 	if (interop !== undefined) {
-		return isNonZeroDigitSegment(interop.user)
+		// fix2065 (HB-858 addendum 33): the interop arm binds
+		// its servers and keyable device like the send path
+		// (fix1773) — a payment card to a ghost/newsletter
+		// domain or an unkeyable device reached the sender
+		// port verbatim.
+		return (
+			isNonZeroDigitSegment(interop.user) &&
+			(interop.device === undefined || interop.device <= 255) &&
+			(interop.server === 'interop' ||
+				interop.server === 's.whatsapp.net' ||
+				interop.server === 'hosted' ||
+				interop.server === 'lid' ||
+				interop.server === 'hosted.lid')
+		)
 	}
 
 	const kind = classifyAddress(value)
@@ -155,7 +168,22 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 
 	try {
-		return Array.isArray(ack)
+		if (Array.isArray(ack)) {
+			return true
+		}
+
+		// fix2098 (HB-676 addendum 241): a record carrying the
+		// definitive not-delivered fields — acknowledged
+		// false, or a non-empty error — is the same refusal
+		// false/null already were. Only those fields judge;
+		// a throwing accessor is a refusal.
+		const record = ack as { acknowledged?: unknown; error?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		return error !== undefined && error !== null && error !== '' && error !== false
 	} catch {
 		return true
 	}
@@ -1014,7 +1042,10 @@ export const sendReviewAndPay = async (sender: NativeFlowSender, chatJid: string
 	// HB-953 addendum 3: the target is an address in a known
 	// chat domain with a digit user part — ghost domains and
 	// the status broadcast reached the sender verbatim.
-	if (typeof chatJid !== 'string' || chatJid.length === 0 || !chatJid.includes('@') || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatJid) || !isDigitChatTarget(chatJid)) {
+	// fix2065 (HB-858 addendum 33): the target length is capped
+	// at the builder's 256 — a 100.000-char server rode to the
+	// sender port whole.
+	if (typeof chatJid !== 'string' || chatJid.length === 0 || chatJid.length > 256 || !chatJid.includes('@') || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(chatJid) || !isDigitChatTarget(chatJid)) {
 		return fail('native-flow-invalid-target', 'sendReviewAndPay target must be a chat address in a known domain with a digit user part')
 	}
 

@@ -110,6 +110,30 @@ const isRecord = (value) => {
         return false;
     }
 };
+// fix2136 (HB-676 addendum 255): a record ack carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error — is the same "not sent" verdict
+// false/null already were; only a void ack or a record
+// without those fields is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    try {
+        if (!isRecord(ack)) {
+            return true;
+        }
+        if (ack['acknowledged'] === false) {
+            return true;
+        }
+        const error = ack['error'];
+        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addenda 217/234/236: the shape probes themselves
 // throw on a revoked proxy — a value that cannot answer its own
 // shape is simply not that shape, so the caller's structured
@@ -838,7 +862,10 @@ export const sendSticker = async (sender, jidInput, bytesInput, upload, optionsI
         // or object ack stays lawful.
         // HB-676 addendum 209 (fix1995): every other
         // primitive/array ack is the same refusal.
-        if (ack !== undefined && !isRecord(ack)) {
+        // fix2136 (HB-676 addendum 255): a definitive-refusal
+        // record (acknowledged:false or a non-empty error)
+        // too — the built sticker still rides the verdict.
+        if (isRefusedAck(ack)) {
             return fail('sticker-send-failed', 'the sticker sender port refused the send', { builtSticker: built });
         }
     }

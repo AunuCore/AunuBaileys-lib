@@ -16,7 +16,7 @@ export type AntiDeleteHandler = (info: DeletedMessageInfo) => void | Promise<voi
 export interface AntiDeleteOptions {
     /** Retention cap; sanitised to a positive safe integer. Default 2,000 (recorded). */
     maxMessages?: number;
-    /** Retention TTL in milliseconds; sanitised to a positive finite value. Default 6 hours (recorded). */
+    /** Retention TTL in milliseconds; sanitised to a positive safe integer within one year. Default 6 hours (recorded). */
     ttlMs?: number;
     /** Clock override for tests. */
     now?: () => number;

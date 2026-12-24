@@ -135,8 +135,33 @@ const isArrayValue = (value: unknown): value is unknown[] => {
  * shape judges load answers, where undefined is the only
  * absent verdict and an object is the stored record.
  */
-const isVoidOrObjectAck = (ack: unknown): boolean =>
-	ack === undefined || (typeof ack === 'object' && ack !== null && !isArrayValue(ack))
+const isVoidOrObjectAck = (ack: unknown): boolean => {
+	if (ack === undefined) {
+		return true
+	}
+
+	if (typeof ack !== 'object' || ack === null || isArrayValue(ack)) {
+		return false
+	}
+
+	// fix2101 (HB-676 addendum 243): a record carrying the
+	// definitive not-connected/not-delivered fields —
+	// acknowledged false, or a non-empty error — is the
+	// same refusal false/null already were, at every site
+	// this shared predicate judges. Only those fields
+	// judge; a throwing accessor is a refusal.
+	try {
+		const record = ack as { acknowledged?: unknown; error?: unknown }
+		if (record.acknowledged === false) {
+			return false
+		}
+
+		const error = record.error
+		return error === undefined || error === null || error === '' || error === false
+	} catch {
+		return false
+	}
+}
 
 /**
  * The synchronous form of the refusal above, for send
@@ -148,7 +173,11 @@ const isVoidOrObjectAck = (ack: unknown): boolean =>
 const isRefusedSyncAck = (ack: unknown): boolean =>
 	ack === null ||
 	isArrayValue(ack) ||
-	(ack !== undefined && typeof ack !== 'object' && typeof ack !== 'function')
+	(ack !== undefined && typeof ack !== 'object' && typeof ack !== 'function') ||
+	// fix2101 (HB-676 addendum 243): a synchronous record
+	// with the definitive fields refuses on the spot like
+	// false/null, instead of riding the thenable adoption.
+	(typeof ack === 'object' && ack !== null && !isVoidOrObjectAck(ack))
 
 const isByteArray = (value: unknown): value is Uint8Array => {
 	try {
@@ -798,6 +827,8 @@ export interface Client {
 }
 
 const PENDING_QUERY_LIMIT = 1000
+/** fix2051 (HB-982 addendum 229): length cap on a caller-supplied query id — it rides whole as a pending-table key (1,000 entries) and into error echoes. */
+const MAX_SUPPLIED_QUERY_ID_LENGTH = 1024
 const DEFAULT_QUERY_TIMEOUT_MS = 10_000
 const MAX_QUERY_TIMEOUT_MS = 120_000
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000
@@ -1042,6 +1073,8 @@ const MAX_TRACKED_SEND_QUEUE = 1_000
  */
 const MAX_NODE_HANDLER_TAGS = 256
 const MAX_NODE_HANDLERS_PER_TAG = 256
+/** fix2050 (HB-795 addendum 145): length cap on one stanza tag — the count caps alone let 256 megabyte-long tags ride as Map keys for the client's life. */
+const MAX_NODE_HANDLER_TAG_LENGTH = 256
 /** HB-676 addendum 152: ceiling on app-state/participating subscriber registrations. */
 const MAX_SESSION_SUBSCRIBERS = 256
 /**
@@ -2098,7 +2131,9 @@ class ClientFacade implements Client, SessionPort {
 			clearTimeout(entry.timer)
 			this.pendingIds.delete(id)
 			entry.reject(
-				new SessionError('query-evicted', `query "${id}" was evicted by a newer pending query`, { id })
+				new SessionError('query-evicted', `query "${sliceWellFormed(id, 512)}" was evicted by a newer pending query`, {
+					id: sliceWellFormed(id, 512)
+				})
 			)
 		}
 	})
@@ -2743,6 +2778,15 @@ class ClientFacade implements Client, SessionPort {
 		this.routingInfo =
 			routingInfoOption !== undefined ? Buffer.from(bundleIntrinsicSubarray(routingInfoOption, 0, bundleByteLength(routingInfoOption))) : routingInfoOption
 		this.payloadOptions = snapshotClientPayloadOptions(payloadOptionsOption === undefined ? {} : payloadOptionsOption)
+		// fix2067 (HB-872 addendum 4): validate the option's
+		// liveness before wrapping it — the wrapper is a live
+		// function, so a string/revoked option passed the
+		// resolver's gate and its .call throw was swallowed by
+		// the floor degradation, killing auto-catch silently.
+		if (fetchLatestVersionOption !== undefined && !isLiveFunction(fetchLatestVersionOption)) {
+			throw new ConfigError('bad-client-options', 'createClient fetchLatestVersion must be a function when supplied')
+		}
+
 		this.versionResolver = createConnectVersionResolver(
 			fetchLatestVersionOption !== undefined
 				? { fetchLatest: () => fetchLatestVersionOption.call(options) }
@@ -3965,6 +4009,17 @@ class ClientFacade implements Client, SessionPort {
 		// add. 12): no real response echoes it as an id, so it also
 		// counts as no id rather than being sent and stranded.
 		const suppliedId = attrsSnapshot['id']
+		// fix2051 (HB-982 addendum 229): an overlong supplied id
+		// refuses structured (the echo is capped) instead of
+		// parking a megabyte-long pending key.
+		if (typeof suppliedId === 'string' && suppliedId.length > MAX_SUPPLIED_QUERY_ID_LENGTH) {
+			return Promise.reject(
+				new SessionError('bad-query-node', `query id "${sliceWellFormed(suppliedId, 512)}" exceeds the length cap`, {
+					id: sliceWellFormed(suppliedId, 512),
+					idLength: suppliedId.length
+				})
+			)
+		}
 		// Generated ids are unguessable (HB-650): a sequential id
 		// would let any stanza injector forge a response for a query
 		// it never saw. The duplicate gate below still applies to the
@@ -3982,7 +4037,12 @@ class ClientFacade implements Client, SessionPort {
 				? suppliedId
 				: `v3q-${randomBytes(9).toString('hex')}`
 		if (this.pendingIds.has(id)) {
-			return Promise.reject(new SessionError('duplicate-query-id', `a query with id "${id}" is already pending`, { id }))
+			// fix2051 (HB-982 addendum 229): error echoes are capped.
+			return Promise.reject(
+				new SessionError('duplicate-query-id', `a query with id "${sliceWellFormed(id, 512)}" is already pending`, {
+					id: sliceWellFormed(id, 512)
+				})
+			)
 		}
 
 		// HB-1035 addendum 14: the id rides first in the
@@ -4005,7 +4065,12 @@ class ClientFacade implements Client, SessionPort {
 		return new Promise<BinaryNode>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.dropPending(id)
-				reject(new SessionError('query-timeout', `query "${id}" received no response within ${timeout}ms`, { id, timeoutMs: timeout }))
+				reject(
+					new SessionError('query-timeout', `query "${sliceWellFormed(id, 512)}" received no response within ${timeout}ms`, {
+						id: sliceWellFormed(id, 512),
+						timeoutMs: timeout
+					})
+				)
 			}, timeout)
 			// HB-1018 add. 12: a whitespace-only to/xmlns/type binds
 			// against a value no real response carries, stranding the
@@ -4064,7 +4129,7 @@ class ClientFacade implements Client, SessionPort {
 		// liveness like the bus (addendum 215) — a revoked
 		// callable Proxy registered as a handler that threw
 		// on every matching stanza forever.
-		if (typeof tag !== 'string' || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || !isLiveFunction(handler)) {
+		if (typeof tag !== 'string' || tag.length > MAX_NODE_HANDLER_TAG_LENGTH || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || !isLiveFunction(handler)) {
 			throw new SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function')
 		}
 

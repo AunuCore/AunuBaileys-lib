@@ -26,11 +26,22 @@
 import { createDecipheriv, createHmac } from 'node:crypto';
 import { formatJid, parseJid } from '../kernel/codec/jid.js';
 import { KernelError, safeErrorMessage } from '../kernel/errors.js';
-import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js';
-import { parseMessageProto } from './message-proto.js';
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
+import { MAX_MESSAGE_PROTO_BYTES, parseMessageProto } from './message-proto.js';
 const GCM_TAG_LENGTH = 16;
 const GCM_IV_LENGTH = 12;
 const MESSAGE_SECRET_LENGTH = 32;
+/** fix2043 (HB-982 addendum 225): cap on the original message id, aligned with the receive identifier cap — an overlong id rode whole into key derivation and error context. */
+const MAX_ORIGINAL_MSG_ID_LENGTH = 1024;
+/**
+ * fix2133 (HB-982 addendum 251): cap on the encrypted edit
+ * payload, judged before it is copied or decrypted. A lawful
+ * plaintext is a message proto, so it cannot exceed
+ * MAX_MESSAGE_PROTO_BYTES; the ciphertext adds only the GCM
+ * tag. Anything longer was copied and decrypted in full
+ * before any verdict.
+ */
+const MAX_EDIT_PAYLOAD_BYTES = MAX_MESSAGE_PROTO_BYTES + GCM_TAG_LENGTH;
 /** Secret-type tag of an edit add-on: the string form, or its numeric wire value. */
 const isEditSecretType = (value) => value === 'MESSAGE_EDIT' || value === 2;
 // HB-1004 addenda 243/244: Array.isArray and instanceof
@@ -129,16 +140,32 @@ const requireSecret = (secret) => {
     }
     return copyIntrinsicBytes(secret);
 };
-/** Normalise a JID for key derivation: it must parse as a JID, and any device suffix is stripped. */
+/**
+ * Normalise a JID for key derivation: it must parse as a JID, and any device suffix is stripped.
+ * fix2091 (HB-1018 addendum 128): the sender/editor of an edit
+ * is a user address, never a chat address — a group, newsletter
+ * or broadcast server, a ghost server, or a non-digit/zero user
+ * part used to derive a key for an identity that cannot author
+ * a message, and a leading-zero spelling derived a different
+ * key than the canonical spelling of the same user, so a
+ * lawful edit failed decryption. Only the user servers (the
+ * phone-number and LID classes, hosted spellings included as
+ * classifyAddress classes them) with a non-zero digit user part
+ * key, canonicalised by dropping leading zeros; the stated
+ * server spelling rides verbatim, as no wire fact folds the
+ * hosted spellings into the key schedule.
+ */
+const USER_SERVERS = new Set(['s.whatsapp.net', 'hosted', 'lid', 'hosted.lid']);
 const requireNormalisedJid = (value, role) => {
     const parsed = typeof value === 'string' ? parseJid(value) : undefined;
-    if (parsed === undefined) {
+    const canonicalUser = parsed === undefined ? '' : parsed.user.replace(/^0+/, '');
+    if (parsed === undefined || !USER_SERVERS.has(parsed.server) || !/^[0-9]+$/.test(parsed.user) || canonicalUser === '') {
         throw new KernelError('messages/message-edit-jid-invalid', `decrypting a message edit requires a valid ${role} JID`, {
             role,
             received: typeof value
         });
     }
-    return formatJid(parsed.user, parsed.server);
+    return formatJid(canonicalUser, parsed.server);
 };
 const requireOriginalMsgId = (node) => {
     // HB-1004 addendum 325: pin the target key and its id
@@ -151,7 +178,7 @@ const requireOriginalMsgId = (node) => {
     const id = isRecord(key) ? hostRead(() => key['id'], targetFail) : undefined;
     // HB-1018 addendum 10: a whitespace-bearing target id is no
     // id — the length-only check derived a key for a ghost.
-    if (typeof id !== 'string' || id.trim().length === 0 || /\s/.test(id)) {
+    if (typeof id !== 'string' || id.length > MAX_ORIGINAL_MSG_ID_LENGTH || id.trim().length === 0 || /\s/.test(id)) {
         throw new KernelError('messages/message-edit-target-missing', 'the edit add-on carries no target message key id, so the original message is unknown');
     }
     return id;
@@ -181,7 +208,7 @@ export const deriveMessageEditKey = (messageSecret, originalMsgId, senderJid, ed
     const secret = requireSecret(messageSecret);
     // HB-1018 addendum 10: same whitespace refusal as
     // requireOriginalMsgId — ' ' / 'a b' resolved a 32-byte key.
-    if (typeof originalMsgId !== 'string' || originalMsgId.trim().length === 0 || /\s/.test(originalMsgId)) {
+    if (typeof originalMsgId !== 'string' || originalMsgId.length > MAX_ORIGINAL_MSG_ID_LENGTH || originalMsgId.trim().length === 0 || /\s/.test(originalMsgId)) {
         throw new KernelError('messages/message-edit-target-missing', 'deriving a message edit key requires the original message id');
     }
     const sender = requireNormalisedJid(senderJid, 'sender');
@@ -225,6 +252,16 @@ export const decryptMessageEdit = (input) => {
     if (!isBytes(payloadRaw) || intrinsicByteLength(payloadRaw) === 0) {
         throw new KernelError('messages/message-edit-payload-missing', 'the edit add-on carries no encrypted payload');
     }
+    // fix2133 (HB-982 addendum 251): the length cap is judged
+    // from the intrinsic length, before the copy below — an
+    // oversized payload takes this structured verdict instead
+    // of a full copy and decrypt.
+    if (intrinsicByteLength(payloadRaw) > MAX_EDIT_PAYLOAD_BYTES) {
+        throw new KernelError('messages/message-edit-payload-too-large', `the edit add-on payload exceeds the ${MAX_EDIT_PAYLOAD_BYTES}-byte cap`, {
+            length: intrinsicByteLength(payloadRaw),
+            maxBytes: MAX_EDIT_PAYLOAD_BYTES
+        });
+    }
     // HB-1004 addendum 91: copy the intrinsic bytes once — the
     // gates and the tag slicing below must describe the same
     // payload a shadowed length claim cannot mis-slice.
@@ -251,7 +288,8 @@ export const decryptMessageEdit = (input) => {
     }
     catch (err) {
         throw new KernelError('messages/message-edit-decrypt-failed', `message edit decryption failed: ${safeErrorMessage(err)}`, {
-            originalMsgId
+            // fix2043 (HB-982 addendum 225): the error echo is capped.
+            originalMsgId: sliceWellFormed(originalMsgId, 512)
         });
     }
     let message;
@@ -260,7 +298,8 @@ export const decryptMessageEdit = (input) => {
     }
     catch (err) {
         throw new KernelError('messages/message-edit-decode-failed', `the decrypted edit did not decode as a message: ${safeErrorMessage(err)}`, {
-            originalMsgId
+            // fix2043 (HB-982 addendum 225): the error echo is capped.
+            originalMsgId: sliceWellFormed(originalMsgId, 512)
         });
     }
     return { originalMsgId, message };

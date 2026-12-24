@@ -164,7 +164,22 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 
 	try {
-		return Array.isArray(ack)
+		if (Array.isArray(ack)) {
+			return true
+		}
+
+		// fix2097 (HB-676 addendum 240): a record carrying the
+		// definitive not-delivered fields — acknowledged
+		// false, or a non-empty error — is the same refusal
+		// false/null already were. Only those fields judge;
+		// a throwing accessor is a refusal.
+		const record = ack as { acknowledged?: unknown; error?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		return error !== undefined && error !== null && error !== '' && error !== false
 	} catch {
 		return true
 	}
@@ -280,7 +295,20 @@ const isNonZeroDigitSegment = (segment: string): boolean =>
 const isDigitChatTarget = (value: string): boolean => {
 	const interop = parseInteropJid(value)
 	if (interop !== undefined) {
-		return isNonZeroDigitSegment(interop.user)
+		// fix2064 (HB-858 addendum 32): the interop arm binds
+		// its servers and keyable device like the send path
+		// (fix1773) — any domain (newsletter/group/ghost) and
+		// an unkeyable device used to reach the sender port,
+		// and canonicalisation then dropped the device.
+		return (
+			isNonZeroDigitSegment(interop.user) &&
+			(interop.device === undefined || interop.device <= 255) &&
+			(interop.server === 'interop' ||
+				interop.server === 's.whatsapp.net' ||
+				interop.server === 'hosted' ||
+				interop.server === 'lid' ||
+				interop.server === 'hosted.lid')
+		)
 	}
 
 	const parsed = parseJid(value)
@@ -319,7 +347,11 @@ const isDigitChatTarget = (value: string): boolean => {
 const canonicalChatTarget = (value: string): string => {
 	const interop = parseInteropJid(value)
 	if (interop !== undefined) {
-		return `${interop.integrator}-${interop.user.replace(/^0+(?=\d)/, '')}@${interop.server}`
+		// fix2064 (HB-858 addendum 32): the named device rides
+		// along — dropping it sent to device 0 instead of the
+		// device the caller addressed.
+		const device = interop.device === undefined ? '' : `:${interop.device}`
+		return `${interop.integrator}-${interop.user.replace(/^0+(?=\d)/, '')}${device}@${interop.server}`
 	}
 
 	const parsed = parseJid(value)

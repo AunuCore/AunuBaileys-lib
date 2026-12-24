@@ -1556,7 +1556,11 @@ class NewsletterService {
      */
     async queryMexMutation(variables, queryId, dataPath) {
         const payload = await this.iq.queryMex(variables, queryId, dataPath);
-        if (payload === false || payload === null) {
+        // fix2047 (HB-1015 addendum 103): only a non-array record
+        // payload proves the mutation landed — a primitive/array
+        // payload (0/''/'ERR'/true/[]) is the same unproven
+        // verdict as false/null and refuses before any emit.
+        if (!isRecord(payload)) {
             throw new errors_js_1.KernelError('service/invalid-response', `mex mutation answered no payload at "${dataPath}"`, { dataPath });
         }
     }
@@ -2070,7 +2074,12 @@ class NewsletterService {
             const slackMs = Math.min(5000, Math.max(50, delayMs), MAX_TIMER_MS - delayMs);
             let timer;
             try {
-                await Promise.race([
+                // fix2048 (HB-676 addendum 236): the sleep contract
+                // is Promise<void> — only an undefined ack proves
+                // the pacing wait happened; any non-void ack
+                // (false/null included) takes the batch-sleep-failed
+                // path exactly like a throwing sleep.
+                const ack = await Promise.race([
                     (0, thenable_js_1.adoptThenable)(sleep(delayMs)),
                     new Promise((_resolve, reject) => {
                         timer = setTimeout(() => {
@@ -2078,6 +2087,9 @@ class NewsletterService {
                         }, delayMs + slackMs);
                     })
                 ]);
+                if (ack !== undefined) {
+                    throw new errors_js_1.KernelError('service/batch-sleep-failed', 'the batch sleep answered a non-void ack', {});
+                }
             }
             finally {
                 if (timer !== undefined) {

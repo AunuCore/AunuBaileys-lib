@@ -110,10 +110,46 @@ const closeIterator = (iterator: Iterator<unknown> | undefined): void => {
 	try {
 		const close: unknown = iterator.return
 		if (typeof close === 'function') {
-			;(close as (this: Iterator<unknown>) => unknown).call(iterator)
+			// fix2125 (HB-676 addendum 250): the close answer
+			// is settled, not discarded — an async close that
+			// rejects (or a thenable whose then() returns a
+			// rejection) orphaned that rejection, and a
+			// custom thenable was never settled at all. The
+			// Mongo cursor close already settles this way.
+			settleThenable((close as (this: Iterator<unknown>) => unknown).call(iterator))
 		}
 	} catch {
 		// Cleanup is best-effort; the walk's verdict stands.
+	}
+}
+
+// fix2129 (HB-1015 addendum 113): a definitive record —
+// { acknowledged: false } or a non-empty error field — is a
+// refusal verdict, never material to read cursor/keys from.
+// A throwing definitive-field getter is guarded and reads
+// as the refusal (fail-closed).
+const isDefinitiveRefusalRecord = (value: unknown): boolean => {
+	if (value === null || typeof value !== 'object' || probeIsArray(value) !== false) {
+		return false
+	}
+
+	try {
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		return (
+			error !== undefined &&
+			error !== null &&
+			error !== '' &&
+			error !== false &&
+			error !== 0 &&
+			!(probeIsArray(error) === true && (error as unknown[]).length === 0)
+		)
+	} catch {
+		return true
 	}
 }
 
@@ -394,7 +430,35 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 // judged, plus 0, '', 'ERR', true, NaN, symbols) and every
 // array is a definitive non-acknowledgement, never proof the
 // write landed or the drain waited the landing out.
-const isLawfulAck = (ack: unknown): boolean => ack === undefined || isRecord(ack)
+// fix2085 (HB-1015 addendum 104): a result record can refuse
+// in its own fields — acknowledged:false, or a non-empty
+// error field, is the backend stating the write did not land,
+// the same definitive refusal as a false/null ack. Only those
+// definitive fields judge; per-dialect counts (changes,
+// matchedCount, …) are never guessed at here, and an
+// acknowledged:true or an empty/absent error stays lawful. A
+// field read that throws proves nothing landed, so it refuses
+// like the other definitive shapes.
+const isLawfulAck = (ack: unknown): boolean => {
+	if (ack === undefined) {
+		return true
+	}
+
+	if (!isRecord(ack)) {
+		return false
+	}
+
+	try {
+		if (ack['acknowledged'] === false) {
+			return false
+		}
+
+		const error = ack['error']
+		return error === undefined || error === null || error === '' || error === false
+	} catch {
+		return false
+	}
+}
 
 const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -950,6 +1014,9 @@ const MAX_TRIM_WALK = 1_000_000
 
 /** HB-725 addendum 7: victims one save's trim will read and delete at most — the trim converges across saves, so one save over a flooded collection no longer pays the whole excess sequentially before resolving. */
 const MAX_TRIM_VICTIMS_PER_SAVE = 1_000
+
+/** fix2088 (HB-982 addendum 245): aggregate character budget for the victim value reads one trim pays for eviction fingerprints — the per-victim cap alone let one save read, retain and hash up to 1.000 victims at the 8 MiB value cap. Past the budget the remaining victims' fingerprints are skipped, degrading their rescue judgement like an unreadable victim. */
+const MAX_TRIM_VICTIM_READ_CHARS = 32 * 1024 * 1024
 
 /**
  * HB-725 addendum 5: the cap trim's bounded key snapshot.
@@ -2899,6 +2966,46 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 
 		return value as string
 	}
+	// fix2087 (HB-625 addendum 25): a message-secret record key
+	// is the composite of two ids, so the pair is judged
+	// against the entry cap together — each id alone fitting
+	// the full cap let a pair whose joined key passes the
+	// backend key cap explode inside the backend as a generic
+	// invalid-key instead of the named cap verdict at this
+	// boundary (the addendum 18 class). Save, load and remove
+	// share the one judgement.
+	const reqMessageSecretIds = (chatId: unknown, messageId: unknown): readonly [string, string] => {
+		const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
+		const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
+		if (validChatId.includes(':') || validMessageId.includes(':')) {
+			fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
+		}
+
+		const cap = entryCapFor('message-secret:')
+		if (validChatId.length + 1 + validMessageId.length > cap) {
+			fail('invalid-id', `a message-secret chat and message id pair must fit the effective ${cap}-character entry cap for this namespace together`, { cap })
+		}
+
+		return [validChatId, validMessageId] as const
+	}
+	// fix2074 (HB-625 addendum 24): the holders key takes the
+	// provider's group-id domain (validateGroupId) on top of
+	// the adapter entry cap — a baseline saved under a ghost
+	// spelling ('999@newsletter', '00123@g.us', '123:5@g.us',
+	// a 300-char id) is a record the provider can never load.
+	// A bare host-chosen id (no '@') stays opaque.
+	const reqGroupHoldersId = (value: unknown): string => {
+		const valid = reqAdapterEntryId(value, 'a group sender-key holders key', 'group-sender-key-holders:')
+		if (
+			valid.length > 256 ||
+			valid.trim().length === 0 ||
+			(valid.includes('@') && !/^[1-9][0-9]{0,31}(?:-[1-9][0-9]{0,31})?@g\.us$/.test(valid))
+		) {
+			fail('invalid-id', 'a group sender-key holders key must be a group id of at most 256 characters')
+		}
+
+		return valid
+	}
 	const get = async (inner: string): Promise<string | undefined> => {
 		assertOpen()
 		// HB-1015 addendum 43: the latch is re-judged
@@ -3401,9 +3508,24 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			// not need the bytes.
 			const victimValues = deletedVictimValues
 			const willNotify = onEvict !== undefined && !notifyingEvictions && !evictionNoticeSuppressed
+			// fix2088 (HB-982 addendum 245): the victim reads
+			// share one aggregate budget per trim — once it is
+			// spent no further victim value is read at all, and
+			// a value that would carry retention past it is not
+			// retained, so its fingerprint degrades exactly
+			// like an unreadable victim's (addendum 121) while
+			// the deletes and the eviction notice proceed.
+			let victimCharsRead = 0
 			for (const victim of willNotify ? victims : []) {
+				if (victimCharsRead >= MAX_TRIM_VICTIM_READ_CHARS) {
+					break
+				}
+
 				try {
 					const stored: unknown = await storeMethods.get(victim)
+					if (typeof stored === 'string') {
+						victimCharsRead += stored.length
+					}
 					// HB-982 addendum 121: this direct backend read
 					// bypasses the capped funnel every other read
 					// takes — a foreign oversize value under a
@@ -3413,7 +3535,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 					// store wrote, so its fingerprint could never
 					// match a legitimate rescue save either;
 					// retain only values within the cap.
-					if (typeof stored === 'string' && stored.length <= MAX_VALUE_LENGTH) {
+					if (typeof stored === 'string' && stored.length <= MAX_VALUE_LENGTH && victimCharsRead <= MAX_TRIM_VICTIM_READ_CHARS) {
 						victimValues.set(victim, stored)
 					}
 				} catch {
@@ -4572,11 +4694,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// pre-expiry records stay readable verbatim), and
 		// the load enforces it like the memory store.
 		async saveMessageSecret(chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number): Promise<void> {
-			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
-			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
-			if (validChatId.includes(':') || validMessageId.includes(':')) {
-				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
-			}
+			const [validChatId, validMessageId] = reqMessageSecretIds(chatId, messageId)
 			// HB-795 addendum 107 + HB-974 addendum 82: the
 			// expiry takes the full epoch-ms domain at this
 			// boundary too, ceiling included.
@@ -4624,11 +4742,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			})
 		},
 		async loadMessageSecret(chatId: string, messageId: string): Promise<Uint8Array | undefined> {
-			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
-			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
-			if (validChatId.includes(':') || validMessageId.includes(':')) {
-				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
-			}
+			const [validChatId, validMessageId] = reqMessageSecretIds(chatId, messageId)
 			const inner = `message-secret:${validChatId}:${validMessageId}`
 			const text = await get(inner)
 			if (text === undefined) {
@@ -4705,11 +4819,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			})
 		},
 		async removeMessageSecret(chatId: string, messageId: string): Promise<void> {
-			const validChatId = reqAdapterEntryId(chatId, 'a message-secret chat id', 'message-secret:')
-			const validMessageId = reqAdapterEntryId(messageId, 'a message-secret message id', 'message-secret:')
-			if (validChatId.includes(':') || validMessageId.includes(':')) {
-				fail('invalid-id', 'message-secret chat and message ids must not contain ":"')
-			}
+			const [validChatId, validMessageId] = reqMessageSecretIds(chatId, messageId)
 			await serializeCollection('message-secret:', async () => {
 				await del(`message-secret:${validChatId}:${validMessageId}`)
 			})
@@ -4964,7 +5074,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 		// every holder, so a member who left while the service
 		// was down kept decrypting under the unrotated chain.
 		async loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined> {
-			const validGroupId = reqAdapterEntryId(groupId, 'a group sender-key holders key', 'group-sender-key-holders:')
+			const validGroupId = reqGroupHoldersId(groupId)
 			const text = await get(`group-sender-key-holders:${validGroupId}`)
 			if (text === undefined) {
 				return undefined
@@ -5053,9 +5163,7 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 			return snapshot
 		},
 		async saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void> {
-			if (typeof groupId !== 'string' || groupId.length > entryCapFor('group-sender-key-holders:') || groupId.trim().length === 0 || KEY_FORBIDDEN_CHARS.test(groupId)) {
-				fail('invalid-id', `a group sender-key holders key must be a non-empty string without whitespace or control characters, within the effective ${entryCapFor('group-sender-key-holders:')}-character entry cap for this namespace`)
-			}
+			const validGroupId = reqGroupHoldersId(groupId)
 
 			// HB-1004 addendum 214: guarded shape probe (see probeIsArray).
 			if (holders === null || typeof holders !== 'object' || probeIsArray(holders) !== false) {
@@ -5155,8 +5263,8 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				...(validatedAccounts !== undefined ? { holderAccounts: validatedAccounts } : {})
 			})
 			await serializeCollection('group-sender-key-holders:', async (rescueOrigin) => {
-				await setWithCeilingTrimRetry(`group-sender-key-holders:${groupId}`, encoded, () => enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${groupId}`), encoded, rescueOrigin))
-				await enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${groupId}`), encoded, rescueOrigin)
+				await setWithCeilingTrimRetry(`group-sender-key-holders:${validGroupId}`, encoded, () => enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${validGroupId}`), encoded, rescueOrigin))
+				await enforceCap('group-sender-key-holders:', MAX_ADAPTER_GROUP_HOLDER_STATES, false, 'senderKey', key(`group-sender-key-holders:${validGroupId}`), encoded, rescueOrigin)
 			})
 		},
 		// HB-627 addendum 9 (adapter facet): the durable slot for
@@ -5925,8 +6033,11 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 	private readonly fileLockTimeoutMs: number
 
 	constructor(path: string, options?: SingleFileKeyValueStoreOptions) {
-		if (typeof path !== 'string' || path.length === 0) {
-			throw new ConfigError('invalid-auth-path', 'useSingleFileAuthState needs a non-empty file path')
+		// fix2059 (HB-982 addendum 237): the path is capped at
+		// construction — a megabyte path was stored whole and
+		// echoed whole in every error context naming it.
+		if (typeof path !== 'string' || path.length === 0 || path.length > 4096) {
+			throw new ConfigError('invalid-auth-path', 'useSingleFileAuthState needs a non-empty file path within the length cap')
 		}
 
 		this.path = path
@@ -6492,7 +6603,11 @@ export class SingleFileKeyValueStore implements AuthKeyValueStore {
 						fail('corrupt-file', 'the single-file auth store exceeds the entry cap', { path: this.path })
 					}
 					if (typeof entryValue !== 'string') {
-						fail('corrupt-file', 'the single-file auth store carries a non-string entry', { path: this.path, key: entryKey })
+						// fix2058 (HB-982 addendum 236): report the
+						// key's length, like the caps branch below —
+						// a foreign file's megabyte key echoed whole
+						// in the context before any cap judged it.
+						fail('corrupt-file', 'the single-file auth store carries a non-string entry', { path: this.path, keyLength: entryKey.length })
 					}
 
 					// HB-1008: enforce the same key/value caps the
@@ -7267,7 +7382,35 @@ export const makeNodeSqliteClient = (database: NodeSqliteDatabase): SqlAuthClien
 				throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned no row array')
 			}
 
-			return (rows as unknown[]).map((row) => {
+			// fix2086 (HB-982 addendum 244): the row count is
+			// judged before any copy is built — the bare .map
+			// materialised a second whole copy of however many
+			// rows the host answered, ahead of the store's own
+			// walk cap. The bound is the largest answer a
+			// legitimate query here can carry (the list walk
+			// cap plus its one sentinel row), so downstream
+			// verdicts keep their exact boundary.
+			let rowCount: number
+			try {
+				rowCount = (rows as unknown[]).length
+			} catch {
+				throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned an unreadable row array')
+			}
+
+			if (!Number.isSafeInteger(rowCount) || rowCount < 0 || rowCount > MAX_SQL_LIST_WALK + 1) {
+				throw new ConfigError('invalid-sql-client', `the node:sqlite query returned more than ${MAX_SQL_LIST_WALK + 1} rows`, {
+					limit: MAX_SQL_LIST_WALK + 1
+				})
+			}
+
+			const mapped: Array<{ k: string; v: string }> = []
+			for (let index = 0; index < rowCount; index += 1) {
+				let row: unknown
+				try {
+					row = (rows as unknown[])[index]
+				} catch {
+					throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned an unreadable row')
+				}
 				let k: unknown
 				let v: unknown
 				try {
@@ -7286,8 +7429,10 @@ export const makeNodeSqliteClient = (database: NodeSqliteDatabase): SqlAuthClien
 				// corrupt-record verdict addendum 13 gives
 				// the same row on the direct SQL client
 				// path — SqlKeyValueStore judges the row.
-				return { k: k as string, v: v as string }
-			})
+				mapped.push({ k: k as string, v: v as string })
+			}
+
+			return mapped
 		}
 	}
 }
@@ -8706,7 +8851,18 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 	// absolute deadline — the step spends only what remains.
 	private async scanStep(cursor: string, pattern: string, deadlineMs: number): Promise<unknown> {
 		const scan = this.scanRaw as NonNullable<RedisAuthClient['scan']>
-		return callBackend('scan', () => scan(cursor, pattern, REDIS_SCAN_COUNT), walkStepTimeoutMs(deadlineMs, 'scan', this.backendTimeoutMs))
+		const answer: unknown = await callBackend('scan', () => scan(cursor, pattern, REDIS_SCAN_COUNT), walkStepTimeoutMs(deadlineMs, 'scan', this.backendTimeoutMs))
+		// fix2129 (HB-1015 addendum 113): a definitive record
+		// beside cursor '0'/keys [] read as a lawful empty
+		// listing at both SCAN walks (list and listForTrim),
+		// so clearAll/trim concluded an empty namespace over
+		// a backend that had refused. Judged here, before
+		// either caller reads cursor/keys.
+		if (isDefinitiveRefusalRecord(answer)) {
+			fail('corrupt-record', 'a redis scan answer carried a definitive refusal record')
+		}
+
+		return answer
 	}
 
 	async get(key: string): Promise<string | undefined> {
@@ -9298,7 +9454,10 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 		// not an ETag — a put that wrote nothing but
 		// answered '' resolved as stored, losing the
 		// credentials silently.
-		if (ack !== undefined && (typeof ack !== 'string' || ack.length === 0 || /[\s\u0000-\u001f\u007f-\u009f]/.test(ack))) {
+		// fix2060 (HB-982 addendum 238): the ETag length cap
+		// judges before the whitespace scan — a megabyte ack
+		// was accepted as landed and scanned whole per set.
+		if (ack !== undefined && (typeof ack !== 'string' || ack.length === 0 || ack.length > 1024 || /[\s\u0000-\u001f\u007f-\u009f]/.test(ack))) {
 			fail('write-failed', 'an object-storage auth-state write answered no usable acknowledgement')
 		}
 	}

@@ -490,7 +490,11 @@ test('HB-963 add. 1: batch delayMs clamps to the 32-bit timer ceiling', async ()
 	const sleeps = []
 	const outcomes = await service.newsletterBatchAction('follow', ['111@newsletter', '222@newsletter'], {
 		delayMs: 3000000000,
-		sleep: async (ms) => sleeps.push(ms)
+		// fix2048 (HB-676 addendum 236): only a void sleep ack proves
+		// the pacing wait, so the fixture must not return push's count.
+		sleep: async (ms) => {
+			sleeps.push(ms)
+		}
 	})
 	assert.deepEqual(sleeps, [2147483647])
 	assert.deepEqual(outcomes, [
@@ -502,7 +506,13 @@ test('HB-963 add. 1: batch delayMs clamps to the 32-bit timer ceiling', async ()
 test('HB-1004 add. 20: batch options getters are read once', async () => {
 	const { port, service } = makeNewsletter()
 	const sleeps = []
-	const sleepFlip = getter([async (ms) => sleeps.push(ms), 'bogus'])
+	// fix2048 (HB-676 addendum 236): void ack only, as above.
+	const sleepFlip = getter([
+		async (ms) => {
+			sleeps.push(ms)
+		},
+		'bogus'
+	])
 	const delayFlip = getter([5, -100])
 	const options = {}
 	Object.defineProperty(options, 'sleep', { get: () => sleepFlip.value, enumerable: true })

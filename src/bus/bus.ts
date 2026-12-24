@@ -23,6 +23,8 @@ export type BusErrorHook<Events> = (error: unknown, event: keyof Events) => void
  */
 const MAX_BUS_EVENTS = 1_024
 const MAX_BUS_HANDLERS_PER_EVENT = 256
+/** fix2042 (HB-795 addendum 144): byte cap on one event name — the count caps alone let 1,024 megabyte-long names ride as Map keys for the bus's life; in-tree names are far shorter. */
+const MAX_BUS_EVENT_NAME_LENGTH = 256
 
 /**
  * HB-1004 addendum 215: `typeof` alone answers 'function' for a
@@ -90,8 +92,10 @@ export class TypedBus<Events extends Record<string, unknown>> {
 	 * listenerCount(null) answered 0 as if the name were real.
 	 */
 	private assertEvent(event: unknown): void {
-		if (typeof event !== 'string' || event.length === 0) {
-			throw new KernelError('bus/invalid-argument', 'TypedBus event must be a non-empty string', {
+		// fix2042 (HB-795 addendum 144): an overlong name is
+		// refused here, at every entry point assertEvent guards.
+		if (typeof event !== 'string' || event.length === 0 || event.length > MAX_BUS_EVENT_NAME_LENGTH) {
+			throw new KernelError('bus/invalid-argument', 'TypedBus event must be a non-empty string within the length cap', {
 				received: event === null ? 'null' : typeof event
 			})
 		}

@@ -58,6 +58,30 @@ const isRecord = (value) => {
         return false;
     }
 };
+// fix2138 (HB-676 addendum 257): a record ack carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error — is the same "not sent" verdict
+// false/null already were; only a void ack or a record
+// without those fields is lawful. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const isRefusedAck = (ack) => {
+    if (ack === undefined) {
+        return false;
+    }
+    try {
+        if (!isRecord(ack)) {
+            return true;
+        }
+        if (ack['acknowledged'] === false) {
+            return true;
+        }
+        const error = ack['error'];
+        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 226: instanceof runs getPrototypeOf on the
 // caught value, which throws afresh on a revoked proxy inside
 // the catch that exists to produce the structured verdict.
@@ -332,7 +356,11 @@ export const makeUserStatusInteractor = (port) => {
                 // HB-676 addendum 221 (fix2016): every other
                 // primitive/array ack is the same refusal; a
                 // non-array object ack stays lawful.
-                if (ack !== undefined && !isRecord(ack)) {
+                // fix2138 (HB-676 addendum 257): a
+                // definitive-refusal record
+                // (acknowledged:false or a non-empty error)
+                // is refused too.
+                if (isRefusedAck(ack)) {
                     return fail('send-failed', 'the status view handoff to the session port was refused');
                 }
             }

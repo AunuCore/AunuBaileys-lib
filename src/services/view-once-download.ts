@@ -23,7 +23,7 @@
 //   'runtime/not-view-once' (HB-632 add. 1): the message IS
 //   view-once, it is the media that is missing.
 
-import { KernelError, safeErrorMessage } from '../kernel/errors.js'
+import { KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js'
 import { copyIntrinsicBytes, hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
 import { adoptThenable } from '../kernel/thenable.js'
 import { isValidMediaDownloadUrl, isValidServerIssuedDirectPath, normalizeServerIssuedDirectPath, type DownloadRequest, type MediaType } from './media.js'
@@ -34,6 +34,13 @@ import type { ImageInput, VideoInput, ViewOnceVersion } from './message-proto.js
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`runtime/${code}`, message, context)
 }
+
+// fix2056 (HB-982 addendum 234): a rejected numeric option
+// echoes capped at 512 in the error context — a megabyte
+// string as the option value rode whole into the context
+// the host logs. A numeric value still echoes as itself.
+const echoNumericOption = (value: unknown): unknown =>
+	typeof value === 'number' ? value : sliceWellFormed(safeStringify(value), 512)
 
 /** Download port: the caller wires MediaService.downloadMedia. */
 export type ViewOnceDownloadPort = (request: DownloadRequest) => Promise<Uint8Array>
@@ -185,7 +192,12 @@ const pinIdentity = (message: StoredMessage): IdentityPin | undefined => {
 		return undefined
 	}
 
-	return typeof chatId === 'string' && typeof id === 'string' ? { chatId, id } : undefined
+	// fix2055 (HB-982 addendum 233): an identity over the
+	// store's caps (chat ≤256, id ≤1024) pins nothing — it
+	// was handed whole to the re-fetch port and echoed whole
+	// in the credential-failure contexts, though the store
+	// itself refuses it. Same verdict as the raw base.
+	return typeof chatId === 'string' && chatId.length <= 256 && typeof id === 'string' && id.length <= 1024 ? { chatId, id } : undefined
 }
 
 const mediaCandidatesOfContent = (content: unknown, envelopeMarked = false): ViewOnceMedia[] => {
@@ -382,6 +394,8 @@ export interface ViewOnceDownloaderOptions {
 	portTimeoutMs?: number
 }
 
+/** fix2082 (HB-982 addendum 243): ceiling on one download-port result, mirroring the media download cap ceiling. */
+const MAX_DOWNLOAD_RESULT_BYTES = 1024 * 1024 * 1024
 /** HB-1043 addendum 11: default bound on one host-port await on the view-once surface, the MediaService timeout class. */
 const DEFAULT_PORT_TIMEOUT_MS = 120_000
 const MAX_PORT_TIMEOUT_MS = 2_147_483_647
@@ -1366,6 +1380,18 @@ export class ViewOnceDownloader {
 				messageChatId = undefined
 				messageId = undefined
 			}
+
+			// fix2055 (HB-982 addendum 233): the unpinned
+			// re-read takes the pin's caps — an over-cap
+			// identity names nothing in the failure context
+			// instead of echoing whole there.
+			if (typeof messageChatId === 'string' && messageChatId.length > 256) {
+				messageChatId = undefined
+			}
+
+			if (typeof messageId === 'string' && messageId.length > 1024) {
+				messageId = undefined
+			}
 		}
 
 		// HB-853 addendum 5: the recovery consult is keyed to
@@ -1530,6 +1556,18 @@ export class ViewOnceDownloader {
 		// no verdict naming the port's empty response.
 		if (trueByteLength(data) <= 0) {
 			fail('view-once-invalid-response', 'the download port returned no bytes')
+		}
+
+		// fix2082 (HB-982 addendum 243): the port result length
+		// is capped before the copy below, at the media
+		// download ceiling (1 GiB) — every sibling media
+		// surface is capped, but a port answering an unbounded
+		// result was accepted and copied whole (peak memory
+		// twice the result) with no verdict.
+		if (trueByteLength(data) > MAX_DOWNLOAD_RESULT_BYTES) {
+			fail('view-once-invalid-response', `the download port returned more than the limit of ${MAX_DOWNLOAD_RESULT_BYTES} bytes`, {
+				limit: MAX_DOWNLOAD_RESULT_BYTES
+			})
 		}
 
 		// HB-1004 addendum 289: the result carries its own
@@ -2115,12 +2153,12 @@ export class RecentMessageStore {
 		// instead of silently taking the full default.
 		const capacity = capacityInput === undefined ? DEFAULT_RECENT_CAPACITY : capacityInput
 		if (!Number.isInteger(capacity) || capacity <= 0 || capacity > MAX_RECENT_CAPACITY) {
-			fail('recent-store-invalid-options', `RecentMessageStore capacity must be a positive integer of at most ${MAX_RECENT_CAPACITY}`, { capacity })
+			fail('recent-store-invalid-options', `RecentMessageStore capacity must be a positive integer of at most ${MAX_RECENT_CAPACITY}`, { capacity: echoNumericOption(capacity) })
 		}
 
 		const ttlMs = ttlMsInput === undefined ? DEFAULT_RECENT_TTL_MS : ttlMsInput
 		if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_RECENT_TTL_MS) {
-			fail('recent-store-invalid-options', `RecentMessageStore ttlMs must be a positive finite number of milliseconds of at most ${MAX_RECENT_TTL_MS}`, { ttlMs })
+			fail('recent-store-invalid-options', `RecentMessageStore ttlMs must be a positive finite number of milliseconds of at most ${MAX_RECENT_TTL_MS}`, { ttlMs: echoNumericOption(ttlMs) })
 		}
 
 		// HB-1004 addendum 315: a revoked clock passed the
@@ -2138,7 +2176,7 @@ export class RecentMessageStore {
 		// written ceiling.
 		const maxBytes = maxBytesInput === undefined ? DEFAULT_RECENT_MAX_BYTES : maxBytesInput
 		if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_RECENT_MAX_BYTES) {
-			fail('recent-store-invalid-options', `RecentMessageStore maxBytes must be a positive safe integer of at most ${MAX_RECENT_MAX_BYTES}`, { maxBytes })
+			fail('recent-store-invalid-options', `RecentMessageStore maxBytes must be a positive safe integer of at most ${MAX_RECENT_MAX_BYTES}`, { maxBytes: echoNumericOption(maxBytes) })
 		}
 
 		this.capacity = capacity

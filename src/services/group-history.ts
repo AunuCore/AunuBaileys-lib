@@ -31,11 +31,12 @@
 
 import { deflateSync, inflateSync } from 'node:zlib'
 
-import { foldedUserServer, userIdentityKeyOf } from '../identity/identity.js'
+import { classifyAddress, foldedUserServer, userIdentityKeyOf } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError } from '../kernel/errors.js'
 import { copyIntrinsicBytes, intrinsicByteLength } from '../kernel/safe-render.js'
 import { effectiveContentKindOf, groupStatusOf } from './content.js'
+import { isCleanIdentifier } from './iq.js'
 import { contentKindOf, isGroupStatusAddonKind, type ContentInput } from './message-proto.js'
 
 /** Recorded selection cap: at most 100 shared messages. */
@@ -46,6 +47,8 @@ export const GROUP_HISTORY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 export const GROUP_HISTORY_MAX_PINNED = 1
 /** Local bound on a decompressed history payload (invariant A). */
 export const GROUP_HISTORY_MAX_PLAIN_BYTES = 8 * 1024 * 1024
+/** fix2076 (HB-982 addendum 241): bound on the compressed payload itself — the plain bound plus stored-block overhead headroom, so a lawful compressGroupHistory output always fits. */
+export const GROUP_HISTORY_MAX_COMPRESSED_BYTES = GROUP_HISTORY_MAX_PLAIN_BYTES + 64 * 1024
 /** HB-982 addendum 186 (fix1544): candidates one selection examines — the host array is snapshotted under this bound, never materialised whole for a 100-message result. */
 export const GROUP_HISTORY_MAX_CANDIDATES_EXAMINED = 16_384
 /** HB-1004 addendum 359 (fix1545): linked alternates one retry verdict enumerates. */
@@ -120,11 +123,29 @@ const reqCandidate = (value: unknown, index: number): GroupHistoryCandidate => {
 	const error = read('error')
 	const pinned = read('pinned')
 	const expiresAtMs = read('expiresAtMs')
-	if (typeof id !== 'string' || id.length === 0 || id.length > 256) {
+	// fix2077 (HB-849 addendum 39): the id becomes a
+	// pollMessageId in the add-option list, so it takes the
+	// clean-identifier binding — a whitespace/control id rode
+	// into the selection verbatim. The participant is the
+	// author identity: only a canonical user address (user-pn
+	// or user-lid, non-zero decimal userpart, account spelling)
+	// names an author; a newsletter/group/'0@…' participant
+	// was selected as a ghost sender the dedupe could never
+	// match against the wire.
+	if (!isCleanIdentifier(id)) {
 		fail('invalid-input', `a group history candidate at index ${index} needs a bounded string id`, { index })
 	}
 
-	if (typeof participant !== 'string' || participant.length === 0 || participant.length > 256) {
+	const participantKind = typeof participant === 'string' ? classifyAddress(participant) : 'other'
+	const parsedParticipant = typeof participant === 'string' ? parseJid(participant) : undefined
+	if (
+		typeof participant !== 'string' ||
+		participant.length > 256 ||
+		(participantKind !== 'user-pn' && participantKind !== 'user-lid') ||
+		parsedParticipant === undefined ||
+		!/^[1-9][0-9]{0,31}$/.test(parsedParticipant.user) ||
+		participant !== `${parsedParticipant.user}@${parsedParticipant.server}`
+	) {
 		fail('invalid-input', `a group history candidate at index ${index} needs a bounded string participant`, { index })
 	}
 
@@ -631,6 +652,14 @@ export const decompressGroupHistory = (payload: unknown): Uint8Array => {
 		fail('invalid-input', 'decompressGroupHistory requires a non-empty Uint8Array payload')
 	}
 
+	// fix2076 (HB-982 addendum 241): the compressed length is
+	// capped before the copy — a valid zlib stream padded to
+	// 20 MB was copied whole and opened normally, so the
+	// plain-size bound never bounded input-side work/memory.
+	if (intrinsicByteLength(payload as Uint8Array) > GROUP_HISTORY_MAX_COMPRESSED_BYTES) {
+		fail('invalid-input', 'a compressed group history payload exceeds the compressed-size bound')
+	}
+
 	try {
 		const opened = inflateSync(Buffer.from(copyIntrinsicBytes(payload as Uint8Array)), { maxOutputLength: GROUP_HISTORY_MAX_PLAIN_BYTES })
 		return new Uint8Array(opened)
@@ -653,13 +682,34 @@ export interface GroupHistoryRetryAuthInput {
 	alternatesOf?: (jid: string) => readonly string[]
 }
 
-const addressKeyOf = (jid: string): string => {
-	const parsed = parseJid(jid)
-	if (parsed === undefined) {
-		return jid
+/**
+ * fix2075 (HB-849 addendum 38): the retry verdict keys only
+ * canonical user addresses — a group/newsletter/'0@…' spelling
+ * stated on both sides used to authorize itself (and as an
+ * ownId), a fail-open verdict over a non-user identity, while
+ * a leading-zero recipient never matched its canonical
+ * requester. The key is the user-pn/user-lid class with the
+ * leading zeros dropped and a non-zero decimal userpart;
+ * anything else states no key and the verdict fails closed.
+ * A device suffix still folds to the account, as before.
+ */
+const addressKeyOf = (jid: string): string | undefined => {
+	const kind = classifyAddress(jid)
+	if (kind !== 'user-pn' && kind !== 'user-lid') {
+		return undefined
 	}
 
-	return `${parsed.user}@${foldedUserServer(parsed.server)}`
+	const parsed = parseJid(jid)
+	if (parsed === undefined || !/^[0-9]+$/.test(parsed.user)) {
+		return undefined
+	}
+
+	const user = parsed.user.replace(/^0+(?=[0-9])/, '')
+	if (!/^[1-9][0-9]{0,31}$/.test(user)) {
+		return undefined
+	}
+
+	return `${user}@${foldedUserServer(parsed.server)}`
 }
 
 const addressForms = (jid: string | undefined, alternatesOf: GroupHistoryRetryAuthInput['alternatesOf']): Set<string> => {
@@ -668,7 +718,11 @@ const addressForms = (jid: string | undefined, alternatesOf: GroupHistoryRetryAu
 		return forms
 	}
 
-	forms.add(addressKeyOf(jid))
+	const ownKey = addressKeyOf(jid)
+	if (ownKey !== undefined) {
+		forms.add(ownKey)
+	}
+
 	if (alternatesOf !== undefined) {
 		// HB-1004 addendum 354 (fix1506): the hook's answer
 		// is host data — only an array is iterated. A
@@ -717,7 +771,10 @@ const addressForms = (jid: string | undefined, alternatesOf: GroupHistoryRetryAu
 				}
 
 				if (typeof alternate === 'string' && alternate.length > 0) {
-					forms.add(addressKeyOf(alternate))
+					const alternateKey = addressKeyOf(alternate)
+					if (alternateKey !== undefined) {
+						forms.add(alternateKey)
+					}
 				}
 			}
 		}
@@ -757,6 +814,10 @@ export const authorizeGroupHistoryRetry = (input: GroupHistoryRetryAuthInput): b
 	const alternatesOf = read('alternatesOf')
 	const alternates = typeof alternatesOf === 'function' ? (alternatesOf as GroupHistoryRetryAuthInput['alternatesOf']) : undefined
 	const requesterKey = addressKeyOf(requester)
+	if (requesterKey === undefined) {
+		return false
+	}
+
 	if (addressForms(recipient, alternates).has(requesterKey)) {
 		return true
 	}

@@ -217,6 +217,32 @@ const reqEntryKey = (value: unknown, what: string): string => {
 }
 
 /**
+ * fix2074 (HB-625 addendum 24): the holders key takes the
+ * provider's group-id domain (validateGroupId), not the generic
+ * entry-key domain — a baseline saved under a ghost spelling
+ * ('999@newsletter', '00123@g.us', '123:5@g.us', a 300-char id)
+ * is a record the provider can never load, so departure
+ * detection stays blind for that group. A bare host-chosen id
+ * (no '@') stays opaque, exactly as at the provider.
+ */
+const reqGroupHoldersKey = (value: unknown): string => {
+	if (
+		typeof value !== 'string' ||
+		value.length > 256 ||
+		value.trim().length === 0 ||
+		ENTRY_KEY_FORBIDDEN.test(value) ||
+		(value.includes('@') && !/^[1-9][0-9]{0,31}(?:-[1-9][0-9]{0,31})?@g\.us$/.test(value))
+	) {
+		throw new SignalError(
+			'invalid-record',
+			'a group sender-key holders key must be a group id of at most 256 characters'
+		)
+	}
+
+	return value
+}
+
+/**
  * Same guard for numeric ids (HB-625 addendum 1, extended by
  * addendum 2 to every id-bearing save): an id must be a non-negative
  * safe integer — the adapter's `reqId` domain. NaN, a fraction, or a
@@ -1502,7 +1528,7 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async loadGroupSenderKeyHolders(groupId: string): Promise<GroupSenderKeyHolders | undefined> {
-		const validGroupId = reqEntryKey(groupId, 'a group sender-key holders key')
+		const validGroupId = reqGroupHoldersKey(groupId)
 		const holders = this.groupSenderKeyHolders.get(validGroupId)
 		if (!holders) {
 			return undefined
@@ -1523,7 +1549,7 @@ export class InMemorySignalStore implements SignalStore {
 	}
 
 	async saveGroupSenderKeyHolders(groupId: string, holders: GroupSenderKeyHolders): Promise<void> {
-		const validGroupId = reqEntryKey(groupId, 'a group sender-key holders key')
+		const validGroupId = reqGroupHoldersKey(groupId)
 		if (holders === null || typeof holders !== 'object' || isArrayValue(holders)) {
 			throw new SignalError('invalid-record', 'group sender-key holders must be an object')
 		}

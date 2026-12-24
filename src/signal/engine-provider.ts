@@ -299,7 +299,8 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		invoke: (fn: (this: SignalStore, ...args: unknown[]) => T) => T,
 		write = false,
 		refuseFalseNullCode?: string,
-		strictLoadAnswer = false
+		strictLoadAnswer = false,
+		definitiveRecordRefusal = false
 	): Promise<T> => {
 		let fn: unknown
 		try {
@@ -373,8 +374,48 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 				}
 
 				const lawfulObject = typeof answer === 'object' && answer !== null && !answerIsArray
+				// fix2107 (HB-1015 addendum 108) / fix2108
+				// (HB-1015 addendum 109) / fix2109 (HB-1044
+				// addendum 22) / fix2110 (HB-660 addendum 17) /
+				// fix2111 (HB-660 addendum 18): the definitive
+				// record judgement below covers every judged
+				// slot, not only the opt-in one — a write ack
+				// in record form read as written (pre-keys
+				// handed out over private keys that never
+				// landed), a registration-id / group-holders
+				// load in record form took the corrupt heal
+				// over the stored record, and loadSession /
+				// loadPeerIdentity (now judged below) read a
+				// definitive failed read, false/null included,
+				// as corrupt-session / corrupt-peer-identity
+				// instead of store-failed. Lawful stored
+				// records carry neither definitive field, and
+				// other out-of-domain answers keep their heal /
+				// corrupt verdicts.
+				// fix2112 (HB-625 addendum 26): the pre-key
+				// high-water load also refuses a definitive
+				// record answer (acknowledged === false, or a
+				// non-empty error field) — it used to fall into
+				// the corrupt-mark verdict and lock pre-key
+				// replenishment as if the stored mark were
+				// corrupt, instead of the store-failed verdict
+				// a refused read takes. A throwing field
+				// getter proves nothing and is guarded.
+				let definitiveRecord = false
+				if ((definitiveRecordRefusal || write || refuseFalseNullCode !== undefined) && lawfulObject) {
+					try {
+						const record = answer as { acknowledged?: unknown; error?: unknown }
+						const error = record.error
+						definitiveRecord =
+							record.acknowledged === false ||
+							(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0))
+					} catch {
+						definitiveRecord = false
+					}
+				}
+
 				const refused =
-					write || strictLoadAnswer ? !(answer === undefined || lawfulObject) : answer === false || answer === null
+					definitiveRecord || (write || strictLoadAnswer ? !(answer === undefined || lawfulObject) : answer === false || answer === null)
 				if (refused) {
 					throw new SignalError(
 						refuseFalseNullCode ?? 'store-failed',
@@ -408,11 +449,19 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		preKeyIds: () => callSlot('preKeyIds', () => store.preKeyIds, (fn) => fn.call(store)),
 		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId), false, 'store-failed', true),
 		saveSignedPreKey: (record) => callSlot('saveSignedPreKey', () => store.saveSignedPreKey, (fn) => fn.call(store, record), true),
-		loadSession: (address) => callSlot('loadSession', () => store.loadSession, (fn) => fn.call(store, address)),
+		// fix2110 (HB-660 addendum 17): judged like the other
+		// refusal loads — false/null and definitive records
+		// refuse store-failed; a stored string / undefined
+		// stays lawful and other shapes keep corrupt-session.
+		loadSession: (address) => callSlot('loadSession', () => store.loadSession, (fn) => fn.call(store, address), false, 'store-failed'),
 		saveSession: (address, serialized) =>
 			callSlot('saveSession', () => store.saveSession, (fn) => fn.call(store, address, serialized), true),
+		// fix2111 (HB-660 addendum 18): judged like the other
+		// refusal loads — false/null and definitive records
+		// refuse store-failed; stored pin bytes / undefined
+		// stay lawful, other shapes keep corrupt-peer-identity.
 		loadPeerIdentity: (identifier) =>
-			callSlot('loadPeerIdentity', () => store.loadPeerIdentity, (fn) => fn.call(store, identifier)),
+			callSlot('loadPeerIdentity', () => store.loadPeerIdentity, (fn) => fn.call(store, identifier), false, 'store-failed'),
 		savePeerIdentity: (identifier, identityKey) =>
 			callSlot('savePeerIdentity', () => store.savePeerIdentity, (fn) => fn.call(store, identifier, identityKey), true),
 		loadSenderKeyState: (stateKey) =>
@@ -435,7 +484,7 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			? { removePeerIdentity: (identifier: string) => callSlot('removePeerIdentity', () => pinned.removePeerIdentity, (fn) => fn.call(store, identifier), true) }
 			: {}),
 		...(typeof pinned.loadPreKeyHighWater === 'function'
-			? { loadPreKeyHighWater: () => callSlot('loadPreKeyHighWater', () => pinned.loadPreKeyHighWater, (fn) => fn.call(store)) }
+			? { loadPreKeyHighWater: () => callSlot('loadPreKeyHighWater', () => pinned.loadPreKeyHighWater, (fn) => fn.call(store), false, 'store-failed', false, true) }
 			: {}),
 		...(typeof pinned.savePreKeyHighWater === 'function'
 			? { savePreKeyHighWater: (mark: number) => callSlot('savePreKeyHighWater', () => pinned.savePreKeyHighWater, (fn) => fn.call(store, mark), true) }
@@ -1036,9 +1085,20 @@ const validateGroupId = (groupId: unknown): string => {
 	return groupId
 }
 
+// fix2071 (HB-982 addendum 239): plaintext and ciphertext
+// bodies are length-capped before the boundary copy — an
+// unbounded plaintext ratchet-persisted into a ciphertext
+// past the send frame, and a giant decrypt body was copied
+// and parsed whole before any verdict. The plaintext cap is
+// the message-proto ceiling (2 MiB) every lawful plaintext
+// already fits; the ciphertext cap leaves room for the
+// group envelope's base64 expansion of that ceiling.
+const MAX_PLAINTEXT_BYTES = 2_097_152
+const MAX_CIPHERTEXT_BODY_BYTES = 4 * 1024 * 1024
+
 const validatePlaintext = (value: unknown, operation: string): Uint8Array => {
-	if (!isBytes(value)) {
-		throw new SignalError('invalid-argument', `${operation}: plaintext must be a Uint8Array`, { operation })
+	if (!isBytes(value) || byteLengthOf(value) < 0 || byteLengthOf(value) > MAX_PLAINTEXT_BYTES) {
+		throw new SignalError('invalid-argument', `${operation}: plaintext must be a Uint8Array of at most ${MAX_PLAINTEXT_BYTES} bytes`, { operation })
 	}
 	// HB-1004 addendum 6: copy at the call boundary. The locked
 	// body reads the plaintext after queueing and identity/store
@@ -1055,8 +1115,8 @@ const validatePlaintext = (value: unknown, operation: string): Uint8Array => {
 }
 
 const validateCiphertextBody = (value: unknown, operation: string): Uint8Array => {
-	if (!isBytes(value) || byteLengthOf(value) <= 0) {
-		throw new SignalError('invalid-ciphertext', `${operation}: ciphertext body must be a non-empty Uint8Array`, {
+	if (!isBytes(value) || byteLengthOf(value) <= 0 || byteLengthOf(value) > MAX_CIPHERTEXT_BODY_BYTES) {
+		throw new SignalError('invalid-ciphertext', `${operation}: ciphertext body must be a non-empty Uint8Array of at most ${MAX_CIPHERTEXT_BODY_BYTES} bytes`, {
 			operation
 		})
 	}
@@ -2359,6 +2419,32 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 		)
 	}
 	return { publicKey: new Uint8Array(publicKey), privateKey: new Uint8Array(privateKey) }
+}
+
+/**
+ * fix2073 (HB-729 addendum 59): the seed container's key set is
+ * closed, like the bundle/holders surfaces — an extra field on
+ * the seed (a `signedPreKey` the host believed was seeded too,
+ * a typo) or inside the identity object used to be dropped
+ * silently while the seed resolved. An unknown key is the
+ * corrupt-identity verdict, never a dropped field. Callers run
+ * this inside the guarded seed read, so a throwing key
+ * enumeration takes the same verdict.
+ */
+const assertIdentitySeedClosedKeys = (seed: Record<string, unknown>, identity: unknown): void => {
+	for (const seedKey of Object.keys(seed)) {
+		if (seedKey !== 'identity' && seedKey !== 'registrationId') {
+			throw new SignalError('corrupt-identity', `the identity seed carries an unknown key "${sliceWellFormed(seedKey, 512)}"`)
+		}
+	}
+
+	if (isRecord(identity)) {
+		for (const identityKey of Object.keys(identity)) {
+			if (identityKey !== 'publicKey' && identityKey !== 'privateKey') {
+				throw new SignalError('corrupt-identity', `the identity seed identity carries an unknown key "${sliceWellFormed(identityKey, 512)}"`)
+			}
+		}
+	}
 }
 
 const assertStoredRegistrationId = (registrationId: number): number => {
@@ -5060,8 +5146,13 @@ export class EngineSignalProvider implements SignalProvider {
 				throw new SignalError('corrupt-identity', 'the identity seed must be an object')
 			}
 
+			// fix2073 (HB-729 addendum 59): closed key set, read
+			// once — the identity checked here is the identity
+			// validated below.
+			const identityRaw: unknown = seed.identity
+			assertIdentitySeedClosedKeys(seed, identityRaw)
 			snapshot = {
-				identity: assertStoredIdentity(seed.identity),
+				identity: assertStoredIdentity(identityRaw as StoredIdentityKeyPair),
 				registrationId: assertStoredRegistrationId(seed.registrationId as number)
 			}
 		} catch (err) {
@@ -5293,8 +5384,12 @@ export class EngineSignalProvider implements SignalProvider {
 				throw new SignalError('corrupt-identity', 'the identity seed must be an object')
 			}
 
+			// fix2073 (HB-729 addendum 59): same closed key set
+			// as seedIdentity.
+			const identityRaw: unknown = seed.identity
+			assertIdentitySeedClosedKeys(seed, identityRaw)
 			snapshot = {
-				identity: assertStoredIdentity(seed.identity),
+				identity: assertStoredIdentity(identityRaw as StoredIdentityKeyPair),
 				registrationId: assertStoredRegistrationId(seed.registrationId as number)
 			}
 		} catch (err) {

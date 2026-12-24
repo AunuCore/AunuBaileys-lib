@@ -84,7 +84,34 @@ const isArrayValue = (value) => {
  * or array answer (false/null included) is the host's
  * refusal, not a handoff, however truthy it reads.
  */
-const isVoidOrObjectAck = (ack) => ack === undefined || (ack !== null && typeof ack === 'object' && !isArrayValue(ack));
+const isVoidOrObjectAck = (ack) => {
+    if (ack === undefined) {
+        return true;
+    }
+    if (ack === null || typeof ack !== 'object' || isArrayValue(ack)) {
+        return false;
+    }
+    // fix2089 (HB-1015 addendum 105) + fix2090 (HB-676
+    // addendum 237) + fix2095 (HB-676 addendum 238) +
+    // fix2130 (HB-737 addendum 17) + fix2131 (HB-676
+    // addendum 252): a record carrying the
+    // definitive not-delivered fields — acknowledged false,
+    // or a non-empty error — is the same refusal false/null
+    // already were, not a lawful handoff. Only those fields
+    // judge; a throwing accessor is a refusal, never a raw
+    // throw out of the predicate.
+    try {
+        const record = ack;
+        if (record.acknowledged === false) {
+            return false;
+        }
+        const error = record.error;
+        return error === undefined || error === null || error === '' || error === false;
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * Whether a host ack is lawful where the contract is
  * Promise<void>: only the void answer landed — a primitive,
@@ -5088,7 +5115,12 @@ class MessagesService {
      * exactly like the other services' unsubscribe judgement; a
      * void or object ack releases. A throw or rejection keeps the
      * addendum 3 verdict (the release landed or cannot be proven
-     * refused, and restart is never wedged by it).
+     * refused, and restart is never wedged by it). fix2132
+     * (HB-676 addendum 253): a definitive record ack
+     * (acknowledged:false or a non-empty error) refuses the
+     * release on both arms through isVoidOrObjectAck, whose
+     * root judgement carries those fields since
+     * fix2089/fix2090/fix2095.
      */
     callUnsubscribe(unsubscribe) {
         if (typeof unsubscribe !== 'function' || this.pendingUnsubscribes.has(unsubscribe)) {

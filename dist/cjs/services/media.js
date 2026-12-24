@@ -144,6 +144,19 @@ const MAX_UPLOAD_BYTES_CAP = 1024 * 1024 * 1024;
  * '.whatsapp.net' — and the bare domains are included for completeness.
  */
 const ALLOWED_MEDIA_HOST_SUFFIXES = ['.whatsapp.net', '.fbcdn.net'];
+/**
+ * fix2080 (HB-878 addendum 38): a hostname is labels, not just
+ * a suffix — the URL parser accepts empty labels, underscores
+ * and over-long labels, so '.whatsapp.net', 'a..whatsapp.net',
+ * a 64-char label, '_a.whatsapp.net' and '-a.whatsapp.net'
+ * all passed the allowlist and the plain-hostname gate, and a
+ * download really fetched '.whatsapp.net'. Every label is
+ * 1–63 chars of alphanumerics with interior hyphens only, and
+ * the whole name fits the DNS maximum. Shared by both gates.
+ */
+const isValidHostnameLabels = (host) => host.length > 0 &&
+    host.length <= 253 &&
+    host.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 const isAllowedMediaHost = (hostname) => {
     // HB-1004 addendum 130: a non-string hostname from a JS host
     // is simply not allowed — it used to throw a raw TypeError
@@ -151,10 +164,18 @@ const isAllowedMediaHost = (hostname) => {
     if (typeof hostname !== 'string') {
         return false;
     }
+    // fix2057 (HB-982 addendum 235): the DNS length cap
+    // parseMediaHost enforces binds this predicate too,
+    // before the whole string is copied by toLowerCase —
+    // a megabyte hostname was verdicted fetchable.
+    if (hostname.length > 253) {
+        return false;
+    }
     const host = hostname.toLowerCase();
-    return (host === 'whatsapp.net' ||
-        host === 'fbcdn.net' ||
-        ALLOWED_MEDIA_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix)));
+    return (isValidHostnameLabels(host) &&
+        (host === 'whatsapp.net' ||
+            host === 'fbcdn.net' ||
+            ALLOWED_MEDIA_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))));
 };
 exports.isAllowedMediaHost = isAllowedMediaHost;
 /**
@@ -249,6 +270,29 @@ const isValidMediaDirectPathWithQuery = (value) => {
 };
 exports.isValidMediaDirectPathWithQuery = isValidMediaDirectPathWithQuery;
 /**
+ * fix2081 (HB-878 addendum 39): the one query shape every
+ * media locator takes — the server-issued directPath rule:
+ * non-empty, no second '?', no encoded dot/backslash
+ * smuggling, well-formed percent-escapes, and `key=value`
+ * pairs whose value may carry the base64 alphabet. The
+ * download url's query used to take no verdict at all while
+ * the same auth query on a directPath was judged strictly.
+ */
+const isValidMediaQuery = (query) => {
+    if (query.length === 0 || query.includes('?') || /%(?:2e|5c)/i.test(query) || /%(?![0-9a-fA-F]{2})/.test(query)) {
+        return false;
+    }
+    return query.split('&').every((pair) => {
+        const eq = pair.indexOf('=');
+        if (eq <= 0) {
+            return false;
+        }
+        const key = pair.slice(0, eq);
+        const paramValue = pair.slice(eq + 1);
+        return /^[A-Za-z0-9_-]+$/.test(key) && /^[A-Za-z0-9._~%+\/=-]*$/.test(paramValue);
+    });
+};
+/**
  * HB-1035 addendum 52: the addendum-50 predicate still refused
  * the genuine server-issued snapshot directPath on the live
  * server (diag.16: same rejection, downloader never called).
@@ -287,19 +331,7 @@ const normalizeServerIssuedDirectPath = (value) => {
     if (queryStart === -1) {
         return pathname;
     }
-    if (query.length === 0 || query.includes('?') || /%(?:2e|5c)/i.test(query) || /%(?![0-9a-fA-F]{2})/.test(query)) {
-        return undefined;
-    }
-    const pairsOk = query.split('&').every((pair) => {
-        const eq = pair.indexOf('=');
-        if (eq <= 0) {
-            return false;
-        }
-        const key = pair.slice(0, eq);
-        const paramValue = pair.slice(eq + 1);
-        return /^[A-Za-z0-9_-]+$/.test(key) && /^[A-Za-z0-9._~%+\/=-]*$/.test(paramValue);
-    });
-    return pairsOk ? locator : undefined;
+    return isValidMediaQuery(query) ? locator : undefined;
 };
 exports.normalizeServerIssuedDirectPath = normalizeServerIssuedDirectPath;
 const isValidServerIssuedDirectPath = (value) => (0, exports.normalizeServerIssuedDirectPath)(value) !== undefined;
@@ -341,7 +373,14 @@ const isValidMediaDownloadUrl = (value) => {
             // judged.
             parsed.hash.length === 0 &&
             (0, exports.isAllowedMediaHost)(parsed.hostname) &&
-            (0, exports.isValidMediaDirectPath)(parsed.pathname));
+            (0, exports.isValidMediaDirectPath)(parsed.pathname) &&
+            // fix2081 (HB-878 addendum 39): the query takes
+            // the same shape verdict as a server-issued
+            // directPath's auth query — '?oh=%2e%2e%2fsecret',
+            // '?x=1?y=2', '?justkey' and '?=value' all read
+            // valid and fetched verbatim. Judged on the raw
+            // spelling, so a trailing bare '?' refuses too.
+            (value.indexOf('?') === -1 || isValidMediaQuery(value.slice(value.indexOf('?') + 1))));
     }
     catch {
         return false;
@@ -377,6 +416,11 @@ const parseMediaHost = (raw) => {
         });
     }
     if (parsed.hostname !== raw.toLowerCase() ||
+        // fix2080 (HB-878 addendum 38): the plain-hostname
+        // gate judges labels too — '.evil.example' used to
+        // construct cleanly as a custom upload host, so the
+        // upload auth would be sent to that name.
+        !isValidHostnameLabels(parsed.hostname) ||
         parsed.username.length > 0 ||
         parsed.password.length > 0 ||
         parsed.port.length > 0 ||
@@ -904,6 +948,18 @@ const computeMediaEncSha256 = (mediaKey, mediaType, plaintext) => {
     if (!isBytes(plaintext) || trueByteLength(plaintext) <= 0) {
         throw new errors_js_1.KernelError('service/invalid-request', 'computeMediaEncSha256 requires non-empty plaintext bytes', {});
     }
+    // fix2083 (HB-957 addendum 11): the plaintext length is
+    // capped before the copy/encrypt/hash, at the upload
+    // ceiling — this exported helper was the one media
+    // surface with no byte bound, so an oversize plaintext
+    // was encrypted and hashed whole in one synchronous call
+    // where the upload surface refuses past its cap before
+    // any work.
+    if (trueByteLength(plaintext) > MAX_UPLOAD_BYTES_CAP) {
+        throw new errors_js_1.KernelError('service/invalid-request', `computeMediaEncSha256 plaintext exceeds the limit of ${MAX_UPLOAD_BYTES_CAP} bytes`, {
+            limit: MAX_UPLOAD_BYTES_CAP
+        });
+    }
     return new Uint8Array((0, node_crypto_1.createHash)('sha256').update(encryptMedia(new Uint8Array(plaintext), deriveMediaKeys(new Uint8Array(mediaKey), mediaType))).digest());
 };
 exports.computeMediaEncSha256 = computeMediaEncSha256;
@@ -935,6 +991,11 @@ const rejectUnknownMediaKeys = (record, known, what) => {
     }
 };
 const MEDIA_SERVICE_OPTION_KEYS = new Set(['fetch', 'now', 'maxDownloadBytes', 'maxUploadBytes', 'timeoutMs', 'customUploadHosts']);
+// fix2056 (HB-982 addendum 234): a rejected numeric option
+// echoes capped at 512 in the error context — a megabyte
+// string as the option value rode whole into the context
+// the host logs. A numeric value still echoes as itself.
+const echoNumericOption = (value) => typeof value === 'number' ? value : (0, safe_render_js_1.sliceWellFormed)((0, errors_js_1.safeStringify)(value), 512);
 const UPLOAD_MEDIA_OPTION_KEYS = new Set(['mediaType', 'mediaKey', 'newsletter']);
 const DOWNLOAD_REQUEST_KEYS = new Set(['url', 'directPath', 'mediaKey', 'mediaType', 'mediaHost', 'allowedMediaHosts', 'fileSha256', 'fileEncSha256']);
 const decryptMedia = (blob, keys) => {
@@ -1200,7 +1261,7 @@ class MediaService {
         // default, which would fail open at 256 MiB (HB-747).
         if (configuredCap !== undefined && (!Number.isInteger(configuredCap) || configuredCap <= 0 || configuredCap > MAX_DOWNLOAD_BYTES_CAP)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'maxDownloadBytes must be a positive integer number of bytes within the download cap ceiling', {
-                maxDownloadBytes: configuredCap
+                maxDownloadBytes: echoNumericOption(configuredCap)
             });
         }
         this.maxDownloadBytes = configuredCap ?? DEFAULT_MAX_DOWNLOAD_BYTES;
@@ -1211,14 +1272,14 @@ class MediaService {
         const configuredUploadCap = maxUploadBytesOption;
         if (configuredUploadCap !== undefined && (!Number.isInteger(configuredUploadCap) || configuredUploadCap <= 0 || configuredUploadCap > MAX_UPLOAD_BYTES_CAP)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'maxUploadBytes must be a positive integer number of bytes within the upload cap ceiling', {
-                maxUploadBytes: configuredUploadCap
+                maxUploadBytes: echoNumericOption(configuredUploadCap)
             });
         }
         this.maxUploadBytes = configuredUploadCap ?? DEFAULT_MAX_UPLOAD_BYTES;
         const configuredTimeout = timeoutMsOption;
         if (configuredTimeout !== undefined && (!Number.isFinite(configuredTimeout) || configuredTimeout <= 0)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'timeoutMs must be a finite positive number of milliseconds', {
-                timeoutMs: configuredTimeout
+                timeoutMs: echoNumericOption(configuredTimeout)
             });
         }
         this.timeoutMs =
@@ -1522,6 +1583,13 @@ class MediaService {
         if (location.length > exports.MAX_MEDIA_LOCATOR_LENGTH) {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect location exceeded the locator cap', {});
         }
+        // fix2124 (HB-878 addendum 40): a control or space in
+        // the raw Location is refused before the URL parser
+        // can normalise it away and fetch the rewritten
+        // locator as if the server had issued it.
+        if (CONTROL_OR_SPACE.test(location)) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect location carries a control or space', {});
+        }
         if (hop >= MAX_REDIRECT_HOPS) {
             throw new errors_js_1.KernelError('service/download-failed', `media fetch exceeded ${MAX_REDIRECT_HOPS} redirects`, {});
         }
@@ -1578,6 +1646,16 @@ class MediaService {
         // body as the media.
         if (!(0, exports.isValidMediaDirectPath)(target.pathname)) {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect points at a URL with no media locator path', {
+                host: target.hostname
+            });
+        }
+        // fix2124 (HB-878 addendum 40): the redirect query
+        // takes the same judgement a server-issued
+        // directPath query takes — a garbage query (encoded
+        // separators, a second '?', malformed pairs) used to
+        // be fetched verbatim behind a judged pathname.
+        if ((0, exports.normalizeServerIssuedDirectPath)(`${target.pathname}${target.search}`) === undefined) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch redirect points at a URL with a malformed locator query', {
                 host: target.hostname
             });
         }
@@ -1689,6 +1767,14 @@ class MediaService {
         // locator named.
         if (!(0, exports.isValidMediaDirectPath)(parsed.pathname)) {
             throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL with no media locator path', {
+                host: parsed.hostname
+            });
+        }
+        // fix2124 (HB-878 addendum 40): the landing query and
+        // any raw control/space take the redirect target's
+        // judgement, before the same-host return.
+        if (CONTROL_OR_SPACE.test(finalUrl) || (0, exports.normalizeServerIssuedDirectPath)(`${parsed.pathname}${parsed.search}`) === undefined) {
+            throw new errors_js_1.KernelError('service/download-failed', 'media fetch landed on a URL with a malformed locator query', {
                 host: parsed.hostname
             });
         }
@@ -2469,6 +2555,13 @@ class MediaService {
                                 // userinfo earned a clean
                                 // reconstruction.
                                 parsedUrl.hash.length === 0 &&
+                                // fix2124 (HB-878 addendum 40): the
+                                // response url's query takes the
+                                // server-issued directPath query
+                                // judgement — only its pathname was
+                                // judged, so a garbage auth query
+                                // rode into the result verbatim.
+                                (0, exports.normalizeServerIssuedDirectPath)(`${parsedUrl.pathname}${parsedUrl.search}`) !== undefined &&
                                 ((0, exports.isAllowedMediaHost)(parsedUrl.hostname) || this.uploadHostnames(conn).includes(parsedUrl.hostname));
                     }
                     if (!directPathUsable && !urlUsable) {
@@ -2504,6 +2597,20 @@ class MediaService {
                             : normalizedDirectPath;
                         if (directPathUsable && parsedUrl.pathname !== directPathname) {
                             throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url whose path disagrees with its direct_path', {});
+                        }
+                        // fix2124 (HB-878 addendum 40): when
+                        // both locators carry a query, the
+                        // queries must agree too — two
+                        // different auth tokens in one
+                        // descriptor name two authorisations
+                        // for what must be one blob. A query
+                        // on only one locator stays that
+                        // locator's own.
+                        const directQuery = normalizedDirectPath !== undefined && normalizedDirectPath.includes('?')
+                            ? normalizedDirectPath.slice(normalizedDirectPath.indexOf('?'))
+                            : '';
+                        if (directPathUsable && directQuery.length > 0 && parsedUrl.search.length > 0 && parsedUrl.search !== directQuery) {
+                            throw new errors_js_1.KernelError('service/invalid-response', 'media upload response carried a url whose query disagrees with its direct_path', {});
                         }
                         if (!directPathUsable) {
                             if (!(0, exports.isValidMediaDirectPath)(parsedUrl.pathname)) {
@@ -3876,6 +3983,15 @@ class MediaService {
             // whole and returned as the media.
             if (!(0, exports.isValidMediaDirectPath)(parsed.pathname)) {
                 throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download url with no media locator path', {
+                    host: parsed.hostname
+                });
+            }
+            // fix2081 (HB-878 addendum 39): the query takes
+            // the server-issued directPath query verdict
+            // before any fetch, like the predicate — it was
+            // the one locator component fetched unjudged.
+            if (request.url.indexOf('?') !== -1 && !isValidMediaQuery(request.url.slice(request.url.indexOf('?') + 1))) {
+                throw new errors_js_1.KernelError('service/invalid-request', 'downloadMedia refuses a download url with a malformed query', {
                     host: parsed.hostname
                 });
             }

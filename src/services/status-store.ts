@@ -12,6 +12,7 @@ import { classifyAddress, foldedUserServer } from '../identity/identity.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { KernelError, safeStringify } from '../kernel/errors.js'
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js'
+import { settleThenable } from '../kernel/thenable.js'
 import type { ContentInput } from './message-proto.js'
 import type { StoredMessage } from './messages.js'
 
@@ -993,12 +994,14 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 						const close: unknown = pullIterator.return
 						if (typeof close === 'function') {
 							const closed: unknown = (close as (this: Iterator<StoredMessage>) => unknown).call(pullIterator)
-							// A thenable answer is adopted so a
-							// rejecting async close cannot surface
-							// as an orphan rejection.
-							if (closed !== null && (typeof closed === 'object' || typeof closed === 'function') && typeof (closed as { then?: unknown }).then === 'function') {
-								void Promise.resolve(closed as PromiseLike<unknown>).catch(() => undefined)
-							}
+							// fix2126 (HB-676 addendum 251): the
+							// close answer is settled, not adopted
+							// through Promise.resolve — adoption
+							// discards whatever then() itself
+							// returns, so a thenable close whose
+							// then() handed back a rejected promise
+							// orphaned that rejection.
+							settleThenable(closed)
 						}
 					} catch {
 						// Cleanup is best-effort; the walk's verdict stands.

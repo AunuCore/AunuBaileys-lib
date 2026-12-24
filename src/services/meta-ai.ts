@@ -82,6 +82,8 @@ const requireSecret = (secret: unknown): Uint8Array => {
 
 /** Raw candidate entries examined per list (HB-982 addendum 160): the accepted cap alone let a non-string iterable be consumed without bound. */
 const MAX_CANDIDATE_SCAN = 64
+/** fix2044 (HB-982 addendum 226): length cap on one candidate / message id / target JID — the count caps alone let a megabyte-long candidate ride whole into HKDF/AAD and the result. */
+const MAX_CANDIDATE_LENGTH = 1024
 
 const sanitiseCandidates = (candidates: readonly string[] | undefined): (string | undefined)[] => {
 	if (candidates === undefined) {
@@ -108,7 +110,8 @@ const sanitiseCandidates = (candidates: readonly string[] | undefined): (string 
 				break
 			}
 
-			if (typeof candidate === 'string' && candidate.length > 0 && !seen.has(candidate)) {
+			// fix2044 (HB-982 addendum 226): an overlong candidate is not accepted (and consumes no accepted slot).
+			if (typeof candidate === 'string' && candidate.length > 0 && candidate.length <= MAX_CANDIDATE_LENGTH && !seen.has(candidate)) {
 				seen.add(candidate)
 				out.push(candidate)
 				if (out.length >= MAX_CANDIDATES) {
@@ -157,6 +160,12 @@ export const deriveBotMessageKey = (secret: Uint8Array, messageId?: string): Buf
 	// since addendum 87.
 	if (messageId !== undefined && typeof messageId !== 'string') {
 		fail('invalid-message-id', 'an msmsg messageId must be a string when present', { received: typeof messageId })
+	}
+
+	// fix2044 (HB-982 addendum 226): the direct surfaces take
+	// the same length cap as the candidate lists.
+	if (typeof messageId === 'string' && messageId.length > MAX_CANDIDATE_LENGTH) {
+		fail('invalid-message-id', 'an msmsg messageId exceeds the length cap', { length: messageId.length })
 	}
 
 	return hkdfSha256(secretBytes, messageId === undefined ? new Uint8Array(0) : utf8(messageId), utf8(BOT_MESSAGE_INFO), 32)
@@ -273,8 +282,19 @@ export const encryptMsmsgBotMessage = (input: MsmsgEncryptInput): Buffer => {
 		fail('invalid-message-id', 'an msmsg messageId must be a string when present', { received: typeof messageId })
 	}
 
+	// fix2044 (HB-982 addendum 226): the direct surfaces take
+	// the same length cap as the candidate lists.
+	if (typeof messageId === 'string' && messageId.length > MAX_CANDIDATE_LENGTH) {
+		fail('invalid-message-id', 'an msmsg messageId exceeds the length cap', { length: messageId.length })
+	}
+
 	if (targetJid !== undefined && typeof targetJid !== 'string') {
 		fail('invalid-target-jid', 'an msmsg targetJid must be a string when present', { received: typeof targetJid })
+	}
+
+	// fix2044 (HB-982 addendum 226): same cap on the AAD side.
+	if (typeof targetJid === 'string' && targetJid.length > MAX_CANDIDATE_LENGTH) {
+		fail('invalid-target-jid', 'an msmsg targetJid exceeds the length cap', { length: targetJid.length })
 	}
 
 	const iv = copyIntrinsicBytes(ivRaw)

@@ -7,6 +7,8 @@ export declare const GROUP_HISTORY_WINDOW_MS: number;
 export declare const GROUP_HISTORY_MAX_PINNED = 1;
 /** Local bound on a decompressed history payload (invariant A). */
 export declare const GROUP_HISTORY_MAX_PLAIN_BYTES: number;
+/** fix2076 (HB-982 addendum 241): bound on the compressed payload itself — the plain bound plus stored-block overhead headroom, so a lawful compressGroupHistory output always fits. */
+export declare const GROUP_HISTORY_MAX_COMPRESSED_BYTES: number;
 /** HB-982 addendum 186 (fix1544): candidates one selection examines — the host array is snapshotted under this bound, never materialised whole for a 100-message result. */
 export declare const GROUP_HISTORY_MAX_CANDIDATES_EXAMINED = 16384;
 /** HB-1004 addendum 359 (fix1545): linked alternates one retry verdict enumerates. */

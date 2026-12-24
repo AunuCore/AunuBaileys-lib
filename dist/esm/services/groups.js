@@ -700,6 +700,25 @@ export const fillMissingOutcomes = (outcomes, participantList) => {
             if (typeof participant !== 'string') {
                 throw new KernelError('groups/invalid-response', 'fillMissingOutcomes participant entries must be participant id strings', {});
             }
+            // fix2078 (HB-849 addendum 40): a filled outcome
+            // names a participant the server could have
+            // answered for — the entry takes the clean-
+            // identifier + canonical user-domain binding
+            // every other participant surface in this file
+            // enforces (canonicalOutboundParticipant's
+            // domain, account spelling). A foreign-domain,
+            // newsletter or group spelling, or a
+            // megabyte-long jid, used to be fabricated into
+            // a 'missing' outcome verbatim.
+            const participantKind = classifyAddress(participant);
+            const parsedParticipant = parseJid(participant);
+            if (!isCleanIdentifier(participant) ||
+                (participantKind !== 'user-pn' && participantKind !== 'user-lid') ||
+                parsedParticipant === undefined ||
+                !/^(?:0|[1-9][0-9]{0,31})$/.test(parsedParticipant.user) ||
+                participant !== `${parsedParticipant.user}@${parsedParticipant.server}`) {
+                throw new KernelError('groups/invalid-response', 'fillMissingOutcomes participant entries must be canonical user jids', {});
+            }
             if (!answeredJids.has(participant)) {
                 answeredJids.add(participant);
                 missing.push(participant);
@@ -1134,22 +1153,62 @@ export const copyGroupMetadata = (metadata) => {
     // HB-1004 addenda 136/143: a throwing field/participants/key
     // getter on the record being copied is a malformed metadata
     // record, refused structurally — never the raw host throw.
+    // fix2118 (HB-982 addendum 249): the copy itself is capped
+    // before anything is copied — the parser bounds a roster
+    // at MAX_PARTICIPANTS and a key at
+    // MAX_GROUP_ENCRYPTION_KEY_BYTES, but this exported copy
+    // (cache/emit paths) materialised a hostile record's
+    // roster and key bytes whole, without either cap.
     try {
+        const participants = metadata.participants;
+        if (participants.length > MAX_PARTICIPANTS) {
+            throw new KernelError('groups/invalid-response', `group metadata participants exceed the ${MAX_PARTICIPANTS}-participant copy cap`, {
+                cap: MAX_PARTICIPANTS,
+                count: participants.length
+            });
+        }
+        const encryptionKeys = metadata.encryptionKeys;
+        const assertKeyWithinCap = (key) => {
+            const byteLength = key instanceof Uint8Array ? intrinsicByteLength(key) : key.length;
+            if (typeof byteLength === 'number' && byteLength > MAX_GROUP_ENCRYPTION_KEY_BYTES) {
+                throw new KernelError('groups/invalid-response', `group metadata encryption key exceeds the ${MAX_GROUP_ENCRYPTION_KEY_BYTES}-byte copy cap`, {
+                    cap: MAX_GROUP_ENCRYPTION_KEY_BYTES,
+                    byteLength
+                });
+            }
+        };
+        if (encryptionKeys !== undefined) {
+            assertKeyWithinCap(encryptionKeys.groupEncryptionKey.key);
+            if (encryptionKeys.membershipFormKey !== undefined) {
+                assertKeyWithinCap(encryptionKeys.membershipFormKey.key);
+            }
+        }
+        // The walk itself is bounded too: a length that lied
+        // to the cap check above cannot copy past the cap.
+        const copiedParticipants = [];
+        for (const participant of participants) {
+            if (copiedParticipants.length >= MAX_PARTICIPANTS) {
+                throw new KernelError('groups/invalid-response', `group metadata participants exceed the ${MAX_PARTICIPANTS}-participant copy cap`, {
+                    cap: MAX_PARTICIPANTS
+                });
+            }
+            copiedParticipants.push({ ...participant });
+        }
         return {
             ...metadata,
-            participants: metadata.participants.map((participant) => ({ ...participant })),
-            ...(metadata.encryptionKeys !== undefined
+            participants: copiedParticipants,
+            ...(encryptionKeys !== undefined
                 ? {
                     encryptionKeys: {
                         groupEncryptionKey: {
-                            ...metadata.encryptionKeys.groupEncryptionKey,
-                            key: new Uint8Array(metadata.encryptionKeys.groupEncryptionKey.key)
+                            ...encryptionKeys.groupEncryptionKey,
+                            key: new Uint8Array(encryptionKeys.groupEncryptionKey.key)
                         },
-                        ...(metadata.encryptionKeys.membershipFormKey !== undefined
+                        ...(encryptionKeys.membershipFormKey !== undefined
                             ? {
                                 membershipFormKey: {
-                                    ...metadata.encryptionKeys.membershipFormKey,
-                                    key: new Uint8Array(metadata.encryptionKeys.membershipFormKey.key)
+                                    ...encryptionKeys.membershipFormKey,
+                                    key: new Uint8Array(encryptionKeys.membershipFormKey.key)
                                 }
                             }
                             : {})

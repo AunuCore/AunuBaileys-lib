@@ -51,7 +51,20 @@ const isRefusedAck = (ack) => {
         return true;
     }
     try {
-        return Array.isArray(ack);
+        if (Array.isArray(ack)) {
+            return true;
+        }
+        // fix2096 (HB-676 addendum 239): a record carrying
+        // the definitive not-delivered fields —
+        // acknowledged false, or a non-empty error — is the
+        // same refusal false/null already were. Only those
+        // fields judge; a throwing accessor is a refusal.
+        const record = ack;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== '' && error !== false;
     }
     catch {
         return true;
@@ -1003,9 +1016,19 @@ const isBytes = (value) => {
         return false;
     }
 };
+// fix2099 (HB-982 addendum 247): audio bytes are copied
+// across the processor port in both directions, so both
+// arms take a written byte cap (the neighbouring audio
+// surfaces' 16 MiB) judged before either copy is made.
+const MAX_AUDIO_NORMALIZE_BYTES = 16 * 1024 * 1024;
 const reqAudioBytes = (value) => {
     if (!isBytes(value) || actualByteLength(value) === 0) {
         return serviceFail('audio-normalize-invalid-audio', 'audio normalisation needs a non-empty Uint8Array of audio bytes');
+    }
+    if (actualByteLength(value) > MAX_AUDIO_NORMALIZE_BYTES) {
+        return serviceFail('audio-normalize-invalid-audio', `audio normalisation input must be at most ${MAX_AUDIO_NORMALIZE_BYTES} bytes`, {
+            length: actualByteLength(value)
+        });
     }
     return value;
 };
@@ -1074,6 +1097,13 @@ class AudioNormalizer {
         }
         if (!isBytes(raw) || actualByteLength(raw) === 0) {
             return serviceFail('audio-normalize-invalid-response', 'the audio normalisation processor must answer with a non-empty Uint8Array');
+        }
+        // fix2099 (HB-982 addendum 247): the processor's
+        // answer takes the same cap before the copy back.
+        if (actualByteLength(raw) > MAX_AUDIO_NORMALIZE_BYTES) {
+            return serviceFail('audio-normalize-invalid-response', `the audio normalisation processor must answer with at most ${MAX_AUDIO_NORMALIZE_BYTES} bytes`, {
+                length: actualByteLength(raw)
+            });
         }
         return { audio: new Uint8Array(raw), params };
     }

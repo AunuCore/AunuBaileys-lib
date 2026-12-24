@@ -100,7 +100,35 @@ const isRecordValue = (value: unknown): value is Record<string, unknown> => {
 // A host ack is lawful only as void or a result object; a
 // primitive or array ack is a definitive refusal verdict,
 // the same class as the false/null acks judged below.
-const isRefusedAck = (ack: unknown): boolean => ack !== undefined && !isRecordValue(ack)
+// fix2114 (HB-676 addendum 247) / fix2115 (HB-676 addendum
+// 248) / fix2116 (HB-1015 addendum 110): a record ack
+// carrying a definitive refusal field — acknowledged ===
+// false, or a non-empty error field — is that same refusal
+// at every consumer of this predicate (the purge hook, the
+// patcher, both tc-token store writes): each used to read
+// it as success over work that never landed. Only the
+// definitive fields are judged; a throwing field getter
+// proves nothing and is guarded, never a raw throw.
+const isRefusedAck = (ack: unknown): boolean => {
+	if (ack === undefined) {
+		return false
+	}
+
+	if (!isRecordValue(ack)) {
+		return true
+	}
+
+	try {
+		if (ack['acknowledged'] === false) {
+			return true
+		}
+
+		const error = ack['error']
+		return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(isArrayValue(error) && error.length === 0)
+	} catch {
+		return false
+	}
+}
 
 /**
  * HB-795 addendum 29: one chat identity, several spellings
@@ -1405,6 +1433,7 @@ export class ChatsService implements DomainService {
 		const snapshot: string[] = []
 		try {
 			let examined = 0
+			let totalChars = 0
 			for (const entry of index as unknown[]) {
 				examined += 1
 				if (examined > 8192) {
@@ -1413,6 +1442,23 @@ export class ChatsService implements DomainService {
 
 				if (typeof entry !== 'string') {
 					throw new KernelError('service/invalid-request', 'encodeIndex entries must be strings', { index: examined - 1 })
+				}
+
+				// fix2079 (HB-982 addendum 242): the count cap
+				// alone bounded nothing — one 1.000.000-char
+				// entry encoded whole and 8192 entries of
+				// 10.000 chars produced an 82 MB index in one
+				// call. Each entry caps at the identifier
+				// ceiling the app-state index segments take
+				// elsewhere (1024) and the summed entry
+				// length caps before the stringify.
+				if (entry.length > 1024) {
+					throw new KernelError('service/invalid-request', 'encodeIndex entries must be at most 1024 characters', { index: examined - 1 })
+				}
+
+				totalChars += entry.length
+				if (totalChars > 1024 * 1024) {
+					throw new KernelError('service/invalid-request', 'encodeIndex index exceeds the total entry length bound', {})
 				}
 
 				snapshot.push(entry)

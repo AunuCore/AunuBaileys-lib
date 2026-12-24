@@ -63,7 +63,20 @@ const isRefusedAck = (ack) => {
         return true;
     }
     try {
-        return Array.isArray(ack);
+        if (Array.isArray(ack)) {
+            return true;
+        }
+        // fix2100 (HB-676 addendum 242): a record carrying the
+        // definitive not-delivered fields — acknowledged
+        // false, or a non-empty error — is the same refusal
+        // false/null already were. Only those fields judge;
+        // a throwing accessor is a refusal.
+        const record = ack;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== '' && error !== false;
     }
     catch {
         return true;

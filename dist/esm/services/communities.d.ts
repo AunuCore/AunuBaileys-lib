@@ -128,6 +128,8 @@ export declare class CommunitiesService implements DomainService {
     private unsubscribeParticipatingSync;
     /** HB-1035 addendum 36: generation of the participating-sync subscription — a handler stranded by a dead unsubscribe handle stays inert past it. */
     private participatingSyncGeneration;
+    /** Participating handle whose async release ack has not settled yet (fix2117). */
+    private pendingParticipatingRelease;
     private assertLive;
     constructor(port: SessionPort, bus?: TypedBus<ServiceEventMap> | undefined);
     /**
@@ -141,6 +143,21 @@ export declare class CommunitiesService implements DomainService {
      * without the optional subscription simply never
      * delivers a core result, as before.
      */
+    /**
+     * fix2117 (HB-676 addendum 249): release the participating
+     * handle, clearing it only on a released verdict — dispose
+     * used to empty the handle and settle the unsubscribe
+     * without judging its ack, so even a false/null (or, after
+     * fix2113, a definitive-record) refusal dropped the handle
+     * and a restart registered a second handler over the
+     * leaked one, one leaked registration per dispose/start
+     * cycle. The groups participating-sync discipline: a
+     * refused or still-pending ack retains the handle, and
+     * start retries the release before subscribing fresh. A
+     * throwing or dead handle keeps the legacy released
+     * verdict; the generation guard silences its handler.
+     */
+    private releaseParticipatingSync;
     private subscribeParticipatingSync;
     /** HB-795 addendum 60: remember one seen community id under the seen cap, oldest first out. */
     private noteSeenCommunity;

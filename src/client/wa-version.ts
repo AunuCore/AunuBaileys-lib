@@ -649,7 +649,21 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
 	} catch {
 		throw new SessionError('bad-version-options', 'version fetch options could not be read')
 	}
-	if (fetchImplOption !== undefined && typeof fetchImplOption !== 'function') {
+	// fix2070 (HB-1004 addendum 391): typeof answers 'function'
+	// for a revoked callable, whose bind below then threw raw
+	// outside the fetcher's never-throws boundary. Probe
+	// liveness like the resolver in this file before binding.
+	let fetchImplLive = false
+	if (typeof fetchImplOption === 'function') {
+		try {
+			Object.getPrototypeOf(fetchImplOption)
+			fetchImplLive = true
+		} catch {
+			fetchImplLive = false
+		}
+	}
+
+	if (fetchImplOption !== undefined && !fetchImplLive) {
 		throw new SessionError('bad-version-options', `fetchImpl must be a function, got ${typeof fetchImplOption}`)
 	}
 
@@ -657,12 +671,23 @@ const resolveFetchOptions = (options: FetchLatestWaVersionOptions): { fetchImpl:
 		throw new SessionError('bad-version-options', `timeoutMs must be an integer in [1, 60000], got ${sliceWellFormed(safeStringify(timeoutMsOption), 512)}`)
 	}
 
+	// HB-775 addendum 28 (fix1894): fetchImpl binds to the
+	// host options at snapshot — a method keeping state on
+	// `this` (the options) used to throw on an undefined
+	// receiver and silently fall back to the bundled floor.
+	// fix2070: the bind itself is guarded too — a live callable
+	// whose bind access throws takes the same structured
+	// verdict, never a raw throw.
+	let boundFetchImpl: WaVersionFetchImpl
+	try {
+		boundFetchImpl =
+			fetchImplOption !== undefined ? fetchImplOption.bind(opts) : (url, init) => fetch(url, init) as Promise<WaVersionFetchResponse>
+	} catch {
+		throw new SessionError('bad-version-options', 'fetchImpl must be a function')
+	}
+
 	return {
-		// HB-775 addendum 28 (fix1894): fetchImpl binds to the
-		// host options at snapshot — a method keeping state on
-		// `this` (the options) used to throw on an undefined
-		// receiver and silently fall back to the bundled floor.
-		fetchImpl: fetchImplOption !== undefined ? fetchImplOption.bind(opts) : (url, init) => fetch(url, init) as Promise<WaVersionFetchResponse>,
+		fetchImpl: boundFetchImpl,
 		timeoutMs: timeoutMsOption ?? DEFAULT_FETCH_TIMEOUT_MS
 	}
 }

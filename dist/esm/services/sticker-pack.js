@@ -27,7 +27,7 @@ import { KernelError, safeErrorMessage } from '../kernel/errors.js';
 import { copyIntrinsicBytes, hasLoneSurrogate, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js';
 import { adoptThenable } from '../kernel/thenable.js';
 import { computeMediaEncSha256, normalizeServerIssuedDirectPath } from './media.js';
-import { jpegFrameDimensions } from './media-inspect.js';
+import { jpegFrameDimensions, pngImageDimensions } from './media-inspect.js';
 import { generateMessageId } from './messages.js';
 import { isWebPBuffer, webpCanvasSize, webpIsAnimated } from './sticker-exif.js';
 /** Recorded pack limits (donor builder facts). */
@@ -529,7 +529,7 @@ const judgeWebP = (bytes, what) => {
     }
     return { animated: webpIsAnimated(bytes) };
 };
-const toWebP = async (snapshot, convert, timeoutMs, what) => {
+const toWebP = async (snapshot, convert, timeoutMs, what, maxConvertedBytes, overCapCode) => {
     if (isWebPBuffer(snapshot)) {
         return snapshot;
     }
@@ -542,6 +542,13 @@ const toWebP = async (snapshot, convert, timeoutMs, what) => {
     const convertedRaw = await awaitPortBounded(() => convert(copyIntrinsicBytes(snapshot)), timeoutMs, `${what} conversion`);
     if (!isBytesValue(convertedRaw)) {
         return fail('invalid-sticker', `${what} conversion did not produce WebP bytes`);
+    }
+    // fix2123 (HB-982 addendum 250): the converted cap is
+    // judged from the intrinsic length before the snapshot
+    // copy — an over-cap conversion used to be copied whole
+    // only for the caller's cap to refuse it.
+    if (intrinsicByteLength(convertedRaw) > maxConvertedBytes) {
+        return fail(overCapCode, `${what} conversion exceeds the ${maxConvertedBytes}-byte cap`);
     }
     // HB-1004 addendum 342: the port's answer is snapshotted
     // before judgement — a buffer the port keeps mutating
@@ -639,8 +646,10 @@ const thumbnailHeaderDimensions = (bytes) =>
 // HB-1073 addendum 27 (fix1698): the JPEG SOF walk
 // lives in media-inspect now, shared with the image
 // builder's dimension judgement — one parser, one
-// verdict for the same bytes.
-webpCanvasSize(bytes) ?? jpegFrameDimensions(bytes);
+// verdict for the same bytes. fix2119 (HB-1073
+// addendum 29): the PNG IHDR joins it — a PNG
+// thumbnail's proven dimensions were never read.
+webpCanvasSize(bytes) ?? jpegFrameDimensions(bytes) ?? pngImageDimensions(bytes);
 /**
  * Build and upload a sticker pack, returning the content
  * input ready to send. Stickers that fail validation or
@@ -748,8 +757,19 @@ export const buildStickerPack = async (request, ports) => {
             stickerSources.push({ bytes: undefined, emojis: undefined });
             continue;
         }
+        // fix2123 (HB-982 addendum 250): a sticker source is
+        // capped from its intrinsic length before the
+        // snapshot copy, aligned with the cover cap — up to
+        // 60 uncapped sources used to be copied and retained
+        // whole, then handed entire to the conversion port,
+        // with only the post-conversion 1 MiB cap behind
+        // them. An over-cap source is an unusable sticker
+        // (skipped, like an over-cap conversion), never a
+        // whole-pack refusal.
         stickerSources.push({
-            bytes: isBytesValue(sourceBytes) ? copyIntrinsicBytes(sourceBytes) : undefined,
+            bytes: isBytesValue(sourceBytes) && intrinsicByteLength(sourceBytes) <= STICKER_PACK_MAX_COVER_BYTES
+                ? copyIntrinsicBytes(sourceBytes)
+                : undefined,
             emojis: sourceEmojis
         });
     }
@@ -770,7 +790,7 @@ export const buildStickerPack = async (request, ports) => {
     if (!Number.isSafeInteger(mediaKeyTimestamp) || mediaKeyTimestamp < 0 || mediaKeyTimestamp > MAX_EPOCH_SECONDS) {
         return fail('invalid-request', 'stickerPack.nowSeconds must return epoch seconds in the encoder domain');
     }
-    const cover = await toWebP(coverSnapshot, convertPort, timeoutMs, 'stickerPack.cover');
+    const cover = await toWebP(coverSnapshot, convertPort, timeoutMs, 'stickerPack.cover', STICKER_PACK_MAX_COVER_BYTES, 'invalid-request');
     if (cover.byteLength > STICKER_PACK_MAX_COVER_BYTES) {
         return fail('invalid-request', `the converted tray icon exceeds the ${STICKER_PACK_MAX_COVER_BYTES}-byte cap`);
     }
@@ -785,7 +805,7 @@ export const buildStickerPack = async (request, ports) => {
                 if (source.bytes === undefined || source.bytes.byteLength === 0) {
                     return undefined;
                 }
-                const webp = await toWebP(source.bytes, convertPort, timeoutMs, 'stickerPack.stickers[]');
+                const webp = await toWebP(source.bytes, convertPort, timeoutMs, 'stickerPack.stickers[]', STICKER_PACK_MAX_STICKER_BYTES, 'invalid-sticker');
                 if (webp.byteLength > STICKER_PACK_MAX_STICKER_BYTES) {
                     return undefined;
                 }
@@ -906,7 +926,7 @@ export const buildStickerPack = async (request, ports) => {
                 // image header stamp no dimension claim.
                 const headerDimensions = thumbnailHeaderDimensions(thumbnailBytes);
                 if (headerDimensions === undefined) {
-                    return fail('invalid-sticker', 'the pack thumbnail bytes carry no readable JPEG or WebP header');
+                    return fail('invalid-sticker', 'the pack thumbnail bytes carry no readable JPEG, WebP or PNG header');
                 }
                 if (headerDimensions.height !== height || headerDimensions.width !== width) {
                     return fail('invalid-sticker', 'the pack thumbnail dimensions contradict its image header', {

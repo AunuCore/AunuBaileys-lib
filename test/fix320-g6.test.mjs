@@ -336,7 +336,16 @@ test('HB-982 add. 42: oversize media locators, auth, mimetype and preview fields
 		() => buildSocialPreview({ text: 'look', url: 'https://example.test/page', jpegThumbnail: new Uint8Array(2 * 1024 * 1024) }),
 		hasCode('content/social-preview-invalid-input')
 	)
-	const preview = buildSocialPreview({ text: 'look', url: 'https://example.test/page', jpegThumbnail: new Uint8Array([1, 2, 3]) })
+	// Fixture amendment (fix2122): the thumbnail must prove a
+	// readable JPEG frame, so the control carries a real
+	// SOI + SOF0 frame instead of filler bytes.
+	const preview = buildSocialPreview({
+		text: 'look',
+		url: 'https://example.test/page',
+		jpegThumbnail: new Uint8Array([
+			0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9
+		])
+	})
 	assert.equal(preview.content.extendedText.matchedText, 'https://example.test/page')
 
 	// media_conn: 256 empty hostnames must not shadow the valid host behind them.

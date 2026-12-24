@@ -27,8 +27,10 @@ test('eviction event keys name their collection', async () => {
 	for (let i = 0; i <= 1000; i += 1) await retiredStore.saveRetiredSenderKeyIds(`peer:g0:628111.${i}`, [i])
 
 	const holdersStore = new InMemorySignalStore({ onEvict })
+	// fix2074 (HB-625 addendum 24): holders keys now take the
+	// canonical group-id domain, so the fixture ids are numeric.
 	for (let i = 0; i <= 1000; i += 1) {
-		await holdersStore.saveGroupSenderKeyHolders(`g${i}@g.us`, { keyId: 1, holders: ['628111.0'] })
+		await holdersStore.saveGroupSenderKeyHolders(`${1000 + i}@g.us`, { keyId: 1, holders: ['628111.0'] })
 	}
 
 	const tombstoneStore = new InMemorySignalStore({ onEvict })
@@ -37,7 +39,7 @@ test('eviction event keys name their collection', async () => {
 	assert.deepEqual(events, [
 		{ kind: 'senderKey', key: 'sender-key:peer:g0:628111.0' },
 		{ kind: 'senderKey', key: 'retired-sender-key-ids:peer:g0:628111.0' },
-		{ kind: 'senderKey', key: 'group-sender-key-holders:g0@g.us' },
+		{ kind: 'senderKey', key: 'group-sender-key-holders:1000@g.us' },
 		{ kind: 'session', key: 'session-prune-tombstones:628100000.0' }
 	])
 })

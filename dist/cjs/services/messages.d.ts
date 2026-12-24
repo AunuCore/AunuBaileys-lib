@@ -1485,7 +1485,12 @@ export declare class MessagesService implements DomainService {
      * exactly like the other services' unsubscribe judgement; a
      * void or object ack releases. A throw or rejection keeps the
      * addendum 3 verdict (the release landed or cannot be proven
-     * refused, and restart is never wedged by it).
+     * refused, and restart is never wedged by it). fix2132
+     * (HB-676 addendum 253): a definitive record ack
+     * (acknowledged:false or a non-empty error) refuses the
+     * release on both arms through isVoidOrObjectAck, whose
+     * root judgement carries those fields since
+     * fix2089/fix2090/fix2095.
      */
     private callUnsubscribe;
     start(): void;

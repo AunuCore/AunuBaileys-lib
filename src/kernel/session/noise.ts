@@ -346,8 +346,14 @@ export const frameMessage = (payload: Uint8Array): Uint8Array => {
 		throw new SessionError('bad-frame', 'a frame payload could not be measured (not a genuine byte view)')
 	}
 
-	if (payloadLength > MAX_WIRE_LENGTH) {
-		throw new SessionError('frame-too-large', `frame payload of ${payloadLength} bytes exceeds the 24-bit wire length`)
+	// fix2106 (HB-982 addendum 248): cap at the receive cap,
+	// not only the 24-bit wire length — a 10-16 MiB payload
+	// framed and sent cleanly, yet this tree's own
+	// FrameReassembler declares that frame fatal
+	// frame-too-large, so the sender produced a frame its
+	// own receive surface cannot accept.
+	if (payloadLength > MAX_FRAME_SIZE) {
+		throw new SessionError('frame-too-large', `frame payload of ${payloadLength} bytes exceeds the ${MAX_FRAME_SIZE}-byte frame cap`)
 	}
 
 	const framed = new Uint8Array(3 + payloadLength)

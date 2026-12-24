@@ -110,6 +110,11 @@ const probeIsArray = (value) => {
 // A primitive or array ack is the same definitive refusal
 // false/null already were; only a void or plain-object ack
 // is lawful at the judged sites below.
+// fix2128 (HB-1015 addendum 112): a definitive record —
+// { acknowledged: false } or a non-empty error field — is
+// that same not-written verdict; it used to count as landed
+// over an empty target. A throwing definitive-field getter
+// is guarded and reads as the refusal (fail-closed).
 const isRefusedAck = (ack) => {
     if (ack === undefined) {
         return false;
@@ -118,7 +123,20 @@ const isRefusedAck = (ack) => {
         return true;
     }
     try {
-        return Array.isArray(ack);
+        if (Array.isArray(ack)) {
+            return true;
+        }
+        const record = ack;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        return (error !== undefined &&
+            error !== null &&
+            error !== '' &&
+            error !== false &&
+            error !== 0 &&
+            !(Array.isArray(error) && error.length === 0));
     }
     catch {
         return true;
