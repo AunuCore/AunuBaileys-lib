@@ -63,31 +63,48 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 	}
 }
 
+// fix2490 (HB-676 addendum 275): the definitive failure
+// fields — acknowledged false, or a non-empty
+// error/errors — beside lawful material mark that
+// material's read as failed. A throwing accessor is a
+// failure verdict.
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const isRefusal = (field: unknown): boolean =>
+			field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0)
+		return isRefusal(record.error) || isRefusal(record.errors)
+	} catch {
+		return true
+	}
+}
+
 // fix2138 (HB-676 addendum 257): a record ack carrying a
 // definitive refusal field — acknowledged:false or a
 // present, non-empty error — is the same "not sent" verdict
 // false/null already were; only a void ack or a record
 // without those fields is lawful. A throwing accessor is
 // unreadable, hence refused, never a raw escape.
+// fix2490: the ack takes the canonical judgement above,
+// so a non-empty errors field refuses too.
 const isRefusedAck = (ack: unknown): boolean => {
 	if (ack === undefined) {
 		return false
 	}
 
-	try {
-		if (!isRecord(ack)) {
-			return true
-		}
-
-		if (ack['acknowledged'] === false) {
-			return true
-		}
-
-		const error = ack['error']
-		return Boolean(error) && !(Array.isArray(error) && error.length === 0)
-	} catch {
+	if (!isRecord(ack)) {
 		return true
 	}
+
+	return hasDefinitiveFailureFields(ack)
 }
 
 // HB-1004 addendum 226: instanceof runs getPrototypeOf on the
@@ -405,7 +422,12 @@ export const makeUserStatusInteractor = (port: SessionPort): UserStatusInteracto
 	// typeof yet throws on every call — the construction
 	// verdict takes the liveness probe the sibling
 	// constructors use.
-	if (!isLiveFunction(sendNode)) {
+	// fix2490 (HB-676 addendum 275): a port record or
+	// sendNode function carrying definitive failure
+	// fields is a port read marked failed — installing
+	// the interactor over it takes the same invalid-port
+	// verdict an error-only port already earned.
+	if (hasDefinitiveFailureFields(port) || hasDefinitiveFailureFields(sendNode) || !isLiveFunction(sendNode)) {
 		fail('invalid-port', 'makeUserStatusInteractor requires a session port with sendNode')
 	}
 

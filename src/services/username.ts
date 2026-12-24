@@ -58,6 +58,30 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`username/${code}`, message, context)
 }
 
+// fix2494 (HB-795 addendum 167): the definitive failure
+// fields — acknowledged false, or a non-empty
+// error/errors — beside lawful material mark that
+// material's read as failed. A throwing accessor is a
+// failure verdict.
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const isRefusal = (field: unknown): boolean =>
+			field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0)
+		return isRefusal(record.error) || isRefusal(record.errors)
+	} catch {
+		return true
+	}
+}
+
 // ---- local format validation ---------------------------------------------------------
 
 export interface UsernameFormatResult {
@@ -222,7 +246,24 @@ export interface UsernameLookupResult {
  * and a malformed pin is dropped, never echoed.
  */
 export const parseUsernameList = (listNode: unknown): UsernameLookupResult[] => {
-	if (!listNode || typeof listNode !== 'object' || (listNode as BinaryNode).tag !== 'list') {
+	// fix2494 (HB-795 addendum 167): a list node or its
+	// content array carrying definitive failure fields is
+	// a reply read marked failed — the invalid-response
+	// verdict an error-only node already earned. A user
+	// child or attrs record carrying them skips its entry
+	// below, like an entry naming nobody.
+	if (hasDefinitiveFailureFields(listNode) || !listNode || typeof listNode !== 'object' || (listNode as BinaryNode).tag !== 'list') {
+		fail('invalid-response', 'a usync username response must carry a list node')
+	}
+
+	let listContent: unknown
+	try {
+		listContent = (listNode as BinaryNode).content
+	} catch {
+		listContent = undefined
+	}
+
+	if (hasDefinitiveFailureFields(listContent)) {
 		fail('invalid-response', 'a usync username response must carry a list node')
 	}
 
@@ -238,9 +279,32 @@ export const parseUsernameList = (listNode: unknown): UsernameLookupResult[] => 
 			continue
 		}
 
-		seen.add(jid)
+		let userAttrs: unknown
+		let userContent: unknown
+		try {
+			userAttrs = user.attrs
+			userContent = user.content
+		} catch {
+			continue
+		}
+
+		if (hasDefinitiveFailureFields(user) || hasDefinitiveFailureFields(userAttrs) || hasDefinitiveFailureFields(userContent)) {
+			continue
+		}
 
 		const contactNode = childOf(user, 'contact')
+		let contactAttrs: unknown
+		try {
+			contactAttrs = contactNode?.attrs
+		} catch {
+			continue
+		}
+
+		if (hasDefinitiveFailureFields(contactNode) || hasDefinitiveFailureFields(contactAttrs)) {
+			continue
+		}
+
+		seen.add(jid)
 		const contactName = contactNode ? attrOf(contactNode, 'username') : undefined
 		const contactPin = contactNode ? attrOf(contactNode, 'pin') : undefined
 		const usernameNode = contactName === undefined ? childOf(user, 'username') : undefined

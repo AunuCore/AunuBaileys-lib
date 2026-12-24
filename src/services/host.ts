@@ -35,10 +35,22 @@ export interface ServiceFault {
 // is lawful, mirroring the sibling ack sites. Only those
 // definitive fields judge; a throwing field getter proves
 // nothing and is guarded.
-const isDefinitiveRefusalRecord = (ack: object): boolean => {
+// fix2509: the same judgement reaches the registered
+// service record and its start/dispose slots, and a
+// non-empty errors field judges beside error.
+const isDefinitiveRefusalRecord = (ack: unknown): boolean => {
+	if ((typeof ack !== 'object' && typeof ack !== 'function') || ack === null) {
+		return false
+	}
+
 	try {
 		const record = ack as Record<string, unknown>
 		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const errors = record['errors']
+		if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
 			return true
 		}
 
@@ -140,6 +152,15 @@ export class ServiceHost {
 				'invalid-service',
 				'a service must be an object with a non-empty string name and start/dispose functions'
 			)
+		}
+
+		// fix2509: a lawful service record or start/dispose
+		// slot carrying a definitive refusal field
+		// registered and ran — only the lifecycle ack was
+		// judged. Each layer takes the same verdict an
+		// error-only service takes.
+		if (isDefinitiveRefusalRecord(service) || isDefinitiveRefusalRecord(start) || isDefinitiveRefusalRecord(dispose)) {
+			throw new ConfigError('invalid-service', 'a service or its start/dispose slot carried a definitive refusal field')
 		}
 
 		if (this.services.some((s) => s.name === name)) {

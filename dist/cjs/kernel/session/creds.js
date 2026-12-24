@@ -159,14 +159,20 @@ const hasDefinitiveRefusalField = (value) => {
     if (record['acknowledged'] === false) {
         return true;
     }
-    const error = record['error'];
-    if (error === undefined || error === null || error === false || error === '') {
-        return false;
-    }
-    if (typeof error === 'object') {
-        return !(isArrayValue(error) && error.length === 0);
-    }
-    return error !== 0;
+    // fix2513 (HB-729 addendum 65): the errors spelling
+    // takes the same judgement as error at every layer this
+    // helper guards (snapshot record, app-state array and
+    // its entries included).
+    const isDefinitiveValue = (field) => {
+        if (field === undefined || field === null || field === false || field === '') {
+            return false;
+        }
+        if (typeof field === 'object') {
+            return !(isArrayValue(field) && field.length === 0);
+        }
+        return field !== 0;
+    };
+    return isDefinitiveValue(record['error']) || isDefinitiveValue(record['errors']);
 };
 const isDefinitiveMaterial = (value) => value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value);
 /** Upper bound for the opaque account-details blob; anything larger is corrupt or hostile input, not a credential. */

@@ -57,6 +57,30 @@ export const REACHOUT_TIMELOCK_NOTIFY_OPERATION = 'NotificationUserReachoutTimel
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value)
 
+// fix2493 (HB-856 addendum 8): the definitive failure
+// fields — acknowledged false, or a non-empty
+// error/errors — beside lawful material mark that
+// material's read as failed. A throwing accessor is a
+// failure verdict.
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const isRefusal = (field: unknown): boolean =>
+			field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0)
+		return isRefusal(record.error) || isRefusal(record.errors)
+	} catch {
+		return true
+	}
+}
+
 const parseEnforcementType = (value: unknown): ReachoutEnforcementType =>
 	typeof value === 'string' && (REACHOUT_ENFORCEMENT_TYPES as readonly string[]).includes(value)
 		? (value as ReachoutEnforcementType)
@@ -83,7 +107,11 @@ const parseEnforcementEnds = (value: unknown): number | undefined => {
  * defaults to now + 60s, the recorded client behaviour.
  */
 export const parseReachoutTimelockPayload = (payload: unknown, nowMs: number = Date.now()): ReachoutTimelockState => {
-	if (!isRecord(payload)) {
+	// fix2493 (HB-856 addendum 8): a payload carrying
+	// definitive failure fields is a payload read marked
+	// failed — it never reads as active (or inactive)
+	// from beside its own refusal.
+	if (hasDefinitiveFailureFields(payload) || !isRecord(payload)) {
 		throw new KernelError('reachout/invalid-payload', 'a reachout timelock payload must be an object', {})
 	}
 

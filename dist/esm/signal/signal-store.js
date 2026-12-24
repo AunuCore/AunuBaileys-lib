@@ -983,18 +983,45 @@ export const assertSerializedSessionConsistent = (parsed, fail) => {
         try {
             if (isRecord(entryValue)) {
                 const ratchet = entryValue['currentRatchet'];
+                const indexInfo = entryValue['indexInfo'];
+                const pendingPreKey = entryValue['pendingPreKey'];
+                const ephemeral = isRecord(ratchet) ? ratchet['ephemeralKeyPair'] : undefined;
                 const nested = [
-                    entryValue['indexInfo'],
+                    indexInfo,
                     ratchet,
-                    isRecord(ratchet) ? ratchet['ephemeralKeyPair'] : undefined,
-                    entryValue['pendingPreKey']
+                    ephemeral,
+                    pendingPreKey,
+                    // fix2454 (HB-1015 addendum 144) / fix2455
+                    // (addendum 145): the byte fields in Buffer
+                    // form are judged beside their records —
+                    // identity bytes (indexInfo.baseKey,
+                    // indexInfo.remoteIdentityKey,
+                    // pendingPreKey.baseKey,
+                    // currentRatchet.lastRemoteEphemeralKey) and
+                    // ratchet bytes (currentRatchet.rootKey,
+                    // ephemeralKeyPair.pubKey/privKey, each
+                    // chainKey.key below) carrying a definitive
+                    // field passed consistency, because
+                    // deserialisation copies the bytes and drops
+                    // the foreign field. A base64 spelling
+                    // carries no field and stays lawful.
+                    isRecord(indexInfo) ? indexInfo['baseKey'] : undefined,
+                    isRecord(indexInfo) ? indexInfo['remoteIdentityKey'] : undefined,
+                    isRecord(pendingPreKey) ? pendingPreKey['baseKey'] : undefined,
+                    isRecord(ratchet) ? ratchet['lastRemoteEphemeralKey'] : undefined,
+                    isRecord(ratchet) ? ratchet['rootKey'] : undefined,
+                    isRecord(ephemeral) ? ephemeral['pubKey'] : undefined,
+                    isRecord(ephemeral) ? ephemeral['privKey'] : undefined
                 ];
                 const chains = entryValue['_chains'];
                 if (isRecord(chains)) {
                     for (const chain of Object.values(chains)) {
                         nested.push(chain);
-                        if (isRecord(chain))
+                        if (isRecord(chain)) {
                             nested.push(chain['chainKey']);
+                            if (isRecord(chain['chainKey']))
+                                nested.push(chain['chainKey']['key']);
+                        }
                     }
                 }
                 nestedDefinitive = nested.some((value) => hasDefinitiveRefusalFields(value));

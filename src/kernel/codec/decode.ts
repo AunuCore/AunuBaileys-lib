@@ -28,6 +28,50 @@ export const MAX_DECOMPRESSED_SIZE = 128 * 1024 * 1024
 
 const COMPRESSION_FLAG = 0x02
 
+// fix2449 (HB-982 addendum 265): a lawful frame carrying a
+// definitive refusal field — acknowledged false, or a
+// non-empty error/errors — is material the caller declared
+// failed and decodes to nothing. The empty domain matches
+// the kernel ack judgement (0, '' and [] are no-data, not
+// refusals); a throwing field getter proves nothing and
+// is guarded.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || typeof value !== 'object') {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (
+			error !== undefined &&
+			error !== null &&
+			error !== false &&
+			error !== '' &&
+			error !== 0 &&
+			!(Array.isArray(error) && error.length === 0)
+		) {
+			return true
+		}
+
+		const errors = record.errors
+		return (
+			errors !== undefined &&
+			errors !== null &&
+			errors !== false &&
+			errors !== '' &&
+			errors !== 0 &&
+			!(Array.isArray(errors) && errors.length === 0)
+		)
+	} catch {
+		return false
+	}
+}
+
 // HB-1004 addendum 248: `instanceof` runs the getPrototypeOf
 // trap on host values — a revoked Proxy frame threw a raw
 // TypeError out of decodeNode's shape gate, and a
@@ -422,6 +466,11 @@ export const decodeNode = (frame: Uint8Array): BinaryNode => {
 		throw new CodecError('invalid-frame', 'a frame must be a Uint8Array of wire bytes', {
 			received: frame === null ? 'null' : typeof frame
 		})
+	}
+
+	// fix2449: see hasDefinitiveFields above.
+	if (hasDefinitiveFields(frame)) {
+		throw new CodecError('invalid-frame', 'a frame carries a definitive refusal field')
 	}
 
 	const frameLength = intrinsicByteLength(frame)

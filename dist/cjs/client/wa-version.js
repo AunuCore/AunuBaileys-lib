@@ -123,8 +123,14 @@ const hasDefinitiveRefusalFields = (value) => {
         if (record.acknowledged === false) {
             return true;
         }
+        // fix2451/fix2484 (HB-872 addenda 12/14): the errors
+        // spelling takes the same judgement as error.
         const error = record.error;
-        return !(error === undefined || error === null || error === '' || error === false);
+        if (!(error === undefined || error === null || error === '' || error === false)) {
+            return true;
+        }
+        const errors = record.errors;
+        return !(errors === undefined || errors === null || errors === '' || errors === false);
     }
     catch {
         return true;
@@ -708,7 +714,13 @@ const fetchWaWebWith = async (resolved) => {
         // module-level record handed live to fetchImpl let one
         // fetch mutate/delete entries for every later fetch in the
         // process.
-        const response = await raceBodyBound(fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } }), remainingMs());
+        // fix2484 (HB-872 addendum 14): the fetch Promise
+        // itself takes the definitive judgement — a lawful
+        // promise beside a refusal field is a failed fetch,
+        // its body discarded unread below.
+        const pending = fetchImpl(exports.WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } });
+        const definitivePromise = hasDefinitiveRefusalFields(pending);
+        const response = await raceBodyBound(pending, remainingMs());
         // HB-729 addendum 9: only a literal true is a
         // successful response — a truthy non-boolean ok
         // (the string 'false' on a 500) was trusted and
@@ -717,7 +729,7 @@ const fetchWaWebWith = async (resolved) => {
         // refusal record is a failed fetch — its body is
         // discarded unread and the floor stands, exactly
         // like a not-ok response.
-        if (!response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
+        if (definitivePromise || !response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
             if (response) {
                 await discardBody(response, remainingMs());
             }
@@ -786,14 +798,18 @@ const fetchPinWith = async (resolved) => {
     const deadline = performance.now() + timeoutMs;
     const remainingMs = () => Math.max(0, deadline - performance.now());
     try {
-        const response = await raceBodyBound(fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), remainingMs());
+        // fix2484 (HB-872 addendum 14): as the sw.js fetcher
+        // above — the fetch Promise itself is judged.
+        const pending = fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) });
+        const definitivePromise = hasDefinitiveRefusalFields(pending);
+        const response = await raceBodyBound(pending, remainingMs());
         // HB-729 addendum 9: literal true only, as on the
         // sw.js path above.
         // fix2171: an ok response carrying a definitive
         // refusal record is a failed fetch — its body is
         // discarded unread and the floor stands, exactly
         // like a not-ok response.
-        if (!response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
+        if (definitivePromise || !response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
             if (response) {
                 await discardBody(response, remainingMs());
             }
@@ -989,6 +1005,14 @@ const createConnectVersionResolver = (options = {}) => {
         }
         if (!isLivePortFunction(storageRead) || !isLivePortFunction(storageWrite)) {
             throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver storage must be a port with read/write functions when present');
+        }
+        // fix2451 (HB-872 addendum 12): the storage read/write
+        // functions themselves take the definitive judgement
+        // fix2267 gave the storage record — a lawful function
+        // beside a refusal field is a foundation declared
+        // failed.
+        if (hasDefinitiveRefusalFields(storageRead) || hasDefinitiveRefusalFields(storageWrite)) {
+            throw new errors_js_1.SessionError('bad-version-options', 'connect version resolver storage read/write carries a definitive refusal record');
         }
     }
     let memory = JSON.stringify({ version: [...exports.BUNDLED_WA_VERSION] });

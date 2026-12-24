@@ -165,8 +165,14 @@ exports.deriveX25519PublicKey = deriveX25519PublicKey;
  */
 const isPubliclyDerivableX25519PrivateKey = (privateKey) => {
     try {
+        // fix2448 (HB-1004 addendum 404): lawful private bytes
+        // carrying a definitive refusal field fail closed —
+        // the predicate's callers refuse on true, so a
+        // declared-failed key must never read as sound.
         if (intrinsicLength(privateKey) !== 32)
             return false;
+        if (hasDefinitiveRefusalFields(privateKey))
+            return true;
         const bytes = copyKeyBytes(privateKey);
         const first = bytes[0];
         if (bytes.every((byte) => byte === first)) {
@@ -227,6 +233,11 @@ const isBlacklistedCurvePoint = (uCoordinate) => {
     try {
         if (intrinsicLength(uCoordinate) !== 32)
             return false;
+        // fix2448 (HB-1004 addendum 404): lawful point bytes
+        // carrying a definitive refusal field fail closed,
+        // like the private-key predicate above.
+        if (hasDefinitiveRefusalFields(uCoordinate))
+            return true;
         const u = copyKeyBytes(uCoordinate);
         u[31] = u[31] & 0x7f;
         // p = 2^255 - 19, little-endian 0xed, 0xff.., 0x7f.

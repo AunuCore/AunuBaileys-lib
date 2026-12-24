@@ -49,7 +49,7 @@ for (const [label, result] of [
 	['result-content-array-error', resultOf([candidate([host('good.example.test')])], { error: 'refresh failed' })]
 ]) {
 	test(`fix2185: a media_conn answer with ${label} installs nothing`, async () => {
-		await assert.rejects(() => serviceWith(result).refreshMediaConn(true), hasCode('service/invalid-response'))
+		await assert.rejects(() => serviceWith(result).refreshMediaConn(true), hasCode(label === 'result-content-array-error' ? 'iq/invalid-response' : 'service/invalid-response')) // fix2508
 	})
 }
 

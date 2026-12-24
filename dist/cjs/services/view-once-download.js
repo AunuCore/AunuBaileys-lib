@@ -1191,8 +1191,29 @@ class ViewOnceDownloader {
         const requestChatId = identity.chatId;
         const requestId = identity.id;
         let refetched;
+        // fix2541 (HB-909 addendum 13): the re-fetched record
+        // was judged, the Promise carrying it was not — a
+        // lawful copy inside a Promise carrying a definitive
+        // refusal field was accepted and its credentials
+        // downloaded. The Promise is judged before adoption
+        // and settled first so its rejection cannot orphan;
+        // the refusal is recorded here and the copy is
+        // neither accepted nor remembered below, exactly
+        // like a definitive record.
+        let refetchPromiseDefinitive = false;
         try {
-            refetched = await this.awaitPortBounded(() => this.getMessage({ chatId: requestChatId, id: requestId }), 'the view-once re-fetch port');
+            refetched = await this.awaitPortBounded(() => {
+                const pending = this.getMessage({
+                    chatId: requestChatId,
+                    id: requestId
+                });
+                if (hasDefinitiveRefusal(pending)) {
+                    (0, thenable_js_1.settleThenable)(pending);
+                    refetchPromiseDefinitive = true;
+                    return undefined;
+                }
+                return pending;
+            }, 'the view-once re-fetch port');
         }
         catch (error) {
             // HB-823: a structured port failure keeps its own code;
@@ -1220,7 +1241,7 @@ class ViewOnceDownloader {
         // nor remembered, and the original copy stands for
         // the caller's verdicts, exactly like an unusable
         // re-fetch answer below.
-        if (hasDefinitiveRefusal(refetched)) {
+        if (refetchPromiseDefinitive || hasDefinitiveRefusal(refetched)) {
             return message;
         }
         // HB-1007 addendum 8: the re-fetched copy must be the
@@ -1459,7 +1480,22 @@ class ViewOnceDownloader {
         // startUpload pattern).
         const startDownload = () => {
             try {
-                return (0, thenable_js_1.adoptThenable)(this.download(request));
+                const pending = this.download(request);
+                // fix2540 (HB-909 addendum 12): the download
+                // bytes were judged, the Promise carrying
+                // them was not — lawful bytes inside a
+                // Promise carrying a definitive refusal
+                // field were returned as view-once media.
+                // The Promise is judged before adoption
+                // and settled first so its rejection
+                // cannot orphan; the refusal takes the
+                // invalid-response verdict definitive
+                // bytes take.
+                if (hasDefinitiveRefusal(pending)) {
+                    (0, thenable_js_1.settleThenable)(pending);
+                    fail('view-once-invalid-response', 'the download port Promise carried a definitive refusal');
+                }
+                return (0, thenable_js_1.adoptThenable)(pending);
             }
             catch (error) {
                 return Promise.reject(error);

@@ -669,10 +669,28 @@ const firstUsableFieldChild = (node, tag, budget, judge) => {
         if (budget.remaining < 0) {
             break;
         }
-        if (entry.tag === tag) {
-            const usable = judge(entry.node);
-            if (usable !== undefined) {
-                return usable;
+        // fix2459 (HB-795 addendum 164): an inner candidate
+        // (description body) with a definitive refusal
+        // beside its lawful material states nothing — it
+        // skips like an unrecorded candidate, so a lawful
+        // candidate behind it can still win (mirrors
+        // groups, fix2458).
+        if (entry.tag === tag && !hasDefinitiveFields(entry.node)) {
+            // Pin the content once (mirrors groups): the
+            // definitive judgement and the judge read the
+            // same material, never two getter answers.
+            let content;
+            try {
+                content = entry.node?.content;
+            }
+            catch {
+                content = undefined;
+            }
+            if (!hasDefinitiveFields(content)) {
+                const usable = judge({ ...entry.node, content });
+                if (usable !== undefined) {
+                    return usable;
+                }
             }
         }
     }
@@ -852,6 +870,19 @@ examinedBudget) => {
             }
         }
         if (tag !== 'participant') {
+            // fix2459 (HB-795 addendum 164): a field child
+            // (description, member_add_mode,
+            // membership_approval_mode, ephemeral,
+            // linked_parent, addressing_mode, a presence
+            // tag) carrying a definitive refusal beside
+            // its lawful setting states nothing — it skips
+            // like an unrecorded child, so it neither
+            // settles the field nor shadows a lawful
+            // candidate behind it (mirrors groups,
+            // fix2458).
+            if (nodeOrContentHasDefinitiveFields(entry)) {
+                continue;
+            }
             seenTags.add(tag);
             if (tag === 'description') {
                 const candidateId = nonBlankId((0, iq_js_1.attrOf)(entry, 'id'));
@@ -900,6 +931,16 @@ examinedBudget) => {
                             break;
                         }
                         if (joinTag !== 'community_join') {
+                            continue;
+                        }
+                        // fix2459: a community_join carrying a
+                        // definitive refusal beside its state
+                        // states no state — it skips like an
+                        // unrecorded inner node, leaving the
+                        // outer child's presence reading and
+                        // any lawful state behind it (mirrors
+                        // groups, fix2458).
+                        if (nodeOrContentHasDefinitiveFields(joinNode)) {
                             continue;
                         }
                         const stateAttr = rawStringAttr(joinNode, 'state');

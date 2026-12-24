@@ -807,7 +807,8 @@ const copyStoredValue = (
 	value: unknown,
 	seen = new Map<object, unknown>(),
 	depth = 0,
-	budget: { nodes: number; bytes: number } = { nodes: 0, bytes: 0 }
+	budget: { nodes: number; bytes: number } = { nodes: 0, bytes: 0 },
+	refuseDefinitive = false
 ): unknown => {
 	if (depth > MAX_STORED_DEPTH) {
 		throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value nests deeper than the copy depth cap', {})
@@ -816,6 +817,20 @@ const copyStoredValue = (
 	budget.nodes += 1
 	if (budget.nodes > MAX_STORED_NODES) {
 		throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value holds more nodes than the copy breadth cap', {})
+	}
+
+	// fix2481 (HB-694 addendum 2): the upsert snapshot
+	// judges every node it copies — a record, content,
+	// nested record, byte field, or array carrying the
+	// definitive failure fields is a store read stated
+	// failed, so it is refused instead of filed with the
+	// refusal copied in. The canonical host-field
+	// judgement applies: an empty refusal (error 0, an
+	// empty list or string) states nothing. Copies out
+	// (get, dead-letter) do not re-judge: what was filed
+	// was already judged on the way in.
+	if (refuseDefinitive && hasDefinitiveHostFields(value)) {
+		throw new KernelError('messages/invalid-input', 'MemoryMessageStore stored value carries definitive failure fields', {})
 	}
 
 	if (value instanceof Uint8Array) {
@@ -875,7 +890,7 @@ const copyStoredValue = (
 		seen.set(value, copy)
 		try {
 			for (const entry of value) {
-				copy.push(copyStoredValue(entry, seen, depth + 1, budget))
+				copy.push(copyStoredValue(entry, seen, depth + 1, budget, refuseDefinitive))
 			}
 		} catch (error) {
 			if (isKernelErrorValue(error)) {
@@ -915,7 +930,7 @@ const copyStoredValue = (
 		// set the copy's prototype instead of landing as an
 		// own property, silently dropping the key.
 		Object.defineProperty(copy, key, {
-			value: copyStoredValue(entry, seen, depth + 1, budget),
+			value: copyStoredValue(entry, seen, depth + 1, budget, refuseDefinitive),
 			enumerable: true,
 			writable: true,
 			configurable: true
@@ -954,7 +969,7 @@ const snapshotStoredMessage = (message: StoredMessage, chatId: string): StoredMe
 		throw new KernelError('messages/invalid-input', 'MemoryMessageStore upsert requires a stored message record', {})
 	}
 
-	const snapshot = copyStoredValue(message) as Record<string, unknown>
+	const snapshot = copyStoredValue(message, new Map(), 0, { nodes: 0, bytes: 0 }, true) as Record<string, unknown>
 	const id: unknown = snapshot['id']
 	const recordChatId: unknown = snapshot['chatId']
 	const from: unknown = snapshot['from']
@@ -2285,6 +2300,18 @@ export const buildBizCompanionNode = (content: ContentInput, privacyModeTs: stri
 	// card is what the proto carries, so the kind and
 	// the button read unwrap the forward chain.
 	const kind = effectiveContentKindOf(content)
+	// fix2502 (HB-743 addendum 3): content carrying the
+	// definitive failure fields — the record itself, a
+	// forward wrapper or its inner, the interactive
+	// record, its buttons array, or a button entry — is
+	// a content read stated failed, so no companion
+	// node is built from it. The canonical host-field
+	// judgement applies: an empty refusal states
+	// nothing.
+	if (hasDefinitiveHostFields(content)) {
+		throw new KernelError('content/invalid-content', 'biz companion content carries definitive failure fields', {})
+	}
+
 	let effective: unknown = content
 	for (let depth = 0; depth <= 32; depth += 1) {
 		if (effective === null || typeof effective !== 'object' || isArrayValue(effective)) {
@@ -2296,6 +2323,10 @@ export const buildBizCompanionNode = (content: ContentInput, privacyModeTs: stri
 		}
 
 		const forward = (effective as Record<string, unknown>)['forward']
+		if (hasDefinitiveHostFields(forward)) {
+			throw new KernelError('content/invalid-content', 'biz companion content carries definitive failure fields', {})
+		}
+
 		if (forward === null || typeof forward !== 'object' || isArrayValue(forward)) {
 			break
 		}
@@ -2303,6 +2334,10 @@ export const buildBizCompanionNode = (content: ContentInput, privacyModeTs: stri
 		const inner = (forward as Record<string, unknown>)['content']
 		if (inner === undefined) {
 			break
+		}
+
+		if (hasDefinitiveHostFields(inner)) {
+			throw new KernelError('content/invalid-content', 'biz companion content carries definitive failure fields', {})
 		}
 
 		effective = inner
@@ -2322,10 +2357,36 @@ export const buildBizCompanionNode = (content: ContentInput, privacyModeTs: stri
 	if (kind === 'interactive') {
 		let buttons: { name: string }[] = []
 		try {
-			buttons = (effective as { interactive: { buttons?: { name: string }[] } }).interactive.buttons ?? []
-		} catch {
+			const interactive = (effective as { interactive: { buttons?: { name: string }[] } }).interactive
+			// fix2502: the interactive record, its buttons
+			// array, and each button entry are judged like
+			// the content record above; the read itself
+			// stays guarded as before.
+			if (hasDefinitiveHostFields(interactive)) {
+				throw new KernelError('content/invalid-content', 'biz companion content carries definitive failure fields', {})
+			}
+
+			buttons = interactive.buttons ?? []
+		} catch (error) {
+			if (isKernelErrorValue(error)) {
+				throw error
+			}
+
 			buttons = []
 		}
+
+		if (hasDefinitiveHostFields(buttons)) {
+			throw new KernelError('content/invalid-content', 'biz companion content carries definitive failure fields', {})
+		}
+
+		if (isArrayValue(buttons)) {
+			for (const button of buttons) {
+				if (hasDefinitiveHostFields(button)) {
+					throw new KernelError('content/invalid-content', 'biz companion content carries definitive failure fields', {})
+				}
+			}
+		}
+
 		const names = buttons.map((button) => button.name)
 		const namedFlow = names.find((name) => BIZ_NAMED_FLOWS.has(name))
 		if (namedFlow !== undefined) {

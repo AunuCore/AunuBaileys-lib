@@ -76,6 +76,27 @@ exports.HISTORY_SYNC_ON_DEMAND_MAX_MSG_COUNT = 100;
 const invalidOnDemandRequest = (field, message) => {
     throw new errors_js_1.KernelError('content/invalid-history-sync-on-demand-request', message, { field });
 };
+// fix2485 (HB-990 addendum 2): a lawful input carrying
+// the definitive failure fields — acknowledged false, or
+// a non-empty error/errors — beside its material is a
+// request read marked failed, not a request to build.
+// A throwing accessor is a failure verdict.
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const isRefusal = (field) => field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0);
+        return isRefusal(record.error) || isRefusal(record.errors);
+    }
+    catch {
+        return true;
+    }
+};
 const CHAT_JID_SHAPE = /^[^@\s]+@[^@\s]+$/;
 const ACCOUNT_LID_SHAPE = /^[^@\s]+@lid$/;
 /**
@@ -100,6 +121,13 @@ const buildHistorySyncOnDemandRequest = (input) => {
     }
     if (typeof raw !== 'object' || raw === null || isArray) {
         invalidOnDemandRequest('request', 'the on-demand history-sync request input must be an object');
+    }
+    // fix2485 (HB-990 addendum 2): the definitive verdict
+    // joins the shape verdict — refused material takes
+    // the same invalid-request refusal an error-only
+    // input already earned.
+    if (hasDefinitiveFailureFields(raw)) {
+        invalidOnDemandRequest('request', 'the on-demand history-sync request input carries definitive failure fields');
     }
     const record = raw;
     // HB-1004 addendum 241: the field reads are pinned under

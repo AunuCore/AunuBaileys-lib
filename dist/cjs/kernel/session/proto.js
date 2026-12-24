@@ -101,14 +101,20 @@ const hasDefinitiveRefusalField = (value) => {
     if (record['acknowledged'] === false) {
         return true;
     }
-    const error = record['error'];
-    if (error === undefined || error === null || error === false || error === '') {
-        return false;
-    }
-    if (typeof error === 'object') {
-        return !(Array.isArray(error) && error.length === 0);
-    }
-    return error !== 0;
+    // fix2510 (HB-513 addendum 8): the errors spelling takes
+    // the same judgement as error at every layer this
+    // helper guards (chain, leaf/intermediate records,
+    // details/signature bytes).
+    const isDefinitiveValue = (field) => {
+        if (field === undefined || field === null || field === false || field === '') {
+            return false;
+        }
+        if (typeof field === 'object') {
+            return !(Array.isArray(field) && field.length === 0);
+        }
+        return field !== 0;
+    };
+    return isDefinitiveValue(record['error']) || isDefinitiveValue(record['errors']);
 };
 const refuseDefinitiveRecord = (value, what) => {
     if (value !== null && typeof value === 'object' && hostRead(() => hasDefinitiveRefusalField(value))) {

@@ -49,6 +49,34 @@ const reqRecord = (value, code, what) => {
     }
     return value;
 };
+/**
+ * fix2500 (HB-982 addendum 271) / fix2501 (addendum 272):
+ * whether lawful payment material carries the definitive
+ * failure fields — acknowledged false, or a non-empty
+ * error/errors — beside the material itself. Such
+ * material is a read its port marked failed, so the
+ * builder site refuses it with its own path verdict. The
+ * empty spellings (0, '', []) stay non-definitive, and
+ * an unreadable field is no data, not a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        const errors = record.errors;
+        return ((error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 /** HB-982 addendum 47: longest payment string (ids, titles, notes) accepted — 100.000-char values rode into the built payload whole. */
 const MAX_PAYMENT_STRING_LENGTH = 65_536;
 const reqString = (value, code, what) => {
@@ -157,6 +185,9 @@ const readAmount1000 = (value, what) => {
  * else is a structured rejection.
  */
 const readMoney = (value) => {
+    if (hasDefinitiveFailureFields(value)) {
+        fail('invalid-money', 'money must not carry definitive failure fields', { what: 'money' });
+    }
     const record = reqRecord(value, 'invalid-money', 'money');
     const currency = checkCurrency(record['currencyCode'] ?? record['currency'], 'money currency');
     if (record['amount1000'] !== undefined) {
@@ -172,6 +203,11 @@ const readMoney = (value) => {
 };
 exports.readMoney = readMoney;
 const reqPositiveMoney = (value, code, what) => {
+    // fix2500/fix2501: an amount layer's definitive verdict
+    // is the calling builder's own, judged before readMoney.
+    if (hasDefinitiveFailureFields(value)) {
+        fail(code, `${what} must not carry definitive failure fields`, { what });
+    }
     const parsed = (0, exports.readMoney)(value);
     if (parsed.amount1000 <= 0) {
         fail(code, `${what} must be a positive amount`, { what });
@@ -200,6 +236,9 @@ const toContent = (heading, bodyLines, payload) => {
 /** HB-982 addendum 47: split-payment participant cap, mirroring the equal-split cap — 5.000 participants built a 354 KB payload whole. */
 exports.MAX_SPLIT_PARTICIPANTS = 256;
 const readParticipants = (value, currencyCode) => {
+    if (hasDefinitiveFailureFields(value)) {
+        fail('invalid-split-payment', 'splitPayment.participants must not carry definitive failure fields');
+    }
     if (!Array.isArray(value) || value.length === 0) {
         fail('invalid-split-payment', 'splitPayment.participants must be a non-empty array');
     }
@@ -213,6 +252,9 @@ const readParticipants = (value, currencyCode) => {
     for (const entry of value) {
         if (participants.length >= exports.MAX_SPLIT_PARTICIPANTS) {
             fail('invalid-split-payment', `splitPayment accepts at most ${exports.MAX_SPLIT_PARTICIPANTS} participants`);
+        }
+        if (hasDefinitiveFailureFields(entry)) {
+            fail('invalid-split-payment', 'splitPayment.participants[] must not carry definitive failure fields');
         }
         const record = reqRecord(entry, 'invalid-split-payment', 'splitPayment.participants[]');
         const participant = reqString(record['participant'], 'invalid-split-payment', 'splitPayment.participants[].participant');
@@ -229,6 +271,9 @@ const readParticipants = (value, currencyCode) => {
     return participants;
 };
 const validateSplitPayload = (record) => {
+    if (hasDefinitiveFailureFields(record)) {
+        fail('invalid-split-payment', 'splitPayment must not carry definitive failure fields', { what: 'splitPayment' });
+    }
     const requestId = reqString(record['requestId'], 'invalid-split-payment', 'splitPayment.requestId');
     const total = reqPositiveMoney(record['total'], 'invalid-split-payment', 'splitPayment.total');
     const participants = readParticipants(record['participants'], total.currencyCode);
@@ -292,6 +337,12 @@ exports.MAX_EQUAL_SPLIT_PARTICIPANTS = 256;
  */
 const buildEqualSplitPayment = (input) => {
     const record = reqRecord(input, 'invalid-split-payment', 'equalSplitPayment');
+    // fix2500: the equal-split input, total and participants
+    // layers refuse definitive material with this builder's
+    // verdict, before the computed shares are rebuilt.
+    if (hasDefinitiveFailureFields(record) || hasDefinitiveFailureFields(record['total']) || hasDefinitiveFailureFields(record['participants'])) {
+        fail('invalid-split-payment', 'equalSplitPayment must not carry definitive failure fields', { what: 'equalSplitPayment' });
+    }
     const total = (0, exports.readMoney)(record['total']);
     const rawParticipants = Array.isArray(record['participants']) ? record['participants'] : [];
     if (rawParticipants.length === 0) {
@@ -317,6 +368,9 @@ const buildEqualSplitPayment = (input) => {
 };
 exports.buildEqualSplitPayment = buildEqualSplitPayment;
 const validateSplitUpdatePayload = (record) => {
+    if (hasDefinitiveFailureFields(record)) {
+        fail('invalid-split-payment', 'splitPaymentUpdate must not carry definitive failure fields', { what: 'splitPaymentUpdate' });
+    }
     const requestId = reqString(record['requestId'], 'invalid-split-payment', 'splitPaymentUpdate.requestId');
     if (record['status'] === undefined) {
         fail('invalid-split-payment', 'splitPaymentUpdate.status is required');
@@ -367,6 +421,9 @@ const buildSplitPaymentUpdate = (input) => {
 };
 exports.buildSplitPaymentUpdate = buildSplitPaymentUpdate;
 const validateReminderPayload = (record) => {
+    if (hasDefinitiveFailureFields(record)) {
+        fail('invalid-reminder', 'paymentReminder must not carry definitive failure fields', { what: 'paymentReminder' });
+    }
     const referenceId = reqString(record['referenceId'], 'invalid-reminder', 'paymentReminder.referenceId');
     const amount = reqPositiveMoney(record['amount'], 'invalid-reminder', 'paymentReminder.amount');
     const frequency = reqReminderFrequency(record['frequency'], 'paymentReminder.frequency');

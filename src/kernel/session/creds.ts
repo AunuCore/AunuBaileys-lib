@@ -266,16 +266,23 @@ const hasDefinitiveRefusalField = (value: object): boolean => {
 		return true
 	}
 
-	const error = record['error']
-	if (error === undefined || error === null || error === false || error === '') {
-		return false
+	// fix2513 (HB-729 addendum 65): the errors spelling
+	// takes the same judgement as error at every layer this
+	// helper guards (snapshot record, app-state array and
+	// its entries included).
+	const isDefinitiveValue = (field: unknown): boolean => {
+		if (field === undefined || field === null || field === false || field === '') {
+			return false
+		}
+
+		if (typeof field === 'object') {
+			return !(isArrayValue(field) && (field as unknown[]).length === 0)
+		}
+
+		return field !== 0
 	}
 
-	if (typeof error === 'object') {
-		return !(isArrayValue(error) && (error as unknown[]).length === 0)
-	}
-
-	return error !== 0
+	return isDefinitiveValue(record['error']) || isDefinitiveValue(record['errors'])
 }
 
 const isDefinitiveMaterial = (value: unknown): boolean =>

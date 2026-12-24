@@ -95,6 +95,65 @@ const MAX_SHAPE_FIELDS = 64;
 const ENTRY_OVERHEAD_BYTES = 128;
 const SHAPE_FIELD_OVERHEAD_BYTES = 48;
 const REDACTED_FIELD_OVERHEAD_BYTES = 32;
+// fix2482 (HB-975 addendum 124): a definitive record —
+// { acknowledged: false } or a non-empty error/errors
+// field — riding on lawful recorder material (the now
+// clock, the bus, its on function, the attach options,
+// the events array, the unsubscribe handle) is that
+// material's own refusal, never material to bind. The
+// empty spellings stay lawful; a throwing
+// definitive-field getter reads as the refusal
+// (fail-closed), like the sibling hook judgements.
+const hasDefinitiveRefusalFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        for (const field of ['error', 'errors']) {
+            const refusal = record[field];
+            let emptyArray = false;
+            try {
+                emptyArray = Array.isArray(refusal) && refusal.length === 0;
+            }
+            catch {
+                emptyArray = false;
+            }
+            if (refusal !== undefined &&
+                refusal !== null &&
+                refusal !== '' &&
+                refusal !== false &&
+                refusal !== 0 &&
+                !emptyArray) {
+                return true;
+            }
+        }
+        return false;
+    }
+    catch {
+        return true;
+    }
+};
+// A revoked callable keeps a function's typeof while
+// every call throws; the clock judgement below leaves
+// it to the record-time clock-failed verdict the
+// recorder already owns, and judges only a live
+// function's definitive fields at construction.
+const isLiveFunction = (value) => {
+    if (typeof value !== 'function') {
+        return false;
+    }
+    try {
+        Object.getPrototypeOf(value);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
 const normalizeFieldName = (name) => {
     return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 };
@@ -345,7 +404,7 @@ class BlackBoxRecorder {
     redactedCount = 0;
     disposed = false;
     constructor(options = {}) {
-        if (!options || typeof options !== 'object') {
+        if (!options || typeof options !== 'object' || hasDefinitiveRefusalFields(options)) {
             throw new errors_js_1.ConfigError('invalid-options', 'BlackBoxRecorder options must be an object');
         }
         // HB-1004 addendum 355: read each option once,
@@ -367,7 +426,8 @@ class BlackBoxRecorder {
         }
         this.maxEntries = sanitizeLimit(maxEntriesOption, exports.BLACKBOX_MAX_ENTRIES, exports.BLACKBOX_MAX_ENTRIES, 'invalid-max-entries', 'maxEntries');
         this.maxBytes = sanitizeLimit(maxBytesOption, exports.BLACKBOX_MAX_BYTES, exports.BLACKBOX_MAX_BYTES, 'invalid-max-bytes', 'maxBytes');
-        if (nowOption !== undefined && typeof nowOption !== 'function') {
+        if (nowOption !== undefined &&
+            (typeof nowOption !== 'function' || (isLiveFunction(nowOption) && hasDefinitiveRefusalFields(nowOption)))) {
             throw new errors_js_1.ConfigError('invalid-clock', 'BlackBoxRecorder now must be a function returning milliseconds');
         }
         this.now = nowOption ?? Date.now;
@@ -386,19 +446,44 @@ class BlackBoxRecorder {
         if (this.disposed) {
             throw new errors_js_1.KernelError('diagnostics/disposed', 'cannot attach a disposed BlackBoxRecorder');
         }
-        if (!bus || typeof bus.on !== 'function') {
+        // fix2482: snapshot the bus surface and the attach
+        // options once, guarded, and judge every layer — a
+        // definitive bus/on/options/events beside lawful
+        // material declared the attachment failed and must
+        // not subscribe, exactly like the error-only shapes.
+        let on;
+        try {
+            on = bus && (typeof bus === 'object' || typeof bus === 'function') ? bus.on : undefined;
+        }
+        catch {
             throw new errors_js_1.ConfigError('invalid-bus', 'BlackBoxRecorder.attach requires a typed bus');
         }
-        if (!options || !Array.isArray(options.events) || options.events.length === 0) {
+        if (!bus || typeof on !== 'function' || hasDefinitiveRefusalFields(bus) || hasDefinitiveRefusalFields(on)) {
+            throw new errors_js_1.ConfigError('invalid-bus', 'BlackBoxRecorder.attach requires a typed bus');
+        }
+        let eventsOption;
+        let categoryOption;
+        try {
+            eventsOption = options ? options.events : undefined;
+            categoryOption = options ? options.category : undefined;
+        }
+        catch {
             throw new errors_js_1.ConfigError('invalid-events', 'BlackBoxRecorder.attach requires a non-empty events list');
         }
-        const category = options.category ?? 'generic';
+        if (!options ||
+            hasDefinitiveRefusalFields(options) ||
+            !safeIsArray(eventsOption) ||
+            eventsOption.length === 0 ||
+            hasDefinitiveRefusalFields(eventsOption)) {
+            throw new errors_js_1.ConfigError('invalid-events', 'BlackBoxRecorder.attach requires a non-empty events list');
+        }
+        const category = categoryOption ?? 'generic';
         // Validate and dedupe every name before subscribing to anything:
         // attach is atomic, so a bad or repeated name late in the list
         // must neither strand the subscriptions already made for the
         // earlier ones nor record one emit twice.
         const eventNames = [];
-        for (const event of options.events) {
+        for (const event of eventsOption) {
             if (typeof event !== 'string' || event.length === 0) {
                 throw new errors_js_1.ConfigError('invalid-events', 'BlackBoxRecorder.attach event names must be non-empty strings');
             }
@@ -409,9 +494,18 @@ class BlackBoxRecorder {
         const offs = [];
         try {
             for (const eventName of eventNames) {
-                offs.push(bus.on(eventName, (payload) => {
+                const off = on.call(bus, eventName, (payload) => {
                     this.record(category, eventName, payload);
-                }));
+                });
+                // fix2482: a definitive (or non-function)
+                // unsubscribe handle is a subscription stated
+                // failed — refuse the attach on the invalid-bus
+                // verdict, roll back the earlier subscriptions
+                // below, and never call the refused handle.
+                if (typeof off !== 'function' || hasDefinitiveRefusalFields(off)) {
+                    throw new errors_js_1.ConfigError('invalid-bus', 'BlackBoxRecorder.attach bus answered no usable unsubscribe handle');
+                }
+                offs.push(off);
             }
         }
         catch (err) {

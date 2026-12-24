@@ -19,6 +19,33 @@ import { KernelError } from '../kernel/errors.js';
 const fail = (code, message, context) => {
     throw new KernelError(`voice/${code}`, message, context);
 };
+// fix2467 (HB-676 addendum 273): the definitive-field
+// judgement — acknowledged:false, or a non-empty
+// error/errors beside lawful bind material states its
+// own failure, so the material must not bind as success.
+// A callable carrier is judged like any other material,
+// and a throwing accessor is unreadable, hence refused.
+// Empty spellings stay lawful.
+const hasDefinitiveFailureFields = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 export const VOICE_RECOGNITION_DEFERRED_REASON = 'no speech-recognition engine is recorded in recon-1481 (family D-1481-F); recognition runs only through a caller-injected port';
 /** Registry bound on distinct scopes (invariant A: every collection is capped). */
 export const MAX_VOICE_WAKE_SCOPES = 1000;
@@ -134,10 +161,22 @@ export class VoiceWakePhraseStore {
  * subscriptions behind (invariant A).
  */
 export const bindVoiceRecognition = (port, options) => {
-    if (!port || typeof port !== 'object' || typeof port.subscribe !== 'function') {
+    // fix2467: read subscribe exactly once under guard and
+    // judge the port record and the slot — lawful material
+    // carrying definitive failure fields takes the
+    // invalid-port verdict an error-only port takes,
+    // before anything subscribes.
+    let subscribeSlot;
+    try {
+        subscribeSlot = port && typeof port === 'object' ? port.subscribe : undefined;
+    }
+    catch {
+        subscribeSlot = undefined;
+    }
+    if (!port || typeof port !== 'object' || typeof subscribeSlot !== 'function' || hasDefinitiveFailureFields(port) || hasDefinitiveFailureFields(subscribeSlot)) {
         fail('invalid-port', `bindVoiceRecognition needs a recognition port with subscribe(): ${VOICE_RECOGNITION_DEFERRED_REASON}`, {});
     }
-    if (!options || typeof options !== 'object') {
+    if (!options || typeof options !== 'object' || hasDefinitiveFailureFields(options)) {
         fail('invalid-input', 'bindVoiceRecognition requires binding options', {});
     }
     // HB-1001: snapshot every option exactly once and validate
@@ -149,13 +188,16 @@ export const bindVoiceRecognition = (port, options) => {
     const onWakeInput = options.onWake;
     const onInvalidInput = options.onInvalidTranscript;
     const scope = reqScope(scopeInput);
-    if (!(storeInput instanceof VoiceWakePhraseStore)) {
+    // fix2467: the store and both callbacks are bind
+    // material like the options record — definitive
+    // failure fields on any of them take invalid-input.
+    if (hasDefinitiveFailureFields(storeInput) || !(storeInput instanceof VoiceWakePhraseStore)) {
         fail('invalid-input', 'bindVoiceRecognition requires a VoiceWakePhraseStore', { scope });
     }
-    if (typeof onWakeInput !== 'function') {
+    if (typeof onWakeInput !== 'function' || hasDefinitiveFailureFields(onWakeInput)) {
         fail('invalid-input', 'bindVoiceRecognition requires an onWake callback', { scope });
     }
-    if (onInvalidInput !== undefined && typeof onInvalidInput !== 'function') {
+    if (onInvalidInput !== undefined && (typeof onInvalidInput !== 'function' || hasDefinitiveFailureFields(onInvalidInput))) {
         fail('invalid-input', 'bindVoiceRecognition requires an onInvalidTranscript callback when supplied', { scope });
     }
     const store = storeInput;
@@ -176,7 +218,7 @@ export const bindVoiceRecognition = (port, options) => {
     // never fire.
     let active = false;
     let disposed = false;
-    const unsubscribe = port.subscribe((transcript) => {
+    const unsubscribe = subscribeSlot.call(port, (transcript) => {
         if (!active) {
             return;
         }
@@ -194,7 +236,10 @@ export const bindVoiceRecognition = (port, options) => {
             onWake(match);
         }
     });
-    if (typeof unsubscribe !== 'function') {
+    // fix2467: a definitive unsubscribe handle states its
+    // own failure — it is refused here and never called;
+    // the inert handler above stays inert.
+    if (typeof unsubscribe !== 'function' || hasDefinitiveFailureFields(unsubscribe)) {
         fail('invalid-port', 'a recognition port subscribe() must return an unsubscribe function', { scope });
     }
     // HB-775 addendum 30 (fix1908): the unsubscribe runs
@@ -229,7 +274,10 @@ export const bindVoiceRecognition = (port, options) => {
                 // and a retry dispose no-oped. It takes the
                 // dispose-failed path below, so dispose can
                 // be retried; a void ack stays lawful.
-                if (ack === false || ack === null) {
+                // fix2467: a definitive-refusal ack record is
+                // the same "not released" verdict — dispose
+                // stays retryable instead of marking inactive.
+                if (ack === false || ack === null || hasDefinitiveFailureFields(ack)) {
                     fail('dispose-failed', 'the recognition port unsubscribe refused the release; dispose() can be retried', { scope });
                 }
             }

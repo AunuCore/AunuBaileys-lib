@@ -337,7 +337,13 @@ const reqBytes = (value, what, exactLength) => {
     // HB-1004 addendum 159: -1 (unmeasurable) refuses here
     // too — a bare === 0 check would wave a Proxy-wrapped
     // view past every non-exact-length gate.
-    if (!isBytesValue(value) || trueByteLength(value) <= 0) {
+    // fix2473 (HB-982 addendum 269) / fix2503 (HB-1057
+    // addendum 13): lawful bytes carrying the definitive
+    // failure fields are a byte read its port marked
+    // failed — media keys, hashes, thumbnails, waveforms,
+    // distribution bytes and every sibling byte field this
+    // gate serves refuse instead of encoding.
+    if (!isBytesValue(value) || trueByteLength(value) <= 0 || hasDefinitiveFailureFields(value)) {
         fail('invalid-bytes', `${what} must be a non-empty Uint8Array`, { what });
     }
     if (exactLength !== undefined && trueByteLength(value) !== exactLength) {
@@ -2839,6 +2845,14 @@ const normalizeAssociationType = (value, what) => {
  */
 const validateMessageAssociation = (input, content) => {
     const record = reqRecord(input, 'messageAssociation');
+    // fix2497 (HB-1049 addendum 4): a lawful association
+    // carrying the definitive failure fields at the input,
+    // parent-key or content layer is a read marked failed,
+    // not an association to validate (the live-photo
+    // pairing rides this same judgement for its parent).
+    if (hasDefinitiveFailureFields(record) || hasDefinitiveFailureFields(record['parent']) || (content !== undefined && hasDefinitiveFailureFields(content))) {
+        fail('invalid-association', 'messageAssociation material must not carry definitive failure fields', { what: 'messageAssociation' });
+    }
     const associationType = normalizeAssociationType(record['type'], 'messageAssociation.type');
     // Reuse the key encoder's verdict without keeping its
     // bytes: the record surface is what this layer can
@@ -3002,6 +3016,14 @@ exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES = 512;
 const MAX_UNCOUNTED_ENTRY_BYTES = 1024 * 1024;
 const validateUnCountedEntry = (value, what) => {
     const record = reqRecord(value, what);
+    // fix2498 (HB-1049 addendum 5) / fix2499 (addendum 6):
+    // a lawful entry or key record carrying the definitive
+    // failure fields is a read marked failed, not an entry
+    // to encode — uncountedEntryFromContent's key takes
+    // this same judgement.
+    if (hasDefinitiveFailureFields(record) || hasDefinitiveFailureFields(record['key'])) {
+        fail('invalid-uncounted-list', `${what} must not carry definitive failure fields`, { what });
+    }
     buildMessageKey(record['key'], `${what}.key`);
     const key = record['key'];
     const entry = {
@@ -3014,7 +3036,7 @@ const validateUnCountedEntry = (value, what) => {
     };
     const messageBytes = record['messageBytes'];
     if (messageBytes !== undefined) {
-        if (!(messageBytes instanceof Uint8Array) || trueByteLength(messageBytes) === 0 || trueByteLength(messageBytes) > MAX_UNCOUNTED_ENTRY_BYTES) {
+        if (hasDefinitiveFailureFields(messageBytes) || !isBytesValue(messageBytes) || trueByteLength(messageBytes) === 0 || trueByteLength(messageBytes) > MAX_UNCOUNTED_ENTRY_BYTES) {
             fail('invalid-uncounted-list', `${what}.messageBytes must be non-empty bytes within the entry cap`, { what });
         }
         // The recorded bytes must be a well-formed message:
@@ -3058,6 +3080,11 @@ const validateUnCountedEntry = (value, what) => {
     }
     const messageSecret = record['messageSecret'];
     if (messageSecret !== undefined) {
+        // fix2498: the secret's definitive verdict is this
+        // list's own, judged before the shared byte gate.
+        if (hasDefinitiveFailureFields(messageSecret)) {
+            fail('invalid-uncounted-list', `${what}.messageSecret must not carry definitive failure fields`, { what });
+        }
         entry.messageSecret = reqBytes(messageSecret, `${what}.messageSecret`, 32);
     }
     return entry;
@@ -3140,6 +3167,11 @@ exports.uncountedEntryFromContent = uncountedEntryFromContent;
 const buildUnCountedAssociatedMessageList = (input) => {
     const record = reqRecord(input, 'uncountedAssociatedMessageList');
     const rawEntries = record['entries'];
+    // fix2498 (HB-1049 addendum 5): the input and entries
+    // layers take the definitive judgement too.
+    if (hasDefinitiveFailureFields(record) || hasDefinitiveFailureFields(rawEntries)) {
+        fail('invalid-uncounted-list', 'an uncounted associated list must not carry definitive failure fields', {});
+    }
     if (!isArrayValue(rawEntries) || rawEntries.length === 0 || rawEntries.length > exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES) {
         fail('invalid-uncounted-list', `an uncounted associated list needs 1..${exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES} entries`, {});
     }
@@ -3149,6 +3181,9 @@ const buildUnCountedAssociatedMessageList = (input) => {
         writer.bytesField(1, buildUnCountedEntryBytes(entry));
     }
     if (record['parentMessage'] !== undefined) {
+        if (hasDefinitiveFailureFields(record['parentMessage'])) {
+            fail('invalid-uncounted-list', 'uncountedAssociatedMessageList.parentMessage must not carry definitive failure fields', {});
+        }
         writer.bytesField(2, buildMessageKey(record['parentMessage'], 'uncountedAssociatedMessageList.parentMessage'));
     }
     if (record['associationType'] !== undefined) {
@@ -3204,13 +3239,18 @@ exports.parseUnCountedAssociatedMessageList = parseUnCountedAssociatedMessageLis
 const buildUnCountedAssociatedMessageBytesList = (input) => {
     const record = reqRecord(input, 'uncountedAssociatedMessageBytesList');
     const rawList = record['messageBytesList'];
+    // fix2499 (HB-1049 addendum 6): the input and list
+    // layers take the definitive judgement too.
+    if (hasDefinitiveFailureFields(record) || hasDefinitiveFailureFields(rawList)) {
+        fail('invalid-uncounted-list', 'an uncounted associated bytes list must not carry definitive failure fields', {});
+    }
     if (!isArrayValue(rawList) || rawList.length === 0 || rawList.length > exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES) {
         fail('invalid-uncounted-list', `an uncounted associated bytes list needs 1..${exports.MAX_UNCOUNTED_ASSOCIATED_ENTRIES} entries`, {});
     }
     const writer = new proto_js_1.ProtoWriter();
     for (let index = 0; index < rawList.length; index += 1) {
         const entryBytes = rawList[index];
-        if (!(entryBytes instanceof Uint8Array) || trueByteLength(entryBytes) === 0 || trueByteLength(entryBytes) > MAX_UNCOUNTED_ENTRY_BYTES) {
+        if (hasDefinitiveFailureFields(entryBytes) || !isBytesValue(entryBytes) || trueByteLength(entryBytes) === 0 || trueByteLength(entryBytes) > MAX_UNCOUNTED_ENTRY_BYTES) {
             fail('invalid-uncounted-list', `messageBytesList[${index}] must be non-empty bytes within the entry cap`, { index });
         }
         try {
@@ -3222,6 +3262,9 @@ const buildUnCountedAssociatedMessageBytesList = (input) => {
         writer.bytesField(1, entryBytes);
     }
     if (record['parentMessage'] !== undefined) {
+        if (hasDefinitiveFailureFields(record['parentMessage'])) {
+            fail('invalid-uncounted-list', 'uncountedAssociatedMessageBytesList.parentMessage must not carry definitive failure fields', {});
+        }
         writer.bytesField(2, buildMessageKey(record['parentMessage'], 'uncountedAssociatedMessageBytesList.parentMessage'));
     }
     if (record['associationType'] !== undefined) {
@@ -6502,7 +6545,10 @@ exports.buildSenderKeyDistributionProto = buildSenderKeyDistributionProto;
  * message instead of as an inbound message from ourselves.
  */
 const wrapDeviceSentMessageBytes = (protoBytes, destinationJid) => {
-    if (!(protoBytes instanceof Uint8Array) || trueByteLength(protoBytes) <= 0) {
+    // fix2503 (HB-1057 addendum 13): lawful proto bytes
+    // carrying the definitive failure fields are a read
+    // marked failed, not a copy to wrap.
+    if (!isBytesValue(protoBytes) || trueByteLength(protoBytes) <= 0 || hasDefinitiveFailureFields(protoBytes)) {
         fail('invalid-bytes', 'a device-sent copy needs non-empty message proto bytes', { what: 'deviceSentMessage.message' });
     }
     if (!isDigitChatAddress(destinationJid)) {

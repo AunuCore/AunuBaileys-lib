@@ -396,6 +396,15 @@ const snapshotCloseInfo = (value) => {
         if (value === null || typeof value !== 'object' || isArrayValue(value)) {
             return { unexpected: true };
         }
+        // fix2445 (HB-791 addendum 5): a close info carrying
+        // a definitive failure field is the socket's failed
+        // answer in record form — its code/reason must not
+        // drive the terminal give-up. It snapshots exactly
+        // like the error-only info already did: an unexpected
+        // close with no code, so the loop retries.
+        if (hasDefinitiveFields(value)) {
+            return { unexpected: true };
+        }
         const info = value;
         const unexpected = info.unexpected;
         const code = info.code;
@@ -434,7 +443,19 @@ const hasSocketShape = (value) => {
         if (events === null || typeof events !== 'object' || isArrayValue(events) || isDefinitiveRefusalRecord(events)) {
             return false;
         }
-        return isLiveFunction(events.on) && isLiveFunction(value.connect);
+        // fix2446 (HB-791 addendum 6): the socket functions
+        // themselves take the same judgement — a definitive
+        // events.on/connect, or a definitive end when one is
+        // supplied, is a socket stated failed, however live
+        // the functions look. Each slot is read once.
+        const on = events.on;
+        const connect = value.connect;
+        const end = value.end;
+        return (isLiveFunction(on) &&
+            !hasDefinitiveFields(on) &&
+            isLiveFunction(connect) &&
+            !hasDefinitiveFields(connect) &&
+            (end === undefined || !hasDefinitiveFields(end)));
     }
     catch {
         return false;
@@ -1040,12 +1061,21 @@ class ReconnectManagerImpl {
             resolveClose = resolve;
         });
         try {
-            this.unsubscribes.push(socket.events.on('close', (info) => {
+            const unsubscribe = socket.events.on('close', (info) => {
                 if (closeInfo === undefined) {
                     closeInfo = snapshotCloseInfo(info);
                     resolveClose(closeInfo);
                 }
-            }));
+            });
+            // fix2446: an unsubscribe carrying a definitive
+            // failure field is a release stated failed — the
+            // subscription cannot be trusted to ever release,
+            // so the attempt fails on the same path as a
+            // throwing subscribe below.
+            if (hasDefinitiveFields(unsubscribe)) {
+                throw new Error('socket unsubscribe was refused by the socket');
+            }
+            this.unsubscribes.push(unsubscribe);
         }
         catch {
             // HB-791 addendum 1: the shape check above only reads
@@ -1063,7 +1093,35 @@ class ReconnectManagerImpl {
             await this.endQuietly(socket);
             return { kind: 'failed', closeInfo: undefined };
         }
-        invokeHostHook(() => this.options.onSocket?.(socket));
+        // fix2511 (HB-676 addendum 277): the hook's ack is
+        // judged like the connect/sleep acks — a definitive
+        // record (acknowledged:false or a non-empty
+        // error/errors), returned sync or settled async, is
+        // the host refusing this socket, so the attempt
+        // fails below instead of connecting anyway. Only the
+        // definitive fields judge: a primitive return (an
+        // arrow body answering push's length) is not an ack,
+        // and a throwing/rejecting hook stays isolated as
+        // before. A thenable ack is awaited under the
+        // connect bound; one that never settles keeps the
+        // old fire-and-forget verdict once the bound elapses.
+        let hookRefused = false;
+        try {
+            let ack = this.options.onSocket?.(socket);
+            if (isThenable(ack)) {
+                try {
+                    const settled = await this.settleWithin((0, thenable_js_1.adoptThenable)(ack), this.connectTimeoutMs);
+                    ack = settled.ok ? settled.value : undefined;
+                }
+                catch {
+                    ack = undefined;
+                }
+            }
+            hookRefused = hasDefinitiveFields(ack);
+        }
+        catch {
+            // Host hook failures are isolated; the cycle proceeds.
+        }
         // HB-698 addendum 26: the hook runs synchronously and may
         // dispose the manager — dispose ends this socket, and
         // connecting it anyway afterwards left a live socket
@@ -1075,6 +1133,13 @@ class ReconnectManagerImpl {
             }
             await this.endQuietly(socket);
             return { kind: 'stopped' };
+        }
+        if (hookRefused) {
+            if (this.socket === socket) {
+                this.teardownSocket();
+            }
+            await this.endQuietly(socket);
+            return { kind: 'failed', closeInfo: undefined };
         }
         try {
             // HB-798 add. 1: the fourth unbounded await in this

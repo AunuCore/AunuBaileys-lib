@@ -165,6 +165,49 @@ const isDefinitiveRefusalMaterial = (value) => {
         return true;
     }
 };
+// fix2483 (HB-975 addendum 125): the same definitive
+// fields riding on a lawful target answer Promise —
+// the carrier object itself, beside its lawful
+// settlement — are the target declaring that load/save
+// failed; the errors spelling joins the judgement for
+// answer carriers, the empty spellings stay lawful,
+// and a throwing definitive-field getter reads as the
+// refusal (fail-closed, mirroring the material
+// predicate above). Only a thenable carrier judges: a
+// plain answer is the resolved value itself and keeps
+// its downstream verdict (a refused ack record, a
+// non-empty slot).
+const hasDefinitiveTargetAnswerFields = (value) => {
+    if (isDefinitiveRefusalMaterial(value)) {
+        return true;
+    }
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function') || probeIsArray(value) === undefined) {
+        return false;
+    }
+    try {
+        const errors = value['errors'];
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== '' &&
+            errors !== false &&
+            errors !== 0 &&
+            !(probeIsArray(errors) === true && errors.length === 0));
+    }
+    catch {
+        return true;
+    }
+};
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveTargetAnswerFields(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
+    }
+};
 const isKernelError = (error) => {
     try {
         return error instanceof KernelError;
@@ -2865,9 +2908,26 @@ const applyMigrationInner = async (result, targets, preRead) => {
     const nonEmptyTarget = (slot) => {
         throw migrationError('bad-targets', `applyMigration target store is not empty (${slot} already holds a record); clear the target store before migrating into it`, { slot });
     };
+    // fix2483: judge a target load answer carrier before
+    // adoption — a definitive answer Promise cannot prove
+    // its slot empty, the same bad-targets refusal an
+    // unreadable slot takes. The adopted settlement keeps
+    // handlers, so a late rejection never orphans. The
+    // inner wrappers below (enumeration, pairing window,
+    // retired ids, tombstones) await host calls inside
+    // their own async bodies, so they judge through this
+    // same gate instead of a bare await.
+    const awaitTargetAnswer = async (slot, answer) => {
+        const adopted = adoptThenable(answer);
+        if (isDefinitiveThenableAnswer(answer)) {
+            void adopted.then(() => undefined, () => undefined);
+            return nonEmptyTarget(`${slot} could not be read to prove it empty`);
+        }
+        return adopted;
+    };
     const probeTarget = async (slot, read) => {
         try {
-            const result = await read();
+            const result = await awaitTargetAnswer(slot, read());
             // Returning the raw answer from this async
             // function re-assimilates it outside the try: a
             // target answer revoked after its read crossed
@@ -2952,7 +3012,7 @@ const applyMigrationInner = async (result, targets, preRead) => {
         // unreadable enumeration refuses as "could not be read
         // to prove it empty", never as a raw throw.
         const length = await probeTarget(slot, async () => {
-            const entries = await read();
+            const entries = await awaitTargetAnswer(slot, read());
             if (!Array.isArray(entries)) {
                 nonEmptyTarget(`${slot} enumeration did not answer a list`);
             }
@@ -3029,7 +3089,7 @@ const applyMigrationInner = async (result, targets, preRead) => {
     // the first write, like every slot above.
     if (loadPairingWindow !== undefined) {
         const windowResidue = await probeTarget('pairing window', async () => {
-            const window = await loadPairingWindow.call(credsStore);
+            const window = await awaitTargetAnswer('pairing window', loadPairingWindow.call(credsStore));
             if (window === undefined) {
                 return false;
             }
@@ -3052,7 +3112,7 @@ const applyMigrationInner = async (result, targets, preRead) => {
     if (loadRetiredSenderKeyIds !== undefined) {
         for (const stateKey of migratedStateKeys) {
             const retiredResidue = await probeTarget('retired sender-key ids', async () => {
-                const ids = await loadRetiredSenderKeyIds.call(signalStore, stateKey);
+                const ids = await awaitTargetAnswer('retired sender-key ids', loadRetiredSenderKeyIds.call(signalStore, stateKey));
                 if (ids === undefined) {
                     return false;
                 }
@@ -3100,7 +3160,7 @@ const applyMigrationInner = async (result, targets, preRead) => {
         const migratedAddresses = [...new Set(sessions.map((session) => session.address))];
         for (const address of migratedAddresses) {
             const tombstoneResidue = await probeTarget('session prune tombstones', async () => {
-                const tombstones = await loadSessionPruneTombstones.call(signalStore, address);
+                const tombstones = await awaitTargetAnswer('session prune tombstones', loadSessionPruneTombstones.call(signalStore, address));
                 if (tombstones === undefined) {
                     return false;
                 }
@@ -3144,8 +3204,24 @@ const applyMigrationInner = async (result, targets, preRead) => {
     let writesLanded = false;
     const applySave = async (slot, invoke) => {
         let ack;
+        let refusedCarrier = false;
         try {
-            ack = await adoptThenable(invoke());
+            const answer = invoke();
+            const adopted = adoptThenable(answer);
+            // fix2483: a definitive save answer Promise is
+            // the target declaring the write failed beside
+            // its lawful settlement — the same apply-failed
+            // verdict a refused ack record takes below, and
+            // the summary never counts it as landed. The
+            // adopted settlement keeps handlers, so a late
+            // rejection never orphans.
+            if (isDefinitiveThenableAnswer(answer)) {
+                refusedCarrier = true;
+                void adopted.then(() => undefined, () => undefined);
+            }
+            else {
+                ack = await adopted;
+            }
         }
         catch (error) {
             // HB-676 addendum 133: a KernelError is the
@@ -3179,7 +3255,7 @@ const applyMigrationInner = async (result, targets, preRead) => {
         // stays lawful.
         // fix2011 (HB-1015 addendum 94): a primitive/array ack
         // is refused exactly like false/null.
-        if (isRefusedAck(ack)) {
+        if (refusedCarrier || isRefusedAck(ack)) {
             throw migrationError('apply-failed', `applyMigration ${slot} save was refused by the target store`, {
                 slot,
                 partial: writesLanded

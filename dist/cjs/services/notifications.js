@@ -1335,6 +1335,15 @@ class NotificationsService {
                     if (bodyTag !== 'body') {
                         continue;
                     }
+                    // fix2461 (HB-657 addendum 19): a body
+                    // carrying a definitive refusal beside
+                    // its lawful text states no description
+                    // — it skips like an unrecorded inner
+                    // node, so a lawful body (or the desc
+                    // fallback) behind it still lands.
+                    if (hasDefinitiveRefusalField(body)) {
+                        continue;
+                    }
                     const candidate = (0, iq_js_1.textOf)(body);
                     if (isNonBlankText(candidate)) {
                         rawDescription = candidate;
@@ -1431,6 +1440,15 @@ class NotificationsService {
                             break;
                         }
                         if (participantTag !== 'participant') {
+                            continue;
+                        }
+                        // fix2460 (HB-657 addendum 18): a
+                        // join-request participant entry
+                        // carrying a definitive refusal
+                        // beside its lawful jid stated no
+                        // request — it skips like a ghost
+                        // entry (the fix2338 judgement).
+                        if (hasDefinitiveRefusalField(participantNode)) {
                             continue;
                         }
                         participant = (0, iq_js_1.participantIdOf)(participantNode);
@@ -1557,6 +1575,15 @@ class NotificationsService {
                     if (joinTag !== 'group_join') {
                         continue;
                     }
+                    // fix2461 (HB-657 addendum 19): a
+                    // group_join carrying a definitive
+                    // refusal beside its lawful state
+                    // states no mode — it skips like an
+                    // unrecorded inner node, so a lawful
+                    // state behind it still lands.
+                    if (hasDefinitiveRefusalField(joinNode)) {
+                        continue;
+                    }
                     const candidate = (0, iq_js_1.attrOf)(joinNode, 'state');
                     if (candidate === 'on' || candidate === 'off') {
                         state = candidate;
@@ -1580,6 +1607,15 @@ class NotificationsService {
                         break;
                     }
                     if (participantTag !== 'participant') {
+                        continue;
+                    }
+                    // fix2460 (HB-657 addendum 18): a
+                    // member-tag participant entry carrying
+                    // a definitive refusal beside its
+                    // lawful jid stated no tag update — it
+                    // skips like a ghost entry (the
+                    // fix2338 judgement).
+                    if (hasDefinitiveRefusalField(participantNode)) {
                         continue;
                     }
                     participant = (0, iq_js_1.participantIdOf)(participantNode);

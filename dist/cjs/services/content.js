@@ -123,6 +123,16 @@ const chargeSnapshot = (budget, nodes, bytes) => {
 };
 const snapshotPlainValue = (value, seen = new Map(), depth = 0, budget = { nodes: 0, bytes: 0 }) => {
     chargeSnapshot(budget, 1, typeof value === 'string' ? value.length : 0);
+    // fix2488 (HB-1004 addendum 405): a snapshot node —
+    // record, array or bytes, at any depth — carrying
+    // definitive failure fields is material its reader
+    // marked failed; copying it stored the refusal as
+    // lawful content. It takes the snapshot's own
+    // invalid-shape verdict. Callable values keep the
+    // pass-through below: they are not plain data nodes.
+    if (value !== null && typeof value === 'object' && hasDefinitiveFailureFields(value)) {
+        throw new errors_js_1.KernelError('content/invalid-shape', 'content carries definitive failure fields', {});
+    }
     if (isBytes(value)) {
         const byteLength = trueByteLength(value);
         if (byteLength < 0) {
@@ -271,6 +281,16 @@ exports.kindStampsMessageSecret = kindStampsMessageSecret;
 const effectiveContentKindOf = (content) => {
     let current = content;
     for (let depth = 0; depth <= 32; depth += 1) {
+        // fix2489 (HB-743 addendum 1): content carrying
+        // definitive failure fields — the outer record, a
+        // forward wrapper, or the inner content — is a
+        // content read marked failed; it answers the
+        // unknown kind, never the kind beside the refusal,
+        // so no secret stamp or biz obligation is judged
+        // from refused material.
+        if (hasDefinitiveFailureFields(current)) {
+            return 'unknown';
+        }
         if (current === null || typeof current !== 'object' || isArrayValue(current)) {
             return (0, message_proto_js_1.contentKindOf)(content);
         }
@@ -281,6 +301,9 @@ const effectiveContentKindOf = (content) => {
         let inner;
         try {
             const forward = current['forward'];
+            if (hasDefinitiveFailureFields(forward)) {
+                return 'unknown';
+            }
             inner =
                 forward !== null && typeof forward === 'object' && !isArrayValue(forward)
                     ? forward['content']
@@ -292,6 +315,9 @@ const effectiveContentKindOf = (content) => {
         if (inner === undefined) {
             return kind;
         }
+        if (hasDefinitiveFailureFields(inner)) {
+            return 'unknown';
+        }
         current = inner;
     }
     return 'forward';
@@ -300,7 +326,11 @@ exports.effectiveContentKindOf = effectiveContentKindOf;
 /** True when building this content stamps a messageSecret, judged by its effective kind (HB-743 addendum 2) — the content-level form of kindStampsMessageSecret for send-side pinning. */
 const contentStampsMessageSecret = (content, secureMetaServiceLabel) => {
     try {
-        return (0, exports.kindStampsMessageSecret)((0, exports.effectiveContentKindOf)(content), secureMetaServiceLabel);
+        const kind = (0, exports.effectiveContentKindOf)(content);
+        // fix2489 (HB-743 addendum 1): the unknown kind is
+        // refused material — it stamps nothing, not even
+        // under the secure-meta label.
+        return kind !== 'unknown' && (0, exports.kindStampsMessageSecret)(kind, secureMetaServiceLabel);
     }
     catch {
         return false;
@@ -469,7 +499,11 @@ exports.buildStatusMentionedUsersNode = buildStatusMentionedUsersNode;
  * A throwing accessor is a failure verdict. fix2440
  * (HB-1004 addendum 403): a callable carrier (an identity
  * lookup, a refresh or clock slot) is judged like any
- * other material.
+ * other material. fix2488/fix2489 (HB-1004 addendum 405 /
+ * HB-743 addendum 1): the judgement takes the canonical
+ * form — a non-empty errors field refuses too, and the
+ * empty spellings (error 0, an empty error list) stay
+ * lawful at every caller in this file.
  */
 const hasDefinitiveFailureFields = (value) => {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
@@ -480,8 +514,8 @@ const hasDefinitiveFailureFields = (value) => {
         if (record.acknowledged === false) {
             return true;
         }
-        const error = record.error;
-        return error !== undefined && error !== null && error !== '' && error !== false;
+        const isRefusal = (field) => field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0);
+        return isRefusal(record.error) || isRefusal(record.errors);
     }
     catch {
         return true;

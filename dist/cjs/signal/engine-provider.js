@@ -222,7 +222,8 @@ const adoptSignalStore = (store, pinned) => {
             return Promise.reject(new errors_js_1.SignalError('store-failed', `the store's ${slot} surface is no longer callable`, { slot }));
         }
         try {
-            const adopted = (0, thenable_js_1.adoptThenable)(invoke(fn));
+            const rawAnswer = invoke(fn);
+            const adopted = (0, thenable_js_1.adoptThenable)(rawAnswer);
             if (!write && refuseFalseNullCode === undefined) {
                 return adopted;
             }
@@ -320,9 +321,26 @@ const adoptSignalStore = (store, pinned) => {
                 // purge all acted on a read the store
                 // declared failed), because arrays are not
                 // lawfulObjects and skipped the record arm.
+                // fix2515-fix2524 (HB-1015 addenda 152-156,
+                // HB-625 addendum 48, HB-660 addendum 21,
+                // HB-695 addendum 26, HB-1044 addendum 26,
+                // HB-795 addendum 169): the judgement also
+                // covers the answer's Promise container — a
+                // lawful identity / registration id /
+                // enumeration / signed pre-key / session /
+                // sender-key state / holders snapshot / id
+                // list, or a write ack, inside a Promise
+                // carrying a definitive field was trusted,
+                // because only the settled answer was judged
+                // and adoption discards the container. The
+                // store declaring its own call failed is the
+                // same verdict on the container as on the
+                // record or array inside it; every judged
+                // slot riding this wrapper takes it, and a
+                // plain container with empty definitive
+                // fields stays lawful.
                 const definitiveRecord = (definitiveRecordRefusal || write || refuseFalseNullCode !== undefined) &&
-                    (lawfulObject || answerIsArray) &&
-                    hasDefinitiveRefusalFields(answer);
+                    (((lawfulObject || answerIsArray) && hasDefinitiveRefusalFields(answer)) || hasDefinitiveRefusalFields(rawAnswer));
                 const refused = definitiveRecord || (write || strictLoadAnswer ? !(answer === undefined || lawfulObject) : answer === false || answer === null);
                 if (refused) {
                     throw new errors_js_1.SignalError(refuseFalseNullCode ?? 'store-failed', write ? `the store's ${slot} write was refused` : `the store's ${slot} answer was refused`, { slot });
@@ -481,6 +499,50 @@ const isRecord = (value) => {
 const isBytes = (value) => {
     try {
         return value instanceof Uint8Array;
+    }
+    catch {
+        return false;
+    }
+};
+// fix2452 (HB-660 addendum 19) / fix2453 (addendum 20): a
+// lawful stored session entry whose nested records — the
+// entry itself, indexInfo, currentRatchet, its
+// ephemeralKeyPair, pendingPreKey, each chain entry and its
+// chainKey record — carried a definitive field still
+// encrypted, decrypted and answered peerSessionInfo,
+// because deserialisation drops the foreign field before
+// the shape guard reads the record. Judged on the parsed
+// stored spelling, mirroring the save boundary (fix2385);
+// an unreadable nested shape keeps the shape guard's
+// verdict, not a definitive one. The chain scan takes the
+// per-entry chain budget: past it the shape guard refuses
+// the record as corrupt anyway.
+const sessionEntryHasDefinitiveNested = (entry) => {
+    try {
+        if (!isRecord(entry))
+            return hasDefinitiveRefusalFields(entry);
+        const ratchet = entry['currentRatchet'];
+        const nested = [
+            entry,
+            entry['indexInfo'],
+            ratchet,
+            isRecord(ratchet) ? ratchet['ephemeralKeyPair'] : undefined,
+            entry['pendingPreKey']
+        ];
+        const chains = entry['_chains'];
+        if (isRecord(chains)) {
+            let examinedChains = 0;
+            for (const chainKeyText in chains) {
+                examinedChains += 1;
+                if (examinedChains > MAX_CHAINS_PER_SESSION_ENTRY)
+                    break;
+                const chain = chains[chainKeyText];
+                nested.push(chain);
+                if (isRecord(chain))
+                    nested.push(chain['chainKey']);
+            }
+        }
+        return nested.some((value) => hasDefinitiveRefusalFields(value));
     }
     catch {
         return false;
@@ -1536,6 +1598,27 @@ class EngineStorageAdapter {
                 address: id,
                 cause: describe(err)
             });
+        }
+        // fix2452/fix2453 (HB-660 addenda 19/20): a nested
+        // definitive field is judged on the parsed spelling
+        // before deserialisation drops it — the record is a
+        // session declared failed, corrupt-session like any
+        // other unusable stored record. The entry scan takes
+        // the per-record budget; past it the shape guard
+        // refuses the record anyway.
+        if (isRecord(parsed) && isRecord(parsed['_sessions'])) {
+            let examinedEntries = 0;
+            for (const sessionKey in parsed['_sessions']) {
+                examinedEntries += 1;
+                if (examinedEntries > MAX_SESSION_ENTRIES_PER_RECORD)
+                    break;
+                if (sessionEntryHasDefinitiveNested(parsed['_sessions'][sessionKey])) {
+                    throw new errors_js_1.SignalError('corrupt-session', `stored session for ${id} is not a usable session record: a nested session record carries a definitive refusal`, {
+                        address: id,
+                        cause: 'a nested session record carries a definitive refusal'
+                    });
+                }
+            }
         }
         // JSON-valid is not record-valid (HB-636): a structurally
         // malformed record makes the engine's deserialiser dereference
@@ -2973,6 +3056,14 @@ const storedSessionRecordInLoadDomain = (sessionsRaw) => {
             return false;
         const entry = sessionsRaw[sessionKey];
         if (!isRecord(entry) || !isRecord(entry['indexInfo']))
+            return false;
+        // fix2452 (HB-660 addendum 19): the load guard refuses
+        // a nested definitive field as corrupt-session, so the
+        // shared domain predicate refuses it too — peerSessionInfo
+        // answered a healthy session, and the encrypt/decrypt
+        // pre-checks spoke for one, over a record the load
+        // itself rejects.
+        if (sessionEntryHasDefinitiveNested(entry))
             return false;
         if (!isIntegerInRange(entry['registrationId'], 1, MAX_REGISTRATION_ID))
             return false;

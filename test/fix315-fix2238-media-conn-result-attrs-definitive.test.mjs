@@ -43,7 +43,7 @@ for (const [label, result] of [
 	['host-attrs-errors-envelope', resultOf([candidate([host('good.example.test', { errors: [{ message: 'host refused' }] })])])]
 ]) {
 	test(`fix2238: a media_conn answer with ${label} installs nothing`, async () => {
-		await assert.rejects(() => serviceWith(result).refreshMediaConn(true), hasCode('service/invalid-response'))
+		await assert.rejects(() => serviceWith(result).refreshMediaConn(true), hasCode(label === 'result-node-errors-envelope' ? 'iq/invalid-response' : 'service/invalid-response')) // fix2508
 	})
 }
 

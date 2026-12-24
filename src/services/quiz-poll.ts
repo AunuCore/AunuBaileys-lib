@@ -79,6 +79,30 @@ const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown 
 	}
 }
 
+// fix2492 (HB-950 addendum 11): the definitive failure
+// fields — acknowledged false, or a non-empty
+// error/errors — beside lawful material mark that
+// material's read as failed. A throwing accessor is a
+// failure verdict.
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const isRefusal = (field: unknown): boolean =>
+			field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0)
+		return isRefusal(record.error) || isRefusal(record.errors)
+	} catch {
+		return true
+	}
+}
+
 const hostReadQuiz = <T>(read: () => T, message: string): T => {
 	try {
 		return read()
@@ -136,7 +160,7 @@ export interface QuizPollDescriptor {
 
 /** Build the local quiz descriptor for one poll input, validating every recorded rule at the boundary. */
 export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
-	if (!isRecordValue(input)) {
+	if (hasDefinitiveFailureFields(input) || !isRecordValue(input)) {
 		fail('quiz-invalid-input', 'buildQuizPoll requires an input object')
 	}
 
@@ -172,7 +196,10 @@ export const buildQuizPoll = (input: QuizPollInput): QuizPollDescriptor => {
 	}
 
 	const values = hostReadQuiz(() => record['values'], unreadable)
-	if (!isArrayValue(values)) {
+	// fix2492 (HB-950 addendum 11): a values array
+	// carrying definitive failure fields is an option
+	// read marked failed, not a quiz to build.
+	if (hasDefinitiveFailureFields(values) || !isArrayValue(values)) {
 		fail('quiz-invalid-input', `a quiz poll requires between 2 and ${MAX_POLL_OPTIONS} option names`, {
 			count: -1
 		})
@@ -295,7 +322,12 @@ export interface QuizPollResults extends PollResults {
 }
 
 const copyDescriptor = (descriptor: QuizPollDescriptor): QuizPollDescriptor => {
-	if (!isRecordValue(descriptor)) {
+	// fix2492 (HB-950 addendum 11): every descriptor
+	// layer — the record, its values, the pollCreation
+	// record and its options — takes the definitive
+	// judgement, so refused material never registers or
+	// grades.
+	if (hasDefinitiveFailureFields(descriptor) || !isRecordValue(descriptor)) {
 		fail('quiz-invalid-input', 'a quiz descriptor must be built by buildQuizPoll')
 	}
 
@@ -314,7 +346,9 @@ const copyDescriptor = (descriptor: QuizPollDescriptor): QuizPollDescriptor => {
 		typeof name !== 'string' ||
 		name.trim().length === 0 ||
 		/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(name) ||
+		hasDefinitiveFailureFields(values) ||
 		!isArrayValue(values) ||
+		hasDefinitiveFailureFields(pollCreation) ||
 		!isRecordValue(pollCreation) ||
 		typeof hideVoters !== 'boolean' ||
 		typeof canAddOption !== 'boolean'
@@ -385,7 +419,7 @@ const copyDescriptor = (descriptor: QuizPollDescriptor): QuizPollDescriptor => {
 	const creationName = hostReadQuiz(() => creation['name'], unreadable)
 	const creationOptions = hostReadQuiz(() => creation['options'], unreadable)
 	const selectableCount = hostReadQuiz(() => creation['selectableCount'], unreadable)
-	if (typeof creationName !== 'string' || !isArrayValue(creationOptions)) {
+	if (typeof creationName !== 'string' || hasDefinitiveFailureFields(creationOptions) || !isArrayValue(creationOptions)) {
 		fail('quiz-invalid-input', 'a quiz descriptor pollCreation must carry a name and options')
 	}
 

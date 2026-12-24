@@ -66,8 +66,14 @@ const isArrayValue = (value) => {
 // as hasKeys=true and misdiagnose as requires-app-state-keys.
 // A throwing definitive-field getter is guarded and reads
 // as the refusal (fail-closed), never a raw escape.
+// fix2486/fix2487 (HB-1035 addenda 65/66): the judgement
+// takes the canonical form — a non-empty errors field
+// refuses too, and array/bytes carriers are judged like
+// records (key material, schedule bytes, windows/days).
+// The one prior caller, isProviderRefusal, already refused
+// arrays outright, so only its errors verdict widens.
 const isDefinitiveRefusalRecord = (value) => {
-    if (value === null || typeof value !== 'object' || isArrayValue(value)) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
         return false;
     }
     try {
@@ -75,13 +81,13 @@ const isDefinitiveRefusalRecord = (value) => {
         if (record['acknowledged'] === false) {
             return true;
         }
-        const error = record['error'];
-        return (error !== undefined &&
-            error !== null &&
-            error !== '' &&
-            error !== false &&
-            error !== 0 &&
-            !(isArrayValue(error) && error.length === 0));
+        const isRefusal = (field) => field !== undefined &&
+            field !== null &&
+            field !== '' &&
+            field !== false &&
+            field !== 0 &&
+            !(isArrayValue(field) && field.length === 0);
+        return isRefusal(record['error']) || isRefusal(record['errors']);
     }
     catch {
         return true;
@@ -173,10 +179,15 @@ export const deriveAppStateKeyMaterial = (keyId, keyData) => {
     // threw a raw Node TypeError. An unmeasurable view
     // reports -1 and takes this structured refusal; the
     // intrinsic copy is what HKDF consumes.
-    if (!isByteArray(keyId) || intrinsicByteLength(keyId) === 0 || intrinsicByteLength(keyId) > MAX_KEY_ID_BYTES) {
+    // fix2486 (HB-1035 addendum 65): key bytes carrying
+    // definitive failure fields are a key read marked
+    // failed — deriving working keys from them planted
+    // refused material. Same verdict as error-only key
+    // material, per field.
+    if (isDefinitiveRefusalRecord(keyId) || !isByteArray(keyId) || intrinsicByteLength(keyId) === 0 || intrinsicByteLength(keyId) > MAX_KEY_ID_BYTES) {
         throw new KernelError('service/requires-app-state-keys', 'app-state key derivation needs a keyId within the written cap', { field: 'keyId' });
     }
-    if (!isByteArray(keyData) || intrinsicByteLength(keyData) !== 32) {
+    if (isDefinitiveRefusalRecord(keyData) || !isByteArray(keyData) || intrinsicByteLength(keyData) !== 32) {
         throw new KernelError('service/requires-app-state-keys', 'app-state key derivation needs exactly 32 bytes of keyData', { field: 'keyData' });
     }
     const derived = new Uint8Array(hkdfSync('sha256', copyIntrinsicBytes(keyData), new Uint8Array(32), 'WhatsApp Mutation Keys', 160));
@@ -2428,7 +2439,7 @@ const reqLabelScheduleUntilMs = (value, what) => {
     return value;
 };
 const encodeLabelScheduleWindow = (value, index) => {
-    if (!value || typeof value !== 'object' || isArrayValue(value)) {
+    if (isDefinitiveRefusalRecord(value) || !value || typeof value !== 'object' || isArrayValue(value)) {
         return labelScheduleFail(`label schedule windows[${index}] must be an object`);
     }
     const record = value;
@@ -2450,7 +2461,10 @@ const encodeLabelScheduleWindow = (value, index) => {
             return labelScheduleFail(`label schedule windows[${index}] carries an unknown key "${sliceWellFormed(key, 512)}"`);
         }
     }
-    if (!isArrayValue(days) || days.length === 0 || days.length > 7) {
+    // fix2487 (HB-1035 addendum 66): a days array carrying
+    // definitive failure fields is a schedule read marked
+    // failed, not a window to encode.
+    if (isDefinitiveRefusalRecord(days) || !isArrayValue(days) || days.length === 0 || days.length > 7) {
         return labelScheduleFail(`label schedule windows[${index}].days must name 1..7 days`);
     }
     const dayValues = [];
@@ -2474,7 +2488,11 @@ const encodeLabelScheduleWindow = (value, index) => {
 };
 /** Encode one label schedule action into its SyncActionValue field-105 inner bytes (D-2945-A). */
 export const encodeLabelScheduleAction = (input) => {
-    if (!input || typeof input !== 'object' || isArrayValue(input)) {
+    // fix2487 (HB-1035 addendum 66): the action record
+    // itself takes the definitive judgement too — an
+    // enumerable refusal key already refused as unknown,
+    // a non-enumerable one rode through.
+    if (isDefinitiveRefusalRecord(input) || !input || typeof input !== 'object' || isArrayValue(input)) {
         return labelScheduleFail('a label schedule action must be an object');
     }
     const record = input;
@@ -2501,7 +2519,10 @@ export const encodeLabelScheduleAction = (input) => {
     }
     const windows = values['windows'];
     if (windows !== undefined) {
-        if (!isArrayValue(windows) || windows.length > MAX_LABEL_SCHEDULE_WINDOWS) {
+        // fix2487 (HB-1035 addendum 66): a windows array
+        // carrying definitive failure fields refuses like
+        // the days array inside each window.
+        if (isDefinitiveRefusalRecord(windows) || !isArrayValue(windows) || windows.length > MAX_LABEL_SCHEDULE_WINDOWS) {
             return labelScheduleFail(`a label schedule action carries at most ${MAX_LABEL_SCHEDULE_WINDOWS} windows`);
         }
         const windowList = windows;
@@ -2620,7 +2641,11 @@ const decodeLabelScheduleWindow = (bytes) => {
 };
 /** Decode SyncActionValue field-105 inner bytes into a label schedule action (D-2945-A). */
 export const decodeLabelScheduleAction = (bytes) => {
-    if (!isByteArray(bytes) || intrinsicByteLength(bytes) > MAX_ACTION_INNER_BYTES) {
+    // fix2487 (HB-1035 addendum 66): schedule bytes
+    // carrying definitive failure fields are a sync read
+    // marked failed — same invalid-response verdict as
+    // error-only bytes.
+    if (isDefinitiveRefusalRecord(bytes) || !isByteArray(bytes) || intrinsicByteLength(bytes) > MAX_ACTION_INNER_BYTES) {
         return labelScheduleResponseFail('a label schedule action must be protobuf bytes within the action cap');
     }
     let fields;

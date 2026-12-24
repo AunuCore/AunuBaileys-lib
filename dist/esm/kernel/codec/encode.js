@@ -11,6 +11,44 @@ import { parseJid, parseServerAddress, serverForDomainType } from './jid.js';
 import { TAG, lookupToken } from './tokens.js';
 const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
 const intrinsicByteLength = (bytes) => typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength;
+// fix2449 (HB-982 addendum 265): a lawful node, content
+// array, child, or content bytes carrying a definitive
+// refusal field — acknowledged false, or a non-empty
+// error/errors — is material the caller declared failed
+// and must not be written to the wire. The empty domain
+// matches the kernel ack judgement (0, '' and [] are
+// no-data, not refusals); a throwing field getter proves
+// nothing and is guarded.
+const hasDefinitiveFields = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined &&
+            error !== null &&
+            error !== false &&
+            error !== '' &&
+            error !== 0 &&
+            !(Array.isArray(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record.errors;
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== false &&
+            errors !== '' &&
+            errors !== 0 &&
+            !(Array.isArray(errors) && errors.length === 0));
+    }
+    catch {
+        return false;
+    }
+};
 /** Attribute-pair cap from the 16-bit wire list header: 1 + 2 * attrs + content <= 0xffff (HB-982 addendum 15). */
 const MAX_NODE_ATTRS = 0x7fff;
 class ByteWriter {
@@ -216,6 +254,12 @@ const writeNode = (writer, node, depth = 0) => {
     if (!node || typeof node.tag !== 'string' || node.tag.length === 0) {
         throw new CodecError('invalid-node', 'a node requires a non-empty string tag');
     }
+    // fix2449: see hasDefinitiveFields — a definitive node
+    // (or, below, definitive content) encodes nothing;
+    // children take the same judgement by recursion.
+    if (hasDefinitiveFields(node)) {
+        throw new CodecError('invalid-node', `node "${node.tag}" carries a definitive refusal field`);
+    }
     // The attribute bag itself must be a plain record: anything else
     // (string, array, Map, typed array, ...) would be mangled by
     // Object.entries into pairs the caller never wrote.
@@ -257,6 +301,9 @@ const writeNode = (writer, node, depth = 0) => {
         return;
     }
     const content = node.content;
+    if (hasDefinitiveFields(content)) {
+        throw new CodecError('invalid-node', `node "${node.tag}" content carries a definitive refusal field`);
+    }
     if (typeof content === 'string') {
         writeString(writer, content);
     }

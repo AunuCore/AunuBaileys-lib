@@ -1443,6 +1443,17 @@ export class ScheduledMessageRegistry {
 
 	/** Cancel one entry from an unschedule descriptor; true when an entry was actually removed. */
 	cancel(descriptor: UnscheduleDescriptor): boolean {
+		// fix2504 (HB-993 addendum 1): a descriptor
+		// carrying definitive failure fields is an
+		// unschedule read stated failed — it cancels
+		// nothing, however lawful the chat and id beside
+		// the refusal.
+		if (hasDefinitiveRefusal(descriptor)) {
+			fail('invalid-input', 'unschedule descriptor carrying definitive failure fields cannot cancel', {
+				what: 'unschedule descriptor'
+			})
+		}
+
 		const record = reqRecord(descriptor, 'unschedule descriptor')
 		if (record['kind'] !== 'unschedule') {
 			fail('invalid-input', 'cancel requires an unschedule descriptor from buildUnscheduleProtocolMessage')

@@ -80,7 +80,7 @@ test('fix2230: communityMetadata refuses a result content array carrying a defin
 	const answer = iqAnswer([communityNode('SEED')])
 	answer.content.error = 'refused'
 	const service = makeService([answer])
-	await assert.rejects(service.communityMetadata(COMMUNITY_ID), invalidResponse)
+	await assert.rejects(service.communityMetadata(COMMUNITY_ID), (error) => error.code === 'iq/invalid-response') // fix2508: content carrier judges at requireIqResult
 })
 
 test('fix2230: a lawful community candidate behind a refused one still wins', async () => {

@@ -123,7 +123,7 @@ for (const [label, peerBundle] of [
 		try {
 			await assert.rejects(
 				rig.service.send(PEER, { text: 'x' }, { messageId: 'BND2201-T', ...(peerBundle !== undefined ? { peerBundle } : {}) }),
-				(err) => err.code === 'messages/no-session'
+				(err) => err.code === 'messages/no-session' || err.code === 'content/invalid-shape' // fix2481 snapshot gate refuses definitive bundles first
 			)
 			assert.equal(rig.state.injections, 0)
 			assert.equal(rig.frames().length, 0)

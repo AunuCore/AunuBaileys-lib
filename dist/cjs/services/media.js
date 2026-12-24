@@ -1426,7 +1426,7 @@ class MediaService {
      * a platform AbortError. Any other failure passes through
      * unchanged, with the timer cleared.
      */
-    async fetchWithTimeout(url, init, callerAllowedHosts) {
+    async fetchWithTimeout(url, init, callerAllowedHosts, definitiveCode) {
         const controller = new AbortController();
         const timer = setTimeout(() => {
             controller.abort();
@@ -1476,6 +1476,17 @@ class MediaService {
             // response verdict at this boundary; an
             // abort keeps its timeout translation.
             let fetched;
+            // fix2536/fix2537 (HB-974 addenda 90/91): the
+            // response record was judged, the Promise
+            // carrying it was not — a lawful response
+            // inside a Promise carrying a definitive
+            // refusal field read as a successful
+            // transfer on both legs. The Promise is
+            // judged before adoption; on settlement its
+            // body is discarded unread and the leg's
+            // failed-transfer verdict stands, exactly
+            // as for a definitive response.
+            let definitivePromise = false;
             try {
                 // HB-1004 addendum 304: the fetch port
                 // receives its own copy of the body on
@@ -1488,11 +1499,13 @@ class MediaService {
                 // next host stored a blob its own
                 // fileEncSha256 refuted while the
                 // upload still resolved as a success.
-                fetched = (0, thenable_js_1.adoptThenable)(this.fetchFn(target, {
+                const pending = this.fetchFn(target, {
                     ...requestInit,
                     ...(requestInit.body !== undefined ? { body: new Uint8Array(requestInit.body) } : {}),
                     signal: controller.signal
-                }));
+                });
+                definitivePromise = hasDefinitiveRefusal(pending);
+                fetched = (0, thenable_js_1.adoptThenable)(pending);
             }
             catch (error) {
                 controller.signal.removeEventListener('abort', onAbort);
@@ -1517,13 +1530,26 @@ class MediaService {
                 // the timeout race is discarded by the race —
                 // its body must still be cancelled, or the
                 // connection it holds is never released.
-                if (controller.signal.aborted) {
+                // fix2536/fix2537: a definitive Promise's
+                // body is discarded unread the same way,
+                // once, before the verdict below.
+                if (controller.signal.aborted || definitivePromise) {
                     discardBody(value);
+                }
+                if (definitivePromise) {
+                    reject(new errors_js_1.KernelError(definitiveCode, 'media fetch Promise carried a definitive refusal', {}));
+                    return;
                 }
                 resolve(value);
             }, (error) => {
                 controller.signal.removeEventListener('abort', onAbort);
-                reject(error);
+                // fix2536/fix2537: a definitive Promise
+                // states its own failure however it
+                // settles — the leg's verdict stands
+                // over the rejection it carried.
+                reject(definitivePromise
+                    ? new errors_js_1.KernelError(definitiveCode, 'media fetch Promise carried a definitive refusal', {})
+                    : error);
             });
         });
         try {
@@ -2543,7 +2569,7 @@ class MediaService {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/octet-stream' },
                     body: encBytes
-                });
+                }, undefined, 'service/upload-failed');
                 try {
                     const response = timed.response;
                     // HB-676 addendum 52: snapshot ok/status
@@ -3315,7 +3341,7 @@ class MediaService {
                 timed = await this.fetchWithTimeout(url, {
                     method: 'GET',
                     ...(offset > 0 ? { headers: { Range: `bytes=${offset}-` } } : {})
-                }, callerAllowedHosts);
+                }, callerAllowedHosts, 'service/download-failed');
             }
             catch (error) {
                 if (isKernelError(error)) {
@@ -4334,12 +4360,27 @@ class MediaService {
                     // resuming against it. An asynchronously
                     // rejecting read keeps the resume discipline.
                     const readResult = (await this.bodyWithTimeout(signal, () => {
+                        let pending;
                         try {
-                            return readMethod.call(reader);
+                            pending = readMethod.call(reader);
                         }
                         catch {
                             throw new errors_js_1.KernelError('service/invalid-response', `${label} stream reader read threw synchronously`, {});
                         }
+                        // fix2538 (HB-676 addendum 280): the read
+                        // result was judged, the Promise
+                        // carrying it was not — a lawful chunk
+                        // inside a Promise carrying a
+                        // definitive refusal field was accepted
+                        // as the body. The Promise is judged
+                        // before adoption and settled first so
+                        // its rejection cannot orphan; the
+                        // refusal takes this leg's verdict.
+                        if (hasDefinitiveRefusal(pending)) {
+                            (0, thenable_js_1.settleThenable)(pending);
+                            return Promise.reject(new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} stream read Promise carried a definitive refusal`, {}));
+                        }
+                        return pending;
                     })).value;
                     // HB-676 addendum 52: a null read result used
                     // to throw a raw TypeError on the destructure
@@ -4527,12 +4568,25 @@ class MediaService {
         // as a per-host upload failure). An asynchronously
         // rejecting call keeps the resume discipline.
         const rawBuffered = (await this.bodyWithTimeout(signal, () => {
+            let pending;
             try {
-                return arrayBufferMethod.call(response);
+                pending = arrayBufferMethod.call(response);
             }
             catch {
                 throw new errors_js_1.KernelError('service/invalid-response', `${label} response arrayBuffer threw synchronously`, {});
             }
+            // fix2539 (HB-676 addendum 281): the buffer was
+            // judged, the Promise carrying it was not — a
+            // lawful ArrayBuffer inside a Promise carrying a
+            // definitive refusal field was accepted as the
+            // body. The Promise is judged before adoption
+            // and settled first so its rejection cannot
+            // orphan; the refusal takes this leg's verdict.
+            if (hasDefinitiveRefusal(pending)) {
+                (0, thenable_js_1.settleThenable)(pending);
+                return Promise.reject(new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response arrayBuffer Promise carried a definitive refusal`, {}));
+            }
+            return pending;
         })).value;
         if (!isArrayBufferValue(rawBuffered)) {
             throw new errors_js_1.KernelError(label.includes('upload') ? 'service/invalid-response' : 'service/download-failed', `${label} response arrayBuffer did not answer an ArrayBuffer`, {});

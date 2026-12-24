@@ -80,6 +80,30 @@ const hostRead = <T>(read: () => T, code: string): T => {
 	}
 }
 
+// fix2491 (HB-975 addendum 126): the definitive failure
+// fields — acknowledged false, or a non-empty
+// error/errors — beside lawful material mark that
+// material's read as failed. A throwing accessor is a
+// failure verdict.
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const isRefusal = (field: unknown): boolean =>
+			field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0)
+		return isRefusal(record.error) || isRefusal(record.errors)
+	} catch {
+		return true
+	}
+}
+
 const MAX_VOTE_OPTIONS = 64
 
 /** HB-982 addendum 151: identifier length cap, the clean-identifier bound every sibling surface carries. */
@@ -230,7 +254,10 @@ export class NewsletterVotePoll {
 		// callable is a dead port wearing a function's
 		// typeof); null keeps the HB-830 absent treatment.
 		const sendVoteValue: unknown = sendVote
-		if (sendVoteValue !== undefined && sendVoteValue !== null && !isLiveFunction(sendVoteValue)) {
+		// fix2491 (HB-975 addendum 126): a sendVote/now
+		// function carrying definitive failure fields is a
+		// port/clock read marked failed, not wiring to bind.
+		if (sendVoteValue !== undefined && sendVoteValue !== null && (hasDefinitiveFailureFields(sendVoteValue) || !isLiveFunction(sendVoteValue))) {
 			fail('newsletter-vote-invalid-options', 'NewsletterVotePoll sendVote must be a function when supplied')
 		}
 
@@ -247,7 +274,7 @@ export class NewsletterVotePoll {
 		// HB-729 addendum 38: an array is not an options
 		// record, and unknown option keys refuse.
 		if (options !== undefined && options !== null) {
-			if (typeof options !== 'object' || isArrayValue(options)) {
+			if (hasDefinitiveFailureFields(options) || typeof options !== 'object' || isArrayValue(options)) {
 				fail('newsletter-vote-invalid-options', 'NewsletterVotePoll options must be an object when present')
 			}
 
@@ -259,7 +286,7 @@ export class NewsletterVotePoll {
 		// a revoked callable as the clock — construction
 		// passed and every vote failed clock-failed. The
 		// slot takes the sendVote liveness verdict.
-		if (now !== undefined && now !== null && !isLiveFunction(now)) {
+		if (now !== undefined && now !== null && (hasDefinitiveFailureFields(now) || !isLiveFunction(now))) {
 			fail('newsletter-vote-invalid-options', 'NewsletterVotePoll now must be a function when supplied')
 		}
 
@@ -270,7 +297,7 @@ export class NewsletterVotePoll {
 	async vote(jid: string, input: NewsletterPollVoteInput): Promise<NewsletterVoteReceipt> {
 		const channelJid = canonicalNewsletterJid(jid)
 
-		if (!input || typeof input !== 'object' || isArrayValue(input)) {
+		if (hasDefinitiveFailureFields(input) || !input || typeof input !== 'object' || isArrayValue(input)) {
 			fail('newsletter-vote-invalid-input', 'a newsletter poll vote requires an input object')
 		}
 
@@ -291,7 +318,10 @@ export class NewsletterVotePoll {
 		}
 
 		const options = hostRead(() => record['options'], 'newsletter-vote-invalid-input')
-		if (!isArrayValue(options)) {
+		// fix2491 (HB-975 addendum 126): a selected-options
+		// array carrying definitive failure fields refuses
+		// before anything reaches the port.
+		if (hasDefinitiveFailureFields(options) || !isArrayValue(options)) {
 			fail('newsletter-vote-invalid-input', `a newsletter poll vote needs between 1 and ${MAX_VOTE_OPTIONS} selected options`, {
 				count: -1
 			})

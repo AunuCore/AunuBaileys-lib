@@ -25,6 +25,33 @@ const fail = (code, message, context) => {
     throw new KernelError(`voice-recognition/${code}`, message, context);
 };
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// fix2464/fix2465/fix2466 (HB-676 addenda 270-272): the
+// definitive-field judgement — acknowledged:false, or a
+// non-empty error/errors beside lawful material states
+// its own failure, so the material must not be accepted
+// as success. A callable carrier is judged like any
+// other material, and a throwing accessor is unreadable,
+// hence refused. Empty spellings stay lawful.
+const hasDefinitiveFailureFields = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 /**
  * HB-1004 addendum 80: an own-property `length` shadow on a
  * host-supplied Uint8Array lies about the view size — an empty
@@ -57,7 +84,11 @@ const hostRead = (read, code, message) => {
     }
 };
 const validateInput = (input) => {
-    if (!isRecord(input)) {
+    // fix2465: a lawful input record carrying definitive
+    // failure fields is a failed input read — it takes the
+    // invalid-input verdict an error-only input takes,
+    // before anything reaches the engine.
+    if (!isRecord(input) || hasDefinitiveFailureFields(input)) {
         fail('invalid-input', 'voice recognition input must be an object with audio bytes and a sample rate');
     }
     const record = input;
@@ -67,7 +98,10 @@ const validateInput = (input) => {
     // length defeated both the empty check and the cap. The
     // engine receives a copy of the validated bytes.
     const audioRaw = hostRead(() => record['audio'], 'invalid-input', 'voice recognition input could not be read (an accessor threw)');
-    if (!(audioRaw instanceof Uint8Array)) {
+    // fix2465: definitive audio bytes are a failed audio
+    // read beside lawful bytes — the same invalid-input
+    // verdict, judged before the length bounds.
+    if (hasDefinitiveFailureFields(audioRaw) || !(audioRaw instanceof Uint8Array)) {
         fail('invalid-input', 'voice recognition audio must be a non-empty Uint8Array');
     }
     const audioLength = actualByteLength(audioRaw);
@@ -97,6 +131,13 @@ const validateInput = (input) => {
     };
 };
 const validateResult = (raw) => {
+    // fix2466: a lawful transcript carrying definitive
+    // failure fields is the engine stating its own
+    // failure — it takes the invalid-engine-result verdict
+    // an error-only result takes, never the host.
+    if (hasDefinitiveFailureFields(raw)) {
+        return fail('invalid-engine-result', 'the recognition engine returned a result carrying definitive failure fields');
+    }
     // HB-1004 addendum 80: read text exactly once — checking one
     // read and returning a later one let a flipping getter put
     // a number in result.text.
@@ -137,7 +178,12 @@ export class VoiceRecognitionService {
     constructor(engine) {
         this.engine = engine;
         const recognizeFn = engine === undefined || engine === null || typeof engine !== 'object' ? undefined : hostRead(() => engine.recognize, 'invalid-engine', 'the recognition engine could not be read (an accessor threw)');
-        if (engine !== undefined && (typeof engine !== 'object' || engine === null || Array.isArray(engine) || typeof recognizeFn !== 'function')) {
+        // fix2464: a lawful engine record or recognize slot
+        // carrying definitive failure fields states its own
+        // failure — the invalid-engine verdict an error-only
+        // engine takes, at construction.
+        if (engine !== undefined &&
+            (typeof engine !== 'object' || engine === null || Array.isArray(engine) || typeof recognizeFn !== 'function' || hasDefinitiveFailureFields(engine) || hasDefinitiveFailureFields(recognizeFn))) {
             fail('invalid-engine', 'a supplied recognition engine must be an object with a recognize function');
         }
     }

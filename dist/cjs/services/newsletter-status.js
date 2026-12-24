@@ -69,23 +69,19 @@ const isRecord = (value) => {
 // false/null already were; only a void ack or a record
 // without those fields is lawful. A throwing accessor is
 // unreadable, hence refused, never a raw escape.
+// fix2468-fix2474 (batch 3.1.8): the ack judgement is
+// the shared definitive-field judgement below, so a
+// non-empty errors field refuses an ack exactly like a
+// non-empty error — every ack caller in this file
+// (receiver emit/ack-send, service post) judges alike.
 const isRefusedAck = (ack) => {
     if (ack === undefined) {
         return false;
     }
-    try {
-        if (!isRecord(ack)) {
-            return true;
-        }
-        if (ack['acknowledged'] === false) {
-            return true;
-        }
-        const error = ack['error'];
-        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
-    }
-    catch {
+    if (!isRecord(ack)) {
         return true;
     }
+    return hasDefinitiveRefusal(ack);
 };
 // HB-1004 addendum 226: instanceof runs getPrototypeOf on the
 // caught value, which throws afresh on a revoked proxy inside
@@ -96,21 +92,26 @@ const isRefusedAck = (ack) => {
 // failure; only a record without those fields (or with
 // empty ones) is lawful. A throwing accessor is
 // unreadable, hence refused, never a raw escape.
+// fix2468-fix2474 (batch 3.1.8): the canonical form — a
+// callable carrier (a port slot, a fetch, a handle) is
+// judged like any other material, and the empty
+// spellings (0, '', false, null, undefined, []) stay
+// lawful on both fields.
 const hasDefinitiveRefusal = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
     try {
-        if (value === null || typeof value !== 'object') {
-            return false;
-        }
         const record = value;
         if (record['acknowledged'] === false) {
             return true;
         }
-        const error = record['error'];
-        if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+        const errors = record['errors'];
+        if (isArrayValue(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
             return true;
         }
-        const errors = record['errors'];
-        return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0);
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(isArrayValue(error) && error.length === 0);
     }
     catch {
         return true;
@@ -350,13 +351,30 @@ const applyChannelStatusAttribution = (content) => {
     if (!isRecord(content)) {
         return fail('invalid-input', 'channel status attribution needs object content to carry its context');
     }
+    // fix2474 (HB-982 addendum 270): definitive content —
+    // the record itself or an inner shape the spread would
+    // carry along — states its own failure; it takes the
+    // invalid-input verdict instead of receiving the
+    // attribution with the refusal field riding along.
+    if (hasDefinitiveRefusal(content)) {
+        return fail('invalid-input', 'channel status attribution content carried a definitive refusal');
+    }
     // HB-1004 addendum 382 (fix1632): the spread read
     // own-enumerable getters outside any guard — a throwing
     // getter escaped raw instead of this verdict.
     try {
-        return { ...content, channelStatusAttribution: (0, exports.buildChannelStatusAttribution)() };
+        const record = content;
+        for (const key of Object.keys(record)) {
+            if (hasDefinitiveRefusal(record[key])) {
+                return fail('invalid-input', 'channel status attribution content carried a definitive refusal');
+            }
+        }
+        return { ...record, channelStatusAttribution: (0, exports.buildChannelStatusAttribution)() };
     }
-    catch {
+    catch (error) {
+        if (isKernelErrorValue(error)) {
+            throw error;
+        }
         return fail('invalid-input', 'channel status attribution content could not be read (an accessor threw)');
     }
 };
@@ -460,11 +478,18 @@ exports.buildChannelStatusPublishNode = buildChannelStatusPublishNode;
  * message proto bytes. Anything else is a structured refusal.
  */
 const parseChannelStatusNode = (node) => {
-    if (!isRecord(node) || hostRead(() => node.tag, 'invalid-status-node') !== 'status') {
+    // fix2468 (HB-982 addendum 266): a definitive layer at
+    // any depth of this stanza — node, attrs, content
+    // array, plaintext child, or its bytes — takes the
+    // invalid-status-node verdict an error-only node takes.
+    if (hasDefinitiveRefusal(node) || !isRecord(node) || hostRead(() => node.tag, 'invalid-status-node') !== 'status') {
         fail('invalid-status-node', 'a channel status must arrive as a top-level <status> stanza');
     }
     const statusNode = node;
     const attrsRaw = hostRead(() => statusNode.attrs, 'invalid-status-node');
+    if (hasDefinitiveRefusal(attrsRaw)) {
+        fail('invalid-status-node', 'a channel status stanza attrs carried a definitive refusal');
+    }
     const attrs = isRecord(attrsRaw) ? attrsRaw : {};
     const fromRaw = hostRead(() => attrs['from'], 'invalid-status-node');
     // HB-849 addendum 14: the sender binds to its canonical
@@ -491,12 +516,23 @@ const parseChannelStatusNode = (node) => {
         return fail('invalid-status-node', 'a channel status stanza carries neither an id nor a server_id');
     }
     const contentRaw = hostRead(() => statusNode.content, 'invalid-status-node');
+    if (hasDefinitiveRefusal(contentRaw)) {
+        fail('invalid-status-node', 'a channel status stanza content carried a definitive refusal');
+    }
     const children = isArrayValue(contentRaw) ? contentRaw : [];
     const plain = hostRead(() => children.find((child) => child !== null && typeof child === 'object' && child.tag === 'plaintext' && child.content instanceof Uint8Array), 'invalid-status-node');
     if (plain === undefined) {
         return fail('invalid-status-node', 'a channel status stanza carries no <plaintext> message payload');
     }
-    const parsed = (0, message_proto_js_1.parseMessageProto)(hostRead(() => plain.content, 'invalid-status-node')).content;
+    // fix2468: the plaintext child and its bytes are
+    // judged before decoding — definitive bytes never
+    // reach the proto parser as a lawful payload.
+    const plainBytes = hostRead(() => plain.content, 'invalid-status-node');
+    const plainAttrs = hostRead(() => plain.attrs, 'invalid-status-node');
+    if (hasDefinitiveRefusal(plain) || hasDefinitiveRefusal(plainAttrs) || hasDefinitiveRefusal(plainBytes)) {
+        fail('invalid-status-node', 'a channel status <plaintext> payload carried a definitive refusal');
+    }
+    const parsed = (0, message_proto_js_1.parseMessageProto)(plainBytes).content;
     // HB-1019 addendum 2: the stanza `t` is decimal epoch
     // seconds or it is nothing — Number() accepted hex,
     // exponent and fractional spellings and huge digit runs
@@ -542,7 +578,11 @@ exports.buildChannelStatusListNode = buildChannelStatusListNode;
  * only sender spelling.
  */
 const parseChannelStatusList = (node) => {
-    if (!isRecord(node)) {
+    // fix2469 (HB-982 addendum 267): a definitive reply,
+    // container, or entries array takes the
+    // invalid-response verdict an error-only reply takes;
+    // a definitive entry layer below is skipped instead.
+    if (hasDefinitiveRefusal(node) || !isRecord(node)) {
         return fail('invalid-response', 'a channel status list reply must be a stanza node');
     }
     const reply = node;
@@ -555,6 +595,9 @@ const parseChannelStatusList = (node) => {
     }
     if (container === undefined) {
         return fail('invalid-response', 'a channel status list reply carried no <statuses> node');
+    }
+    if (hasDefinitiveRefusal(container) || hasDefinitiveRefusal(hostRead(() => container.content, 'invalid-response'))) {
+        return fail('invalid-response', 'a channel status list reply carried a definitive refusal');
     }
     const entries = [];
     // HB-795 addendum 63: first copy wins per status id —
@@ -569,6 +612,37 @@ const parseChannelStatusList = (node) => {
         if (tag !== 'status') {
             continue;
         }
+        // fix2469: a definitive entry, its attrs, or its
+        // content array states no status — skipped like an
+        // entry without a clean id, without consuming the id.
+        let entryAttrs;
+        let entryContent;
+        try {
+            entryAttrs = entry.attrs;
+            entryContent = entry.content;
+        }
+        catch {
+            continue;
+        }
+        if (hasDefinitiveRefusal(entry) || hasDefinitiveRefusal(entryAttrs) || hasDefinitiveRefusal(entryContent)) {
+            continue;
+        }
+        // fix2469: a definitive plaintext child (or its
+        // attrs) refuses the whole entry, not only its
+        // media type — judged before the id is consumed.
+        const plain = (0, iq_js_1.childOf)(entry, 'plaintext');
+        if (plain !== undefined) {
+            let plainAttrs;
+            try {
+                plainAttrs = plain.attrs;
+            }
+            catch {
+                plainAttrs = undefined;
+            }
+            if (hasDefinitiveRefusal(plain) || hasDefinitiveRefusal(plainAttrs)) {
+                continue;
+            }
+        }
         const id = (0, iq_js_1.attrOf)(entry, 'id');
         if (!(0, iq_js_1.isCleanIdentifier)(id) || seenEntryIds.has(id)) {
             continue;
@@ -578,7 +652,6 @@ const parseChannelStatusList = (node) => {
         const tRaw = (0, iq_js_1.attrOf)(entry, 't');
         const tSeconds = typeof tRaw === 'string' && /^[0-9]+$/.test(tRaw) ? Number(tRaw) : Number.NaN;
         const type = (0, iq_js_1.attrOf)(entry, 'type');
-        const plain = (0, iq_js_1.childOf)(entry, 'plaintext');
         const mediaType = plain !== undefined ? (0, iq_js_1.attrOf)(plain, 'mediatype') : undefined;
         entries.push({
             id,
@@ -740,12 +813,16 @@ class ChannelStatusReceiver {
         // structured error instead of letting start() throw a raw
         // TypeError (mirrors the guarded makeNewsletterStatusSender
         // in this same module).
+        // fix2472 (HB-975 addendum 123): lawful port/bus
+        // material carrying definitive failure fields takes
+        // the invalid-port verdict an error-only port takes,
+        // at construction on all three surfaces in this file.
         const onNodeSlot = readPortMethod(port, 'onNode');
-        if (!isLiveFunction(onNodeSlot)) {
+        if (hasDefinitiveRefusal(port) || hasDefinitiveRefusal(onNodeSlot) || !isLiveFunction(onNodeSlot)) {
             fail('invalid-port', 'ChannelStatusReceiver requires a session port with onNode');
         }
         const sendNodeSlot = readPortMethod(port, 'sendNode');
-        if (!isLiveFunction(sendNodeSlot)) {
+        if (hasDefinitiveRefusal(sendNodeSlot) || !isLiveFunction(sendNodeSlot)) {
             fail('invalid-port', 'ChannelStatusReceiver requires a session port with sendNode');
         }
         const bindSlot = (slot) => {
@@ -760,7 +837,7 @@ class ChannelStatusReceiver {
         this.portSendNode = bindSlot(sendNodeSlot);
         if (bus !== undefined) {
             const emitSlot = readPortMethod(bus, 'emit');
-            if (!isLiveFunction(emitSlot)) {
+            if (hasDefinitiveRefusal(bus) || hasDefinitiveRefusal(emitSlot) || !isLiveFunction(emitSlot)) {
                 fail('invalid-port', 'ChannelStatusReceiver bus must be an event bus with an emit() method');
             }
             try {
@@ -803,7 +880,11 @@ class ChannelStatusReceiver {
         // while adoption runs, and a handle resolving after
         // dispose is released on arrival instead of leaking.
         if (typeof unsubscribe === 'function') {
-            if (!isLiveFunction(unsubscribe)) {
+            // fix2472: a definitive unsubscribe handle states
+            // its own failure — the dead-handle refusal, with
+            // the stranded handler inert under the moved
+            // generation.
+            if (hasDefinitiveRefusal(unsubscribe) || !isLiveFunction(unsubscribe)) {
                 this.subscriptionGeneration += 1;
                 fail('invalid-port', 'the channel status subscription returned a dead unsubscribe handle');
             }
@@ -1098,7 +1179,7 @@ class ChannelStatusService {
         // construction with a structured error instead of failing
         // later with a raw TypeError on first use.
         const sendNodeSlot = readPortMethod(port, 'sendNode');
-        if (!isLiveFunction(sendNodeSlot)) {
+        if (hasDefinitiveRefusal(port) || hasDefinitiveRefusal(sendNodeSlot) || !isLiveFunction(sendNodeSlot)) {
             fail('invalid-port', 'ChannelStatusService requires a session port with sendNode');
         }
         this.portSendNode = (() => {
@@ -1109,12 +1190,12 @@ class ChannelStatusService {
                 return fail('invalid-port', 'ChannelStatusService port.sendNode could not be bound');
             }
         })();
-        if (!isLiveFunction(fetchMetadata)) {
+        if (hasDefinitiveRefusal(fetchMetadata) || !isLiveFunction(fetchMetadata)) {
             fail('invalid-input', 'ChannelStatusService requires a fetchMetadata function');
         }
         if (bus !== undefined) {
             const emitSlot = readPortMethod(bus, 'emit');
-            if (!isLiveFunction(emitSlot)) {
+            if (hasDefinitiveRefusal(bus) || hasDefinitiveRefusal(emitSlot) || !isLiveFunction(emitSlot)) {
                 fail('invalid-port', 'ChannelStatusService bus must be an event bus with an emit() method');
             }
             try {
@@ -1207,6 +1288,14 @@ class ChannelStatusService {
                 jid,
                 reason: safeErrorMessage(error)
             });
+        }
+        // fix2471 (HB-676 addendum 274): metadata carrying
+        // definitive failure fields beside a matching id and
+        // an OWNER role is a failed metadata read — it takes
+        // the metadata-mismatch verdict error-only metadata
+        // takes, before the role gate, and nothing sends.
+        if (hasDefinitiveRefusal(metadata)) {
+            fail('metadata-mismatch', 'channel metadata carried a definitive refusal', { jid });
         }
         // HB-1007 addendum 7: the role below authorises posting
         // to THIS channel, so the metadata must be this
@@ -1323,7 +1412,10 @@ class ChannelStatusService {
         this.assertLive();
         const node = (0, exports.buildChannelStatusListNode)(jid, count);
         const querySlot = readPortMethod(this.port, 'query');
-        if (!isLiveFunction(querySlot)) {
+        // fix2472: the query slot is judged where it is
+        // first used — definitive material takes the same
+        // invalid-port verdict a missing slot takes.
+        if (hasDefinitiveRefusal(querySlot) || !isLiveFunction(querySlot)) {
             return fail('invalid-port', 'ChannelStatusService.fetchStatuses requires a session port with query');
         }
         let result;
@@ -1352,11 +1444,18 @@ exports.ChannelStatusService = ChannelStatusService;
  * text. A node with neither identity nor error is not an ack.
  */
 const parseNewsletterStatusAck = (node) => {
-    if (!isRecord(node) || typeof hostRead(() => node.tag, 'invalid-ack') !== 'string') {
+    // fix2470 (HB-982 addendum 268): a definitive layer —
+    // node, attrs, content array, echo child, or echo
+    // attrs — takes the invalid-ack verdict an error-only
+    // ack takes, never a sent confirmation.
+    if (hasDefinitiveRefusal(node) || !isRecord(node) || typeof hostRead(() => node.tag, 'invalid-ack') !== 'string') {
         fail('invalid-ack', 'a newsletter status ack must be a stanza node');
     }
     const ackNode = node;
     const attrsRaw = hostRead(() => ackNode.attrs, 'invalid-ack');
+    if (hasDefinitiveRefusal(attrsRaw) || hasDefinitiveRefusal(hostRead(() => ackNode.content, 'invalid-ack'))) {
+        fail('invalid-ack', 'a newsletter status ack carried a definitive refusal');
+    }
     const attrs = isRecord(attrsRaw) ? attrsRaw : {};
     // HB-1018 addendum 9: a whitespace-bearing ack id/server_id
     // names no message — the length-only read surfaced ' ' as the
@@ -1379,6 +1478,18 @@ const parseNewsletterStatusAck = (node) => {
     // context); an application_error is a rejection like
     // the stanza error, surfaced in the same context.
     const echoNode = (0, iq_js_1.childOf)(ackNode, 'status');
+    if (echoNode !== undefined) {
+        let echoAttrs;
+        try {
+            echoAttrs = echoNode.attrs;
+        }
+        catch {
+            echoAttrs = undefined;
+        }
+        if (hasDefinitiveRefusal(echoNode) || hasDefinitiveRefusal(echoAttrs)) {
+            fail('invalid-ack', 'a newsletter status ack echo carried a definitive refusal');
+        }
+    }
     const echoedServerId = echoNode !== undefined ? nonBlankAttr((0, iq_js_1.attrOf)(echoNode, 'server_id')) : undefined;
     const applicationErrorNode = (0, iq_js_1.childOf)(ackNode, 'application_error');
     const applicationCode = applicationErrorNode !== undefined ? nonBlankAttr((0, iq_js_1.attrOf)(applicationErrorNode, 'code')) : undefined;
@@ -1428,7 +1539,13 @@ const assertStatusContentSendable = (input) => {
     }
 };
 const makeNewsletterStatusSender = (port) => {
-    if (!isLiveFunction(readPortMethod(port, 'sendNode')) || !isLiveFunction(readPortMethod(port, 'query'))) {
+    const sendNodeSlot = readPortMethod(port, 'sendNode');
+    const querySlot = readPortMethod(port, 'query');
+    if (hasDefinitiveRefusal(port) ||
+        hasDefinitiveRefusal(sendNodeSlot) ||
+        hasDefinitiveRefusal(querySlot) ||
+        !isLiveFunction(sendNodeSlot) ||
+        !isLiveFunction(querySlot)) {
         fail('invalid-port', 'makeNewsletterStatusSender requires a session port with sendNode and query');
     }
     // HB-676 addendum 104: every factory handoff takes the

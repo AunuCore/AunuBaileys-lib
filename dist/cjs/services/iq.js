@@ -56,6 +56,39 @@ const isKernelErrorValue = (value) => {
     }
 };
 /**
+ * Whether a value carries the definitive failure fields —
+ * acknowledged false, or a non-empty error/errors field —
+ * beside whatever material it also carries. The same field
+ * judgement the messages service applies to its host
+ * answers; an empty error spelling (undefined/null/false/
+ * 0/''/[]) states nothing, and a throwing accessor is a
+ * failure verdict, never a raw throw out of the predicate.
+ * fix2167 judged the iq result node with it; fix2506–2508
+ * and fix2533 extend the same judgement to the port, the
+ * request layers, the answer's content carrier and mex
+ * result layers, and the answer Promise itself.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
+/**
  * The server address most iq namespaces are addressed to.
  * HB-1035 addendum 32, correcting addendum 14: the canonical
  * spelling is the bare domain 's.whatsapp.net', which the
@@ -129,6 +162,13 @@ function* iterateChildren(node) {
         return;
     }
     if (!isArrayValue(content)) {
+        return;
+    }
+    // fix2508: a content array carrying a definitive
+    // refusal field is a refused container — it yields no
+    // children, like an absent one, instead of handing its
+    // entries to the parser as authoritative.
+    if (hasDefinitiveFailureFields(content)) {
         return;
     }
     let iterator;
@@ -247,6 +287,11 @@ const textOf = (node) => {
     if (!node) {
         return undefined;
     }
+    // fix2508: a node carrying a definitive refusal field
+    // states no text payload, like an absent one.
+    if (hasDefinitiveFailureFields(node)) {
+        return undefined;
+    }
     // HB-1004 addendum 60: snapshot content once — re-reading it per
     // branch let a flipping getter change the answer's type mid-check.
     // HB-1004 addendum 143: a throwing content getter reads as no
@@ -260,6 +305,11 @@ const textOf = (node) => {
     }
     if (typeof content === 'string') {
         return content;
+    }
+    // fix2508: bytes (or an array) carrying a definitive
+    // refusal field state no text payload either.
+    if (hasDefinitiveFailureFields(content)) {
+        return undefined;
     }
     // HB-1004 addendum 204: the instanceof/decode pair sat
     // outside any guard — a proxy-wrapped or revoked view
@@ -481,30 +531,6 @@ const assertIqOk = (node, operation) => {
     }
 };
 exports.assertIqOk = assertIqOk;
-/**
- * Whether a host answer carries the definitive failure
- * fields — acknowledged false, or a non-empty error —
- * beside whatever material it also carries. The same field
- * judgement the messages service applies to its host
- * answers; a throwing accessor is a failure verdict, never
- * a raw throw out of the predicate.
- */
-const hasDefinitiveFailureFields = (value) => {
-    if (value === null || typeof value !== 'object') {
-        return false;
-    }
-    try {
-        const record = value;
-        if (record.acknowledged === false) {
-            return true;
-        }
-        const error = record.error;
-        return error !== undefined && error !== null && error !== '' && error !== false;
-    }
-    catch {
-        return true;
-    }
-};
 /** A response that is missing or not an iq stanza is a structured failure. */
 const requireIqResult = (node, operation) => {
     // HB-1004 addendum 187: a throwing tag getter escaped raw
@@ -528,6 +554,23 @@ const requireIqResult = (node, operation) => {
     // inherits the verdict instead of re-deriving it.
     if (hasDefinitiveFailureFields(node)) {
         throw new errors_js_1.KernelError('iq/invalid-response', `${operation} received an iq result its port marked failed`, { operation });
+    }
+    // fix2508: the judgement stopped at the top node — a
+    // lawful answer whose content carrier (the children
+    // array or the bytes body) carried the definitive
+    // fields was still accepted as a result. The carrier
+    // takes the same verdict; the children themselves stay
+    // the domain parser's call, so a lawful candidate
+    // behind a refused one still wins there.
+    let content;
+    try {
+        content = node.content;
+    }
+    catch {
+        content = undefined;
+    }
+    if (hasDefinitiveFailureFields(content)) {
+        throw new errors_js_1.KernelError('iq/invalid-response', `${operation} received an iq result whose content its port marked failed`, { operation });
     }
     (0, exports.assertIqOk)(node, operation);
     return node;
@@ -560,6 +603,13 @@ class IqClient {
         if (typeof port !== 'object' || port === null || isArrayValue(port) || !isLiveValue(port)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'IqClient requires a session port', {});
         }
+        // fix2506: only liveness was judged — a lawful port
+        // record carrying a definitive refusal field was
+        // accepted and bound. It takes the same verdict an
+        // error-only port takes.
+        if (hasDefinitiveFailureFields(port)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'IqClient port carried a definitive refusal field', {});
+        }
         let querySlot;
         try {
             querySlot = port.query;
@@ -569,6 +619,11 @@ class IqClient {
         }
         if (typeof querySlot !== 'function' || !isLiveValue(querySlot)) {
             throw new errors_js_1.KernelError('service/invalid-request', 'IqClient port.query must be a function', {});
+        }
+        // fix2506: the query slot takes the same definitive
+        // judgement as the port record carrying it.
+        if (hasDefinitiveFailureFields(querySlot)) {
+            throw new errors_js_1.KernelError('service/invalid-request', 'IqClient port.query carried a definitive refusal field', {});
         }
         try {
             this.queryPort = querySlot.bind(port);
@@ -599,6 +654,17 @@ class IqClient {
             }
             throw new errors_js_1.KernelError('iq/query-failed', 'the session port threw when an iq query was sent', {});
         }
+        // fix2533/fix2534: the answer node was judged, the
+        // Promise carrying it was not — a lawful metadata
+        // node inside a Promise carrying a definitive
+        // refusal field was accepted, cached and emitted.
+        // The Promise takes the slot's invalid-response
+        // verdict before adoption; it is settled first so
+        // its rejection cannot orphan.
+        if (hasDefinitiveFailureFields(result)) {
+            (0, thenable_js_1.settleThenable)(result);
+            throw new errors_js_1.KernelError('iq/invalid-response', 'the session port answer carried a definitive refusal field', {});
+        }
         return (0, thenable_js_1.adoptThenable)(result);
     }
     /** Build one iq stanza, send it through the port, and validate the reply. */
@@ -615,6 +681,13 @@ class IqClient {
         };
         if (typeof request !== 'object' || request === null || isArrayValue(request) || !isLiveValue(request)) {
             invalid('queryIq requires a request object');
+        }
+        // fix2507: a lawful request record carrying a
+        // definitive refusal field was still sent and
+        // answered. It takes the same verdict an error-only
+        // request takes, before any stanza is built.
+        if (hasDefinitiveFailureFields(request)) {
+            invalid('queryIq request carried a definitive refusal field');
         }
         const readField = (read) => {
             try {
@@ -655,6 +728,16 @@ class IqClient {
             if (typeof tag !== 'string' || tag.length === 0) {
                 invalid('queryIq children must carry a non-empty string tag');
             }
+            // fix2507: the child node and its content
+            // carrier take the same definitive judgement
+            // as the request record carrying them.
+            if (hasDefinitiveFailureFields(child)) {
+                invalid('queryIq child carried a definitive refusal field');
+            }
+            const childContent = readField(() => child.content);
+            if (hasDefinitiveFailureFields(childContent)) {
+                invalid('queryIq child content carried a definitive refusal field');
+            }
             return child;
         };
         const content = [];
@@ -663,6 +746,11 @@ class IqClient {
         if (children !== undefined) {
             if (!isArrayValue(children)) {
                 invalid('queryIq children must be an array when present');
+            }
+            // fix2507: the children array itself takes the
+            // same definitive judgement as its entries.
+            if (hasDefinitiveFailureFields(children)) {
+                invalid('queryIq children carried a definitive refusal field');
             }
             try {
                 let examined = 0;
@@ -777,6 +865,23 @@ class IqClient {
         });
         (0, exports.requireIqResult)(result, 'w:mex');
         const resultChild = (0, exports.childOf)(result, 'result');
+        // fix2508: a lawful mex answer whose result child or
+        // its content carrier (the bytes body) carried a
+        // definitive refusal field still yielded its
+        // payload. Both layers take the invalid-response
+        // verdict the answer node itself takes.
+        if (resultChild !== undefined) {
+            let childContent;
+            try {
+                childContent = resultChild.content;
+            }
+            catch {
+                childContent = undefined;
+            }
+            if (hasDefinitiveFailureFields(resultChild) || hasDefinitiveFailureFields(childContent)) {
+                throw new errors_js_1.KernelError('iq/invalid-response', 'mex response result carried a definitive refusal field', { dataPath });
+            }
+        }
         const raw = (0, exports.textOf)(resultChild);
         if (raw === undefined || raw.length === 0) {
             throw new errors_js_1.KernelError('service/invalid-response', 'mex response carried no result body', { dataPath });

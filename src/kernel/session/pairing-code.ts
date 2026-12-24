@@ -744,11 +744,21 @@ const findDescendants = (node: BinaryNode | undefined, tag: string, snapshots?: 
 		}
 
 		visited.add(current.node)
+		// fix2447 (HB-1032 addendum 6): a definitive node is
+		// not descended into and never matches, and a
+		// definitive content array falls with its children —
+		// a declared-failed notification must not spend the
+		// companion-finish budget.
+		if (hasDefinitiveFields(current.node)) {
+			continue
+		}
+
 		if (snapshotNode(current.node, snapshots).tag === tag) {
 			matches.push(current.node)
 		}
 
-		const children = childEntriesOf(current.node, snapshots)
+		const content = snapshotNode(current.node, snapshots).content
+		const children = isArrayValue(content) && hasDefinitiveFields(content) ? [] : childEntriesOf(current.node, snapshots)
 		for (let index = children.length - 1; index >= 0; index -= 1) {
 			const entry = children[index]
 			if (isChildNode(entry, snapshots)) {
@@ -769,13 +779,27 @@ const bytesOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots): Buffe
 	// ref bytes carrying a definitive refusal field is a
 	// fallen candidate, not a usable ref — the nested walk
 	// takes the judgement fix2170 gave the top-level answer.
-	if (isDefinitiveRefusalRecord(node)) {
+	// fix2447 (HB-1032 addendum 6): the judgement is the
+	// full definitive-fields one (errors included), and the
+	// node's attrs record takes it too.
+	if (hasDefinitiveFields(node)) {
+		return undefined
+	}
+
+	let nodeAttrs: unknown
+	try {
+		nodeAttrs = node.attrs
+	} catch {
+		nodeAttrs = undefined
+	}
+
+	if (hasDefinitiveFields(nodeAttrs)) {
 		return undefined
 	}
 
 	const content = snapshotNode(node, snapshots).content
 	if (isByteArray(content)) {
-		return isDefinitiveRefusalRecord(content) ? undefined : refToBuffer(content)
+		return hasDefinitiveFields(content) ? undefined : refToBuffer(content)
 	}
 
 	if (typeof content === 'string' && content.length > 0) {
@@ -821,7 +845,7 @@ export const extractPairingReference = (node: BinaryNode | undefined): Buffer | 
 	// and a definitive node is not descended into at all.
 	const judgedChildrenOf = (candidate: BinaryNode): unknown[] => {
 		const content = snapshotNode(candidate, snapshots).content
-		if (isArrayValue(content) && isDefinitiveRefusalRecord(content)) {
+		if (isArrayValue(content) && hasDefinitiveFields(content)) {
 			return []
 		}
 
@@ -836,7 +860,7 @@ export const extractPairingReference = (node: BinaryNode | undefined): Buffer | 
 		}
 
 		visited.add(current.node)
-		if (isDefinitiveRefusalRecord(current.node)) {
+		if (hasDefinitiveFields(current.node)) {
 			continue
 		}
 
@@ -943,6 +967,16 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 		return undefined
 	}
 
+	// fix2442 (HB-1015 addendum 143): a lawful stanza (or a
+	// plain attrs record) carrying a definitive refusal
+	// field is a failed read, not a classifiable server
+	// error — the content/child/attrs layers below take
+	// the same judgement, so no layer of a declared-failed
+	// NACK still classifies rate-limited.
+	if (hasDefinitiveFields(input)) {
+		return undefined
+	}
+
 	// A thrown Error is not an attrs record: only stanza attrs it
 	// explicitly carries count — its own `code` property is a library
 	// error code, never a stanza code, and must not be reclassified.
@@ -954,7 +988,9 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 			return undefined
 		}
 
-		return carried && typeof carried === 'object' ? snapshot(carried as Record<string, unknown>) : undefined
+		return carried && typeof carried === 'object' && !hasDefinitiveFields(carried)
+			? snapshot(carried as Record<string, unknown>)
+			: undefined
 	}
 
 	const candidate = input as BinaryNode & { attrs?: Record<string, string> }
@@ -975,8 +1011,10 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 		// to shadow a coded one behind it and the stanza
 		// classified as no error at all.
 		const snapshots: NodeSnapshots = new WeakMap()
-		for (const entry of childEntriesOf(candidate, snapshots)) {
-			if (!isChildNode(entry, snapshots) || snapshotNode(entry, snapshots).tag !== 'error') {
+		const content = snapshotNode(candidate, snapshots).content
+		const children = isArrayValue(content) && hasDefinitiveFields(content) ? [] : childEntriesOf(candidate, snapshots)
+		for (const entry of children) {
+			if (!isChildNode(entry, snapshots) || snapshotNode(entry, snapshots).tag !== 'error' || hasDefinitiveFields(entry)) {
 				continue
 			}
 
@@ -987,7 +1025,7 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 				childAttrs = undefined
 			}
 
-			if (childAttrs && typeof childAttrs === 'object') {
+			if (childAttrs && typeof childAttrs === 'object' && !hasDefinitiveFields(childAttrs)) {
 				const childSnapshot = snapshot(childAttrs as Record<string, unknown>)
 				const usable = (value: string | undefined): boolean => value !== undefined && value.trim().length > 0
 				if (usable(childSnapshot['code']) || usable(childSnapshot['text'])) {
@@ -1003,7 +1041,9 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 			return undefined
 		}
 
-		return ownAttrs && typeof ownAttrs === 'object' ? snapshot(ownAttrs as Record<string, unknown>) : undefined
+		return ownAttrs && typeof ownAttrs === 'object' && !hasDefinitiveFields(ownAttrs)
+			? snapshot(ownAttrs as Record<string, unknown>)
+			: undefined
 	}
 
 	let attrs: unknown
@@ -1014,7 +1054,7 @@ const attrsOfErrorSource = (input: unknown): Record<string, string> | undefined 
 	}
 
 	if (attrs && typeof attrs === 'object') {
-		return snapshot(attrs as Record<string, unknown>)
+		return hasDefinitiveFields(attrs) ? undefined : snapshot(attrs as Record<string, unknown>)
 	}
 
 	// A plain attrs record (the classifier's documented input shape):
@@ -1480,7 +1520,19 @@ export class PairingCodeManager {
 	}
 
 	private hostIsRegistered(): boolean {
-		return this.callHostSync(() => this.host.isRegistered(), 'isRegistered') === true
+		const answer: unknown = this.callHostSync(() => this.host.isRegistered(), 'isRegistered')
+		// fix2512 (HB-945 addendum 8): a record answer
+		// carrying a definitive refusal field is a failed
+		// read, not a not-registered verdict — it used to
+		// fall through the === true check and a pairing
+		// code issued over it.
+		if (hasDefinitiveFields(answer)) {
+			throw new SessionError('pairing-host-failed', 'the pairing creds host answered "isRegistered" with a definitive refusal record', {
+				operation: 'isRegistered'
+			})
+		}
+
+		return answer === true
 	}
 
 	private hostGetCreds(): Credentials | undefined {
@@ -2416,6 +2468,16 @@ export class PairingCodeManager {
 			return false
 		}
 
+		// fix2447 (HB-1032 addendum 6): a notification
+		// carrying a definitive refusal field — on the node
+		// or its attrs record here, on the link node, either
+		// content array, or the ref child in the walks
+		// below — is a failed read, not a primary_hello: it
+		// answers false before any finish attempt is counted.
+		if (hasDefinitiveFields(node)) {
+			return false
+		}
+
 		// HB-1032 addendum 1: primary_hello is a server stage
 		// of the pairing — only the server itself (an absent
 		// `from`, or the bare server address in either
@@ -2429,6 +2491,10 @@ export class PairingCodeManager {
 		// peer stanza instead of escaping raw.
 		let from: unknown
 		try {
+			if (hasDefinitiveFields(node.attrs)) {
+				return false
+			}
+
 			from = node.attrs?.['from']
 		} catch {
 			return false
@@ -2463,6 +2529,10 @@ export class PairingCodeManager {
 		for (const candidate of findDescendants(node, 'link_code_companion_reg')) {
 			let stage: unknown
 			try {
+				if (hasDefinitiveFields(candidate.attrs)) {
+					continue
+				}
+
 				stage = candidate.attrs?.['stage']
 			} catch {
 				continue

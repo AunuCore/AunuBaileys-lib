@@ -745,6 +745,32 @@ class VersionStoreImpl {
      * as an orphan rejection.
      */
     async settlePort(pending) {
+        // fix2480 (HB-872 addendum 13): a lawful port answer
+        // Promise carrying a definitive field on the Promise
+        // object itself declared that call failed beside its
+        // lawful settlement — it adopted and persisted the
+        // new version as the monotonic floor. Only a thenable
+        // carrier judges here: a plain answer is the resolved
+        // value itself and keeps its downstream verdict. The
+        // refusal throws the version-invalid verdict an
+        // error-only fetch answer takes; the read path reads
+        // it as nothing stored and the write paths as a
+        // failed best-effort write, exactly like a rejection.
+        // The adopted settlement keeps handlers, so a late
+        // rejection never orphans.
+        if (hasDefinitiveRefusalFields(pending)) {
+            let thenable = false;
+            try {
+                thenable = typeof pending.then === 'function';
+            }
+            catch {
+                thenable = true;
+            }
+            if (thenable) {
+                void (0, thenable_js_1.adoptThenable)(pending).then(() => undefined, () => undefined);
+                fail('version-invalid', 'a version store port answer carried a definitive refusal record');
+            }
+        }
         let timer;
         try {
             return await Promise.race([

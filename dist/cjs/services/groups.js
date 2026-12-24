@@ -1520,10 +1520,28 @@ const firstUsableFieldChild = (node, tag, budget, judge) => {
         if (budget.remaining < 0) {
             break;
         }
-        if (entry.tag === tag) {
-            const usable = judge(entry.node);
-            if (usable !== undefined) {
-                return usable;
+        // fix2458 (HB-795 addendum 163): an inner candidate
+        // (description body, encryption key child, or the
+        // bytes it carries) with a definitive refusal
+        // beside its lawful material states nothing — it
+        // skips like an unrecorded candidate, so a lawful
+        // candidate behind it can still win.
+        if (entry.tag === tag && !hasDefinitiveFields(entry.node)) {
+            // HB-1004 addendum 105: pin the content once — the
+            // definitive judgement and the judge must read the
+            // same bytes, never two getter answers.
+            let content;
+            try {
+                content = entry.node?.content;
+            }
+            catch {
+                content = undefined;
+            }
+            if (!hasDefinitiveFields(content)) {
+                const usable = judge({ ...entry.node, content });
+                if (usable !== undefined) {
+                    return usable;
+                }
             }
         }
     }
@@ -1743,6 +1761,18 @@ examinedBudget) => {
             }
         }
         if (tag !== 'participant') {
+            // fix2458 (HB-795 addendum 163): a field child
+            // (description, member_add_mode,
+            // membership_approval_mode, ephemeral,
+            // linked_parent, encryption_keys, a presence
+            // tag) carrying a definitive refusal beside
+            // its lawful setting states nothing — it skips
+            // like an unrecorded child, so it neither
+            // settles the field nor shadows a lawful
+            // candidate behind it.
+            if (nodeOrContentHasDefinitiveFields(entry)) {
+                continue;
+            }
             seenTags.add(tag);
             if (tag === 'description') {
                 const candidateId = nonBlankId((0, iq_js_1.attrOf)(entry, 'id'));
@@ -1793,6 +1823,15 @@ examinedBudget) => {
                             break;
                         }
                         if (joinTag !== 'group_join') {
+                            continue;
+                        }
+                        // fix2458: a group_join carrying a
+                        // definitive refusal beside its state
+                        // states no state — it skips like an
+                        // unrecorded inner node, leaving the
+                        // outer child's presence reading and
+                        // any lawful state behind it.
+                        if (nodeOrContentHasDefinitiveFields(joinNode)) {
                             continue;
                         }
                         const stateAttr = rawStringAttr(joinNode, 'state');
@@ -3032,6 +3071,14 @@ class GroupsService {
                 if (generation !== this.cacheSubscriptionGeneration || this.disposedFlag) {
                     return;
                 }
+                // fix2462 (HB-795 addendum 165): a payload
+                // carrying a definitive refusal beside its
+                // lawful updates stated its change did not
+                // land — it merges nothing, like an
+                // unreadable payload.
+                if (hasDefinitiveFields(payload)) {
+                    return;
+                }
                 // HB-1004 addendum 143: one update whose getters
                 // throw must not abort the merge of the updates
                 // behind it (or throw back into the emitter).
@@ -3047,6 +3094,12 @@ class GroupsService {
                 // revoked groups proxy threw raw out of
                 // the listener instead of merging nothing.
                 if (!isArrayValue(groups)) {
+                    return;
+                }
+                // fix2462: the groups array itself can carry
+                // the refusal the payload record does not —
+                // both levels judge before any entry merges.
+                if (hasDefinitiveFields(groups)) {
                     return;
                 }
                 // HB-1004 addendum 204: the for-of walked
@@ -3129,6 +3182,14 @@ class GroupsService {
             // back on the throw path too, then rethrow.
             const handler = (payload) => {
                 if (generation !== this.cacheSubscriptionGeneration || this.disposedFlag) {
+                    return;
+                }
+                // fix2463 (HB-795 addendum 166): a payload
+                // carrying a definitive refusal beside its
+                // lawful group id stated its roster change
+                // did not land — it evicts nothing, like an
+                // unreadable payload.
+                if (hasDefinitiveFields(payload)) {
                     return;
                 }
                 // HB-1004 add. 44: snapshot the id once — a getter that
@@ -3465,6 +3526,14 @@ class GroupsService {
         // the bus listener; an unreadable update merges
         // nothing.
         if (!isRecordValue(update)) {
+            return;
+        }
+        // fix2462 (HB-795 addendum 165): an update entry
+        // carrying a definitive refusal beside its lawful
+        // fields stated its change did not land — it
+        // merges nothing and leaves the cache generation
+        // untouched, like an unreadable update.
+        if (hasDefinitiveFields(update)) {
             return;
         }
         const record = update;

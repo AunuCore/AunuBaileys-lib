@@ -1640,14 +1640,34 @@ const hasTransportShape = (value: unknown): value is Transport => {
 	// probe beside the typeof verdict, exactly as the
 	// handler verdicts in this tree do.
 	try {
+		// fix2505 (HB-676 addendum 276): a method carrying a
+		// definitive failure field is a method stated failed —
+		// registering handlers over it ran a session on a
+		// transport its own surface had refused. Each slot is
+		// read once and takes the liveness + definitive
+		// judgement together.
+		const connect = candidate.connect
+		const send = candidate.send
+		const close = candidate.close
+		const dispose = candidate.dispose
+		const onData = candidate.onData
+		const onClose = candidate.onClose
+		const onError = candidate.onError
 		return (
-			isLiveFunction(candidate.connect) &&
-			isLiveFunction(candidate.send) &&
-			isLiveFunction(candidate.close) &&
-			isLiveFunction(candidate.dispose) &&
-			isLiveFunction(candidate.onData) &&
-			isLiveFunction(candidate.onClose) &&
-			isLiveFunction(candidate.onError)
+			isLiveFunction(connect) &&
+			!hasDefinitiveFields(connect) &&
+			isLiveFunction(send) &&
+			!hasDefinitiveFields(send) &&
+			isLiveFunction(close) &&
+			!hasDefinitiveFields(close) &&
+			isLiveFunction(dispose) &&
+			!hasDefinitiveFields(dispose) &&
+			isLiveFunction(onData) &&
+			!hasDefinitiveFields(onData) &&
+			isLiveFunction(onClose) &&
+			!hasDefinitiveFields(onClose) &&
+			isLiveFunction(onError) &&
+			!hasDefinitiveFields(onError)
 		)
 	} catch {
 		return false
@@ -2652,9 +2672,11 @@ class ClientFacade implements Client, SessionPort {
 				!isLiveFunction(save) ||
 				hasDefinitiveFields(save) ||
 				(clear !== undefined && (!isLiveFunction(clear) || hasDefinitiveFields(clear))) ||
-				(loadPairingWindow !== undefined && !isLiveFunction(loadPairingWindow)) ||
-				(savePairingWindow !== undefined && !isLiveFunction(savePairingWindow)) ||
-				(clearPairingWindow !== undefined && !isLiveFunction(clearPairingWindow))
+				// fix2443 same-class: the pairing-window methods
+				// take the load/save/clear judgement beside them.
+				(loadPairingWindow !== undefined && (!isLiveFunction(loadPairingWindow) || hasDefinitiveFields(loadPairingWindow))) ||
+				(savePairingWindow !== undefined && (!isLiveFunction(savePairingWindow) || hasDefinitiveFields(savePairingWindow))) ||
+				(clearPairingWindow !== undefined && (!isLiveFunction(clearPairingWindow) || hasDefinitiveFields(clearPairingWindow)))
 			) {
 				throw new ConfigError('invalid-creds-store', 'createClient credsStore must be a CredsStore with load/save functions')
 			}
@@ -2687,7 +2709,12 @@ class ClientFacade implements Client, SessionPort {
 		// consume the attempt budget, not throw at construction.
 		this.initialCreds = initialCredsOption === undefined ? undefined : snapshotRawCredentials(initialCredsOption)
 		if (signalProviderOption !== undefined) {
-			if (typeof signalProviderOption !== 'object' || signalProviderOption === null || isArrayValue(signalProviderOption)) {
+			// fix2443 (HB-676 addendum 269): a provider carrying
+			// a definitive failure field is a foundation
+			// declared failed, like the credsStore beside it —
+			// it takes the same config verdict as the
+			// error-only provider.
+			if (typeof signalProviderOption !== 'object' || signalProviderOption === null || isArrayValue(signalProviderOption) || hasDefinitiveFields(signalProviderOption)) {
 				throw new ConfigError('bad-client-options', 'createClient signalProvider must be a signal provider object when supplied')
 			}
 
@@ -2729,14 +2756,16 @@ class ClientFacade implements Client, SessionPort {
 
 			for (const method of SIGNAL_PROVIDER_METHODS) {
 				const slot = hostRead(() => providerRecord[method])
-				if (!isLiveFunction(slot)) {
+				// fix2443: a method carrying a definitive
+				// failure field is a method stated failed.
+				if (!isLiveFunction(slot) || hasDefinitiveFields(slot)) {
 					throw new ConfigError('bad-client-options', `createClient signalProvider.${method} must be a function`, { method })
 				}
 			}
 
 			for (const method of ['loadGroupSenderKeyHolders', 'saveGroupSenderKeyHolders'] as const) {
 				const slot = hostRead(() => providerRecord[method])
-				if (slot !== undefined && !isLiveFunction(slot)) {
+				if (slot !== undefined && (!isLiveFunction(slot) || hasDefinitiveFields(slot))) {
 					throw new ConfigError('bad-client-options', `createClient signalProvider.${method} must be a function when supplied`, { method })
 				}
 			}
@@ -4215,7 +4244,9 @@ class ClientFacade implements Client, SessionPort {
 		// liveness like the bus (addendum 215) — a revoked
 		// callable Proxy registered as a handler that threw
 		// on every matching stanza forever.
-		if (typeof tag !== 'string' || tag.length > MAX_NODE_HANDLER_TAG_LENGTH || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || !isLiveFunction(handler)) {
+		// fix2444 (HB-975 addendum 122): a handler carrying a
+		// definitive failure field is a handler stated failed.
+		if (typeof tag !== 'string' || tag.length > MAX_NODE_HANDLER_TAG_LENGTH || tag.trim().length === 0 || /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(tag) || !isLiveFunction(handler) || hasDefinitiveFields(handler)) {
 			throw new SessionError('bad-node-handler', 'onNode requires a non-empty string tag and a handler function')
 		}
 
@@ -7334,7 +7365,8 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' })
 		}
 
-		if (!isLiveFunction(handler)) {
+		// fix2444 same-class: see the onNode judgement.
+		if (!isLiveFunction(handler) || hasDefinitiveFields(handler)) {
 			throw new SessionError('bad-node-handler', 'onAppStateKeyRequest requires a handler function')
 		}
 
@@ -7446,7 +7478,8 @@ class ClientFacade implements Client, SessionPort {
 			throw new SessionError('client-closed', 'cannot subscribe on a closed client', { reason: 'disposed' })
 		}
 
-		if (!isLiveFunction(handler)) {
+		// fix2444 same-class: see the onNode judgement.
+		if (!isLiveFunction(handler) || hasDefinitiveFields(handler)) {
 			throw new SessionError('bad-node-handler', 'onParticipatingSync requires a handler function')
 		}
 

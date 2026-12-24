@@ -41,6 +41,27 @@ exports.REACHOUT_TIMELOCK_FETCH_PATH = 'xwa2_fetch_account_reachout_timelock';
 exports.REACHOUT_TIMELOCK_NOTIFY_PATH = 'xwa2_notify_account_reachout_timelock';
 exports.REACHOUT_TIMELOCK_NOTIFY_OPERATION = 'NotificationUserReachoutTimelockUpdate';
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+// fix2493 (HB-856 addendum 8): the definitive failure
+// fields — acknowledged false, or a non-empty
+// error/errors — beside lawful material mark that
+// material's read as failed. A throwing accessor is a
+// failure verdict.
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const isRefusal = (field) => field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(Array.isArray(field) && field.length === 0);
+        return isRefusal(record.error) || isRefusal(record.errors);
+    }
+    catch {
+        return true;
+    }
+};
 const parseEnforcementType = (value) => typeof value === 'string' && exports.REACHOUT_ENFORCEMENT_TYPES.includes(value)
     ? value
     : 'DEFAULT';
@@ -62,7 +83,11 @@ const parseEnforcementEnds = (value) => {
  * defaults to now + 60s, the recorded client behaviour.
  */
 const parseReachoutTimelockPayload = (payload, nowMs = Date.now()) => {
-    if (!isRecord(payload)) {
+    // fix2493 (HB-856 addendum 8): a payload carrying
+    // definitive failure fields is a payload read marked
+    // failed — it never reads as active (or inactive)
+    // from beside its own refusal.
+    if (hasDefinitiveFailureFields(payload) || !isRecord(payload)) {
         throw new errors_js_1.KernelError('reachout/invalid-payload', 'a reachout timelock payload must be an object', {});
     }
     if (payload['is_active'] !== true) {

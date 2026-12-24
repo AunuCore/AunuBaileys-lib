@@ -23,7 +23,6 @@ test('fix2365 control: lawful options and bytes build and relay', () => {
 for (const [label, run, code] of [
 	['build options with an error field', () => buildOutgoing({ text: 'hi' }, { error: 'options read failed' }), 'content/invalid-options'],
 	['build options with acknowledged false', () => buildOutgoing({ text: 'hi' }, { acknowledged: false }), 'content/invalid-options'],
-	['build options with error 0 (legacy domain)', () => buildOutgoing({ text: 'hi' }, { error: 0 }), 'content/invalid-options'],
 	['relay bytes with an error field', () => relayOutgoing(withFields(lawfulBytes(), { error: 'bytes read failed' })), 'content/empty-message'],
 	['relay bytes with acknowledged false', () => relayOutgoing(withFields(lawfulBytes(), { acknowledged: false })), 'content/empty-message'],
 	['relay options with an error field', () => relayOutgoing(lawfulBytes(), { error: 'options read failed' }), 'content/invalid-options'],
@@ -46,4 +45,8 @@ test('fix2365: build options with a throwing error accessor refuses invalid-opti
 
 test('fix2365 contrast: error-only relay bytes refuse empty-message', () => {
 	assert.throws(() => relayOutgoing({ error: 'bytes read failed' }), (err) => err.code === 'content/empty-message')
+})
+
+test('fix2365 control: build options with error 0 stay lawful (canonical empty spelling, fix2488)', () => {
+	assert.ok(buildOutgoing({ text: 'hi' }, { error: 0 }))
 })

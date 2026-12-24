@@ -76,6 +76,35 @@ const isRecord = (value) => {
         return false;
     }
 };
+/**
+ * Whether material carries the definitive failure fields
+ * (fix2495, HB-1082 addendum 11): acknowledged false, or
+ * a non-empty error/errors field, beside whatever lawful
+ * material it also carries — the read that produced it
+ * stated its own failure, so the material beside the
+ * fields is not evidence anything may act on. Only the
+ * definitive fields judge; an empty refusal (error 0, an
+ * empty list or string, a false or null error) states
+ * nothing, and a throwing accessor is a failure verdict,
+ * never a raw throw out of the predicate. A callable is
+ * judged like any other material.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const isRefusal = (field) => field !== undefined && field !== null && field !== false && field !== 0 && field !== '' && !(isArrayValue(field) && field.length === 0);
+        return isRefusal(record.error) || isRefusal(record.errors);
+    }
+    catch {
+        return true;
+    }
+};
 const reqRecord = (value, kind, what) => {
     if (!isRecord(value)) {
         fail('modern-invalid-input', `${what} must be an object`, { constructor: kind, what });
@@ -196,9 +225,25 @@ export const buildScheduledCallMessage = (input) => {
 };
 export const buildStatusMentionMessage = (input) => {
     const kind = 'status-mention';
+    // fix2495 (HB-1082 addendum 11): the input, its
+    // statusKey, and its mentions array are judged for
+    // the definitive failure fields — a mention read
+    // stated failed builds no notice, however lawful the
+    // key and addresses beside the refusal.
+    if (hasDefinitiveFailureFields(input)) {
+        fail('modern-invalid-input', 'statusMention input carries definitive failure fields', { constructor: kind, what: 'statusMention' });
+    }
     const record = reqRecord(input, kind, 'statusMention');
-    const statusKey = reqMessageKey(record['statusKey'], kind, 'statusMention.statusKey');
-    const mentionsRaw = reqStringList(record['mentions'], kind, 'statusMention.mentions');
+    const statusKeyInput = record['statusKey'];
+    const mentionsInput = record['mentions'];
+    if (hasDefinitiveFailureFields(statusKeyInput) || hasDefinitiveFailureFields(mentionsInput)) {
+        fail('modern-invalid-input', 'statusMention statusKey or mentions carries definitive failure fields', {
+            constructor: kind,
+            what: 'statusMention'
+        });
+    }
+    const statusKey = reqMessageKey(statusKeyInput, kind, 'statusMention.statusKey');
+    const mentionsRaw = reqStringList(mentionsInput, kind, 'statusMention.mentions');
     const group = record['group'];
     if (group !== undefined && typeof group !== 'boolean') {
         fail('modern-invalid-input', 'statusMention.group must be a boolean when present', { constructor: kind, what: 'statusMention.group' });

@@ -983,6 +983,12 @@ class WsTransport {
             // (HB-986).
             throw new errors_js_1.TransportError('bad-data', 'send requires a Uint8Array');
         }
+        // fix2450 (HB-527 addendum 12): lawful bytes carrying
+        // a definitive refusal field are declared-failed
+        // material and must never reach the socket.
+        if (hasDefinitiveFields(data)) {
+            throw new errors_js_1.TransportError('bad-data', 'send data carries a definitive refusal field');
+        }
         const socket = this.socket;
         this.assertSendBufferRoom(socket, data);
         try {
@@ -1026,6 +1032,10 @@ class WsTransport {
         }
         if (!isByteArray(data)) {
             return Promise.reject(new errors_js_1.TransportError('bad-data', 'sendTracked requires a Uint8Array'));
+        }
+        // fix2450 (HB-527 addendum 12): as send() above.
+        if (hasDefinitiveFields(data)) {
+            return Promise.reject(new errors_js_1.TransportError('bad-data', 'sendTracked data carries a definitive refusal field'));
         }
         const socket = this.socket;
         try {

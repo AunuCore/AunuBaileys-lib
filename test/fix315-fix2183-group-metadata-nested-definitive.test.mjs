@@ -59,11 +59,13 @@ const refusedAnswers = [
 		node.content.error = 'refused'
 		return iqAnswer([node])
 	}],
+	// fix2508: the result content carrier judges at
+	// requireIqResult before the domain parser.
 	['result content array with a non-empty error', () => {
 		const answer = iqAnswer([groupNode('SEED')])
 		answer.content.error = 'refused'
 		return answer
-	}],
+	}, 'iq/invalid-response'],
 	// The result node's own definitive fields already
 	// judge at requireIqResult (fix2167) with its
 	// iq/invalid-response verdict.

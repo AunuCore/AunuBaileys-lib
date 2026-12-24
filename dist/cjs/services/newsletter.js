@@ -310,6 +310,14 @@ exports.normalizeForwardedNewsletterInfo = normalizeForwardedNewsletterInfo;
 const buildForwardChannelContent = (content, info) => {
     const normalized = (0, exports.normalizeForwardedNewsletterInfo)(info);
     const kind = (0, message_proto_js_1.contentKindOf)(content);
+    // fix2496 (HB-888 addendum 6): content carrying a
+    // definitive refusal field is a content read stated
+    // failed — the attribution does not merge into it.
+    // Judged after the kind probe, so an error-only
+    // content keeps its content/invalid-content verdict.
+    if (hasDefinitiveRefusalField(content)) {
+        throw new errors_js_1.KernelError('service/invalid-request', 'forwarded content carries a definitive refusal field', { kind });
+    }
     // HB-1004 addendum 257: the inner read and the spread ran
     // unguarded — a throwing inner getter or ownKeys trap
     // escaped raw instead of the structured refusal the same
@@ -326,6 +334,12 @@ const buildForwardChannelContent = (content, info) => {
         throw new errors_js_1.KernelError('service/invalid-request', `content kind "${kind}" carries no contextual object to forward with`, {
             kind
         });
+    }
+    // fix2496: the inner record is judged too — its
+    // refusal used to be spread verbatim into the merged
+    // result beside the attribution.
+    if (hasDefinitiveRefusalField(inner)) {
+        throw new errors_js_1.KernelError('service/invalid-request', 'forwarded content inner record carries a definitive refusal field', { kind });
     }
     let merged;
     try {

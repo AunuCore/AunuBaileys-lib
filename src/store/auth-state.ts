@@ -320,6 +320,30 @@ const acquireJudgedIterator = (
 	return { iterator: judgedIterator, next: () => judgedNext.call(judgedIterator) }
 }
 
+// fix2475-fix2479 (HB-1015 addenda 146-150): a lawful
+// backend answer Promise carrying a definitive field
+// on the Promise object itself declared that call
+// failed beside its lawful settlement — the funnel
+// awaited it and stored/read the value as fact. Only
+// a thenable carrier judges here: a plain (non-thenable)
+// answer is the resolved value itself and keeps its
+// downstream corrupt-record/write-failed verdict, and
+// a resolved definitive record is judged there too.
+// The empty spellings stay lawful, and a throwing
+// then getter beside a definitive field reads as the
+// refusal (this file's fail-closed backend domain).
+const isDefinitiveThenableAnswer = (value: unknown): boolean => {
+	if (!hasDefinitiveBackendFields(value)) {
+		return false
+	}
+
+	try {
+		return typeof (value as { then?: unknown }).then === 'function'
+	} catch {
+		return true
+	}
+}
+
 // fix2415-fix2418: a lawful step beside a definitive
 // field is a refused walk, even a done step — the answer
 // declared itself failed before the walk could stand on
@@ -458,9 +482,26 @@ const callBackend = async <T>(
 		// captured before the race so a write's real
 		// settlement can be registered — the race alone
 		// forgot the loser the moment the timer won.
-		const raw = adoptThenable(invoke())
+		const answer = invoke()
+		const raw = adoptThenable(answer)
 		if (writeTracker !== undefined) {
 			trackBackendWrite(writeTracker, raw)
+		}
+
+		// fix2475-fix2479: the answer carrier judges before
+		// the race — a definitive Promise is a failed backend
+		// call on the same backend-failed path a rejection
+		// takes, for the host adapter and for every bundled
+		// client (SQL/Mongo/Redis/object) riding this funnel.
+		// The adopted raw settlement keeps handlers (and the
+		// write tracker above), so a late landing is drained
+		// and a late rejection never orphans.
+		if (isDefinitiveThenableAnswer(answer)) {
+			void raw.then(
+				() => undefined,
+				() => undefined
+			)
+			return fail('backend-failed', `the auth-state backend ${operation} answered a definitive refusal record`, { operation })
 		}
 
 		const settled = await Promise.race([
@@ -2675,7 +2716,21 @@ const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, sha
 	let storeDrain: (() => Promise<void>) | undefined
 	if (isLiveFunction(drainSlot)) {
 		storeDrain = async () => {
-			const ack: unknown = await adoptThenable((drainSlot as () => unknown).call(store))
+			const drainAnswer = (drainSlot as () => unknown).call(store)
+			const adoptedDrain = adoptThenable(drainAnswer)
+			// fix2475 same-class: a definitive drain answer
+			// Promise is the host declaring the drain failed
+			// beside its lawful settlement — the same
+			// drain-failed verdict a refused ack takes below.
+			if (isDefinitiveThenableAnswer(drainAnswer)) {
+				void adoptedDrain.then(
+					() => undefined,
+					() => undefined
+				)
+				fail('drain-failed', 'the auth-state backend drain answered a definitive refusal record', { operation: 'drainBackendWrites' })
+			}
+
+			const ack: unknown = await adoptedDrain
 			// HB-1015 addendum 59 (fix1873): a false/null
 			// drain ack is the host store's definitive
 			// "not drained" verdict — the chain and

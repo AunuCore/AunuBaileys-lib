@@ -133,7 +133,7 @@ for (const [label, bundle] of [
 	test(`fix2254: ${label} injects nothing and refuses no-session`, async () => {
 		const rig = groupRig()
 		try {
-			await assert.rejects(sendGroup(rig, bundle), (err) => err.code === 'messages/no-session')
+			await assert.rejects(sendGroup(rig, bundle), (err) => err.code === 'messages/no-session' || err.code === 'content/invalid-shape') // fix2481 snapshot gate
 			assert.equal(rig.state.injections, 0)
 			assert.equal(rig.frames().length, 0)
 		} finally {

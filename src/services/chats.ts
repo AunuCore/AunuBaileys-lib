@@ -158,6 +158,37 @@ const isRefusedAck = (ack: unknown): boolean => {
 	return hasDefinitiveRefusalField(ack)
 }
 
+// fix2525-fix2532 (batch 3.1.8): a lawful answer inside a
+// Promise carrying a definitive refusal field on the
+// Promise object itself declared that call failed beside
+// its lawful settlement — every slot below judged the
+// settled value, never the carrier. Only a thenable
+// carrier judges here: a plain (non-thenable) answer is
+// the resolved value itself and keeps its downstream
+// verdict, and a throwing then getter beside a definitive
+// field reads as the refusal. The judgement is captured
+// before adoption; the adopted settlement is swallowed
+// wherever the verdict leaves before it lands, so a late
+// rejection never orphans.
+const isDefinitiveThenableAnswer = (value: unknown): boolean => {
+	if (!hasDefinitiveRefusalField(value)) {
+		return false
+	}
+
+	try {
+		return typeof (value as { then?: unknown }).then === 'function'
+	} catch {
+		return true
+	}
+}
+
+const swallowSettlement = (adopted: Promise<unknown>): void => {
+	void adopted.then(
+		() => undefined,
+		() => undefined
+	)
+}
+
 /**
  * HB-795 addendum 29: one chat identity, several spellings
  * (device suffix, leading zeros) — the favorites dedupe keyed on
@@ -724,8 +755,19 @@ export class ChatsService implements DomainService {
 		const hook = this.purgeChatSecretsHook
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
+			// fix2526: the answer carrier judges before the
+			// race — a definitive Promise is the hook's
+			// "not purged" verdict on the same store-failed
+			// path a definitive ack record takes below.
+			const answer = hook(chatId)
+			const adopted = adoptThenable(answer)
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowSettlement(adopted)
+				throw new KernelError('service/store-failed', 'the chat secrets purge hook answered a definitive refusal record', { chatId })
+			}
+
 			const ack: unknown = await Promise.race([
-				adoptThenable(hook(chatId)),
+				adopted,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
 						reject(new KernelError('service/store-failed', 'the chat secrets purge did not settle within its bound', { chatId }))
@@ -825,8 +867,19 @@ export class ChatsService implements DomainService {
 		// its handlers consume the late settlement.
 		let onDisposed: (() => void) | undefined
 		try {
+			// fix2525: the answer carrier judges before the
+			// race — a definitive Promise is the patcher's
+			// "patch not landed" verdict on the same
+			// provider-failed path a definitive ack record
+			// takes below, before any emit.
+			const adopted = adoptThenable(result)
+			if (isDefinitiveThenableAnswer(result)) {
+				swallowSettlement(adopted)
+				throw new KernelError('service/app-state-provider-failed', 'the app-state patcher answered a definitive refusal record', {})
+			}
+
 			const ack: unknown = await Promise.race([
-				adoptThenable(result),
+				adopted,
 				new Promise<never>((_resolve, reject) => {
 					onDisposed = () => {
 						reject(new KernelError('service/disposed', 'the chats service was disposed', {}))
@@ -2246,8 +2299,24 @@ export class TcTokenManager {
 	private async boundedStore<T>(call: () => Promise<T>): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
+			// fix2527: the answer carrier judges before the
+			// race — a definitive store-get Promise is a
+			// failed read on the same send-failed path a
+			// non-string answer takes at the read sites
+			// (the lenient read answers absent, the
+			// write-path reads refuse). The internal
+			// write-chain promises riding this funnel are
+			// clean carriers; their store-set answers judge
+			// at their own sites (fix2528/fix2529).
+			const answer = call()
+			const adopted = adoptThenable(answer)
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowSettlement(adopted)
+				throw new KernelError('service/send-failed', 'the tc-token store answered a definitive refusal record', {})
+			}
+
 			return await Promise.race([
-				adoptThenable(call()),
+				adopted,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
 						reject(new KernelError('service/send-failed', 'the tc-token store did not settle within its bound', {}))
@@ -2336,8 +2405,20 @@ export class TcTokenManager {
 	private async boundedQuery<T>(call: () => Promise<T>): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
+			// fix2530: the answer carrier judges before the
+			// race — a definitive query Promise is the
+			// invalid-response verdict a definitive result
+			// node takes (fix2398), thrown before the
+			// attempt marker is recorded.
+			const answer = call()
+			const adopted = adoptThenable(answer)
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowSettlement(adopted)
+				throw new KernelError('service/invalid-response', 'the tc-token issuance query answered a definitive refusal record', {})
+			}
+
 			return await Promise.race([
-				adoptThenable(call()),
+				adopted,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
 						reject(new KernelError('service/send-failed', 'the tc-token issuance query did not settle within its bound', {}))
@@ -2404,8 +2485,21 @@ export class TcTokenManager {
 	private async boundedResolver<T>(call: () => Promise<T> | T): Promise<T> {
 		let timer: ReturnType<typeof setTimeout> | undefined
 		try {
+			// fix2531/fix2532: the answer carrier judges
+			// before the race — a definitive resolver
+			// Promise is a resolver failure, so both
+			// callers take their existing JID fallback
+			// instead of keying or issuing by the refused
+			// answer.
+			const answer = call()
+			const adopted = adoptThenable(answer)
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowSettlement(adopted)
+				throw new KernelError('service/send-failed', 'the tc-token resolver answered a definitive refusal record', {})
+			}
+
 			return await Promise.race([
-				adoptThenable(call()),
+				adopted,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
 						reject(new KernelError('service/send-failed', 'the tc-token resolver did not settle within its bound', {}))
@@ -2616,7 +2710,16 @@ export class TcTokenManager {
 			// the key's chain so it lands in enqueue order
 			// even when this call's verdict times out first.
 			await this.boundedStore(() => this.enqueueStoreWrite(key, async () => {
-				const ack: unknown = await this.storeSet(key, encoded)
+				// fix2528: the answer carrier judges before
+				// adoption — a definitive store-set Promise
+				// is the same "not written" verdict. The
+				// verdict itself lands after settlement, so
+				// the key's write chain keeps its enqueue
+				// order (fix1686) even for a refused write
+				// that lands late.
+				const answer = this.storeSet(key, encoded)
+				const definitive = isDefinitiveThenableAnswer(answer)
+				const ack: unknown = await adoptThenable(answer)
 				// HB-1015 addendum 67 (fix1904): a false/null
 				// ack is the store's definitive "not written"
 				// verdict — discarding it reported the token
@@ -2624,7 +2727,7 @@ export class TcTokenManager {
 				// the throw path below; a void ack stays
 				// lawful. Addendum 95 (fix2013): every other
 				// primitive/array ack is that same verdict.
-				if (isRefusedAck(ack)) {
+				if (definitive || isRefusedAck(ack)) {
 					throw new KernelError('service/send-failed', 'the tc-token store refused the write', {})
 				}
 			}))
@@ -2752,8 +2855,17 @@ export class TcTokenManager {
 		}
 
 		let write: Promise<unknown>
+		// fix2529: the answer carrier judges before
+		// adoption — a definitive index store-set Promise
+		// is the same "not written" verdict. The verdict
+		// lands after settlement below, so the stale-write
+		// repair keeps keying on the write's real landing
+		// (fix1686).
+		let definitive = false
 		try {
-			write = adoptThenable(this.storeSet(indexKey, serialized))
+			const answer = this.storeSet(indexKey, serialized)
+			definitive = isDefinitiveThenableAnswer(answer)
+			write = adoptThenable(answer)
 		} catch (error) {
 			write = Promise.reject(error)
 		}
@@ -2770,7 +2882,7 @@ export class TcTokenManager {
 			// sweep while the store reported success.
 			// Addendum 95 (fix2013): every other
 			// primitive/array ack is that same verdict.
-			if (isRefusedAck(ack)) {
+			if (definitive || isRefusedAck(ack)) {
 				throw new KernelError('service/send-failed', 'the tc-token index write was refused', {})
 			}
 		} catch (error) {
@@ -3352,7 +3464,7 @@ export class TcTokenManager {
 		const query = this.query
 		let result: BinaryNode
 		try {
-			result = await this.boundedQuery(() => adoptThenable(query(node)))
+			result = await this.boundedQuery(() => query(node))
 		} catch (error) {
 			if (isKernelError(error)) {
 				throw error
