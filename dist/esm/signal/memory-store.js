@@ -76,6 +76,27 @@ const isByteArray = (value) => {
         return false;
     }
 };
+// fix2222 (HB-625 addendum 30): the same definitive-refusal
+// predicate the provider judges store answers by —
+// acknowledged === false, or a non-empty error field beside
+// lawful material. It is mirrored here because the provider
+// imports this store, not the other way round; the empty-error
+// domain matches exactly. A throwing field getter proves
+// nothing and is guarded.
+const hasDefinitiveRefusalFields = (value) => {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        const error = record.error;
+        return (record.acknowledged === false ||
+            (error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 220: typeof answers 'function' for a
 // revoked callable, yet every call throws — a dead
 // eviction hook must fail the construction verdict, not
@@ -1124,6 +1145,12 @@ export class InMemorySignalStore {
         // HB-625 addendum 1: same zero-length trap as saveIdentity —
         // a string key would be stored as a 0-byte pin and every trust
         // check for that peer would then fail without naming the cause.
+        // fix2222 (HB-625 addendum 30): lawful pin bytes carrying
+        // a definitive field are material declared failed, not a
+        // pin to store.
+        if (hasDefinitiveRefusalFields(identityKey)) {
+            throw new SignalError('invalid-record', 'peer identity key carries a definitive refusal', { what: 'peer identity key' });
+        }
         const copiedPin = copy(reqPublicKey(identityKey, 'peer identity key'));
         this.noteEvictions('peerIdentity', validIdentifier, copiedPin, setBounded(this.peerIdentities, MAX_PEER_IDENTITIES, validIdentifier, copiedPin));
     }
@@ -1280,7 +1307,10 @@ export class InMemorySignalStore {
         // HB-625 addendum 9: whitespace-only state keys too.
         // Addendum 11: over-cap state keys too (reqEntryKey).
         const validStateKey = reqEntryKey(stateKey, 'a retired sender-key state key');
-        if (!isArrayValue(keyIds)) {
+        // fix2222 (HB-625 addendum 30): a lawful retired-id
+        // array carrying a definitive field is a list declared
+        // failed, not a retirement record to store.
+        if (!isArrayValue(keyIds) || hasDefinitiveRefusalFields(keyIds)) {
             throw new SignalError('invalid-record', 'retired sender-key ids must be an array');
         }
         // HB-625 addendum 7: cap the list at the provider's bound —
@@ -1481,7 +1511,10 @@ export class InMemorySignalStore {
     }
     async saveSessionPruneTombstones(address, tombstones) {
         const validAddress = reqEntryKey(address, 'a session prune tombstone address');
-        if (!isArrayValue(tombstones)) {
+        // fix2222 (HB-625 addendum 30): a lawful tombstone
+        // array carrying a definitive field is a list declared
+        // failed, not a prune record to store.
+        if (!isArrayValue(tombstones) || hasDefinitiveRefusalFields(tombstones)) {
             throw new SignalError('invalid-record', 'session prune tombstones must be an array');
         }
         const copied = [];

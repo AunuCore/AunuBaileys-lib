@@ -429,7 +429,40 @@ export const buildStatusMentionedUsersNode = (mentions) => {
     }
     return { tag: STATUS_MENTION_META_TAG, attrs: {}, content: [{ tag: STATUS_MENTIONED_USERS_TAG, attrs: {}, content: targets }] };
 };
+/**
+ * Whether a value carries the definitive failure fields —
+ * acknowledged false, or a non-empty error — beside its
+ * material (fix2203). Local copy of the messages-service
+ * judgement: this builder must not import that service.
+ * A throwing accessor is a failure verdict.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== '' && error !== false;
+    }
+    catch {
+        return true;
+    }
+};
 const validateSecret = (secret) => {
+    // fix2203 (HB-502 addendum 1): secret bytes carrying the
+    // definitive failure fields are a secret read marked
+    // failed — stamping them planted refused material in the
+    // sent record. They take the same
+    // invalid-message-secret verdict as a malformed secret.
+    if (hasDefinitiveFailureFields(secret)) {
+        throw new KernelError('content/invalid-message-secret', 'a message secret carrying definitive failure fields cannot be stamped', {
+            length: isBytes(secret) ? trueByteLength(secret) : -1
+        });
+    }
     // HB-1004 addendum 244: the shape probe is the guarded
     // isBytes — a bare instanceof throws afresh on a
     // revoked proxy, replacing this structured refusal

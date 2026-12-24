@@ -127,9 +127,14 @@ const closeIterator = (iterator: Iterator<unknown> | undefined): void => {
 // { acknowledged: false } or a non-empty error field — is a
 // refusal verdict, never material to read cursor/keys from.
 // A throwing definitive-field getter is guarded and reads
-// as the refusal (fail-closed).
+// as the refusal (fail-closed). fix2191/fix2192 (HB-1015
+// addenda 120/121): the same fields riding on an answer
+// ARRAY (a key list, a rows/docs/batch array) are the same
+// refusal beside lawful elements, so arrays judge here too;
+// only an unprobeable (revoked) value is left to the shape
+// probes at each site.
 const isDefinitiveRefusalRecord = (value: unknown): boolean => {
-	if (value === null || typeof value !== 'object' || probeIsArray(value) !== false) {
+	if (value === null || typeof value !== 'object' || probeIsArray(value) === undefined) {
 		return false
 	}
 
@@ -907,6 +912,14 @@ const snapshotBackendKeys = (value: unknown, what: string): string[] => {
 		fail('corrupt-record', `${what} must be an array of key strings`, { what })
 	}
 
+	// fix2191 (HB-1015 addendum 120): lawful keys beside a
+	// definitive field on the list array itself are still a
+	// refused listing — the sweep/enumeration it drives must
+	// not stand on an answer its owner declared failed.
+	if (isDefinitiveRefusalRecord(value)) {
+		fail('corrupt-record', `${what} carried a definitive refusal record`, { what })
+	}
+
 	const keys: string[] = []
 	const seen = new Set<string>()
 	let enumerated = 0
@@ -1045,6 +1058,14 @@ const snapshotBackendKeysBounded = (
 		fail('corrupt-record', `${what} must be an array of key strings`, { what })
 	}
 
+	// fix2191 (HB-1015 addendum 120): see snapshotBackendKeys
+	// — a definitive field on the trim list array refuses the
+	// listing before any victim is chosen from it. This also
+	// judges the object-storage trim walk (fix2192).
+	if (isDefinitiveRefusalRecord(value)) {
+		fail('corrupt-record', `${what} carried a definitive refusal record`, { what })
+	}
+
 	const keys: string[] = []
 	const seen = new Set<string>()
 	let acceptedTotal = 0
@@ -1142,6 +1163,14 @@ const validateTrimListing = (
 		fail('corrupt-record', `${what} trim listing must be a record`, { what })
 	}
 
+	// fix2155 (HB-1015 addendum 115): a lawful listing beside
+	// a definitive field on the listing record is a refused
+	// listing — enforceCap swallows this verdict like a
+	// malformed listing, so no victim is deleted from it.
+	if (isDefinitiveRefusalRecord(value)) {
+		fail('corrupt-record', `${what} trim listing carried a definitive refusal record`, { what })
+	}
+
 	const listing = value as Record<string, unknown>
 	let keysRaw: unknown
 	let acceptedTotal: unknown
@@ -1162,6 +1191,14 @@ const validateTrimListing = (
 		typeof truncated !== 'boolean'
 	) {
 		fail('corrupt-record', `${what} trim listing is malformed`, { what })
+	}
+
+	// fix2193 (HB-1015 addendum 122): the nested keys array
+	// judges like the listing record (fix2155) — a definitive
+	// field on it refuses the listing, so the trim deletes
+	// no victim from an array its owner declared refused.
+	if (isDefinitiveRefusalRecord(keysRaw)) {
+		fail('corrupt-record', `${what} trim listing keys carried a definitive refusal record`, { what })
 	}
 
 	const keys: string[] = []
@@ -1247,6 +1284,14 @@ const validateTrimListing = (
 const snapshotBackendKeysForEnumeration = (value: unknown, what: string, accept: (entry: string) => boolean): string[] => {
 	if (probeIsArray(value) !== true) {
 		fail('corrupt-record', `${what} must be an array of key strings`, { what })
+	}
+
+	// fix2191 (HB-1015 addendum 120): see snapshotBackendKeys
+	// — a definitive field on the enumeration list array
+	// refuses it whole. This also judges the redis KEYS and
+	// object-storage list answers (fix2192).
+	if (isDefinitiveRefusalRecord(value)) {
+		fail('corrupt-record', `${what} carried a definitive refusal record`, { what })
 	}
 
 	const keys: string[] = []
@@ -2344,6 +2389,15 @@ interface StoreMethods {
 }
 
 const checkStoreShape = (store: AuthKeyValueStore, backendTimeoutMs: number, shared: SharedNamespaceChains): StoreMethods => {
+	// fix2239 (HB-1015 addendum 124): a lawful store object
+	// carrying a definitive refusal field beside its methods
+	// is the backend declaring itself failed — it must not
+	// become the foundation creds/signal records are read
+	// through. Same verdict as an error-only store.
+	if (isDefinitiveRefusalRecord(store)) {
+		throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore store carried a definitive refusal record')
+	}
+
 	// HB-1004 add. 18: read each method exactly once, validate the
 	// locals, and hand back bound snapshots. Validating one read
 	// and re-reading the method on every operation let a getter
@@ -5598,6 +5652,14 @@ const buildAuthState = (store: AuthKeyValueStore, options: AuthStateOptions, own
 				if (probeIsArray(listed) !== true) {
 					fail('corrupt-record', 'a backend key list must be an array of key strings')
 				}
+				// fix2191 (HB-1015 addendum 120): a definitive
+				// field on the sweep's list array refuses it
+				// like a non-array answer — the bare slots
+				// above are already deleted, and no collection
+				// key is swept from a refused listing.
+				if (isDefinitiveRefusalRecord(listed)) {
+					fail('corrupt-record', 'a backend key list carried a definitive refusal record')
+				}
 				let enumerated = 0
 				let walked = 0
 				// HB-1004 addendum 146: a throwing element getter
@@ -7454,6 +7516,15 @@ interface SqlClientMethods {
 }
 
 const checkSqlClient = (client: SqlAuthClient, factory: string, backendTimeoutMs: number): SqlClientMethods => {
+	// fix2240 (HB-1015 addendum 125): a lawful client object
+	// carrying a definitive refusal field beside execute/query
+	// is the backend declaring itself failed — it must not
+	// serve creds/signal reads. Same verdict as an error-only
+	// client.
+	if (isDefinitiveRefusalRecord(client)) {
+		throw new ConfigError('invalid-sql-client', `${factory} SqlAuthClient carried a definitive refusal record`)
+	}
+
 	// HB-1004 add. 18: read execute/query once, validate the
 	// locals, and return bound snapshots — re-reading them per
 	// operation let a changing getter throw a raw TypeError past
@@ -7630,6 +7701,13 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 			fail('corrupt-record', 'a SQL auth-state query must answer an array of rows')
 		}
 
+		// fix2192 (HB-1015 addendum 121): a definitive field
+		// on the rows array refuses the answer whole — its
+		// row is not a stored fact beside a declared failure.
+		if (isDefinitiveRefusalRecord(rows)) {
+			fail('corrupt-record', 'a SQL auth-state query answer carried a definitive refusal record')
+		}
+
 		// HB-1015 addendum 7: k is the primary key, so a second
 		// row for one key is a corrupt answer — reading rows[0]
 		// silently picked one of two records.
@@ -7727,6 +7805,13 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 			fail('corrupt-record', 'a stored SQL row does not carry the requested key')
 		}
 
+		// fix2156 (HB-1015 addendum 116): a lawful value beside
+		// a definitive field on its own row is not a stored
+		// fact — the backend declared this read failed.
+		if (isDefinitiveRefusalRecord(row)) {
+			fail('corrupt-record', 'a stored SQL row carried a definitive refusal record')
+		}
+
 		// HB-1015 addendum 13: a row that exists but carries
 		// no value is a corrupt record, not an absent one —
 		// checkBackendValue read undefined as absence and
@@ -7799,6 +7884,12 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 		// HB-1004 addendum 214: guarded shape probe (see probeIsArray).
 		if (probeIsArray(rows) !== true) {
 			fail('corrupt-record', 'a SQL auth-state query must answer an array of rows')
+		}
+
+		// fix2192 (HB-1015 addendum 121): see get() — a
+		// definitive field on the rows array refuses the list.
+		if (isDefinitiveRefusalRecord(rows)) {
+			fail('corrupt-record', 'a SQL auth-state query answer carried a definitive refusal record')
 		}
 
 		const keys: string[] = []
@@ -7891,6 +7982,15 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 					continue
 				}
 
+				// fix2192 (HB-1015 addendum 121): the selected
+				// row judges like the rows array — a definitive
+				// field on a row this list would return refuses
+				// the list; foreign/duplicate rows step over
+				// above, unjudged, like their keys.
+				if (isDefinitiveRefusalRecord(row)) {
+					fail('corrupt-record', 'a SQL auth-state row carried a definitive refusal record')
+				}
+
 				seen.add(rowKey as string)
 				enumerated += 1
 				if (enumerated > MAX_BACKEND_KEY_ENUMERATION) {
@@ -7933,6 +8033,13 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 		)
 		if (probeIsArray(rows) !== true) {
 			fail('corrupt-record', 'a SQL auth-state query must answer an array of rows')
+		}
+
+		// fix2192 (HB-1015 addendum 121): see get() — a
+		// definitive field on the trim rows array refuses
+		// the listing before any victim is counted from it.
+		if (isDefinitiveRefusalRecord(rows)) {
+			fail('corrupt-record', 'a SQL auth-state query answer carried a definitive refusal record')
 		}
 
 		const keys: string[] = []
@@ -7997,6 +8104,13 @@ export class SqlKeyValueStore implements AuthKeyValueStore {
 				seen.add(rowKey)
 				if (!(rowKey as string).startsWith(prefix) || !accept(rowKey as string)) {
 					continue
+				}
+
+				// fix2192 (HB-1015 addendum 121): the selected
+				// trim row judges like the rows array (see
+				// list()); unselected rows step over unjudged.
+				if (isDefinitiveRefusalRecord(row)) {
+					fail('corrupt-record', 'a SQL auth-state row carried a definitive refusal record')
 				}
 
 				acceptedTotal += 1
@@ -8104,6 +8218,15 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 
 	constructor(collection: MongoAuthCollection, backendTimeoutMs: number = DEFAULT_BACKEND_TIMEOUT_MS) {
 		assertBackendTimeoutMs(backendTimeoutMs)
+		// fix2241 (HB-1015 addendum 126): a lawful collection
+		// object carrying a definitive refusal field beside its
+		// methods is the backend declaring itself failed — it
+		// must not serve creds/signal document reads. Same
+		// verdict as an error-only collection.
+		if (isDefinitiveRefusalRecord(collection)) {
+			throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState MongoAuthCollection carried a definitive refusal record')
+		}
+
 		this.backendTimeoutMs = backendTimeoutMs
 		// HB-1004 add. 39: read each method once, validate the
 		// locals, and keep bound snapshots — re-reading per
@@ -8159,6 +8282,14 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		const doc: unknown = await this.findOne({ _id: key })
 		if (doc === null || doc === undefined) {
 			return undefined
+		}
+
+		// fix2156 (HB-1015 addendum 116): a lawful value beside
+		// a definitive field on its own document is not a
+		// stored fact — the backend declared this read failed
+		// (see the SQL row judgement).
+		if (isDefinitiveRefusalRecord(doc)) {
+			fail('corrupt-record', 'a stored document carried a definitive refusal record')
 		}
 
 		// HB-1015 addendum 2: the document's own _id must be the
@@ -8223,6 +8354,15 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		// load read the account as unregistered.
 		if (ack !== undefined && !isRecord(ack)) {
 			fail('write-failed', 'a document auth-state write answered no usable acknowledgement')
+		}
+
+		// fix2154 (HB-1015 addendum 114): lawful counts beside
+		// a definitive error field are still a refused write —
+		// the ack judgement every other write site takes
+		// (isLawfulAck, fix2085) was never read on this arm, so
+		// a save resolved over a backend-declared failure.
+		if (isRecord(ack) && !isLawfulAck(ack)) {
+			fail('write-failed', 'a document auth-state write acknowledgement carried a definitive refusal record')
 		}
 
 		if (isRecord(ack)) {
@@ -8302,6 +8442,13 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 		// resolved while the record stayed stored.
 		if (ack !== undefined && !isRecord(ack)) {
 			fail('write-failed', 'a document auth-state delete answered no usable acknowledgement')
+		}
+
+		// fix2154 (HB-1015 addendum 114): see set() — a lawful
+		// deletedCount beside a definitive error field is a
+		// refused delete, not a landed one.
+		if (isRecord(ack) && !isLawfulAck(ack)) {
+			fail('write-failed', 'a document auth-state delete acknowledgement carried a definitive refusal record')
 		}
 
 		if (isRecord(ack)) {
@@ -8398,6 +8545,14 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 				// walk's own verdict already stands.
 			}
 		}
+		// fix2192 (HB-1015 addendum 121): a definitive field on
+		// the cursor itself refuses the enumeration — its
+		// documents are not a listing beside a declared failure.
+		if (isDefinitiveRefusalRecord(cursor)) {
+			closeCursor()
+			fail('corrupt-record', 'a document auth-state cursor carried a definitive refusal record')
+		}
+
 		const keys: string[] = []
 		// HB-982 addendum 210 (fix1799): duplicates dedupe
 		// during the walk, before the enumeration cap —
@@ -8438,6 +8593,15 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 
 			if (!(docId as string).startsWith(prefix) || seen.has(docId as string)) {
 				return
+			}
+
+			// fix2192 (HB-1015 addendum 121): the selected
+			// document judges like the cursor — a definitive
+			// field on a document this list would return
+			// refuses the list; foreign/duplicate documents
+			// step over above, unjudged, like their ids.
+			if (isDefinitiveRefusalRecord(doc)) {
+				fail('corrupt-record', 'a document auth-state entry carried a definitive refusal record')
 			}
 
 			seen.add(docId as string)
@@ -8492,6 +8656,13 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 				// HB-1004 addendum 214: guarded shape probe (see probeIsArray).
 				if (probeIsArray(docs) !== true) {
 					fail('corrupt-record', 'a document auth-state query must answer an array of documents')
+				}
+
+				// fix2192 (HB-1015 addendum 121): a definitive
+				// field on the documents array refuses it whole
+				// (see the cursor judgement above).
+				if (isDefinitiveRefusalRecord(docs)) {
+					fail('corrupt-record', 'a document auth-state query answer carried a definitive refusal record')
 				}
 
 				// HB-1004 addendum 153: the iterator acquisition
@@ -8596,6 +8767,14 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 				// Closing is best-effort teardown.
 			}
 		}
+		// fix2192 (HB-1015 addendum 121): see list() — a
+		// definitive field on the trim cursor refuses the
+		// listing before any victim is counted from it.
+		if (isDefinitiveRefusalRecord(cursor)) {
+			closeCursor()
+			fail('corrupt-record', 'a document auth-state cursor carried a definitive refusal record')
+		}
+
 		const keys: string[] = []
 		const seen = new Set<string>()
 		let acceptedTotal = 0
@@ -8622,6 +8801,13 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 			seen.add(docId)
 			if (!(docId as string).startsWith(prefix) || !accept(docId as string)) {
 				return true
+			}
+
+			// fix2192 (HB-1015 addendum 121): the selected trim
+			// document judges like the cursor (see list());
+			// unselected documents step over unjudged.
+			if (isDefinitiveRefusalRecord(doc)) {
+				fail('corrupt-record', 'a document auth-state entry carried a definitive refusal record')
 			}
 
 			acceptedTotal += 1
@@ -8667,6 +8853,13 @@ export class MongoKeyValueStore implements AuthKeyValueStore {
 				const docs: unknown = await callBackend('find', () => (toArray as (this: unknown) => Promise<unknown>).call(cursor), this.backendTimeoutMs)
 				if (probeIsArray(docs) !== true) {
 					fail('corrupt-record', 'a document auth-state query must answer an array of documents')
+				}
+
+				// fix2192 (HB-1015 addendum 121): see list() — a
+				// definitive field on the trim documents array
+				// refuses the listing whole.
+				if (isDefinitiveRefusalRecord(docs)) {
+					fail('corrupt-record', 'a document auth-state query answer carried a definitive refusal record')
 				}
 
 				let docIterator: Iterator<unknown>
@@ -8857,7 +9050,10 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 		// listing at both SCAN walks (list and listForTrim),
 		// so clearAll/trim concluded an empty namespace over
 		// a backend that had refused. Judged here, before
-		// either caller reads cursor/keys.
+		// either caller reads cursor/keys. fix2192 (HB-1015
+		// addendum 121): the array answer form judges the
+		// same way — lawful cursor/keys beside a definitive
+		// field on the answer array are still a refused scan.
 		if (isDefinitiveRefusalRecord(answer)) {
 			fail('corrupt-record', 'a redis scan answer carried a definitive refusal record')
 		}
@@ -9075,6 +9271,14 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 					fail('corrupt-record', 'a redis scan answer must carry a cursor and a key list')
 				}
 
+				// fix2192 (HB-1015 addendum 121): a definitive
+				// field on the batch array itself refuses the
+				// walk — its keys are not a listing beside a
+				// declared failure (see scanStep).
+				if (isDefinitiveRefusalRecord(batchRaw)) {
+					fail('corrupt-record', 'a redis scan batch carried a definitive refusal record')
+				}
+
 				let batchIterator: Iterator<unknown>
 				try {
 					batchIterator = (batchRaw as unknown[])[Symbol.iterator]()
@@ -9145,6 +9349,14 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 			const rawKeys: unknown = await this.keysCommand(pattern)
 			if (probeIsArray(rawKeys) !== true) {
 				fail('corrupt-record', 'a redis key list must be an array of key strings')
+			}
+
+			// fix2192 (HB-1015 addendum 121): a definitive field
+			// on the KEYS array refuses the trim listing — the
+			// list() KEYS arm takes the same verdict through
+			// snapshotBackendKeysForEnumeration.
+			if (isDefinitiveRefusalRecord(rawKeys)) {
+				fail('corrupt-record', 'a redis key list carried a definitive refusal record')
 			}
 
 			let keysIterator: Iterator<unknown>
@@ -9243,6 +9455,14 @@ export class RedisKeyValueStore implements AuthKeyValueStore {
 						: undefined
 			if (nextCursor === undefined || probeIsArray(batchRaw) !== true) {
 				fail('corrupt-record', 'a redis scan answer must carry a cursor and a key list')
+			}
+
+			// fix2192 (HB-1015 addendum 121): a definitive field
+			// on the batch array itself refuses the walk — its
+			// keys are not a listing beside a declared failure
+			// (see scanStep).
+			if (isDefinitiveRefusalRecord(batchRaw)) {
+				fail('corrupt-record', 'a redis scan batch carried a definitive refusal record')
 			}
 
 			// Walk the batch through its iterator under a
@@ -9484,6 +9704,9 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 
 	async list(prefix: string): Promise<string[]> {
 		checkListPrefix(prefix)
+		// fix2192 (HB-1015 addendum 121): a definitive field
+		// on the listObjects answer array refuses the list
+		// through snapshotBackendKeysForEnumeration.
 		const keys = snapshotBackendKeysForEnumeration(
 			await this.listCommand(`${this.keyPrefix}${prefix}`),
 			'an object-storage key list',
@@ -9497,6 +9720,9 @@ export class ObjectStorageKeyValueStore implements AuthKeyValueStore {
 	/** HB-725 addendum 9 shape: the trim listing over the object walk, prefix stripped. */
 	async listForTrim(prefix: string, accept: (key: string) => boolean): Promise<TrimKeyListing> {
 		checkListPrefix(prefix)
+		// fix2192 (HB-1015 addendum 121): a definitive field
+		// on the listObjects answer array refuses the trim
+		// listing through snapshotBackendKeysBounded.
 		const bounded = snapshotBackendKeysBounded(
 			await this.listCommand(`${this.keyPrefix}${prefix}`),
 			'an object-storage key list',

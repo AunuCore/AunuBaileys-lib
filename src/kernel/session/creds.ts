@@ -250,6 +250,37 @@ const hostRead = <T>(read: () => T): T => {
 	}
 }
 
+// fix2214 (HB-729 addendum 61): nested material carrying a
+// definitive refusal field — acknowledged:false or a
+// non-empty error — is a failed read in record form, however
+// lawful the bytes or array beside it look; the closed-key
+// records above already refuse such fields, but byte views
+// and arrays carry them invisibly to that judgement, so
+// this boundary normalized material declared failed. Only
+// those definitive fields judge, matching the ack predicate
+// elsewhere in the tree; a throwing field getter propagates
+// to the caller's structured refusal.
+const hasDefinitiveRefusalField = (value: object): boolean => {
+	const record = value as Record<string, unknown>
+	if (record['acknowledged'] === false) {
+		return true
+	}
+
+	const error = record['error']
+	if (error === undefined || error === null || error === false || error === '') {
+		return false
+	}
+
+	if (typeof error === 'object') {
+		return !(isArrayValue(error) && (error as unknown[]).length === 0)
+	}
+
+	return error !== 0
+}
+
+const isDefinitiveMaterial = (value: unknown): boolean =>
+	value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value)
+
 /** Upper bound for the opaque account-details blob; anything larger is corrupt or hostile input, not a credential. */
 const MAX_ACCOUNT_DETAILS_BYTES = 1024 * 1024
 
@@ -428,6 +459,13 @@ const normalizeAppStateSyncKeys = (raw: unknown): AppStateSyncKeyRecord[] => {
 		throw new SessionError('bad-credentials', `credentials.appStateSyncKeys must be an array of at most ${MAX_APP_STATE_SYNC_KEYS} key records`)
 	}
 
+	// fix2214 (HB-729 addendum 61): the array itself takes
+	// the definitive judgement its entries already take
+	// through their closed key set.
+	if (hostRead(() => hasDefinitiveRefusalField(raw))) {
+		throw new SessionError('bad-credentials', 'credentials.appStateSyncKeys carries a definitive refusal field')
+	}
+
 	// HB-1004 addendum 265: the length claim is snapshotted
 	// once and judged as a count. Reading `raw.length` again
 	// in the loop condition let a length getter answer 16 to
@@ -520,6 +558,13 @@ const foldAppStateIndexValueMap = (mapEntries: Array<[string, string]>): Buffer 
 const normalizeAppStateCollections = (raw: unknown): Record<string, AppStateCollectionRecord> => {
 	if (!raw || typeof raw !== 'object' || isArrayValue(raw)) {
 		throw new SessionError('bad-credentials', 'credentials.appStateCollections must be a record of collection states')
+	}
+
+	// fix2214 (HB-729 addendum 61): the collections map
+	// takes the definitive judgement too — its keys are
+	// collection names, so no closed-key set covers it.
+	if (hostRead(() => hasDefinitiveRefusalField(raw))) {
+		throw new SessionError('bad-credentials', 'credentials.appStateCollections carries a definitive refusal field')
 	}
 
 	const names = hostRead(() => Object.keys(raw))
@@ -687,6 +732,21 @@ export const normalizeKeyMaterial = (input: KeyMaterialInput, expectedLength: nu
 			})
 		}
 	} else if (isByteArray(input)) {
+		// fix2214 (HB-729 addendum 61): byte material carrying
+		// a definitive refusal field is a failed read, not
+		// key material — judged before the length verdict so
+		// every pair half and adv secret refuses alike.
+		let refused: boolean
+		try {
+			refused = hasDefinitiveRefusalField(input)
+		} catch {
+			throw new SessionError('bad-key-material', `${label} could not be read (an accessor threw)`, { label })
+		}
+
+		if (refused) {
+			throw new SessionError('bad-key-material', `${label} carries a definitive refusal field`, { label })
+		}
+
 		// HB-982 addendum 15: exact-length verdict before the copy.
 		// HB-1004 addendum 69: judged on the intrinsic length, never
 		// a shadowed own-property claim.
@@ -1015,6 +1075,12 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	}
 
 	if (accountDetailsRaw !== undefined) {
+		// fix2214 (HB-729 addendum 61): blob bytes take the
+		// definitive judgement key material takes above.
+		if (hostRead(() => isDefinitiveMaterial(accountDetailsRaw))) {
+			throw new SessionError('bad-credentials', 'credentials.accountDetails carries a definitive refusal field')
+		}
+
 		// HB-717 add. 2: a 0-byte blob encoded to an empty base64
 		// string the adapter load path refuses as corrupt, so a
 		// save here could never be read back. Reject it at this
@@ -1063,6 +1129,11 @@ export const normalizeCredentials = (raw: RawCredentials): Credentials => {
 	assertAdvSecretNotPrivateKey(creds.advSecretKey, [identityKey, noiseKey, creds.pairingEphemeralKeyPair])
 
 	if (pairingCodeRefRaw !== undefined) {
+		// fix2214 (HB-729 addendum 61): as accountDetails.
+		if (hostRead(() => isDefinitiveMaterial(pairingCodeRefRaw))) {
+			throw new SessionError('bad-credentials', 'credentials.pairingCodeRef carries a definitive refusal field')
+		}
+
 		if (
 			!isByteArray(pairingCodeRefRaw) ||
 			intrinsicByteLength(pairingCodeRefRaw) === 0 ||
@@ -1165,6 +1236,15 @@ const requirePairShape = (pair: KeyPairBytes, label: string): KeyPairBytes => {
 		throw new SessionError('bad-credentials', `credentials.${label} must be a key pair of 32-byte arrays`)
 	}
 
+	// fix2214 (HB-729 addendum 61): the snapshot pair record
+	// is closed-key, but its byte halves are not — they take
+	// the definitive judgement normalizeKeyMaterial applies
+	// on the normalize path, so a rollback snapshot cannot
+	// carry material declared failed.
+	if (hostRead(() => isDefinitiveMaterial(publicKey) || isDefinitiveMaterial(privateKey))) {
+		throw new SessionError('bad-credentials', `credentials.${label} carries a definitive refusal field`)
+	}
+
 	// HB-625 addendum 22: the snapshot boundary takes the
 	// within-pair consistency refusal normalizePair applies —
 	// a snapshot is the pairing rollback source and the stores'
@@ -1264,6 +1344,20 @@ export const snapshotCredentials = (creds: Credentials): Credentials => {
 	// cleanly and poisoned every later consumer.
 	if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 16383) {
 		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${sliceWellFormed(safeStringify(registrationId), 512)}`)
+	}
+
+	// fix2214 (HB-729 addendum 61): the snapshot byte fields
+	// take the definitive judgement before any copy is made,
+	// matching normalizeCredentials field for field.
+	if (
+		hostRead(
+			() =>
+				isDefinitiveMaterial(advSecretKeyRaw) ||
+				isDefinitiveMaterial(accountDetailsRaw) ||
+				isDefinitiveMaterial(pairingCodeRefRaw)
+		)
+	) {
+		throw new SessionError('bad-credentials', 'credentials byte fields carry a definitive refusal field')
 	}
 
 	if (advSecretKeyRaw !== undefined && (!isByteArray(advSecretKeyRaw) || intrinsicByteLength(advSecretKeyRaw) !== 32)) {

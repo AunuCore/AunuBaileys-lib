@@ -84,6 +84,33 @@ const isBytesValue = (value) => {
         return false;
     }
 };
+// fix2188 (HB-957 addendum 15): a record or bytes value
+// carrying a definitive refusal field — acknowledged:false
+// or a present, non-empty error/errors — states its own
+// failure, so lawful material riding beside it (a
+// descriptor, converted bytes, a thumbnail) must not be
+// read as success. A throwing accessor is unreadable,
+// hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value) => {
+    try {
+        if (value === null || typeof value !== 'object') {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record['errors'];
+        return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 363: a bare instanceof on a thrown
 // revoked proxy throws afresh inside the catch — the
 // guarded probe the sibling media surfaces carry.
@@ -271,6 +298,14 @@ const isPlainEntryName = (name) => name.trim().length > 0 &&
  * over-domain value used to wrap into a corrupt header.
  */
 export const buildStoredZip = (entries) => {
+    // fix2236 (HB-957 addendum 18): an entries array
+    // carrying a definitive refusal field states its own
+    // failure — no pack archive is built from a list the
+    // caller declared failed, with the invalid-zip
+    // verdict an error-only entry already earns.
+    if (hasDefinitiveRefusal(entries)) {
+        return fail('invalid-zip', 'a stored ZIP entry list carried a definitive refusal');
+    }
     // HB-982 addendum 197: the entry count is pinned and
     // judged once, before the walk — the gate used to read
     // a live length the walk's own entry getters could
@@ -317,15 +352,25 @@ export const buildStoredZip = (entries) => {
         // read joins the same guard (HB-982 addendum 197):
         // a hostile entry list must not throw raw from
         // the slot read either.
+        let entryRaw;
         let entryNameRaw;
         let entryBytesRaw;
         try {
             const entry = entries[index];
+            entryRaw = entry;
             entryNameRaw = entry?.name;
             entryBytesRaw = entry?.bytes;
         }
         catch {
             return fail('invalid-zip', 'stored ZIP entries need a name and bytes');
+        }
+        // fix2236 (HB-957 addendum 18): an entry record or
+        // its bytes carrying a definitive refusal field
+        // states its own failure — the intrinsic copy below
+        // would shed the field and bundle the entry as
+        // stored pack material.
+        if (hasDefinitiveRefusal(entryRaw) || hasDefinitiveRefusal(entryBytesRaw)) {
+            return fail('invalid-zip', 'a stored ZIP entry carried a definitive refusal');
         }
         if (typeof entryNameRaw !== 'string' || !isBytesValue(entryBytesRaw)) {
             return fail('invalid-zip', 'stored ZIP entries need a name and bytes');
@@ -543,6 +588,12 @@ const toWebP = async (snapshot, convert, timeoutMs, what, maxConvertedBytes, ove
     if (!isBytesValue(convertedRaw)) {
         return fail('invalid-sticker', `${what} conversion did not produce WebP bytes`);
     }
+    // fix2188 (HB-957 addendum 15): converted bytes
+    // carrying a definitive refusal field are a failed
+    // conversion, however lawful the WebP beside it reads.
+    if (hasDefinitiveRefusal(convertedRaw)) {
+        return fail('invalid-sticker', `${what} conversion carried a definitive refusal`);
+    }
     // fix2123 (HB-982 addendum 250): the converted cap is
     // judged from the intrinsic length before the snapshot
     // copy — an over-cap conversion used to be copied whole
@@ -599,6 +650,16 @@ const verifyUploadDescriptor = (uploaded, plaintext, mediaType, what) => {
             throw error;
         }
         return fail('invalid-upload', `${what} upload descriptor could not be read`);
+    }
+    // fix2188 (HB-957 addendum 15): a descriptor (or its
+    // hash/key bytes) carrying a definitive refusal field
+    // states the upload failed — it must not stamp a pack
+    // pointing at a blob the port says was never stored.
+    if (hasDefinitiveRefusal(uploaded) ||
+        hasDefinitiveRefusal(mediaKeyRaw) ||
+        hasDefinitiveRefusal(fileSha256Raw) ||
+        hasDefinitiveRefusal(fileEncSha256Raw)) {
+        return fail('invalid-upload', `${what} upload descriptor carried a definitive refusal`);
     }
     const mediaKey = reqUploadBytes(mediaKeyRaw, `${what}.mediaKey`);
     const fileSha256 = reqUploadBytes(fileSha256Raw, `${what}.fileSha256`);
@@ -908,7 +969,16 @@ export const buildStickerPack = async (request, ports) => {
         // failure like any other — never stamped.
         try {
             const thumbnailRaw = await awaitPortBounded(() => thumbnailPort(copyIntrinsicBytes(cover)), timeoutMs, 'sticker pack thumbnail');
-            if (thumbnailRaw && isBytesValue(thumbnailRaw.bytes) && intrinsicByteLength(thumbnailRaw.bytes) > 0) {
+            // fix2188 (HB-957 addendum 15): a thumbnail
+            // record (or its bytes) carrying a definitive
+            // refusal field takes the soft degradation an
+            // error-only answer already took — the pack
+            // ships without thumbnail facets.
+            if (thumbnailRaw &&
+                !hasDefinitiveRefusal(thumbnailRaw) &&
+                isBytesValue(thumbnailRaw.bytes) &&
+                !hasDefinitiveRefusal(thumbnailRaw.bytes) &&
+                intrinsicByteLength(thumbnailRaw.bytes) > 0) {
                 // HB-982 addendum 221 (fix1975): the port's
                 // thumbnail answer is capped from its intrinsic
                 // length before copying — an over-cap answer

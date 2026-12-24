@@ -41,14 +41,17 @@ test('fix: registering a malformed service throws a structured ConfigError, neve
 	assert.equal(host.runningCount, 0)
 })
 
+// Batch 3.1.5 fix2142: lifecycle acks must be void or a plain
+// object; arrow bodies below return nothing (a bare () => x++
+// or () => arr.push(...) answers a number, now refused).
 test('fix: startAll called twice never restarts a running service', async () => {
 	let starts = 0
 	let disposes = 0
 	const host = new ServiceHost()
 	host.register({
 		name: 'svc',
-		start: () => starts++,
-		dispose: () => disposes++
+		start: () => { starts++ },
+		dispose: () => { disposes++ }
 	})
 	await host.startAll()
 	await host.startAll()
@@ -169,9 +172,9 @@ test('fix: startAll during an in-flight dispose waits, then starts cleanly (HB-5
 test('fix: a service registered after startAll is pending until the next startAll, which starts only it', async () => {
 	const started = []
 	const host = new ServiceHost()
-	host.register({ name: 'first', start: () => started.push('first'), dispose: () => {} })
+	host.register({ name: 'first', start: () => { started.push('first') }, dispose: () => {} })
 	await host.startAll()
-	host.register({ name: 'late', start: () => started.push('late'), dispose: () => {} })
+	host.register({ name: 'late', start: () => { started.push('late') }, dispose: () => {} })
 	assert.deepEqual(started, ['first'])
 	assert.equal(host.runningCount, 1)
 	await host.startAll()
@@ -187,7 +190,7 @@ test('fix: a service registered from inside a start() is not adopted by the in-f
 		name: 'registrar',
 		start: () => {
 			started.push('registrar')
-			host.register({ name: 'newcomer', start: () => started.push('newcomer'), dispose: () => {} })
+			host.register({ name: 'newcomer', start: () => { started.push('newcomer') }, dispose: () => {} })
 		},
 		dispose: () => {}
 	})

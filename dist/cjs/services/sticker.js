@@ -119,24 +119,30 @@ const isRecord = (value) => {
 // false/null already were; only a void ack or a record
 // without those fields is lawful. A throwing accessor is
 // unreadable, hence refused, never a raw escape.
-const isRefusedAck = (ack) => {
-    if (ack === undefined) {
-        return false;
-    }
+// fix2187 (HB-957 addendum 14): the same judgement covers
+// the upload descriptor and its byte fields, and the
+// errors envelope beside error.
+const hasDefinitiveRefusal = (value) => {
     try {
-        if (!isRecord(ack)) {
+        if (value === null || typeof value !== 'object') {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
             return true;
         }
-        if (ack['acknowledged'] === false) {
+        const error = record['error'];
+        if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
             return true;
         }
-        const error = ack['error'];
-        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+        const errors = record['errors'];
+        return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0);
     }
     catch {
         return true;
     }
 };
+const isRefusedAck = (ack) => ack !== undefined && (!isRecord(ack) || hasDefinitiveRefusal(ack));
 // HB-1004 addenda 217/234/236: the shape probes themselves
 // throw on a revoked proxy — a value that cannot answer its own
 // shape is simply not that shape, so the caller's structured
@@ -201,6 +207,13 @@ const inspectStickerWebp = (input) => {
     // Proxy-wrapped view reports -1 here instead of throwing.
     if (!isBytes(input) || (0, safe_render_js_1.intrinsicByteLength)(input) <= 0) {
         return invalid('a sticker requires the WebP bytes as a non-empty Uint8Array');
+    }
+    // fix2235 (HB-957 addendum 17): WebP bytes carrying a
+    // definitive refusal field state their own failure —
+    // no canvas verdict is read from them, with the
+    // invalid-request verdict an error-only input earns.
+    if (hasDefinitiveRefusal(input)) {
+        return invalid('a sticker WebP carried a definitive refusal');
     }
     if ((0, safe_render_js_1.intrinsicByteLength)(input) > exports.STICKER_MAX_BYTES) {
         return invalid(`a sticker is capped at ${exports.STICKER_MAX_BYTES} bytes`, { length: (0, safe_render_js_1.intrinsicByteLength)(input) });
@@ -454,6 +467,17 @@ const validateUploadedMedia = (raw, allowedUploadHosts, uploadedBytes) => {
     const mediaKey = read('mediaKey');
     const directPath = read('directPath');
     const mediaKeyTimestamp = read('mediaKeyTimestamp');
+    // fix2187 (HB-957 addendum 14): a descriptor (or its
+    // hash/key bytes) carrying a definitive refusal field
+    // states the upload failed — the lawful locator beside
+    // it must not mint a proto for a blob the port says
+    // was never stored.
+    if (hasDefinitiveRefusal(raw) ||
+        hasDefinitiveRefusal(fileSha256) ||
+        hasDefinitiveRefusal(fileEncSha256) ||
+        hasDefinitiveRefusal(mediaKey)) {
+        return invalid('the sticker upload port answered a descriptor carrying a definitive refusal');
+    }
     // HB-1018 addendum 15: whitespace anywhere in the locator
     // is refused, not carried verbatim into the content.
     // Addendum 25: the same for C0/DEL controls.

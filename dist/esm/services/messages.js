@@ -81,6 +81,130 @@ const isArrayValue = (value) => {
  * or array answer (false/null included) is the host's
  * refusal, not a handoff, however truthy it reads.
  */
+/**
+ * Whether a host answer carries the definitive failure
+ * fields — acknowledged false, or a non-empty error —
+ * beside whatever material it also carries (fix2157–
+ * fix2166): the provider stated the read or operation
+ * failed, so the material beside the fields is not
+ * evidence anything may act on. This is the field
+ * judgement isVoidOrObjectAck applies to ack records,
+ * factored out because material answers are not all ack
+ * records: a roster or participant list is an array and a
+ * plaintext or group ciphertext is bytes, and the ack
+ * predicate refuses arrays wholesale, so it cannot judge
+ * those shapes. Only the definitive fields judge; an
+ * absent, null, empty or false error and any acknowledged
+ * value other than false stay lawful, and a throwing
+ * accessor is a failure verdict, never a raw throw out of
+ * the predicate.
+ */
+const hasDefinitiveFailureFields = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== '' && error !== false;
+    }
+    catch {
+        return true;
+    }
+};
+/**
+ * The readable-fields variant for stanza content bytes
+ * (fix2198): content whose fields cannot be read at all —
+ * a revoked proxy — is unprobeable data, which the
+ * media-retry discipline (HB-1004 addendum 296) drops
+ * without dropping the update; only fields that can be
+ * read and state failure judge the candidate.
+ */
+const hasReadableDefinitiveFailureFields = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== '' && error !== false;
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * Whether a stanza node or its content carries the
+ * definitive failure fields (fix2199): bundle material
+ * arrives as nested nodes whose content bytes are the
+ * material itself, so either level stating failure
+ * disqualifies that candidate. A content read that throws
+ * is a failure verdict, never a raw throw.
+ */
+const hasDefinitiveNodeOrContentFields = (node) => {
+    if (hasDefinitiveFailureFields(node)) {
+        return true;
+    }
+    if (node === null || typeof node !== 'object') {
+        return false;
+    }
+    try {
+        return hasDefinitiveFailureFields(node.content);
+    }
+    catch {
+        return true;
+    }
+};
+/**
+ * Whether a supplied peer bundle or its nested signed /
+ * one-time pre-key records carry the definitive failure
+ * fields (fix2201): the bundle is caller material stated
+ * failed, so it must not rebuild a peer session. Nested
+ * reads that throw are a failure verdict.
+ */
+const hasDefinitiveBundleFields = (bundle) => {
+    if (hasDefinitiveFailureFields(bundle)) {
+        return true;
+    }
+    if (bundle === null || typeof bundle !== 'object') {
+        return false;
+    }
+    try {
+        const record = bundle;
+        return hasDefinitiveFailureFields(record['signedPreKey']) || hasDefinitiveFailureFields(record['oneTimePreKey']);
+    }
+    catch {
+        return true;
+    }
+};
+/**
+ * Carry a source value's definitive-failure judgement onto
+ * its pinned snapshot copy (fix2197–fix2199): child pinning
+ * rebuilds nodes as {tag, attrs, content}, which silently
+ * dropped error/acknowledged fields the live child stated,
+ * so downstream definitive judgements never saw them. The
+ * copy is internal and never reaches the wire; marking it
+ * acknowledged false preserves exactly the judgement, not
+ * the stated value.
+ */
+const markDefinitiveFields = (target, source) => {
+    if (hasDefinitiveFailureFields(source)) {
+        try {
+            ;
+            target['acknowledged'] = false;
+        }
+        catch {
+            // A frozen copy cannot carry the mark; the live
+            // source judgement stands at its own site.
+        }
+    }
+};
 const isVoidOrObjectAck = (ack) => {
     if (ack === undefined) {
         return true;
@@ -97,17 +221,7 @@ const isVoidOrObjectAck = (ack) => {
     // already were, not a lawful handoff. Only those fields
     // judge; a throwing accessor is a refusal, never a raw
     // throw out of the predicate.
-    try {
-        const record = ack;
-        if (record.acknowledged === false) {
-            return false;
-        }
-        const error = record.error;
-        return error === undefined || error === null || error === '' || error === false;
-    }
-    catch {
-        return false;
-    }
+    return !hasDefinitiveFailureFields(ack);
 };
 /**
  * Whether a host ack is lawful where the contract is
@@ -1241,6 +1355,16 @@ const validatedHoldersSnapshot = (snapshot) => {
     if (snapshot === null || typeof snapshot !== 'object' || isArrayValue(snapshot)) {
         return undefined;
     }
+    // fix2165 (HB-1044 addendum 23): a snapshot carrying the
+    // definitive failure fields beside a lawful keyId and
+    // holder list is a failed read, not a baseline — trusting
+    // it recorded members as already holding the sender key,
+    // so their distribution frame never departed. It answers
+    // undefined like every malformed snapshot, and the load
+    // refuses invalid-holders-snapshot.
+    if (hasDefinitiveFailureFields(snapshot)) {
+        return undefined;
+    }
     const record = snapshot;
     let keyId;
     let holdersRaw;
@@ -1260,6 +1384,17 @@ const validatedHoldersSnapshot = (snapshot) => {
     }
     const list = (value) => {
         if (!isArrayValue(value)) {
+            return undefined;
+        }
+        // fix2177 (HB-1044 addendum 24): a nested holder list
+        // carrying the definitive failure fields on the array
+        // itself is a failed read, not a baseline list — the
+        // top-level snapshot judgement (fix2165) never reached
+        // holders/previousHolders/holderAccounts, so a list its
+        // provider marked failed still drove departure
+        // rotation. It answers undefined like every malformed
+        // list, and the load refuses invalid-holders-snapshot.
+        if (hasDefinitiveFailureFields(value)) {
             return undefined;
         }
         const out = [];
@@ -2185,7 +2320,7 @@ const pinNestedBundleContent = (content, depth = 0) => {
     catch {
         return content;
     }
-    return content.map((entry) => {
+    const pinned = content.map((entry) => {
         if (entry === null || typeof entry !== 'object' || isArrayValue(entry)) {
             return entry;
         }
@@ -2211,12 +2346,18 @@ const pinNestedBundleContent = (content, depth = 0) => {
             nested = undefined;
         }
         const pinnedNested = pinNestedBundleContent(nested, depth + 1);
-        return {
+        const pinnedEntry = {
             tag: typeof tag === 'string' ? tag : '',
             attrs: attrs !== null && typeof attrs === 'object' && !isArrayValue(attrs) ? attrs : {},
             ...(pinnedNested !== undefined ? { content: pinnedNested } : {})
         };
+        // fix2199: the pin must not launder a definitive
+        // nested bundle node into a lawful-looking copy.
+        markDefinitiveFields(pinnedEntry, entry);
+        return pinnedEntry;
     });
+    markDefinitiveFields(pinned, content);
+    return pinned;
 };
 /**
  * Children carrying one of the named tags (HB-982 addendum 59):
@@ -2302,6 +2443,9 @@ dedupeKey) => {
                     attrs: pinnedAttrs !== null && typeof pinnedAttrs === 'object' && !isArrayValue(pinnedAttrs) ? pinnedAttrs : {},
                     ...(pinnedContent !== undefined ? { content: pinnedContent } : {})
                 };
+                // fix2197–fix2199: preserve the live child's
+                // definitive-failure judgement on the pin.
+                markDefinitiveFields(pinnedChild, child);
                 if (dedupeKey !== undefined) {
                     // Pin nested content before the dedupe key
                     // reads it, so the parser later validates
@@ -2309,6 +2453,9 @@ dedupeKey) => {
                     if (pinnedChild.content !== undefined) {
                         const pinnedNested = pinNestedBundleContent(pinnedChild.content);
                         if (pinnedNested !== undefined) {
+                            if (typeof pinnedNested === 'object') {
+                                markDefinitiveFields(pinnedNested, pinnedContent);
+                            }
                             pinnedChild.content = pinnedNested;
                         }
                     }
@@ -2430,6 +2577,15 @@ const validatedCiphertext = (result, allowedKinds) => {
     if (!result || typeof result !== 'object' || isArrayValue(result)) {
         throw new SignalError('encrypt-failed', 'encryption produced no result object');
     }
+    // fix2159 (HB-1004 addendum 392): a result carrying the
+    // definitive failure fields beside a lawful kind and body
+    // is an encrypt its provider marked failed — framing it
+    // shipped ciphertext from a refused operation as a lawful
+    // send. It takes the same encrypt-failed verdict as a
+    // malformed result.
+    if (hasDefinitiveFailureFields(result)) {
+        throw new SignalError('encrypt-failed', 'encryption produced a result its provider marked failed');
+    }
     const record = result;
     let kind;
     let body;
@@ -2449,7 +2605,12 @@ const validatedCiphertext = (result, allowedKinds) => {
     // an actually-empty body frame as an empty <enc> child.
     // HB-1004 addendum 278: the bytes probe and the copy are
     // guarded — a revoked body proxy is the same verdict.
-    if (!isBytesValue(body) || actualByteLength(body) <= 0) {
+    // fix2204 (HB-1004 addendum 393): body bytes carrying the
+    // definitive failure fields are an encrypt its provider
+    // marked failed — the record judgement (fix2159) never
+    // reached the nested bytes, so refused ciphertext still
+    // framed as a lawful send.
+    if (hasDefinitiveFailureFields(body) || !isBytesValue(body) || actualByteLength(body) <= 0) {
         throw new SignalError('encrypt-failed', 'encryption produced an empty or non-byte ciphertext body', {
             kind: kind
         });
@@ -2464,6 +2625,14 @@ const validatedCiphertext = (result, allowedKinds) => {
     }
 };
 const validatedGroupCiphertext = (result) => {
+    // fix2159 (HB-1004 addendum 392): group ciphertext bytes
+    // carrying the definitive failure fields are an encrypt
+    // its provider marked failed, judged before the bytes
+    // probe so the verdict is the encrypt-failed refusal
+    // either way.
+    if (hasDefinitiveFailureFields(result)) {
+        throw new SignalError('encrypt-failed', 'group encryption produced a result its provider marked failed');
+    }
     // HB-1004 addendum 278: guarded bytes probe + copy, as in
     // validatedCiphertext — a revoked group body is the
     // structured verdict, never a raw TypeError.
@@ -2485,6 +2654,14 @@ const validatedGroupSession = (result) => {
     if (!result || typeof result !== 'object' || isArrayValue(result)) {
         throw new SignalError('encrypt-failed', 'group session creation produced no result object');
     }
+    // fix2159 (HB-1004 addendum 392): a group session result
+    // carrying the definitive failure fields beside a lawful
+    // distribution message and key id is a session creation
+    // its provider marked failed; distributing it framed key
+    // material from a refused operation.
+    if (hasDefinitiveFailureFields(result)) {
+        throw new SignalError('encrypt-failed', 'group session creation produced a result its provider marked failed');
+    }
     const record = result;
     let distributionMessage;
     let keyId;
@@ -2495,7 +2672,11 @@ const validatedGroupSession = (result) => {
     catch {
         throw new SignalError('encrypt-failed', 'group session creation produced a result that could not be read');
     }
-    if (!isBytesValue(distributionMessage) || actualByteLength(distributionMessage) <= 0) {
+    // fix2204 (HB-1004 addendum 393): distribution bytes
+    // carrying the definitive failure fields are a session
+    // creation its provider marked failed, judged like the
+    // nested ciphertext body above.
+    if (hasDefinitiveFailureFields(distributionMessage) || !isBytesValue(distributionMessage) || actualByteLength(distributionMessage) <= 0) {
         throw new SignalError('encrypt-failed', 'group session creation produced an empty or non-byte distribution message');
     }
     if (typeof keyId !== 'number' || !Number.isSafeInteger(keyId) || keyId < 0) {
@@ -2785,6 +2966,16 @@ const canonicalReceiptAddress = (jid) => {
 /** Receipt types the wire record carries (HB-723 addendum 1): an unrecorded type is omitted, never echoed verbatim. */
 const RECORDED_RECEIPT_TYPES = new Set(['read', 'read-self', 'played', 'played-self', 'sender', 'retry', 'mediaretry']);
 const assertValidGroupMembers = (members, slotKeyOf = (member) => sessionPeerIdFromJid(member)) => {
+    // fix2202 (HB-762 addendum 2): a member array carrying the
+    // definitive failure fields is a list its provider marked
+    // failed — distributing the sender key to that audience
+    // acted on a refused read. It takes the same
+    // invalid-input verdict as a non-array list. The send
+    // snapshot judges the caller's original array too, since
+    // its bounded copy cannot carry the fields.
+    if (hasDefinitiveFailureFields(members)) {
+        throw new KernelError('messages/invalid-input', 'send option groupMembers carries definitive failure fields and cannot name a distribution audience');
+    }
     if (!isArrayValue(members)) {
         throw new KernelError('messages/invalid-input', 'send option groupMembers must be an array of member JIDs when supplied', {
             groupMembersType: typeof members
@@ -3324,12 +3515,30 @@ const validateTcTokenNode = (node) => {
         if (node === null || typeof node !== 'object' || Array.isArray(node)) {
             return undefined;
         }
+        // fix2162 (HB-1069 addendum 26): a node carrying the
+        // definitive failure fields beside a lawful tag,
+        // timestamp and token bytes is a token read its port
+        // marked failed — attaching it shipped a token from a
+        // refused read. It answers undefined, so the stanza
+        // departs tokenless like every malformed node.
+        if (hasDefinitiveFailureFields(node)) {
+            return undefined;
+        }
         const candidate = node;
         if (candidate.tag !== TC_TOKEN_WIRE_TAG) {
             return undefined;
         }
         const attrs = candidate.attrs;
         if (attrs === null || typeof attrs !== 'object' || Array.isArray(attrs)) {
+            return undefined;
+        }
+        // fix2205 (HB-1069 addendum 29): attrs carrying the
+        // definitive failure fields are a token read its port
+        // marked failed — the node judgement (fix2162) never
+        // reached the nested attrs, so the token still
+        // attached. It answers undefined, tokenless like
+        // every malformed node.
+        if (hasDefinitiveFailureFields(attrs)) {
             return undefined;
         }
         const t = attrs['t'];
@@ -3346,7 +3555,10 @@ const validateTcTokenNode = (node) => {
             return undefined;
         }
         const content = candidate.content;
-        if (!(content instanceof Uint8Array)) {
+        // fix2205 (HB-1069 addendum 29): token bytes carrying
+        // the definitive failure fields take the same
+        // tokenless verdict as definitive attrs above.
+        if (hasDefinitiveFailureFields(content) || !(content instanceof Uint8Array)) {
             return undefined;
         }
         const length = intrinsicByteLength(content);
@@ -4925,7 +5137,19 @@ export class MessagesService {
      */
     portCreds() {
         try {
-            return this.portCredsFn();
+            const creds = this.portCredsFn();
+            // fix2166 (HB-790 addendum 7): credentials carrying
+            // the definitive failure fields beside a lawful
+            // me.id are a creds read its port marked failed —
+            // trusting them acted on an identity from a refused
+            // read (self-filter, record from, own-device fan-out,
+            // app-state key request). They answer the same
+            // no-credentials result a throwing read gives, at
+            // this single funnel so every consumer inherits it.
+            if (hasDefinitiveFailureFields(creds)) {
+                return undefined;
+            }
+            return creds;
         }
         catch {
             return undefined;
@@ -5001,6 +5225,15 @@ export class MessagesService {
         try {
             const creds = this.portCreds();
             const me = creds !== null && typeof creds === 'object' && !Array.isArray(creds) ? creds.me : undefined;
+            // fix2206 (HB-790 addendum 8): a nested me record
+            // carrying the definitive failure fields is an
+            // identity read its port marked failed — the creds
+            // judgement (fix2166) never reached me, so the
+            // claimed id still drove the send path. It answers
+            // the same no-identity result as an unreadable me.
+            if (hasDefinitiveFailureFields(me)) {
+                return undefined;
+            }
             const id = me !== null && typeof me === 'object' && !Array.isArray(me) ? me.id : undefined;
             return typeof id === 'string' && id.length > 0 && !/[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(id) ? id : undefined;
         }
@@ -5543,6 +5776,16 @@ export class MessagesService {
                 }
             }
             const suppliedSecret = rawOpts['messageSecret'];
+            // fix2203 (HB-502 addendum 1): secret bytes carrying
+            // the definitive failure fields are a secret read
+            // marked failed — the bounded copy below cannot
+            // carry the fields, so the caller's original is
+            // judged here, before any stamp, with the same
+            // invalid-message-secret verdict a malformed secret
+            // takes in the builder.
+            if (hasDefinitiveFailureFields(suppliedSecret)) {
+                throw new KernelError('content/invalid-message-secret', 'a message secret carrying definitive failure fields cannot be stamped');
+            }
             if (suppliedSecret !== undefined) {
                 snapshotOpts.messageSecret =
                     suppliedSecret instanceof Uint8Array ? new Uint8Array(suppliedSecret) : suppliedSecret;
@@ -5556,6 +5799,14 @@ export class MessagesService {
                 snapshotOpts.peerBundle = snapshotPlainValue(peerBundle);
             }
             const groupMembers = rawOpts['groupMembers'];
+            // fix2202 (HB-762 addendum 2): judge the caller's
+            // original array before the bounded snapshot copy
+            // below drops its definitive failure fields;
+            // assertValidGroupMembers re-judges for its other
+            // callers.
+            if (hasDefinitiveFailureFields(groupMembers)) {
+                throw new KernelError('messages/invalid-input', 'send option groupMembers carries definitive failure fields and cannot name a distribution audience');
+            }
             if (groupMembers !== undefined) {
                 // HB-970 addendum 1: bounded snapshot (cap+1) — the full
                 // spread materialised a 100,000-element list before the
@@ -8690,10 +8941,21 @@ export class MessagesService {
             return undefined;
         }
         try {
-            return await this.raceWithBound(adoptThenable(this.deviceRosterFn(jid)), this.lockTimeoutMs, () => new KernelError('messages/device-roster-timeout', `the device roster for ${jid} did not settle within ${this.lockTimeoutMs}ms`, {
+            const answered = await this.raceWithBound(adoptThenable(this.deviceRosterFn(jid)), this.lockTimeoutMs, () => new KernelError('messages/device-roster-timeout', `the device roster for ${jid} did not settle within ${this.lockTimeoutMs}ms`, {
                 chatId: jid,
                 timeoutMs: this.lockTimeoutMs
             }));
+            // fix2163 (HB-1057 addendum 10): a roster array
+            // carrying the definitive failure fields is a roster
+            // read its host marked failed — fanning out over it
+            // encrypted copies for companion devices from a
+            // refused list, which may name a revoked device. It
+            // answers undefined, so both consumers degrade to
+            // the single-device send like every failed roster.
+            if (hasDefinitiveFailureFields(answered)) {
+                return undefined;
+            }
+            return answered;
         }
         catch {
             return undefined;
@@ -8747,6 +9009,19 @@ export class MessagesService {
         }
         if (!isArrayValue(answered)) {
             throw new KernelError('messages/group-participants-failed', `the group participants for ${groupJid} answered a malformed list`, {
+                chatId: groupJid
+            });
+        }
+        // fix2164 (HB-1082 addendum 8): a participant array
+        // carrying the definitive failure fields is a roster
+        // read its host marked failed — expanding a status
+        // audience or group notice over it widened the
+        // audience from a refused list, while the error-only
+        // record already refused. It takes the same
+        // group-participants-failed verdict as a malformed
+        // list, before the walk reads one entry.
+        if (hasDefinitiveFailureFields(answered)) {
+            throw new KernelError('messages/group-participants-failed', `the group participants for ${groupJid} answered a list its host marked failed`, {
                 chatId: groupJid
             });
         }
@@ -9483,6 +9758,17 @@ export class MessagesService {
         // caller's bundle and depend on a fetch alone.
         const trySuppliedBundle = async () => {
             if (suppliedBundle === undefined) {
+                return undefined;
+            }
+            // fix2201 (HB-636 addendum 60): a supplied bundle (or
+            // its nested signed / one-time pre-key record)
+            // carrying the definitive failure fields is bundle
+            // material stated failed — injecting it rebuilt the
+            // peer session from a refused read. It contributes
+            // nothing, exactly like no bundle supplied: the
+            // fetch path and then the no-session verdict judge
+            // what remains.
+            if (hasDefinitiveBundleFields(suppliedBundle)) {
                 return undefined;
             }
             await this.processPeerBundleAcked('failed to process the supplied peer bundle', peerId, suppliedBundle);
@@ -12709,7 +12995,14 @@ export class MessagesService {
                         // decrypt-failed verdict a throwing
                         // provider earns; garbage bytes still
                         // take the parse verdict below.
-                        if (!isBytesValue(candidatePlaintext)) {
+                        // fix2158 (HB-609 addendum 163): plaintext
+                        // bytes carrying the definitive failure
+                        // fields are a decrypt its provider marked
+                        // failed — committing them receipted delivery
+                        // over a refused result, with no retry
+                        // receipt. They take the same decrypt-failed
+                        // verdict as a non-bytes answer.
+                        if (!isBytesValue(candidatePlaintext) || hasDefinitiveFailureFields(candidatePlaintext)) {
                             throw new KernelError('signal/decrypt-failed', 'the decrypt provider answered no plaintext bytes', {});
                         }
                     }
@@ -14230,6 +14523,13 @@ export class MessagesService {
      * 'messages.receipt-failed', never thrown into the stanza route.
      */
     handleViewOnceUnavailableNotice(node) {
+        // fix2200 (HB-723 addendum 16): a notice node carrying
+        // the definitive failure fields is a stanza stated
+        // failed — it earns no event and no retry receipt,
+        // exactly like a notice naming a ghost chat.
+        if (hasDefinitiveFailureFields(node)) {
+            return;
+        }
         if (this.pinnedAttr(node, 'type') !== 'view_once_unavailable_fanout') {
             return;
         }
@@ -15065,6 +15365,18 @@ export class MessagesService {
         // not-committed and re-decrypted a redelivery.
         // An unprobeable settled value is no record.
         if (stored === null || typeof stored !== 'object' || isArrayValue(stored)) {
+            return undefined;
+        }
+        // fix2161 (HB-737 addendum 18): a stored record
+        // carrying the definitive failure fields beside
+        // lawful material is a store read its host marked
+        // failed — validating it let a retry receipt burn
+        // the re-send cap without one frame, a verdict or a
+        // dead letter, and readMessages counted it as read.
+        // It is no record, answered here before any charge,
+        // so the retry answers not-in-store exactly like the
+        // error-only record already did.
+        if (hasDefinitiveFailureFields(stored)) {
             return undefined;
         }
         try {
@@ -16269,7 +16581,14 @@ export class MessagesService {
                 id,
                 timeoutMs: this.lockTimeoutMs
             }));
-            secret = resolved instanceof Uint8Array ? resolved : undefined;
+            // fix2196 (HB-1038 addendum 19): secret bytes
+            // carrying the definitive failure fields are a
+            // resolver read marked failed — opening the
+            // payload with them announced a message the
+            // resolver stated it could not vouch for. They
+            // answer unavailable, exactly like a non-bytes
+            // answer.
+            secret = resolved instanceof Uint8Array && !hasDefinitiveFailureFields(resolved) ? resolved : undefined;
         }
         catch {
             // HB-1043 addenda 8/14 (SEND batch): disposal
@@ -17984,6 +18303,17 @@ export class MessagesService {
             if (!isRec(bundle) || !isRec(identity)) {
                 return undefined;
             }
+            // fix2160 (HB-614 addendum 30): a bundle or identity
+            // carrying the definitive failure fields beside
+            // lawful key material is a read its provider marked
+            // failed — building recovery content from it shipped
+            // a retry-receipt bundle from a refused read and
+            // committed the stamp series. It answers undefined,
+            // so the caller surfaces session-reset-failed like
+            // every unbuildable bundle.
+            if (hasDefinitiveFailureFields(bundle) || hasDefinitiveFailureFields(identity)) {
+                return undefined;
+            }
             const identityRaw = rawKeyBytes(identity['publicKey']);
             const signed = bundle['signedPreKey'];
             if (!isRec(signed) || !isRec(signed['keyPair'])) {
@@ -18280,6 +18610,16 @@ export class MessagesService {
         return forms.has(participant) || forms.has(canonicalReceiptAddress(participant));
     }
     emitReceiptUpdate(node) {
+        // fix2197 (HB-723 addendum 14): a receipt node carrying
+        // the definitive failure fields is a stanza stated
+        // failed — it earns no receipt update, exactly like a
+        // receipt naming a ghost chat. Definitive participants
+        // containers / entries below contribute no receipt and
+        // suppress the stanza-level fallback when no lawful
+        // entry remains.
+        if (hasDefinitiveFailureFields(node)) {
+            return;
+        }
         const attr = (name) => this.pinnedCleanAttr(node, name);
         // HB-723 addendum 5: the chat derivation prefers the
         // group and takes the first candidate that passes
@@ -18341,7 +18681,14 @@ export class MessagesService {
         // candidate with no well-formed entry used to shadow
         // a valid second one and the stanza fell back to the
         // single stanza-level receipt.
+        let definitiveParticipantsForm = false;
         for (const participantsNode of nodeChildrenByTag(node, PARTICIPANTS_TAGS, MAX_RECEIPT_PARTICIPANTS)) {
+            // fix2197: a definitive participants container
+            // contributes no receipts.
+            if (hasDefinitiveFailureFields(participantsNode)) {
+                definitiveParticipantsForm = true;
+                continue;
+            }
             const receipts = [];
             // HB-982 addendum 59: the cap counts entries that pass
             // validation, deduplicated — capping the raw child scan
@@ -18363,6 +18710,12 @@ export class MessagesService {
                     continue;
                 }
                 if (entryTag !== 'participant') {
+                    continue;
+                }
+                // fix2197: a definitive participant entry
+                // contributes no receipt.
+                if (hasDefinitiveFailureFields(entry)) {
+                    definitiveParticipantsForm = true;
                     continue;
                 }
                 const entryAttr = (name) => cleanAttrString(entry, name);
@@ -18394,6 +18747,12 @@ export class MessagesService {
                 return;
             }
         }
+        // fix2197: the participants form stated failure and no
+        // lawful entry survived it — the stanza-level fallback
+        // must not resurrect the update.
+        if (definitiveParticipantsForm) {
+            return;
+        }
         const messageId = attr('id');
         if (messageId === undefined) {
             return;
@@ -18422,6 +18781,15 @@ export class MessagesService {
      * decision; this only restores the observable signal.
      */
     emitMediaRetryUpdate(node) {
+        // fix2198 (HB-723 addendum 15): a mediaretry node
+        // carrying the definitive failure fields is a stanza
+        // stated failed — it earns no media update, exactly
+        // like a signal naming a ghost chat. Definitive rmr
+        // candidates below contribute nothing and suppress
+        // the bare update when no lawful candidate remains.
+        if (hasDefinitiveFailureFields(node)) {
+            return;
+        }
         const attr = (name) => this.pinnedCleanAttr(node, name);
         const messageId = attr('id');
         // HB-723 addendum 4: the chat derivation prefers the
@@ -18473,7 +18841,15 @@ export class MessagesService {
         let copiedAttrs = 0;
         let examinedAttrs = 0;
         let haveRmrData = false;
+        let definitiveRmr = false;
         for (const rmr of nodeChildrenByTag(node, RMR_TAGS, MAX_MEDIA_RETRY_ATTRS)) {
+            // fix2198: a definitive rmr candidate contributes
+            // neither attributes nor data.
+            if (hasDefinitiveFailureFields(rmr)) {
+                definitiveRmr = true;
+                continue;
+            }
+            const candidateKeys = [];
             // HB-1004 addendum 81: a throwing attrs getter on the
             // rmr child used to drop the whole mediaretry update.
             let rmrAttrs = {};
@@ -18551,6 +18927,7 @@ export class MessagesService {
                         configurable: true
                     });
                     copiedAttrs += 1;
+                    candidateKeys.push(key);
                 }
             }
             // HB-1004 addendum 77: intrinsic length — a shadowed 0
@@ -18572,6 +18949,18 @@ export class MessagesService {
             catch {
                 rmrContent = undefined;
             }
+            // fix2198: rmr data bytes carrying the definitive
+            // failure fields taint the whole candidate — its
+            // already-copied attributes roll back with it.
+            // Unreadable content stays mere no-data (above).
+            if (hasReadableDefinitiveFailureFields(rmrContent)) {
+                definitiveRmr = true;
+                for (const candidateKey of candidateKeys) {
+                    delete update[candidateKey];
+                }
+                copiedAttrs -= candidateKeys.length;
+                continue;
+            }
             if (!haveRmrData && isBytesValue(rmrContent)) {
                 const rmrLength = actualByteLength(rmrContent);
                 if (rmrLength > 0 && rmrLength <= 64 * 1024) {
@@ -18582,6 +18971,11 @@ export class MessagesService {
             if (copiedAttrs > 0 && haveRmrData) {
                 break;
             }
+        }
+        // fix2198: every rmr candidate stated failure and none
+        // contributed lawfully — no bare update resurrects it.
+        if (definitiveRmr && copiedAttrs === 0 && !haveRmrData) {
+            return;
         }
         this.emitService('messages.media-update', { updates: [update] });
     }
@@ -20379,6 +20773,18 @@ export class MessagesService {
             if (info === null || typeof info !== 'object' || Array.isArray(info)) {
                 return undefined;
             }
+            // fix2157 (HB-1011 addendum 2): session info carrying
+            // the definitive failure fields beside a lawful
+            // registration id and base key is a read its provider
+            // marked failed — reading it as session evidence
+            // opened the pre-key fallback gate and the recovery
+            // checks over a refused read. It is no evidence,
+            // exactly like the error-only answer already was; a
+            // throwing definitive-field accessor fails closed
+            // through the predicate.
+            if (hasDefinitiveFailureFields(info)) {
+                return undefined;
+            }
             const { registrationId, baseKey } = info;
             // HB-974 addendum 8: the shared registration domain
             // is 1..16383 — an uncapped id (999999999) used to
@@ -20858,6 +21264,17 @@ export class MessagesService {
      */
     parseRetryReceiptBundle(node) {
         try {
+            // fix2199 (HB-614 addendum 31): bundle material
+            // carrying the definitive failure fields — the
+            // receipt node, a registration/keys/identity/skey/
+            // prekey candidate, or its content bytes — is
+            // material stated failed. Each such candidate
+            // contributes nothing, exactly like a malformed
+            // candidate, so no session is rebuilt from it and
+            // a lawful sibling candidate may still parse.
+            if (hasDefinitiveNodeOrContentFields(node)) {
+                return undefined;
+            }
             // HB-982 addendum 218 (fix1881): identical
             // <registration> copies dedupe during
             // collection like the <keys> level, so they
@@ -20871,6 +21288,9 @@ export class MessagesService {
             // one and the receipt fell through bundle-less.
             const registrationId = (() => {
                 for (const registrationNode of children.filter((child) => child.tag === 'registration')) {
+                    if (hasDefinitiveNodeOrContentFields(registrationNode)) {
+                        continue;
+                    }
                     const candidate = uintFromBytesBE(registrationNode.content);
                     // HB-614 addendum 13: the engine caps
                     // registration ids at 16383; a wider wire
@@ -20895,6 +21315,9 @@ export class MessagesService {
                 return undefined;
             }
             for (const keysNode of children.filter((child) => child.tag === 'keys')) {
+                if (hasDefinitiveNodeOrContentFields(keysNode)) {
+                    continue;
+                }
                 const bundle = this.parseRetryReceiptKeys(keysNode, registrationId);
                 if (bundle !== undefined) {
                     return bundle;
@@ -20908,6 +21331,11 @@ export class MessagesService {
     }
     /** One <keys> candidate of a retry-receipt bundle; undefined when this candidate does not parse whole (HB-609 addendum 46). */
     parseRetryReceiptKeys(keysNode, registrationId) {
+        // fix2199: a definitive keys candidate parses to
+        // nothing (see parseRetryReceiptBundle).
+        if (hasDefinitiveNodeOrContentFields(keysNode)) {
+            return undefined;
+        }
         const keysChildren = nodeChildrenByTag(keysNode, BUNDLE_KEYS_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED, (child) => bundleChildKey(child));
         // HB-614 addendum 17: the type must be stated as
         // exactly [5] — an empty or non-bytes <type> stated
@@ -20924,12 +21352,19 @@ export class MessagesService {
         // outer catch, answering no-bundle for the whole
         // receipt and shadowing every valid candidate
         // behind the revoked one.
-        (child) => child.tag === 'type' && isBytesValue(child.content) && actualByteLength(child.content) === 1 && child.content[0] === 5);
+        (child) => child.tag === 'type' &&
+            !hasDefinitiveNodeOrContentFields(child) &&
+            isBytesValue(child.content) &&
+            actualByteLength(child.content) === 1 &&
+            child.content[0] === 5);
         if (!typeOk) {
             return undefined;
         }
         let identityKey;
         for (const identityNode of keysChildren.filter((child) => child.tag === 'identity')) {
+            if (hasDefinitiveNodeOrContentFields(identityNode)) {
+                continue;
+            }
             identityKey = prefixedKeyBytes(identityNode.content);
             if (identityKey !== undefined) {
                 break;
@@ -20945,6 +21380,9 @@ export class MessagesService {
         // longer shadows a valid second one.
         const firstValidId = (children) => {
             for (const idNode of children.filter((child) => child.tag === 'id')) {
+                if (hasDefinitiveNodeOrContentFields(idNode)) {
+                    continue;
+                }
                 const candidate = uintFromBytesBE(idNode.content);
                 if (candidate !== undefined && isKeyId(candidate)) {
                     return candidate;
@@ -20954,6 +21392,9 @@ export class MessagesService {
         };
         const firstValidKeyValue = (children) => {
             for (const valueNode of children.filter((child) => child.tag === 'value')) {
+                if (hasDefinitiveNodeOrContentFields(valueNode)) {
+                    continue;
+                }
                 const candidate = prefixedKeyBytes(valueNode.content);
                 if (candidate !== undefined) {
                     return candidate;
@@ -20963,6 +21404,9 @@ export class MessagesService {
         };
         let signedPreKey;
         for (const skeyNode of keysChildren.filter((child) => child.tag === 'skey')) {
+            if (hasDefinitiveNodeOrContentFields(skeyNode)) {
+                continue;
+            }
             // HB-982 addendum 217 (fix1880): identical <id>
             // copies dedupe during collection like the
             // <keys> level, so they cannot fill the cap
@@ -20972,6 +21416,9 @@ export class MessagesService {
             const skeyPublic = firstValidKeyValue(skeyChildren);
             let skeySignature;
             for (const signatureNode of skeyChildren.filter((child) => child.tag === 'signature')) {
+                if (hasDefinitiveNodeOrContentFields(signatureNode)) {
+                    continue;
+                }
                 // HB-1004 addendum 168: pin the pinned content
                 // once and validate the copy that will be
                 // injected — the shape check and the injected
@@ -21012,6 +21459,9 @@ export class MessagesService {
         if (prekeyCandidates.length > 0) {
             let oneTimePreKey;
             for (const prekeyNode of prekeyCandidates) {
+                if (hasDefinitiveNodeOrContentFields(prekeyNode)) {
+                    continue;
+                }
                 const prekeyChildren = nodeChildrenByTag(prekeyNode, BUNDLE_PREKEY_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED, (child) => bundleChildKey(child));
                 const prekeyId = firstValidId(prekeyChildren);
                 const prekeyPublic = firstValidKeyValue(prekeyChildren);

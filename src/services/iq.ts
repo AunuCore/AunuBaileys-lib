@@ -527,6 +527,32 @@ export const assertIqOk = (node: BinaryNode, operation: string): void => {
 	}
 }
 
+/**
+ * Whether a host answer carries the definitive failure
+ * fields — acknowledged false, or a non-empty error —
+ * beside whatever material it also carries. The same field
+ * judgement the messages service applies to its host
+ * answers; a throwing accessor is a failure verdict, never
+ * a raw throw out of the predicate.
+ */
+const hasDefinitiveFailureFields = (value: unknown): boolean => {
+	if (value === null || typeof value !== 'object') {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		return error !== undefined && error !== null && error !== '' && error !== false
+	} catch {
+		return true
+	}
+}
+
 /** A response that is missing or not an iq stanza is a structured failure. */
 export const requireIqResult = (node: BinaryNode | undefined, operation: string): BinaryNode => {
 	// HB-1004 addendum 187: a throwing tag getter escaped raw
@@ -540,6 +566,17 @@ export const requireIqResult = (node: BinaryNode | undefined, operation: string)
 
 	if (!node || typeof node !== 'object' || tag !== 'iq') {
 		throw new KernelError('iq/invalid-response', `${operation} received no usable iq response`, { operation })
+	}
+
+	// fix2167 (HB-1056 addendum 8): an iq result carrying the
+	// definitive failure fields beside lawful content is an
+	// answer its port marked failed — processing it pinned a
+	// peer identity from a refused bundle fetch, while the
+	// type:'error' spelling of the same answer refused. It
+	// is no usable response, judged here so every iq surface
+	// inherits the verdict instead of re-deriving it.
+	if (hasDefinitiveFailureFields(node)) {
+		throw new KernelError('iq/invalid-response', `${operation} received an iq result its port marked failed`, { operation })
 	}
 
 	assertIqOk(node, operation)

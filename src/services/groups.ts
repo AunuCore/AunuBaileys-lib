@@ -19,7 +19,7 @@ import { hasLoneSurrogate, intrinsicByteLength, safeErrorCode, safeErrorContext,
 import { judgeAck, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import type { DomainService } from './host.js'
-import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
+import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, requireIqResult, textOf } from './iq.js'
 
 /**
  * Bot-product values recorded for the participant `bot_product`
@@ -93,6 +93,56 @@ const isLiveCallable = (value: unknown): boolean => {
 	try {
 		Object.getPrototypeOf(value as object)
 		return true
+	} catch {
+		return false
+	}
+}
+
+// fix2147/fix2180/fix2183/fix2223/fix2224 (batch 3.1.5):
+// a record, node or array carrying acknowledged:false or
+// a non-empty error field beside otherwise lawful
+// material is the sender's definitive refusal of that
+// material (the batch 3.1.4 predicate) — the refusal
+// judges the material it rides on, which must never read
+// as a lawful answer. Only those definitive fields
+// judge; an empty error (undefined/null/false/''/0/[])
+// states nothing, and a throwing getter proves nothing.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	try {
+		if (typeof value !== 'object' || value === null) {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (error === undefined || error === null || error === false || error === '') {
+			return false
+		}
+
+		if (typeof error === 'object') {
+			return !(Array.isArray(error) && error.length === 0)
+		}
+
+		return error !== 0
+	} catch {
+		return false
+	}
+}
+
+// fix2180/fix2183: the content array a node carries can
+// state the refusal the node itself does not — both
+// levels judge before any material under them is read.
+const nodeOrContentHasDefinitiveFields = (node: BinaryNode | undefined): boolean => {
+	if (hasDefinitiveFields(node)) {
+		return true
+	}
+
+	try {
+		return hasDefinitiveFields(node?.content)
 	} catch {
 		return false
 	}
@@ -655,6 +705,16 @@ export const parseParticipantOutcomes = (
 		throw new KernelError(errorCode, `${operation} response carried no outcome node`, {})
 	}
 
+	// fix2223 (HB-982 addendum 259): a container, its
+	// content array or the requested list carrying a
+	// definitive refusal beside lawful entries still
+	// minted a '200' outcome — success stated by a
+	// reading its sender declared failed. The refusal
+	// takes this parser's invalid-response verdict.
+	if (nodeOrContentHasDefinitiveFields(node) || hasDefinitiveFields(participantList)) {
+		throw new KernelError(errorCode, `${operation} response carried a definitive refusal beside its outcomes`, {})
+	}
+
 	// HB-1004 addendum 313: the requested list is host
 	// input to an exported parser — a non-array list or a
 	// non-string entry threw raw out of the includes()
@@ -769,6 +829,15 @@ export const parseParticipantOutcomes = (
 			continue
 		}
 
+		// fix2223: an entry node (or its content array)
+		// carrying a definitive refusal earns no outcome
+		// at all — the entry's attrs error status is a
+		// different, recorded field and still judges
+		// through participantOutcomeStatus below.
+		if (nodeOrContentHasDefinitiveFields(entry)) {
+			throw new KernelError(errorCode, `${operation} response carried a definitive refusal beside a participant outcome`, {})
+		}
+
 		// HB-852 addenda 5/6 + HB-1004 addendum 208
 		// (mirrors groups): identity resolves through the
 		// roster chain with the raw jid as fallback, from
@@ -864,6 +933,13 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
 		throw new KernelError('groups/invalid-response', 'fillMissingOutcomes requires outcome and participant arrays', {})
 	}
 
+	// fix2223 (HB-982 addendum 259): either list carrying
+	// a definitive refusal beside lawful entries still
+	// filled 'missing' outcomes from a failed reading.
+	if (hasDefinitiveFields(outcomes) || hasDefinitiveFields(participantList)) {
+		throw new KernelError('groups/invalid-response', 'fillMissingOutcomes inputs carried a definitive refusal beside their entries', {})
+	}
+
 	// HB-982 addendum 190 (fix1553): both lists were
 	// walked unbounded and the fill pushed without a
 	// cap — 200,000 participants grew the caller's
@@ -905,6 +981,13 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
 		for (const entry of outcomesSnapshot) {
 			if (!isRecordValue(entry) || typeof entry['jid'] !== 'string') {
 				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes outcomes must carry string jids', {})
+			}
+
+			// fix2223: an outcome record carrying a
+			// definitive refusal beside its status is not
+			// an answered participant.
+			if (hasDefinitiveFields(entry)) {
+				throw new KernelError('groups/invalid-response', 'fillMissingOutcomes outcome carried a definitive refusal beside its status', {})
 			}
 
 			answeredJids.add(entry['jid'])
@@ -974,6 +1057,15 @@ export const fillMissingOutcomes = (outcomes: ParticipantOutcome[], participantL
  * node's own map.
  */
 export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: { remaining: number }, errorCode = 'groups/invalid-response'): Record<string, string>[] => {
+	// fix2224 (HB-795 addendum 151): a container (or its
+	// content array) carrying a definitive refusal beside
+	// lawful entries still surfaced requesters a host
+	// could approve. The container takes this parser's
+	// invalid-response verdict, so a lawful container
+	// behind it still wins at the candidate merge.
+	if (nodeOrContentHasDefinitiveFields(node)) {
+		throw new KernelError(errorCode, 'approval requests response carried a definitive refusal beside its records', {})
+	}
 	// HB-982 addendum 68: the cap counts records that state
 	// at least one copied attribute, deduplicated — capping
 	// the raw child scan first let 1024 empty or duplicate
@@ -1013,6 +1105,13 @@ export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: {
 			continue
 		}
 
+		// fix2224: an entry node (or its content array)
+		// carrying a definitive refusal states no
+		// requester; the lawful entries beside it stand.
+		if (nodeOrContentHasDefinitiveFields(entry)) {
+			continue
+		}
+
 		const record = ((): Record<string, string> => {
 			const record: Record<string, string> = {}
 			// HB-982 addendum 24: the entry count was capped
@@ -1037,6 +1136,15 @@ export const parseApprovalRequestRecords = (node: BinaryNode, examinedBudget?: {
 				attrsRecord = rawAttrs !== null && typeof rawAttrs === 'object' ? (rawAttrs as Record<string, unknown>) : {}
 			} catch {
 				throw new KernelError(errorCode, 'approval request entry attributes could not be read', {})
+			}
+
+			// fix2224: the attribute map itself carrying a
+			// definitive refusal (acknowledged:false, a
+			// non-empty error) states no requester — the
+			// empty record is skipped below like a
+			// jid-less one.
+			if (hasDefinitiveFields(attrsRecord)) {
+				return record
 			}
 
 			// HB-982 addendum 204 (fix1760): the jid is the
@@ -1758,6 +1866,16 @@ export const parseGroupNodeWithTruncation = (
 		throw new KernelError('groups/invalid-response', 'group response carried no group node', {})
 	}
 
+	// fix2183 (HB-795 addendum 149): a group node (or its
+	// content array) carrying a definitive refusal beside
+	// lawful metadata still minted authoritative subject
+	// and roster from a reading its sender declared
+	// failed. The candidate falls with this parser's
+	// invalid-response verdict.
+	if (nodeOrContentHasDefinitiveFields(group)) {
+		throw new KernelError('groups/invalid-response', 'group node carried a definitive refusal beside its metadata', {})
+	}
+
 	// HB-1004 addendum 105: a caller that already pinned the
 	// id (the bulk dedup pre-check) hands it in — re-reading
 	// attrs.id here let a flipping getter answer one id to
@@ -1908,6 +2026,14 @@ export const parseGroupNodeWithTruncation = (
 	let budgetSpent = false
 	let fieldScanExamined = 0
 	for (const { tag, node: entry } of iterateChildren(group)) {
+		// fix2183: a participant child carrying a
+		// definitive refusal beside its identity is not
+		// a roster member the sender stated (the
+		// community parser's fix2230 judgement, mirrored).
+		if (tag === 'participant' && nodeOrContentHasDefinitiveFields(entry)) {
+			throw new KernelError('groups/invalid-response', 'group participant carried a definitive refusal beside its identity', {})
+		}
+
 		childrenExamined += 1
 		if (!budgetSpent && childrenExamined > MAX_PARTICIPANT_EXAMINE) {
 			budgetSpent = true
@@ -2467,6 +2593,13 @@ export const parseGroupNode = (
  * naming another group keeps the binding refusal.
  */
 const parseMetadataResponseWithTruncation = (result: BinaryNode, requested?: string): { metadata: GroupMetadata; rosterTruncated: boolean } => {
+	// fix2183 (HB-795 addendum 149): the result node (or
+	// its content array) carrying a definitive refusal
+	// beside a lawful group child judged nothing — the
+	// child minted metadata the sender had refused.
+	if (nodeOrContentHasDefinitiveFields(result)) {
+		throw new KernelError('groups/invalid-response', 'group metadata response carried a definitive refusal beside its group node', {})
+	}
 	let firstParsed: GroupMetadata | undefined
 	let firstTruncated = false
 	let firstError: unknown
@@ -3034,6 +3167,20 @@ export class GroupsService implements DomainService {
 
 			try {
 				if (!sync || typeof sync !== 'object' || sync.kind !== 'groups' || !sync.result || typeof sync.result !== 'object') {
+					return
+				}
+
+				// fix2147 (HB-520 addendum 4): an error
+				// stanza (or a sync/result record carrying
+				// a definitive refusal) beside an empty
+				// container read as a complete empty
+				// participating answer — the whole cache
+				// evicted and a remove emitted per cached
+				// group. The fetch path's judgement
+				// (requireIqResult) now gates ingest too;
+				// a refused result ingests nothing.
+				requireIqResult(sync.result, 'w:g2:participating-sync')
+				if (hasDefinitiveFields(sync) || nodeOrContentHasDefinitiveFields(sync.result)) {
 					return
 				}
 
@@ -6176,6 +6323,13 @@ export class GroupsService implements DomainService {
 		}
 	): Record<string, GroupMetadata> {
 		const { ticketsAtSend, seqAtSend, prunedAtSend, epochAtSend } = snapshots
+		// fix2147/fix2180 (HB-520 addenda 4/5): the result
+		// node (or its content array) carrying a definitive
+		// refusal beside a lawful container is not a
+		// participating answer on either ingest path.
+		if (nodeOrContentHasDefinitiveFields(result)) {
+			throw new KernelError('groups/invalid-response', 'participating response carried a definitive refusal beside its groups node', {})
+		}
 		// HB-609 addendum 61: the first <groups> container
 		// used to decide the verdict — an empty first
 		// container shadowed the participating list behind
@@ -6251,6 +6405,20 @@ export class GroupsService implements DomainService {
 			}
 
 			if (candidateTag !== 'groups') {
+				continue
+			}
+
+			// fix2180 (HB-520 addendum 5): a container (or
+			// its content array) carrying a definitive
+			// refusal beside an empty listing read as a
+			// complete empty answer — mass eviction plus
+			// a remove per cached group. A refused
+			// container is no container at all: it does
+			// not mark the answer seen, a lawful
+			// container behind it still wins, and with
+			// none the invalid-response verdict below
+			// speaks with the cache untouched.
+			if (nodeOrContentHasDefinitiveFields(groupsNode)) {
 				continue
 			}
 

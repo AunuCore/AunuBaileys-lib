@@ -104,6 +104,29 @@ const isByteArray = (value) => {
         return false;
     }
 };
+// fix2171 (HB-872 addendum 5): an answer carrying the
+// definitive refusal fields — acknowledged:false or a
+// non-empty error — beside otherwise lawful material is
+// the owner's refusal, not a version to adopt or a body
+// to read (the client ack predicate's judgement, applied
+// to the version fetch answers). A throwing accessor
+// proves nothing lawful either, so it refuses too.
+const hasDefinitiveRefusalFields = (value) => {
+    if (value === null || typeof value !== 'object') {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        return !(error === undefined || error === null || error === '' || error === false);
+    }
+    catch {
+        return true;
+    }
+};
 /**
  * HB-1012 addendum 1: race one body-phase promise against the fetch
  * timeout. The AbortSignal only reaches fetchImpl; a body that stalls
@@ -628,7 +651,11 @@ const fetchWaWebWith = async (resolved) => {
         // successful response — a truthy non-boolean ok
         // (the string 'false' on a 500) was trusted and
         // its body read as the latest version.
-        if (!response || response.ok !== true) {
+        // fix2171: an ok response carrying a definitive
+        // refusal record is a failed fetch — its body is
+        // discarded unread and the floor stands, exactly
+        // like a not-ok response.
+        if (!response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
             if (response) {
                 await discardBody(response, remainingMs());
             }
@@ -700,7 +727,11 @@ const fetchPinWith = async (resolved) => {
         const response = await raceBodyBound(fetchImpl(exports.WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) }), remainingMs());
         // HB-729 addendum 9: literal true only, as on the
         // sw.js path above.
-        if (!response || response.ok !== true) {
+        // fix2171: an ok response carrying a definitive
+        // refusal record is a failed fetch — its body is
+        // discarded unread and the floor stands, exactly
+        // like a not-ok response.
+        if (!response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
             if (response) {
                 await discardBody(response, remainingMs());
             }
@@ -920,7 +951,12 @@ const createConnectVersionResolver = (options = {}) => {
     let lastFetchedVerdict;
     const fetchLatest = async () => {
         const fetched = await fetchLatestRaw();
-        lastFetchedVerdict = isPlausibleWaVersion(fetched) ? [...fetched] : [...exports.BUNDLED_WA_VERSION];
+        // fix2171: a plausible version array carrying a
+        // definitive refusal record is a failed fetch — it
+        // must not be adopted or persisted into the
+        // monotonic memory; the bundled floor stands in,
+        // like an implausible answer.
+        lastFetchedVerdict = isPlausibleWaVersion(fetched) && !hasDefinitiveRefusalFields(fetched) ? [...fetched] : [...exports.BUNDLED_WA_VERSION];
         return [...lastFetchedVerdict];
     };
     const store = (0, version_store_js_1.createVersionStore)({ storage, fetchLatest });

@@ -37,7 +37,7 @@ test('malformed listIds answers refuse structured, never raw TypeError', async (
 			return this.answer
 		}
 	}
-	for (const answer of [42, [42], null]) {
+	for (const answer of [42, [42]]) {
 		const provider = new EngineSignalProvider(new BadListStore(answer))
 		await assert.rejects(
 			provider.purgeMessageSecretsForChat('chat1'),
@@ -45,6 +45,14 @@ test('malformed listIds answers refuse structured, never raw TypeError', async (
 			`answer ${JSON.stringify(answer)} must refuse structured`
 		)
 	}
+	// Batch 3.1.5 fix2146: a null listIds answer is a definitive
+	// store refusal, judged signal/store-failed like sibling slots,
+	// no longer read as a corrupt id list.
+	const refused = new EngineSignalProvider(new BadListStore(null))
+	await assert.rejects(
+		refused.purgeMessageSecretsForChat('chat1'),
+		(err) => err && err.code === 'signal/store-failed'
+	)
 })
 
 test('garbage loadMessageSecret answers refuse structured', async () => {

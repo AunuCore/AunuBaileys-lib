@@ -147,12 +147,13 @@ test('HB-1004 add. 247/248: NoiseInitiator refuses revoked prologue, payload and
 			return true
 		})
 	bad({ identity, prologue: revoked(), clientPayload: {} }, 'prologue verdict')
-	// A revoked payload is not an array, so it passes the
-	// initiator's shape verdict and the payload encoder refuses
-	// it structured (HB-1004 addendum 252) — before the slice
-	// fix the verdict's own Array.isArray threw raw here.
+	// Batch 3.1.5 fix2209: the initiator now judges definitive
+	// fields on the client payload before encoding, and a revoked
+	// payload's unreadable fields fail that judgement closed, so
+	// the verdict is bad-noise-options (previously the payload
+	// encoder's bad-protobuf-value, HB-1004 addendum 252).
 	assert.throws(() => new NoiseInitiator({ identity, prologue: STREAM_HEADER, clientPayload: revoked() }), (err) => {
-		assertSession(err, 'bad-protobuf-value', 'clientPayload verdict')
+		assertSession(err, 'bad-noise-options', 'clientPayload verdict')
 		return true
 	})
 	bad({ identity, prologue: STREAM_HEADER, clientPayload: {}, certRootPublicKey: revoked() }, 'certRoot verdict')

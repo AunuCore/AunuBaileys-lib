@@ -30,6 +30,34 @@ const probeIsArray = (value) => {
         return undefined;
     }
 };
+// fix2194 (HB-818 addendum 2): a definitive record —
+// { acknowledged: false } or a non-empty error field — beside
+// lawful status material is a refusal verdict, never a post
+// to extract or a batch to save from. The predicate mirrors
+// the auth-state material judgement: empty error spellings
+// (undefined/null/''/false/0/[]) stay lawful, and a throwing
+// definitive-field getter reads as the refusal (fail-closed).
+const isDefinitiveRefusalRecord = (value) => {
+    if (value === null || typeof value !== 'object' || probeIsArray(value) === undefined) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        return (error !== undefined &&
+            error !== null &&
+            error !== '' &&
+            error !== false &&
+            error !== 0 &&
+            !(probeIsArray(error) === true && error.length === 0));
+    }
+    catch {
+        return true;
+    }
+};
 const isByteArrayValue = (value) => {
     try {
         return value instanceof Uint8Array;
@@ -318,6 +346,12 @@ export const extractStatusEntry = (message) => {
     if (!message || typeof message !== 'object' || probeIsArray(message) !== false) {
         return undefined;
     }
+    // fix2194 (HB-818 addendum 2): a lawful post beside a
+    // definitive field on its own record is not a status
+    // post — its owner declared it failed.
+    if (isDefinitiveRefusalRecord(message)) {
+        return undefined;
+    }
     // HB-1004 addendum 46: snapshot every field exactly once and
     // validate + return the locals. Re-reading id/from/content/
     // timestamp after their guards let a changing getter extract
@@ -368,6 +402,12 @@ export const extractStatusEntry = (message) => {
         timestamp = message.timestamp;
     }
     catch {
+        return undefined;
+    }
+    // fix2194 (HB-818 addendum 2): the content judges like
+    // the record — lawful content beside a definitive field
+    // on the content object extracts to no post.
+    if (isDefinitiveRefusalRecord(content)) {
         return undefined;
     }
     // HB-818 addendum 1: a content copy refusal (nesting or
@@ -725,6 +765,13 @@ export const makeStatusStore = (options) => {
             return out;
         },
         fetchStatuses: (messages) => {
+            // fix2194 (HB-818 addendum 2): a definitive field
+            // on the batch array itself reads as an empty
+            // batch — its posts are not saved beside a
+            // declared failure.
+            if (probeIsArray(messages) === true && isDefinitiveRefusalRecord(messages)) {
+                return [];
+            }
             // HB-818: a non-iterable batch reads as an empty batch
             // instead of throwing a raw TypeError out of the
             // for..of — consistent with this store's total-function

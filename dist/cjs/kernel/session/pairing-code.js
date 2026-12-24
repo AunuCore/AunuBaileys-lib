@@ -333,6 +333,14 @@ const refToBuffer = (ref) => {
     if (ref === undefined) {
         return undefined;
     }
+    // fix2213 (HB-945 addendum 5): ref bytes carrying a
+    // definitive refusal record (acknowledged:false or a
+    // non-empty error) are not a ref — the read that
+    // produced them was refused, so they must not validate
+    // or compare equal to a lawful ref.
+    if (typeof ref !== 'string' && isDefinitiveRefusalRecord(ref)) {
+        return undefined;
+    }
     // HB-982 addendum 15: judge the length before copying/encoding —
     // a string's UTF-8 byte length is never below its character
     // count, so an over-cap character count is already over cap.
@@ -399,6 +407,14 @@ exports.isValidPairingRef = isValidPairingRef;
  * plainly.
  */
 const buildPairingCompanionHelloNode = (input) => {
+    // fix2213 (HB-945 addendum 5): a lawful input beside a
+    // definitive refusal record (acknowledged:false or a
+    // non-empty error) is a refused input — it must not
+    // compose a companion-hello stanza. The refusal takes
+    // the builder's head verdict, like a shapeless input.
+    if (input && typeof input === 'object' && !isArrayValue(input) && isDefinitiveRefusalRecord(input)) {
+        throw new errors_js_1.SessionError('bad-pairing-phone', 'a pairing companion-hello input carries a definitive refusal record');
+    }
     // HB-1018 addendum 7: snapshot each field once and refuse a
     // whitespace-only (or whitespace-bearing) phone/code — both used
     // to ride into the stanza verbatim. The manager only ever passes
@@ -418,7 +434,10 @@ const buildPairingCompanionHelloNode = (input) => {
     // HB-1004 addendum 72: judge the intrinsic view length, not a
     // shadowable own `length` — a 1-byte view claiming 32 used to
     // pass and Buffer.from copied bytes from outside it.
-    if (!isByteArray(ephemeralPublicKey) || intrinsicByteLength(ephemeralPublicKey) !== 32) {
+    // fix2213: ephemeral bytes carrying a definitive
+    // refusal record are refused with the ephemeral
+    // verdict, however lawful their length and point are.
+    if (!isByteArray(ephemeralPublicKey) || intrinsicByteLength(ephemeralPublicKey) !== 32 || isDefinitiveRefusalRecord(ephemeralPublicKey)) {
         throw new errors_js_1.SessionError('bad-pairing-ephemeral', 'a pairing ephemeral public key must be a 32-byte Uint8Array');
     }
     // fix2069 (HB-945 addendum 4): shape is not point validity —
@@ -1602,7 +1621,30 @@ class PairingCodeManager {
             await this.rollbackUnlessRegistered(snapshot, code);
             throw new errors_js_1.SessionError('pairing-cancelled', 'the pairing-code request was cancelled while it was in flight');
         }
-        const classified = (0, exports.classifyNodeError)(response);
+        // fix2170 (HB-1015 addendum 117): a lawful result node
+        // beside a definitive refusal record (acknowledged:false
+        // or a non-empty error), and an iq whose attrs declare
+        // type error without any code/text, are server refusals
+        // — they take the classified rollback/refund path below
+        // instead of issuing a code bound to the ref they carry.
+        let responseType;
+        let responseTag;
+        try {
+            responseType = response.attrs?.type;
+            responseTag = response.tag;
+        }
+        catch {
+            responseType = undefined;
+            responseTag = undefined;
+        }
+        // A shapeless error-only record keeps its existing
+        // pairing-no-ref verdict below; the definitive
+        // judgement is for a stanza-shaped answer carrying
+        // lawful material beside the refusal fields.
+        const classified = (0, exports.classifyNodeError)(response) ??
+            ((typeof responseTag === 'string' && isDefinitiveRefusalRecord(response)) || responseType === 'error'
+                ? new errors_js_1.SessionError('node-error', 'server node error: the companion-hello response declared itself refused')
+                : undefined);
         if (classified) {
             // Rate-limited or otherwise refused: provisional credentials
             // are rolled back and the error surfaces as-is — this layer

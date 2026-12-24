@@ -19,7 +19,7 @@
 // 3.1 values as recorded in the diff).
 
 import { KernelError, safeStringify } from '../kernel/errors.js'
-import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, intrinsicByteLength, intrinsicBytesView, sliceWellFormed } from '../kernel/safe-render.js'
 
 // HB-1004 addendum 217: the shape probe itself throws on a
 // revoked proxy — a value that cannot answer its own shape is
@@ -35,6 +35,16 @@ const isBytes = (value: unknown): value is Uint8Array => {
 const fail = (code: string, message: string, context?: Record<string, unknown>): never => {
 	throw new KernelError(`media/${code}`, message, context)
 }
+
+/**
+ * fix2151 (HB-982 addendum 255): the reader's input cap,
+ * judged from the intrinsic length before any copy — the
+ * metadata computation's 64 MiB class (media-inspect),
+ * which is also the largest input its in-tree callers
+ * hand this reader. An oversize stream used to be copied
+ * whole before the first verdict.
+ */
+const MAX_OGG_OPUS_INPUT_BYTES = 64 * 1024 * 1024
 
 // ---- Ogg CRC (polynomial 0x04c11db7, MSB-first, no reflection) ----------------
 
@@ -672,6 +682,14 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 		fail('invalid-input', 'parseOggOpusPackets requires the OGG stream as bytes', {})
 	}
 
+	// fix2151 (HB-982 addendum 255): the cap binds before
+	// the intrinsic copy below, charged by the true length.
+	if (inputLength > MAX_OGG_OPUS_INPUT_BYTES) {
+		fail('invalid-input', `parseOggOpusPackets input exceeds the limit of ${MAX_OGG_OPUS_INPUT_BYTES} bytes`, {
+			limit: MAX_OGG_OPUS_INPUT_BYTES
+		})
+	}
+
 	// HB-1004 addendum 93: walk one intrinsic copy — a valid
 	// stream claiming a short length through a shadowed
 	// property parsed as zero packets.
@@ -1286,7 +1304,19 @@ export const repacketizeOggOpusToCode3 = (input: Uint8Array, framesPerPacket = 3
 		})
 	}
 
-	if (!isBytes(input) || intrinsicByteLength(input) < 4 || !startsWithAscii(copyIntrinsicBytes(input), 0, 'OggS')) {
+	// fix2151 (HB-982 addendum 255): the magic is judged
+	// from an intrinsic view — the whole input used to be
+	// copied just to read four bytes, and a non-Ogg input
+	// was then copied again for the untouched return. An
+	// input past the reader cap keeps the untouched
+	// promise without entering the parse at all.
+	const inputView = isBytes(input) ? intrinsicBytesView(input) : undefined
+	if (
+		inputView === undefined ||
+		intrinsicByteLength(input) < 4 ||
+		intrinsicByteLength(input) > MAX_OGG_OPUS_INPUT_BYTES ||
+		!startsWithAscii(inputView, 0, 'OggS')
+	) {
 		// HB-801 addendum 12: untouched means byte for
 		// byte, not the caller's own buffer — a host
 		// writing into the result must not rewrite

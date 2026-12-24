@@ -73,25 +73,27 @@ test('bounded map honours TTL with an injected clock', () => {
 	assert.equal(map.size, 0)
 })
 
+// Batch 3.1.5 fix2142: lifecycle acks must be void or a plain
+// object, so the arrows below return nothing.
 test('service host isolates a failing service and disposes in reverse order', async () => {
 	const order = []
 	const host = new ServiceHost()
 	host.register({
 		name: 'good-a',
-		start: () => order.push('start-a'),
-		dispose: () => order.push('dispose-a')
+		start: () => { order.push('start-a') },
+		dispose: () => { order.push('dispose-a') }
 	})
 	host.register({
 		name: 'bad',
 		start: () => {
 			throw new Error('cannot start')
 		},
-		dispose: () => order.push('dispose-bad')
+		dispose: () => { order.push('dispose-bad') }
 	})
 	host.register({
 		name: 'good-b',
-		start: () => order.push('start-b'),
-		dispose: () => order.push('dispose-b')
+		start: () => { order.push('start-b') },
+		dispose: () => { order.push('dispose-b') }
 	})
 	const startFaults = await host.startAll()
 	assert.equal(startFaults.length, 1)

@@ -53,6 +53,37 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// fix2235 (HB-957 addendum 17): bytes carrying a
+// definitive refusal field — acknowledged:false or a
+// present, non-empty error/errors — state their own
+// failure, so lawful WebP material riding beside it must
+// not inspect, classify, or take an EXIF stamp as
+// success. This is the ack judgement of fix2136/2137
+// applied to the WebP byte surfaces. A throwing accessor
+// is unreadable, hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 const isKernelError = (value: unknown): value is KernelError => {
 	try {
 		return value instanceof KernelError
@@ -190,13 +221,34 @@ const walkLandedOnRiffEnd = (offset: number, riffEnd: number): boolean =>
  * fabricated slices. An unmeasurable view, or a copy whose
  * length disagrees with the intrinsic length, is malformed.
  */
+/**
+ * fix2152 (HB-982 addendum 256): the WebP reader's input
+ * cap, judged from the intrinsic length before any copy —
+ * the metadata computation's 64 MiB class (media-inspect).
+ * The sticker surfaces cap their own inputs far below this
+ * (5 MiB) before calling, and the canvas probe also serves
+ * plain image bytes, so the sticker cap itself would
+ * refuse lawful images here. An oversize input used to be
+ * copied whole before the first RIFF verdict.
+ */
+const MAX_WEBP_INPUT_BYTES = 64 * 1024 * 1024
+
 const intrinsicWebpCopy = (webp: Uint8Array): Uint8Array | undefined => {
 	if (!isBytes(webp)) {
 		return undefined
 	}
 
+	// fix2235 (HB-957 addendum 17): the refusal judgement
+	// stands on the caller's bytes at this shared gate —
+	// the intrinsic copy would shed the field, and every
+	// reader/writer behind it (canvas, chunks, EXIF)
+	// would certify material declared failed.
+	if (hasDefinitiveRefusal(webp)) {
+		return undefined
+	}
+
 	const length = intrinsicByteLength(webp)
-	if (length < 0) {
+	if (length < 0 || length > MAX_WEBP_INPUT_BYTES) {
 		return undefined
 	}
 
@@ -842,29 +894,240 @@ export const webpIsAnimated = (webp: Uint8Array): boolean => analyzeWebp(webp)?.
  * (tag, type, value length, value offset 26), u32LE next-IFD 0,
  * payload.
  */
+/**
+ * fix2153 (HB-982 addendum 257): a bounded JSON
+ * serialiser for the EXIF document. JSON.stringify
+ * materialised the whole document — host toJSON results
+ * and string leaves of any size included — before the
+ * document cap below could judge it. This walk charges
+ * every leaf against the cap before escaping or copying
+ * it and stops at the first leaf that busts the budget,
+ * so serialisation work and allocation stay within the
+ * cap's neighbourhood. It mirrors JSON.stringify's
+ * semantics for the shapes a document can carry (toJSON
+ * called once per property, undefined/function/symbol
+ * skipped in objects and nulled in arrays, boxed
+ * primitives unboxed, BigInt and cycles unserialisable).
+ */
+interface ExifSerializeState {
+	remaining: number
+	examined: number
+	exceeds: boolean
+	failed: boolean
+	path: Set<object>
+}
+
+/** Entries/nodes one document walk examines — output past the cap is refused long before this, so only skip-heavy documents (undefined-valued keys) can spend it. */
+const MAX_EXIF_SERIALIZE_EXAMINED = 65_536
+/** Nesting one document walk descends — recorded documents are flat; this only bounds hostile depth. */
+const MAX_EXIF_SERIALIZE_DEPTH = 256
+
+const chargeExifOutput = (state: ExifSerializeState, length: number): boolean => {
+	if (length > state.remaining) {
+		state.exceeds = true
+		return false
+	}
+
+	state.remaining -= length
+	return true
+}
+
+const serializeExifValue = (
+	state: ExifSerializeState,
+	value: unknown,
+	key: string,
+	depth: number,
+	applyToJson: boolean
+): string | undefined => {
+	if (state.exceeds || state.failed) {
+		return undefined
+	}
+
+	state.examined += 1
+	if (state.examined > MAX_EXIF_SERIALIZE_EXAMINED || depth > MAX_EXIF_SERIALIZE_DEPTH) {
+		state.failed = true
+		return undefined
+	}
+
+	if (
+		applyToJson &&
+		((typeof value === 'object' && value !== null) || typeof value === 'bigint' || typeof value === 'function')
+	) {
+		const toJson = (value as { toJSON?: unknown }).toJSON
+		if (typeof toJson === 'function') {
+			return serializeExifValue(state, (toJson as (this: unknown, key: string) => unknown).call(value, key), key, depth, false)
+		}
+	}
+
+	if (value === null) {
+		return chargeExifOutput(state, 4) ? 'null' : undefined
+	}
+
+	if (typeof value === 'boolean') {
+		const literal = value ? 'true' : 'false'
+		return chargeExifOutput(state, literal.length) ? literal : undefined
+	}
+
+	if (typeof value === 'number') {
+		const literal = Number.isFinite(value) ? String(value) : 'null'
+		return chargeExifOutput(state, literal.length) ? literal : undefined
+	}
+
+	if (typeof value === 'string') {
+		// The leaf is judged before escaping copies it:
+		// a string past the remaining budget is refused
+		// whole, never materialised into the output.
+		if (value.length > state.remaining) {
+			state.exceeds = true
+			return undefined
+		}
+
+		const escaped = JSON.stringify(value)
+		return chargeExifOutput(state, escaped.length) ? escaped : undefined
+	}
+
+	if (typeof value === 'bigint') {
+		state.failed = true
+		return undefined
+	}
+
+	if (typeof value !== 'object') {
+		// undefined, function, symbol: skipped by the
+		// object walk, nulled by the array walk.
+		return undefined
+	}
+
+	if (value instanceof Number || value instanceof String || value instanceof Boolean) {
+		return serializeExifValue(state, value.valueOf(), key, depth, false)
+	}
+
+	if (state.path.has(value)) {
+		state.failed = true
+		return undefined
+	}
+
+	state.path.add(value)
+	try {
+		if (isArrayValue(value)) {
+			const length = value.length
+			// Each element serialises to at least one
+			// character plus its separator, so an array
+			// past the budget is refused before the walk.
+			if (!Number.isSafeInteger(length) || length < 0 || (length > 0 && 2 * length + 1 > state.remaining)) {
+				if (Number.isSafeInteger(length) && length > 0) {
+					state.exceeds = true
+				} else {
+					state.failed = true
+				}
+
+				return undefined
+			}
+
+			if (!chargeExifOutput(state, 2)) {
+				return undefined
+			}
+
+			const parts: string[] = []
+			for (let index = 0; index < length; index += 1) {
+				if (index > 0 && !chargeExifOutput(state, 1)) {
+					return undefined
+				}
+
+				const element = serializeExifValue(state, value[index], String(index), depth + 1, true)
+				if (state.exceeds || state.failed) {
+					return undefined
+				}
+
+				parts.push(element ?? 'null')
+				if (element === undefined && !chargeExifOutput(state, 4)) {
+					return undefined
+				}
+			}
+
+			return `[${parts.join(',')}]`
+		}
+
+		const keys = Object.keys(value)
+		if (keys.length > MAX_EXIF_SERIALIZE_EXAMINED) {
+			state.failed = true
+			return undefined
+		}
+
+		if (!chargeExifOutput(state, 2)) {
+			return undefined
+		}
+
+		const parts: string[] = []
+		for (const entryKey of keys) {
+			state.examined += 1
+			if (state.examined > MAX_EXIF_SERIALIZE_EXAMINED) {
+				state.failed = true
+				return undefined
+			}
+
+			const entryValue = (value as Record<string, unknown>)[entryKey]
+			const serialized = serializeExifValue(state, entryValue, entryKey, depth + 1, true)
+			if (state.exceeds || state.failed) {
+				return undefined
+			}
+
+			if (serialized === undefined) {
+				continue
+			}
+
+			// The key is judged before escaping copies it,
+			// like a string leaf.
+			if (entryKey.length > state.remaining) {
+				state.exceeds = true
+				return undefined
+			}
+
+			const escapedKey = JSON.stringify(entryKey)
+			if (!chargeExifOutput(state, escapedKey.length + 1 + (parts.length > 0 ? 1 : 0))) {
+				return undefined
+			}
+
+			parts.push(`${escapedKey}:${serialized}`)
+		}
+
+		return `{${parts.join(',')}}`
+	} finally {
+		state.path.delete(value)
+	}
+}
+
 export const buildExifChunkData = (document: Record<string, unknown>): Uint8Array => {
 	// HB-1004 addendum 171: serialisation is guarded — a
 	// document carrying a BigInt, a cycle, or a throwing
 	// toJSON escaped as the raw TypeError instead of this
 	// writer's structured verdict.
-	let json: string | undefined
-	try {
-		json = JSON.stringify(document)
-	} catch {
-		return invalid('sticker EXIF document could not be serialised')
-	}
-
-	if (typeof json !== 'string') {
-		return invalid('sticker EXIF document could not be serialised')
-	}
-
 	// HB-982 addendum 132: the writer takes the reader's
 	// document cap (addendum 74) — it used to print
 	// documents its own reader then refused, so a host
 	// building through this surface shipped stickers
 	// whose pack id silently vanished at the receiver.
-	if (json.length > MAX_STICKER_EXIF_DOCUMENT_BYTES) {
+	// fix2153 (HB-982 addendum 257): the cap is charged
+	// during serialisation, before any leaf is copied.
+	const state: ExifSerializeState = {
+		remaining: MAX_STICKER_EXIF_DOCUMENT_BYTES,
+		examined: 0,
+		exceeds: false,
+		failed: false,
+		path: new Set()
+	}
+	let json: string | undefined
+	try {
+		json = serializeExifValue(state, document, '', 0, true)
+	} catch {
+		return invalid('sticker EXIF document could not be serialised')
+	}
+
+	if (state.exceeds) {
 		return invalid('sticker EXIF document exceeds the document byte cap')
+	}
+
+	if (state.failed || typeof json !== 'string') {
+		return invalid('sticker EXIF document could not be serialised')
 	}
 
 	const payload = new TextEncoder().encode(json)

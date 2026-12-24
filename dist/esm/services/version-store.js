@@ -982,6 +982,17 @@ class VersionStoreImpl {
             if (!fetchedPort.ok) {
                 throw new KernelError('runtime/version-fetch-timeout', `the version fetch did not answer within ${this.portTimeoutMs}ms`, { timeoutMs: this.portTimeoutMs });
             }
+            // fix2195 (HB-872 addendum 6): a lawful version array
+            // beside a definitive field on the array itself is
+            // a refused fetch answer, not a version to adopt
+            // and persist — it takes the malformed-answer
+            // verdict below, with no persist. The record form
+            // already fails sanitizeVersion the same way.
+            if (fetchedPort.value !== null &&
+                typeof fetchedPort.value === 'object' &&
+                isDefinitiveRefusalRecord(fetchedPort.value)) {
+                fail('version-invalid', 'fetched version carried a definitive refusal record', { what: 'fetched version' });
+            }
             fetched = sanitizeVersion(fetchedPort.value, 'fetched version');
         }
         catch (error) {

@@ -287,6 +287,38 @@ const canonicalNewsletterJid = (value: unknown, message: string): string => {
 	return `${user}@newsletter`
 }
 
+// A definitive refusal field on material that also
+// carries lawful facts — acknowledged === false, a
+// non-empty error, or a non-empty errors list — states
+// the sender's own verdict that the material did not
+// land, so the facts beside it state nothing (the
+// chats/notifications judgement, fix2227 / fix2228).
+// Only the definitive fields are judged; a throwing
+// field getter leaves the material unreadable, which
+// these parsers already refuse, so it fails closed.
+const hasDefinitiveRefusalField = (value: unknown): boolean => {
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+
+	try {
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const errors = record['errors']
+		if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+			return true
+		}
+
+		const error = record['error']
+		return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)
+	} catch {
+		return true
+	}
+}
+
 /**
  * Validate and default a channel-forward attribution (D-1501-A):
  * the JID must classify as a channel address, the name must be a
@@ -302,6 +334,14 @@ export const normalizeForwardedNewsletterInfo = (info: ForwardedNewsletterInfo):
 	// refusal instead.
 	if (typeof info !== 'object' || info === null || isArrayValue(info)) {
 		throw new KernelError('service/invalid-request', 'forwarded newsletter info must be an object', {})
+	}
+
+	// fix2227 (HB-888 addendum 5): an info record
+	// carrying a definitive refusal field stated the
+	// forward did not land — it is no attribution,
+	// however lawful the channel fields beside it.
+	if (hasDefinitiveRefusalField(info)) {
+		throw new KernelError('service/invalid-request', 'forwarded newsletter info carried a definitive refusal field', {})
 	}
 
 	// HB-1004 add. 20: snapshot every field exactly once. The
@@ -797,6 +837,15 @@ export const decodeBinaryNewsletterMetadata = (raw: unknown): NewsletterMetadata
 }
 
 export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
+	// fix2227 (HB-888 addendum 5): a payload carrying a
+	// definitive refusal field stated the channel
+	// answer failed — no metadata mints from the
+	// lawful fields beside the refusal, in either the
+	// record or the binary shape.
+	if (hasDefinitiveRefusalField(raw)) {
+		throw new KernelError('service/invalid-response', 'newsletter metadata payload carried a definitive refusal field', {})
+	}
+
 	// HB-1084: a binary payload (bytes, or a binary node)
 	// takes the binary decoder instead of the JSON
 	// record path.
@@ -841,6 +890,16 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 	}
 
 	const thread = isRecord(threadRaw) ? threadRaw : undefined
+	// fix2227 (HB-888 addendum 5): a thread record
+	// carrying a definitive refusal field stated its
+	// channel facts did not land — the answer refuses
+	// whole, like a malformed payload, instead of
+	// minting metadata from the refused thread or
+	// falling back around the sender's verdict.
+	if (thread !== undefined && hasDefinitiveRefusalField(thread)) {
+		throw new KernelError('service/invalid-response', 'newsletter metadata thread carried a definitive refusal field', {})
+	}
+
 	const viewer = isRecord(viewerRaw) ? viewerRaw : undefined
 	// HB-888 addendum 3: the id is the channel identity every
 	// consumer trusts (subscribed list, create emit, invite
@@ -890,6 +949,15 @@ export const parseNewsletterMetadata = (raw: unknown): NewsletterMetadata => {
 		throw new KernelError('service/invalid-response', 'newsletter metadata payload could not be read', {})
 	}
 	const textValue = (value: unknown): string | undefined => {
+		// fix2227 (HB-888 addendum 5): a text record
+		// carrying a definitive refusal field stated
+		// its text did not land — the payload refuses
+		// whole rather than surfacing the refused
+		// name/description or falling back around it.
+		if (isRecord(value) && hasDefinitiveRefusalField(value)) {
+			throw new KernelError('service/invalid-response', 'newsletter metadata text carried a definitive refusal field', {})
+		}
+
 		// HB-1004 addendum 129: a nested text getter that throws
 		// reads as absent, never a raw escape.
 		try {
@@ -1132,6 +1200,15 @@ export const parseNewsletterInsights = (raw: unknown): NewsletterInsight[] => {
 		throw new KernelError('service/invalid-response', 'newsletter insights payload was not a list', {})
 	}
 
+	// fix2228 (HB-896 addendum 3): an envelope or list
+	// carrying a definitive refusal field stated the
+	// answer failed — no reading surfaces from beside
+	// the refusal; the payload refuses whole, like a
+	// malformed entry.
+	if (hasDefinitiveRefusalField(raw) || hasDefinitiveRefusalField(list)) {
+		throw new KernelError('service/invalid-response', 'newsletter insights payload carried a definitive refusal field', {})
+	}
+
 	// HB-982 addendum 68: the cap counts unique validated
 	// metrics — slicing the raw list first let 256 copies of
 	// one metric shadow the distinct tail behind them. A
@@ -1155,6 +1232,13 @@ export const parseNewsletterInsights = (raw: unknown): NewsletterInsight[] => {
 
 			if (!isRecord(entry)) {
 				throw new KernelError('service/invalid-response', 'newsletter insights entry was not an object', {})
+			}
+
+			// fix2228 (HB-896 addendum 3): an entry
+			// carrying a definitive refusal field stated
+			// its reading was never measured.
+			if (hasDefinitiveRefusalField(entry)) {
+				throw new KernelError('service/invalid-response', 'newsletter insights entry carried a definitive refusal field', {})
 			}
 
 			// HB-1004 addendum 67: snapshot each entry field once —
@@ -1229,6 +1313,14 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 		throw new KernelError('service/invalid-response', 'newsletter pending invites payload was not a list', {})
 	}
 
+	// fix2228 (HB-896 addendum 3): an envelope or list
+	// carrying a definitive refusal field stated the
+	// answer failed — no invite surfaces from beside
+	// the refusal.
+	if (hasDefinitiveRefusalField(raw) || hasDefinitiveRefusalField(list)) {
+		throw new KernelError('service/invalid-response', 'newsletter pending invites payload carried a definitive refusal field', {})
+	}
+
 	const invites: NewsletterPendingInvite[] = []
 	// HB-795 add. 19: the same invite listed twice surfaced
 	// twice. Invites dedupe by their bound identity (jid,
@@ -1263,6 +1355,13 @@ export const parseNewsletterPendingInvites = (raw: unknown): NewsletterPendingIn
 			}
 			if (!isRecord(entry)) {
 				throw new KernelError('service/invalid-response', 'newsletter pending invite entry was not an object', {})
+			}
+
+			// fix2228 (HB-896 addendum 3): an entry
+			// carrying a definitive refusal field stated
+			// its invite did not land.
+			if (hasDefinitiveRefusalField(entry)) {
+				throw new KernelError('service/invalid-response', 'newsletter pending invite entry carried a definitive refusal field', {})
 			}
 
 			// HB-657 addendum 5: every field is bound to its
@@ -1397,6 +1496,15 @@ export const parseNewsletterSubscribedList = (raw: unknown): NewsletterMetadata[
 	const list: unknown = isArrayValue(newslettersRaw) ? newslettersRaw : isArrayValue(subscribedRaw) ? subscribedRaw : raw
 	if (!isArrayValue(list)) {
 		throw new KernelError('service/invalid-response', 'newsletter subscribed payload was not a list', {})
+	}
+
+	// fix2228 (HB-896 addendum 3): an envelope or list
+	// carrying a definitive refusal field stated the
+	// answer failed — no channel surfaces from beside
+	// the refusal. An entry carrying one refuses in
+	// the metadata parser each entry already rides.
+	if (hasDefinitiveRefusalField(raw) || hasDefinitiveRefusalField(list)) {
+		throw new KernelError('service/invalid-response', 'newsletter subscribed payload carried a definitive refusal field', {})
 	}
 
 	// HB-982 addendum 68: the cap counts unique parsed
@@ -1548,6 +1656,14 @@ export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
 		throw invalid()
 	}
 
+	// fix2228 (HB-896 addendum 3): an envelope or list
+	// carrying a definitive refusal field stated the
+	// answer failed — no sender surfaces from beside
+	// the refusal.
+	if (hasDefinitiveRefusalField(payload) || hasDefinitiveRefusalField(list)) {
+		throw invalid()
+	}
+
 	// HB-849 addendum 37 (fix1556): the sender binding
 	// was length-and-surrogate only — 'not-a-jid' and
 	// '123@newsletter' surfaced as reaction senders, a
@@ -1602,6 +1718,13 @@ export const parseNewsletterReactionSenders = (payload: unknown): string[] => {
 		try {
 			entry = entries[index]
 		} catch {
+			throw invalid()
+		}
+
+		// fix2228 (HB-896 addendum 3): an entry carrying
+		// a definitive refusal field stated its sender
+		// did not land.
+		if (hasDefinitiveRefusalField(entry)) {
 			throw invalid()
 		}
 

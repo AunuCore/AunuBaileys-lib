@@ -125,24 +125,30 @@ const isRecord = (value) => {
 // false/null already were; only a void ack or a record
 // without those fields is lawful. A throwing accessor is
 // unreadable, hence refused, never a raw escape.
-const isRefusedAck = (ack) => {
-    if (ack === undefined) {
-        return false;
-    }
+// fix2187 (HB-957 addendum 14): the same judgement covers
+// the upload descriptor and its byte fields, and the
+// errors envelope beside error.
+const hasDefinitiveRefusal = (value) => {
     try {
-        if (!isRecord(ack)) {
+        if (value === null || typeof value !== 'object') {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
             return true;
         }
-        if (ack['acknowledged'] === false) {
+        const error = record['error'];
+        if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
             return true;
         }
-        const error = ack['error'];
-        return Boolean(error) && !(Array.isArray(error) && error.length === 0);
+        const errors = record['errors'];
+        return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0);
     }
     catch {
         return true;
     }
 };
+const isRefusedAck = (ack) => ack !== undefined && (!isRecord(ack) || hasDefinitiveRefusal(ack));
 // HB-1004 addenda 217/234/236: the shape probes themselves
 // throw on a revoked proxy — a value that cannot answer its own
 // shape is simply not that shape, so the caller's structured
@@ -513,6 +519,17 @@ const validateUploadedMedia = (raw, what, allowedUploadHosts, uploadedBytes, med
     const mediaKey = read('mediaKey');
     const directPath = read('directPath');
     const mediaKeyTimestamp = read('mediaKeyTimestamp');
+    // fix2187 (HB-957 addendum 14): a descriptor (or its
+    // hash/key bytes) carrying a definitive refusal field
+    // states the upload failed — the lawful locator beside
+    // it must not mint a proto for a blob the port says
+    // was never stored, as on the plain sticker surface.
+    if (hasDefinitiveRefusal(raw) ||
+        hasDefinitiveRefusal(fileSha256) ||
+        hasDefinitiveRefusal(fileEncSha256) ||
+        hasDefinitiveRefusal(mediaKey)) {
+        return invalid(`the sound sticker upload port answered a ${what} descriptor carrying a definitive refusal`);
+    }
     // HB-1018 addendum 15: whitespace anywhere in the locator
     // is refused, not carried verbatim into the content.
     // HB-974 addendum 27: the locator cap binds here too —

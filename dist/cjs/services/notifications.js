@@ -106,6 +106,36 @@ const isRecordValue = (value) => {
         return false;
     }
 };
+// A definitive refusal field on material that also
+// carries lawful facts — acknowledged === false, a
+// non-empty error, or a non-empty errors list — states
+// the sender's own verdict that the material did not
+// land, so the facts beside it state nothing (the
+// chats/newsletter judgement, fix2179 / fix2184 /
+// fix2226). Only the definitive fields are judged; a
+// throwing field getter leaves the material unreadable,
+// which this parser already treats as stating nothing,
+// so it fails closed for that material alone.
+const hasDefinitiveRefusalField = (value) => {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const errors = record['errors'];
+        if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record['error'];
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 /** HB-1004 addendum 211: a revoked-proxy error makes the catch-block instanceof throw raw; an unprobeable value is not a KernelError. */
 const isKernelError = (value) => {
     try {
@@ -425,6 +455,20 @@ const lowPreKeyCountFromNotification = (node, from) => {
     if (!(0, iq_js_1.isServerJid)(from)) {
         return undefined;
     }
+    // fix2226 (HB-672 addendum 11): the stanza node or
+    // its content array carrying a definitive refusal
+    // field stated no count, however lawful the count
+    // child beside it reads.
+    let nodeContent;
+    try {
+        nodeContent = node.content;
+    }
+    catch {
+        return undefined;
+    }
+    if (hasDefinitiveRefusalField(node) || hasDefinitiveRefusalField(nodeContent)) {
+        return undefined;
+    }
     // HB-609 addendum 58: the first <count> child used to
     // decide — an unparseable first count shadowed a
     // usable second one. The first count that parses
@@ -439,6 +483,13 @@ const lowPreKeyCountFromNotification = (node, from) => {
             break;
         }
         if (tag !== 'count') {
+            continue;
+        }
+        // fix2226 (HB-672 addendum 11): a count child
+        // carrying a definitive refusal field states no
+        // count; the scan continues like it does past
+        // an unparseable count.
+        if (hasDefinitiveRefusalField(countNode)) {
             continue;
         }
         const count = strictNonNegativeInt((0, iq_js_1.attrOf)(countNode, 'value'));
@@ -1042,6 +1093,14 @@ class NotificationsService {
         for (const { tag: childTag, node: child } of (0, iq_js_1.iterateChildren)(node)) {
             if (!spendExamined(budget) || capExhausted) {
                 break;
+            }
+            // fix2184 (HB-657 addendum 13): a child
+            // carrying a definitive refusal field stated
+            // its change did not land — it is skipped
+            // like an unrecorded child, so no roster or
+            // metadata statement rides on it.
+            if (hasDefinitiveRefusalField(child)) {
+                continue;
             }
             // HB-1007 addendum 5: a server-sent w:gp2 names no group
             // by its sender — only the create branch carries an
@@ -1727,6 +1786,13 @@ class NotificationsService {
             if (childrenExamined > MAX_ENTRY_EXAMINE) {
                 break;
             }
+            // fix2226 (HB-672 addendum 11): a set/delete
+            // child carrying a definitive refusal field
+            // stated no picture change; it neither states
+            // nor cancels a picture.
+            if (hasDefinitiveRefusalField(child)) {
+                continue;
+            }
             if (childTag === 'set') {
                 lastAction = 'set';
                 // HB-672 addendum 8: the first set's id used to
@@ -1793,6 +1859,14 @@ class NotificationsService {
         for (const { tag: childTag, node: child } of (0, iq_js_1.iterateChildren)(node)) {
             if (!spendExamined(budget) || capExhausted) {
                 break;
+            }
+            // fix2226 (HB-672 addendum 11): a child
+            // carrying a definitive refusal field stated
+            // no channel fact — a view count beside the
+            // refusal included — so it is skipped like
+            // an unrecorded child.
+            if (hasDefinitiveRefusalField(child)) {
+                continue;
             }
             if (childTag === 'reaction') {
                 // HB-609 addendum 63: the first inner
@@ -2104,6 +2178,15 @@ class NotificationsService {
         if (typeof data !== 'object' || data === null || Array.isArray(data)) {
             return undefined;
         }
+        // fix2179 (HB-856 addendum 6): an envelope
+        // carrying a definitive refusal field stated
+        // the push failed — the restriction state in
+        // its data states nothing, and the candidate
+        // is unusable like an unreadable payload, so
+        // the scan continues past it.
+        if (hasDefinitiveRefusalField(parsed)) {
+            return undefined;
+        }
         const payload = data[reachout_js_1.REACHOUT_TIMELOCK_NOTIFY_PATH];
         if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
             return undefined;
@@ -2143,6 +2226,14 @@ class NotificationsService {
         }
         const data = parsed['data'];
         if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+            return undefined;
+        }
+        // fix2179 (HB-856 addendum 6): the same envelope
+        // judgement as the reachout push — a definitive
+        // refusal field states the quota in its data
+        // was never granted, and the candidate is
+        // unusable like an unreadable payload.
+        if (hasDefinitiveRefusalField(parsed)) {
             return undefined;
         }
         const payload = data['xwa2_notify_new_chat_messages_capping_info_update'];
@@ -2246,6 +2337,14 @@ class NotificationsService {
                 break;
             }
             if (!DEVICE_CHANGE_TAGS.includes(changeTag)) {
+                continue;
+            }
+            // fix2184 (HB-657 addendum 13): a change child
+            // carrying a definitive refusal field stated
+            // the device change did not land — no callback
+            // invalidates the host cache on it, and a
+            // later change may still state one.
+            if (hasDefinitiveRefusalField(change)) {
                 continue;
             }
             const devices = [];

@@ -23,7 +23,7 @@ import { judgeAck, settleThenable } from '../kernel/thenable.js'
 import type { ServiceEventMap } from './events-config.js'
 import { GROUP_BOT_PRODUCTS, MAX_APPROVAL_REQUESTS, copyGroupMetadata, fillMissingOutcomes, parseApprovalRequestRecords, parseGroupNode, parseGroupNodeWithTruncation, parseParticipantOutcomes, type GroupBotProduct, type GroupMetadata, type GroupParticipant, type ParticipantAction, type ParticipantOutcome } from './groups.js'
 import type { DomainService } from './host.js'
-import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, textOf } from './iq.js'
+import { GROUP_SERVER_JID, IqClient, attrOf, barePhonePnAddressOf, isCleanIdentifier, iterateChildren, participantIdOf, requireIqResult, textOf } from './iq.js'
 
 /**
  * HB-1004 addendum 207: shape probes on host values
@@ -62,6 +62,56 @@ const isLiveCallable = (value: unknown): boolean => {
 	try {
 		Object.getPrototypeOf(value as object)
 		return true
+	} catch {
+		return false
+	}
+}
+
+// fix2147/fix2180/fix2230 (batch 3.1.5):
+// a record, node or array carrying acknowledged:false or
+// a non-empty error field beside otherwise lawful
+// material is the sender's definitive refusal of that
+// material (the batch 3.1.4 predicate) — the refusal
+// judges the material it rides on, which must never read
+// as a lawful answer. Only those definitive fields
+// judge; an empty error (undefined/null/false/''/0/[])
+// states nothing, and a throwing getter proves nothing.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	try {
+		if (typeof value !== 'object' || value === null) {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (error === undefined || error === null || error === false || error === '') {
+			return false
+		}
+
+		if (typeof error === 'object') {
+			return !(Array.isArray(error) && error.length === 0)
+		}
+
+		return error !== 0
+	} catch {
+		return false
+	}
+}
+
+// fix2180/fix2183: the content array a node carries can
+// state the refusal the node itself does not — both
+// levels judge before any material under them is read.
+const nodeOrContentHasDefinitiveFields = (node: BinaryNode | undefined): boolean => {
+	if (hasDefinitiveFields(node)) {
+		return true
+	}
+
+	try {
+		return hasDefinitiveFields(node?.content)
 	} catch {
 		return false
 	}
@@ -858,6 +908,16 @@ const parseCommunityNodeWithTruncation = (
 		throw new KernelError('communities/invalid-response', 'community response carried no community node', {})
 	}
 
+	// fix2230 (HB-795 addendum 153): a community node
+	// (or its content array) carrying a definitive
+	// refusal beside lawful metadata still minted
+	// authoritative subject and roster from a reading
+	// its sender declared failed (the group parser's
+	// fix2183 judgement, mirrored).
+	if (nodeOrContentHasDefinitiveFields(community)) {
+		throw new KernelError('communities/invalid-response', 'community node carried a definitive refusal beside its metadata', {})
+	}
+
 	// HB-1004 addendum 202: a caller that already pinned the
 	// id (the bulk dedup pre-check) hands it in — re-reading
 	// attrs.id here let a flipping getter answer one id to
@@ -981,6 +1041,13 @@ const parseCommunityNodeWithTruncation = (
 	let budgetSpent = false
 	let fieldScanExamined = 0
 	for (const { tag, node: entry } of iterateChildren(community)) {
+		// fix2230: a participant child carrying a
+		// definitive refusal beside its identity is not
+		// a roster member the sender stated.
+		if (tag === 'participant' && nodeOrContentHasDefinitiveFields(entry)) {
+			throw new KernelError('communities/invalid-response', 'community participant carried a definitive refusal beside its identity', {})
+		}
+
 		childrenExamined += 1
 		if (!budgetSpent && childrenExamined > MAX_PARTICIPANT_EXAMINE) {
 			budgetSpent = true
@@ -1659,6 +1726,14 @@ const completeCommunityMetadataFrom = (
 // discarding it let a single read publish a roster
 // the storage cap had cut as a complete record.
 const parseCommunityResponseWithTruncation = (result: BinaryNode, requested?: string): { metadata: CommunityMetadata; rosterTruncated: boolean } => {
+	// fix2230 (HB-795 addendum 153): the result node (or
+	// its content array) carrying a definitive refusal
+	// beside a lawful community child judged nothing —
+	// the child minted metadata the sender had refused
+	// (the group scan's fix2183 judgement, mirrored).
+	if (nodeOrContentHasDefinitiveFields(result)) {
+		throw new KernelError('communities/invalid-response', 'community metadata response carried a definitive refusal beside its community node', {})
+	}
 	let firstParsed: CommunityMetadata | undefined
 	let firstTruncated = false
 	let firstError: unknown
@@ -1729,6 +1804,11 @@ const parseCommunityResponse = (result: BinaryNode, requested?: string): Communi
 
 /** HB-609 addendum 58: the group-node mirror of parseCommunityResponse. HB-897 addendum 18 (fix1692): carries the truncation verdict like its community twin. */
 const parseGroupResponseWithTruncation = (result: BinaryNode, requested?: string): { metadata: GroupMetadata; rosterTruncated: boolean } => {
+	// fix2230: the result-level definitive judgement of
+	// the community scan above, on its group twin.
+	if (nodeOrContentHasDefinitiveFields(result)) {
+		throw new KernelError('communities/invalid-response', 'group metadata response carried a definitive refusal beside its group node', {})
+	}
 	let firstParsed: GroupMetadata | undefined
 	let firstTruncated = false
 	let firstError: unknown
@@ -2054,6 +2134,21 @@ export class CommunitiesService implements DomainService {
 
 			try {
 				if (!sync || typeof sync !== 'object' || sync.kind !== 'communities' || !sync.result || typeof sync.result !== 'object') {
+					return
+				}
+
+				// fix2147 (HB-520 addendum 4): an error
+				// stanza (or a sync/result record carrying
+				// a definitive refusal) beside an empty
+				// container read as a complete empty
+				// participating answer — every seen
+				// community evicted with a remove emitted.
+				// The fetch path's judgement
+				// (requireIqResult) now gates ingest too;
+				// a refused result ingests nothing
+				// (mirrors groups).
+				requireIqResult(sync.result, 'w:g2:participating-sync')
+				if (hasDefinitiveFields(sync) || nodeOrContentHasDefinitiveFields(sync.result)) {
 					return
 				}
 
@@ -3683,6 +3778,15 @@ export class CommunitiesService implements DomainService {
 		epochAtSend: number,
 		snapshots?: { seqAtSend: Map<string, number>; prunedAtSend: Map<string, number>; seqEpochAtSend: number }
 	): Record<string, CommunityMetadata> {
+		// fix2147/fix2180 (HB-520 addenda 4/5): the result
+		// node (or its content array) carrying a definitive
+		// refusal beside a lawful container is not a
+		// participating answer on either ingest path
+		// (mirrors groups).
+		if (nodeOrContentHasDefinitiveFields(result)) {
+			throw new KernelError('communities/invalid-response', 'participating response carried a definitive refusal beside its communities node', {})
+		}
+
 		// HB-795 addendum 92: a core result snapshots at
 		// ingest (the group discipline) — only the
 		// explicit fetch pins its snapshot to the send.
@@ -3754,6 +3858,21 @@ export class CommunitiesService implements DomainService {
 			}
 
 			if (candidateTag !== 'communities') {
+				continue
+			}
+
+			// fix2180 (HB-520 addendum 5): a container (or
+			// its content array) carrying a definitive
+			// refusal beside an empty listing read as a
+			// complete empty answer — every seen
+			// community evicted with a remove emitted. A
+			// refused container is no container at all:
+			// it does not mark the answer seen, a lawful
+			// container behind it still wins, and with
+			// none the invalid-response verdict below
+			// speaks with the seen set untouched
+			// (mirrors groups).
+			if (nodeOrContentHasDefinitiveFields(communitiesNode)) {
 				continue
 			}
 

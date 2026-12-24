@@ -19,7 +19,7 @@ import type { BinaryNode } from '../kernel/codec/node.js'
 import { parseJid } from '../kernel/codec/jid.js'
 import { TC_TOKEN_PRIVACY_XMLNS, TC_TOKEN_TYPE_TRUSTED_CONTACT, TC_TOKEN_WIRE_TAG } from '../kernel/codec/tokens.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
-import { copyIntrinsicBytes, sliceWellFormed } from '../kernel/safe-render.js'
+import { copyIntrinsicBytes, intrinsicByteLength, sliceWellFormed } from '../kernel/safe-render.js'
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js'
 import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import { ProtoWriter } from '../kernel/session/proto.js'
@@ -109,6 +109,39 @@ const isRecordValue = (value: unknown): value is Record<string, unknown> => {
 // it as success over work that never landed. Only the
 // definitive fields are judged; a throwing field getter
 // proves nothing and is guarded, never a raw throw.
+// The definitive refusal fields themselves, judged on any
+// object carrying material — a record, an array, a byte
+// view, a stanza node: acknowledged === false, a non-empty
+// error, or a non-empty errors list states the material
+// beside it did not land / was not issued, whatever lawful
+// fields ride along (fix2181 / fix2182 / fix2225 extend the
+// ack judgement above to stored entries, issuance nodes and
+// the favorites list). Only the definitive fields are
+// judged; a throwing field getter proves nothing and is
+// guarded, never a raw throw.
+const hasDefinitiveRefusalField = (value: unknown): boolean => {
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+
+	try {
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const errors = record['errors']
+		if (isArrayValue(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+			return true
+		}
+
+		const error = record['error']
+		return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(isArrayValue(error) && error.length === 0)
+	} catch {
+		return false
+	}
+}
+
 const isRefusedAck = (ack: unknown): boolean => {
 	if (ack === undefined) {
 		return false
@@ -118,16 +151,7 @@ const isRefusedAck = (ack: unknown): boolean => {
 		return true
 	}
 
-	try {
-		if (ack['acknowledged'] === false) {
-			return true
-		}
-
-		const error = ack['error']
-		return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(isArrayValue(error) && error.length === 0)
-	} catch {
-		return false
-	}
+	return hasDefinitiveRefusalField(ack)
 }
 
 /**
@@ -447,7 +471,15 @@ const copyChatThemeWallpaper = (record: Record<string, unknown>): ChatThemeWallp
 			// The intrinsic copy measures the view itself
 			// (an unmeasurable view copies as empty, which
 			// the shared builder then refuses structurally).
-			snapshot[field] = isByteArray(value) ? copyIntrinsicBytes(value) : value
+			// fix2148 (HB-982 addendum 253): the builder
+			// judges each of these fields exact-32, but the
+			// snapshot copied a field of any size whole
+			// first — three host-sized fields were retained
+			// before the refusal. A field past the cap
+			// passes through uncopied, so the builder's
+			// exact-32 verdict speaks exactly as before
+			// without the pre-snapshot materialisation.
+			snapshot[field] = isByteArray(value) && intrinsicByteLength(value) <= 32 ? copyIntrinsicBytes(value) : value
 		}
 	}
 
@@ -1268,6 +1300,16 @@ export class ChatsService implements DomainService {
 		// verdict for an unreadable list.
 		const jidList: string[] = []
 		try {
+			// fix2225 (HB-857 addendum 1): a jids array
+			// carrying a definitive refusal field stated
+			// the list did not land, yet the patch still
+			// departed and the update emitted as success.
+			// It takes the same invalid-request verdict an
+			// unreadable list takes, before any patch.
+			if (hasDefinitiveRefusalField(jids)) {
+				throw new KernelError('service/invalid-request', 'favorites chat ids carried a definitive refusal field', {})
+			}
+
 			if (isArrayValue(jids) && jids.length > MAX_FAVORITES_TOTAL * 16) {
 				throw new KernelError('service/invalid-request', `favorites accepts at most ${MAX_FAVORITES_TOTAL} chat ids per call, got ${jids.length}`, {
 					count: jids.length,
@@ -1696,6 +1738,15 @@ const decodeTcTokenEntry = (raw: string | undefined, nowSeconds: number): Stored
 		return undefined
 	}
 
+	// fix2181 (HB-1069 addendum 27): a stored entry
+	// carrying a definitive refusal field stated its
+	// token was never issued, yet the token beside it
+	// read live and attached. The entry is unreadable,
+	// like every other malformed entry here.
+	if (hasDefinitiveRefusalField(parsed)) {
+		return undefined
+	}
+
 	const entry: StoredTcTokenEntry = {}
 	const token = parsed['token']
 	// HB-1069 addendum 24 (fix1789): a token that is not
@@ -1727,6 +1778,17 @@ const decodeTcTokenEntry = (raw: string | undefined, nowSeconds: number): Stored
 }
 
 const base64ToBytes = (value: string): Uint8Array | undefined => {
+	// fix2149 (HB-982 addendum 254): the byte branch caps
+	// before copying, but the string branch decoded a
+	// base64 string of any size whole (~3/4 of it
+	// allocated) before the byte cap judged it. The
+	// encoded length caps first — the longest encoding
+	// of a cap-sized token — with the same undefined
+	// verdict an over-cap decode took.
+	if (value.length > Math.ceil(MAX_TC_TOKEN_BYTES / 3) * 4) {
+		return undefined
+	}
+
 	try {
 		const binary = atob(value)
 		if (binary.length === 0 || binary.length > MAX_TC_TOKEN_BYTES) {
@@ -2841,6 +2903,16 @@ export class TcTokenManager {
 				continue
 			}
 
+			// fix2182 (HB-1069 addendum 28): a container
+			// carrying a definitive refusal field stated
+			// its tokens were never issued — its entries
+			// are skipped, like an unreadable container's,
+			// and a later container may still state a
+			// lawful token.
+			if (hasDefinitiveRefusalField(container)) {
+				continue
+			}
+
 			for (const entry of iterateChildren(container)) {
 				tokensExamined += 1
 				if (tokensExamined > MAX_TC_TOKEN_NODES_EXAMINED) {
@@ -2871,6 +2943,14 @@ export class TcTokenManager {
 			}
 
 			if (tag !== 'token' || attrOf(tokenNode, 'type') !== TC_TOKEN_TYPE_TRUSTED_CONTACT) {
+				continue
+			}
+
+			// fix2182 (HB-1069 addendum 28): the token node
+			// itself carrying a definitive refusal field
+			// is skipped the same way — the token beside
+			// the refusal was stated never issued.
+			if (hasDefinitiveRefusalField(tokenNode)) {
 				continue
 			}
 
@@ -2922,7 +3002,14 @@ export class TcTokenManager {
 			let bytes: Uint8Array | undefined
 			try {
 				const content: unknown = tokenNode.content
-				if (isByteArray(content) && content.length > 0 && content.length <= MAX_TC_TOKEN_BYTES) {
+				// fix2182 (HB-1069 addendum 28): bytes
+				// carrying a definitive refusal field are
+				// no token either, however lawful their
+				// length — the entry is skipped like an
+				// unreadable one.
+				if (hasDefinitiveRefusalField(content)) {
+					bytes = undefined
+				} else if (isByteArray(content) && content.length > 0 && content.length <= MAX_TC_TOKEN_BYTES) {
 					bytes = new Uint8Array(content)
 				} else if (typeof content === 'string' && content.length > 0) {
 					bytes = base64ToBytes(content)

@@ -1099,10 +1099,23 @@ function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
     if (bundle === null || typeof bundle !== 'object') {
         fail('the bundle is not an object');
     }
+    // fix2168 (HB-895 addendum 11): lawful key material beside
+    // a definitive refusal record (acknowledged:false or a
+    // non-empty error) is still a refused bundle — the provider
+    // said the read failed, so its keys must not be published
+    // or enter a registration payload. The same judgement
+    // covers the signed pre-key and each one-time entry below.
+    if (!isVoidOrObjectAck(bundle)) {
+        fail('the bundle carries a definitive refusal record');
+    }
     const candidate = bundle;
     const signed = read(() => candidate.signedPreKey, 'signedPreKey could not be read');
     if (signed === null || typeof signed !== 'object') {
         fail('signedPreKey is not an object');
+    }
+    // fix2168: see the bundle-head judgement above.
+    if (!isVoidOrObjectAck(signed)) {
+        fail('signedPreKey carries a definitive refusal record');
     }
     const spk = signed;
     const spkKeyId = read(() => spk.keyId, 'signedPreKey.keyId could not be read');
@@ -1153,6 +1166,10 @@ function snapshotOwnPreKeyBundle(bundle, requirePreKeys = false) {
     for (const entry of preKeysList) {
         if (entry === null || typeof entry !== 'object') {
             fail('a preKeys entry is not an object');
+        }
+        // fix2168: see the bundle-head judgement above.
+        if (!isVoidOrObjectAck(entry)) {
+            fail('a preKeys entry carries a definitive refusal record');
         }
         const preKey = entry;
         const entryKeyId = read(() => preKey.keyId, 'a preKeys entry keyId could not be read');
@@ -3965,6 +3982,14 @@ class ClientFacade {
     }
     // ---- pairing port ------------------------------------------------------
     supplyChallenge(challenge) {
+        // fix2212 (HB-982 addendum 258): a lawful challenge beside
+        // a definitive refusal record (acknowledged:false or a
+        // non-empty error) is a refused challenge, not a live
+        // one — judge it before kind/value validation so it
+        // neither charges the reissue budget nor emits.
+        if (challenge && typeof challenge === 'object' && !isArrayValue(challenge) && !isVoidOrObjectAck(challenge)) {
+            throw new errors_js_1.SessionError('bad-challenge', 'a pairing challenge carries a definitive refusal record');
+        }
         // HB-1004 add. 5: snapshot the challenge before validation —
         // transition() emits synchronously, and a listener mutating
         // the caller's object used to change the emitted value after
@@ -6948,6 +6973,14 @@ class ClientFacade {
         if (!Number.isInteger(registrationId) || registrationId < 0 || registrationId > 0xff_ff_ff_ff) {
             throw new errors_js_1.SessionError('prekey-bundle-failed', 'the signal provider resolved "registrationId" with a value outside the unsigned 32-bit range');
         }
+        // fix2169 (HB-895 addendum 12): a lawful identity key
+        // beside a definitive refusal record (acknowledged:false
+        // or a non-empty error) must not pin the server-side
+        // identity — the provider said the read failed, so the
+        // upload refuses before anything is encoded.
+        if (identity !== null && typeof identity === 'object' && !isVoidOrObjectAck(identity)) {
+            throw new errors_js_1.SessionError('prekey-bundle-failed', 'the signal provider resolved "identityKeyPair" with a definitive refusal record');
+        }
         const identityPublicKey = identity !== null && typeof identity === 'object' ? identity.publicKey : undefined;
         // HB-1004 addendum 90: the identity key joins the bundle
         // keys on the intrinsic length — a short key claiming
@@ -7173,7 +7206,11 @@ class ClientFacade {
                 reason: safeErrorMessage(err)
             });
         }
-        if (!hasTransportShape(transport)) {
+        // fix2172 (HB-676 addendum 262): a lawful transport beside
+        // a definitive refusal record (acknowledged:false or a
+        // non-empty error) is the factory refusing, not a
+        // transport to register a session over.
+        if (!hasTransportShape(transport) || !isVoidOrObjectAck(transport)) {
             throw new errors_js_1.SessionError('invalid-transport', 'the transport factory returned a value that is not a transport');
         }
         return transport;

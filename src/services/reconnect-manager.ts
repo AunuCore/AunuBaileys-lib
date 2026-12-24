@@ -510,8 +510,18 @@ const hasSocketShape = (value: unknown): value is ReconnectSocket => {
 	}
 
 	try {
+		// fix2207 (HB-791 addendum 3): a socket carrying a
+		// definitive refusal field is the factory's failed
+		// answer in record form, however live its events.on
+		// and connect look — connecting it ran the loop over
+		// a socket the factory itself declared failed. The
+		// nested events record takes the same judgement.
+		if (isDefinitiveRefusalRecord(value)) {
+			return false
+		}
+
 		const events = (value as { events?: unknown }).events
-		if (events === null || typeof events !== 'object' || isArrayValue(events)) {
+		if (events === null || typeof events !== 'object' || isArrayValue(events) || isDefinitiveRefusalRecord(events)) {
 			return false
 		}
 
@@ -555,7 +565,11 @@ const sanitizeVersion = (value: unknown): number[] | undefined => {
 		return undefined
 	}
 
-	if (!isArrayValue(value) || value.length === 0 || value.length > 8) {
+	// fix2208 (HB-798 addendum 6): a version array carrying
+	// a definitive refusal field is the provider's failed
+	// fetch in array form — its elements must not bind the
+	// connect payload. Undefined is the failed-fetch path.
+	if (!isArrayValue(value) || isDefinitiveRefusalRecord(value) || value.length === 0 || value.length > 8) {
 		return undefined
 	}
 

@@ -157,6 +157,39 @@ const isRecordValue = (value: unknown): value is Record<string, unknown> => {
 	}
 }
 
+// A definitive refusal field on material that also
+// carries lawful facts — acknowledged === false, a
+// non-empty error, or a non-empty errors list — states
+// the sender's own verdict that the material did not
+// land, so the facts beside it state nothing (the
+// chats/newsletter judgement, fix2179 / fix2184 /
+// fix2226). Only the definitive fields are judged; a
+// throwing field getter leaves the material unreadable,
+// which this parser already treats as stating nothing,
+// so it fails closed for that material alone.
+const hasDefinitiveRefusalField = (value: unknown): boolean => {
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+
+	try {
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const errors = record['errors']
+		if (Array.isArray(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+			return true
+		}
+
+		const error = record['error']
+		return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)
+	} catch {
+		return true
+	}
+}
+
 /** HB-1004 addendum 211: a revoked-proxy error makes the catch-block instanceof throw raw; an unprobeable value is not a KernelError. */
 const isKernelError = (value: unknown): value is KernelError => {
 	try {
@@ -525,6 +558,21 @@ export const lowPreKeyCountFromNotification = (node: BinaryNode, from: string): 
 		return undefined
 	}
 
+	// fix2226 (HB-672 addendum 11): the stanza node or
+	// its content array carrying a definitive refusal
+	// field stated no count, however lawful the count
+	// child beside it reads.
+	let nodeContent: unknown
+	try {
+		nodeContent = node.content
+	} catch {
+		return undefined
+	}
+
+	if (hasDefinitiveRefusalField(node) || hasDefinitiveRefusalField(nodeContent)) {
+		return undefined
+	}
+
 	// HB-609 addendum 58: the first <count> child used to
 	// decide — an unparseable first count shadowed a
 	// usable second one. The first count that parses
@@ -540,6 +588,14 @@ export const lowPreKeyCountFromNotification = (node: BinaryNode, from: string): 
 		}
 
 		if (tag !== 'count') {
+			continue
+		}
+
+		// fix2226 (HB-672 addendum 11): a count child
+		// carrying a definitive refusal field states no
+		// count; the scan continues like it does past
+		// an unparseable count.
+		if (hasDefinitiveRefusalField(countNode)) {
 			continue
 		}
 
@@ -1159,6 +1215,14 @@ export class NotificationsService implements DomainService {
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
 			if (!spendExamined(budget) || capExhausted) {
 				break
+			}
+			// fix2184 (HB-657 addendum 13): a child
+			// carrying a definitive refusal field stated
+			// its change did not land — it is skipped
+			// like an unrecorded child, so no roster or
+			// metadata statement rides on it.
+			if (hasDefinitiveRefusalField(child)) {
+				continue
 			}
 			// HB-1007 addendum 5: a server-sent w:gp2 names no group
 			// by its sender — only the create branch carries an
@@ -1869,6 +1933,14 @@ export class NotificationsService implements DomainService {
 				break
 			}
 
+			// fix2226 (HB-672 addendum 11): a set/delete
+			// child carrying a definitive refusal field
+			// stated no picture change; it neither states
+			// nor cancels a picture.
+			if (hasDefinitiveRefusalField(child)) {
+				continue
+			}
+
 			if (childTag === 'set') {
 				lastAction = 'set'
 				// HB-672 addendum 8: the first set's id used to
@@ -1939,6 +2011,14 @@ export class NotificationsService implements DomainService {
 		for (const { tag: childTag, node: child } of iterateChildren(node)) {
 			if (!spendExamined(budget) || capExhausted) {
 				break
+			}
+			// fix2226 (HB-672 addendum 11): a child
+			// carrying a definitive refusal field stated
+			// no channel fact — a view count beside the
+			// refusal included — so it is skipped like
+			// an unrecorded child.
+			if (hasDefinitiveRefusalField(child)) {
+				continue
 			}
 			if (childTag === 'reaction') {
 				// HB-609 addendum 63: the first inner
@@ -2274,6 +2354,16 @@ export class NotificationsService implements DomainService {
 			return undefined
 		}
 
+		// fix2179 (HB-856 addendum 6): an envelope
+		// carrying a definitive refusal field stated
+		// the push failed — the restriction state in
+		// its data states nothing, and the candidate
+		// is unusable like an unreadable payload, so
+		// the scan continues past it.
+		if (hasDefinitiveRefusalField(parsed)) {
+			return undefined
+		}
+
 		const payload = (data as Record<string, unknown>)[REACHOUT_TIMELOCK_NOTIFY_PATH]
 		if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
 			return undefined
@@ -2319,6 +2409,15 @@ export class NotificationsService implements DomainService {
 
 		const data = (parsed as Record<string, unknown>)['data']
 		if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+			return undefined
+		}
+
+		// fix2179 (HB-856 addendum 6): the same envelope
+		// judgement as the reachout push — a definitive
+		// refusal field states the quota in its data
+		// was never granted, and the candidate is
+		// unusable like an unreadable payload.
+		if (hasDefinitiveRefusalField(parsed)) {
 			return undefined
 		}
 
@@ -2429,6 +2528,15 @@ export class NotificationsService implements DomainService {
 			}
 
 			if (!(DEVICE_CHANGE_TAGS as readonly string[]).includes(changeTag)) {
+				continue
+			}
+
+			// fix2184 (HB-657 addendum 13): a change child
+			// carrying a definitive refusal field stated
+			// the device change did not land — no callback
+			// invalidates the host cache on it, and a
+			// later change may still state one.
+			if (hasDefinitiveRefusalField(change)) {
 				continue
 			}
 

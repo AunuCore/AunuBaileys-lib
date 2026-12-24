@@ -98,6 +98,36 @@ const readField = (node, key) => {
         return undefined;
     }
 };
+// fix2190 (HB-984 addendum 12): a record or bytes value
+// carrying a definitive refusal field — acknowledged:false
+// or a present, non-empty error/errors — states its own
+// failure, so lawful media riding beside it must not
+// inspect as ready or classify as a media type. An
+// unreadable refusal field reads as absent, like every
+// other field on this surface (HB-1004 addendum 217): a
+// revoked-proxy media key keeps its specific
+// missing-media-key verdict instead of degrading the
+// whole inspection to missing-media.
+const hasDefinitiveRefusal = (value) => {
+    try {
+        if (value === null || typeof value !== 'object') {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record['errors'];
+        return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0);
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1018 addendum 15: a whitespace-only mimetype names no type
 // and is dropped from the verdict, like the empty string.
 // Addendum 25: a C0/DEL-bearing mimetype names no type either —
@@ -229,6 +259,12 @@ const spoilerOf = (node) => {
     return isRecord(context) && readField(context, 'isSpoiler') === true;
 };
 const findMedia = (node) => {
+    // fix2190 (HB-984 addendum 12): a node carrying a
+    // definitive refusal field names no media, whatever
+    // slots ride beside the refusal.
+    if (hasDefinitiveRefusal(node)) {
+        return undefined;
+    }
     // HB-984 addendum 2: candidates are collected in the
     // established order and the first COMPLETE one wins — a
     // first record missing its key or location used to shadow
@@ -292,6 +328,13 @@ const findMedia = (node) => {
     let first;
     for (const candidate of candidates) {
         const extracted = extractMedia(candidate.record, candidate.mediaType);
+        // fix2190 (HB-984 addendum 12): a definitive
+        // candidate falls outright — it neither wins nor
+        // names the pending verdict, so a clean sibling
+        // (or the missing-media verdict) stands instead.
+        if (extracted.definitive) {
+            continue;
+        }
         first ??= { ...candidate, extracted };
         if ((extracted.hasKey || isPlaintextMedia(extracted.media)) && extracted.hasLocation && extracted.hasHash) {
             return { ...candidate, extracted };
@@ -314,7 +357,7 @@ const findMedia = (node) => {
     // audio half, and when neither half is complete the message
     // stays 'missing-media' as before.
     const stickerAudio = readField(node, 'stickerAudio');
-    if (isRecord(stickerAudio)) {
+    if (isRecord(stickerAudio) && !hasDefinitiveRefusal(stickerAudio)) {
         for (const [slot, mediaType] of [['sticker', 'sticker'], ['audio', 'audio']]) {
             const half = readField(stickerAudio, slot);
             if (!isRecord(half)) {
@@ -342,7 +385,7 @@ const findMedia = (node) => {
     // downloader accepts — so a product without a complete image
     // stays 'missing-media' as before.
     const product = readField(node, 'product');
-    const productImage = isRecord(product) ? readField(product, 'image') : undefined;
+    const productImage = isRecord(product) && !hasDefinitiveRefusal(product) ? readField(product, 'image') : undefined;
     if (isRecord(productImage)) {
         const image = productImage;
         // HB-1004 addendum 166: same single-read discipline as
@@ -390,16 +433,26 @@ const descentCandidates = (node) => {
     for (const key of WRAPPER_KEYS) {
         const value = readField(node, key);
         if (isRecord(value)) {
+            // fix2190 (HB-984 addendum 12): a wrapper
+            // carrying a definitive refusal field is not
+            // descended into — its inner media does not
+            // inspect as ready under a refused envelope.
+            if (hasDefinitiveRefusal(value)) {
+                continue;
+            }
             const inner = readField(value, 'message');
-            candidates.push({ next: isRecord(inner) ? inner : value, wrapper: key });
+            const next = isRecord(inner) ? inner : value;
+            if (!hasDefinitiveRefusal(next)) {
+                candidates.push({ next, wrapper: key });
+            }
         }
     }
     const content = readField(node, 'content');
-    if (isRecord(content)) {
+    if (isRecord(content) && !hasDefinitiveRefusal(content)) {
         candidates.push({ next: content });
     }
     const message = readField(node, 'message');
-    if (isRecord(message)) {
+    if (isRecord(message) && !hasDefinitiveRefusal(message)) {
         candidates.push({ next: message });
     }
     return candidates;
@@ -419,6 +472,11 @@ const isCompleteFound = (found) => {
  * location names no type, so only media tiers count there.
  */
 const nodeVerdictTier = (node, forMediaType, budget) => {
+    // fix2190 (HB-984 addendum 12): a definitive node
+    // reaches no verdict tier, stub included.
+    if (hasDefinitiveRefusal(node)) {
+        return 0;
+    }
     const found = findMedia(node);
     if (found !== undefined && isCompleteFound(found)) {
         return 2;
@@ -456,6 +514,11 @@ const leadsToVerdictTier = (node, budget, memo, minTier, forMediaType, descentBu
         return false;
     }
     descentBudget.examined += 1;
+    // fix2190 (HB-984 addendum 12): the probe does not
+    // descend through a definitive node either.
+    if (hasDefinitiveRefusal(node)) {
+        return false;
+    }
     if (nodeVerdictTier(node, forMediaType, descentBudget) >= minTier) {
         return true;
     }
@@ -500,6 +563,11 @@ const getMediaTypeWalk = (visited, start) => {
         if (!isRecord(current) || visited.has(current)) {
             return incompleteType;
         }
+        // fix2190 (HB-984 addendum 12): a definitive node
+        // classifies nothing below it.
+        if (hasDefinitiveRefusal(current)) {
+            return incompleteType;
+        }
         visited.add(current);
         const found = findMedia(current);
         if (found !== undefined) {
@@ -517,11 +585,16 @@ const getMediaTypeWalk = (visited, start) => {
     return incompleteType;
 };
 const findLocation = (node) => {
+    // fix2190 (HB-984 addendum 12): a node carrying a
+    // definitive refusal field names no location either.
+    if (hasDefinitiveRefusal(node)) {
+        return undefined;
+    }
     for (const key of LOCATION_KEYS) {
         // HB-1004 addendum 182: guarded reads — an unreadable
         // location slot or coordinate names no location.
         const value = readField(node, key);
-        if (!isRecord(value)) {
+        if (!isRecord(value) || hasDefinitiveRefusal(value)) {
             continue;
         }
         // HB-609 addendum 59: judge each spelling on its own —
@@ -756,7 +829,21 @@ const extractMedia = (record, mediaType) => {
     // cannot be relayed or verified against its advertised
     // digest, so it surfaces incomplete (missing-media-hash)
     // instead of earning a plain ready verdict.
-    return { media, hasKey, hasLocation: directPath !== undefined || url !== undefined, hasHash: media.fileSha256 !== undefined };
+    // fix2190 (HB-984 addendum 12): the slot record and
+    // its credential bytes are judged on the raw reads —
+    // the copies above shed any refusal field attached to
+    // them.
+    const definitive = hasDefinitiveRefusal(record) ||
+        hasDefinitiveRefusal(key) ||
+        hasDefinitiveRefusal(fileSha256Input) ||
+        hasDefinitiveRefusal(fileEncSha256Input);
+    return {
+        media,
+        hasKey: hasKey && !definitive,
+        hasLocation: !definitive && (directPath !== undefined || url !== undefined),
+        hasHash: !definitive && media.fileSha256 !== undefined,
+        definitive
+    };
 };
 /**
  * Whether the extracted media describes a plaintext blob (HB-633
@@ -836,6 +923,13 @@ export const inspectMediaDownload = (input) => {
             }
             if (spoilerOf(current)) {
                 spoiler = true;
+            }
+            // fix2190 (HB-984 addendum 12): a definitive node
+            // ends the walk unavailable — media below a refused
+            // record does not inspect as ready, and an earlier
+            // pending verdict still names the fallback.
+            if (hasDefinitiveRefusal(current)) {
+                return pending !== undefined ? pendingVerdict() : unavailable(viewOnce ? 'view-once-unavailable' : 'missing-media');
             }
             // HB-984 addendum 6: the stub no longer closes
             // the walk — a wrapper node carrying a stub AND
@@ -941,6 +1035,15 @@ const MAX_MP3_FRAMES_EXAMINED = 1_000_000;
 const MAX_MP3_RESYNC_BYTES = 64 * 1024;
 const metadataBytes = (input) => {
     if (!isBytes(input)) {
+        return undefined;
+    }
+    // fix2234 (HB-1073 addendum 31): bytes carrying a
+    // definitive refusal field state their own failure —
+    // no dimension or container verdict is computed from
+    // them, the undefined an error-only input already
+    // earns. This shared gate covers every compute*
+    // surface; the copy below would shed the field.
+    if (hasDefinitiveRefusal(input)) {
         return undefined;
     }
     const length = intrinsicByteLength(input);

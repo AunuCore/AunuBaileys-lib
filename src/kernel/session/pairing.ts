@@ -23,6 +23,35 @@ const isArrayValue = (value: unknown): value is unknown[] => {
 	}
 }
 
+// fix2211 (HB-907 addendum 6): material carrying a definitive refusal
+// field — acknowledged:false or a non-empty error — is a
+// failed read in record form, however lawful the material
+// beside it looks; accepting it ran on values their own
+// source declared failed. Only those definitive fields
+// judge, matching the ack predicate elsewhere in the tree;
+// a throwing field getter propagates to the caller's
+// structured refusal, like every other material read here.
+const hasDefinitiveRefusalField = (value: object): boolean => {
+	const record = value as Record<string, unknown>
+	if (record['acknowledged'] === false) {
+		return true
+	}
+
+	const error = record['error']
+	if (error === undefined || error === null || error === false || error === '') {
+		return false
+	}
+
+	if (typeof error === 'object') {
+		return !(isArrayValue(error) && (error as unknown[]).length === 0)
+	}
+
+	return error !== 0
+}
+
+const isDefinitiveMaterial = (value: unknown): boolean =>
+	value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value)
+
 // Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
 // spec order — including `closed`, the deliberate end-of-session marker.
 // Frozen (HB-988 addendum 7): `as const` binds only the type —
@@ -398,9 +427,16 @@ export class PairingMachine {
 		// the same structured refusal as a malformed window.
 		let attempts: unknown
 		let windowStartedAt: unknown
+		let refused = false
 		try {
 			attempts = snapshot && typeof snapshot === 'object' && !isArrayValue(snapshot) ? snapshot.attempts : undefined
 			windowStartedAt = snapshot && typeof snapshot === 'object' && !isArrayValue(snapshot) ? snapshot.windowStartedAt : undefined
+			// fix2211 (HB-907 addendum 6): a snapshot carrying a
+			// definitive refusal field is a failed window read —
+			// restoring it spent pairing budget from a snapshot
+			// its source declared failed. Judged before any
+			// state mutation, like the shape verdict below.
+			refused = isDefinitiveMaterial(snapshot)
 		} catch {
 			throw new SessionError('bad-pairing-window', 'a pairing attempt window snapshot could not be read (an accessor threw)')
 		}
@@ -411,6 +447,7 @@ export class PairingMachine {
 		// the budget silently on restart) and windowStartedAt
 		// an epoch-millisecond safe integer.
 		if (
+			refused ||
 			!snapshot ||
 			typeof snapshot !== 'object' ||
 			isArrayValue(snapshot) ||

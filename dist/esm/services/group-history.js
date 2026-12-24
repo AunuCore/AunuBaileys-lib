@@ -72,6 +72,37 @@ const isBytes = (value) => {
         return false;
     }
 };
+// fix2229 (HB-795 addendum 152): a record, array or byte
+// payload carrying acknowledged:false or a non-empty
+// error field beside otherwise lawful material is the
+// sender's definitive refusal of that material (the
+// batch 3.1.4 predicate) — it must judge the material
+// it rides on, never read as a lawful input. Only those
+// definitive fields judge; an empty error
+// (undefined/null/false/''/0/[]) states nothing, and a
+// throwing getter proves nothing.
+const hasDefinitiveFields = (value) => {
+    try {
+        if (typeof value !== 'object' || value === null) {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (error === undefined || error === null || error === false || error === '') {
+            return false;
+        }
+        if (typeof error === 'object') {
+            return !(Array.isArray(error) && error.length === 0);
+        }
+        return error !== 0;
+    }
+    catch {
+        return false;
+    }
+};
 const reqCandidate = (value, index) => {
     if (!isRecord(value)) {
         fail('invalid-input', `a group history candidate at index ${index} must be an object`, { index });
@@ -91,6 +122,7 @@ const reqCandidate = (value, index) => {
     const timestampMs = read('timestampMs');
     const content = read('content');
     const error = read('error');
+    const acknowledged = read('acknowledged');
     const pinned = read('pinned');
     const expiresAtMs = read('expiresAtMs');
     // fix2077 (HB-849 addendum 39): the id becomes a
@@ -124,6 +156,16 @@ const reqCandidate = (value, index) => {
     if (!isRecord(content)) {
         fail('invalid-input', `a group history candidate at index ${index} needs a content object`, { index });
     }
+    // fix2229 (HB-795 addendum 152): a candidate stating
+    // acknowledged:false beside lawful fields — or
+    // content carrying a definitive refusal beside its
+    // message — still selected for the share; only the
+    // candidate's own boolean error flag judged before.
+    // The refusal takes this site's invalid-input
+    // verdict (error:true keeps its recorded skip).
+    if (acknowledged === false || hasDefinitiveFields(content)) {
+        fail('invalid-input', `a group history candidate at index ${index} carries a definitive refusal beside its material`, { index });
+    }
     for (const [field, flag] of [
         ['error', error],
         ['pinned', pinned]
@@ -156,6 +198,12 @@ const reqCandidates = (value) => {
     }
     if (!isArray) {
         fail('invalid-input', 'group history candidates must be an array');
+    }
+    // fix2229 (HB-795 addendum 152): the candidate list
+    // itself carrying a definitive refusal beside lawful
+    // entries still selected from a failed reading.
+    if (hasDefinitiveFields(value)) {
+        fail('invalid-input', 'group history candidates carry a definitive refusal beside their entries');
     }
     // HB-982 addendum 186 (fix1544): the snapshot read
     // every index through .map with no examined bound —
@@ -555,6 +603,12 @@ export const buildPollAddOptionLists = (selected) => {
  * would carry it is deferred (see buildGroupHistoryBundle).
  */
 export const compressGroupHistory = (payload) => {
+    // fix2229 (HB-795 addendum 152): bytes carrying a
+    // definitive refusal beside the payload still
+    // compressed for the share.
+    if (hasDefinitiveFields(payload)) {
+        fail('invalid-input', 'compressGroupHistory payload carries a definitive refusal beside its bytes');
+    }
     if (!isBytes(payload) || intrinsicByteLength(payload) === 0) {
         fail('invalid-input', 'compressGroupHistory requires a non-empty Uint8Array payload');
     }
@@ -565,6 +619,12 @@ export const compressGroupHistory = (payload) => {
 };
 /** Open one zlib history payload; corrupt bytes refuse structured, never partial. */
 export const decompressGroupHistory = (payload) => {
+    // fix2229 (HB-795 addendum 152): bytes carrying a
+    // definitive refusal beside the payload still opened
+    // as a lawful history bundle.
+    if (hasDefinitiveFields(payload)) {
+        fail('invalid-input', 'decompressGroupHistory payload carries a definitive refusal beside its bytes');
+    }
     if (!isBytes(payload) || intrinsicByteLength(payload) === 0) {
         fail('invalid-input', 'decompressGroupHistory requires a non-empty Uint8Array payload');
     }

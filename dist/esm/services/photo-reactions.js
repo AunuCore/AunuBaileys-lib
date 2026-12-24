@@ -187,6 +187,33 @@ const isRefusedAck = (ack) => {
         return true;
     }
 };
+// fix2235 (HB-957 addendum 17): the same definitive
+// judgement for byte material, including the errors
+// envelope — WebP bytes carrying acknowledged:false or a
+// present, non-empty error/errors state their own
+// failure, so lawful container bytes beside it must not
+// classify as a WebP. A throwing accessor is unreadable,
+// hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value) => {
+    try {
+        if (value === null || typeof value !== 'object') {
+            return false;
+        }
+        const record = value;
+        if (record['acknowledged'] === false) {
+            return true;
+        }
+        const error = record['error'];
+        if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record['errors'];
+        return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addenda 218/235 + HB-899 addendum 12: typeof answers
 // 'function' for a revoked callable, yet every call throws — a
 // dead port or unsubscribe handle must fail its verdict at
@@ -240,7 +267,10 @@ export const isWebp = (bytes) => {
     // Proxy-wrapped view whose length trap throws broke
     // this predicate's never-throws contract.
     try {
-        return isWebPBuffer(bytes) && webpCanvasSize(bytes) !== undefined;
+        // fix2235 (HB-957 addendum 17): bytes carrying a
+        // definitive refusal field are not a WebP, however
+        // lawful the container beside the field reads.
+        return !hasDefinitiveRefusal(bytes) && isWebPBuffer(bytes) && webpCanvasSize(bytes) !== undefined;
     }
     catch {
         return false;

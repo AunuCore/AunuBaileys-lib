@@ -27,8 +27,54 @@ export interface ServiceFault {
 // as running (never retried) and a refused dispose as
 // released (restart over live resources). It faults like a
 // throw; a void or object ack stays lawful.
+// fix2142 (HB-676 addendum 261): the same verdict in its
+// other shapes — a primitive (0, '', true, …), an array, or
+// a result record carrying acknowledged:false or a
+// non-empty error field — read as success the same way, so
+// only a void or plain-object ack without definitive fields
+// is lawful, mirroring the sibling ack sites. Only those
+// definitive fields judge; a throwing field getter proves
+// nothing and is guarded.
+const isDefinitiveRefusalRecord = (ack: object): boolean => {
+	try {
+		const record = ack as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (error === undefined || error === null || error === false || error === '') {
+			return false
+		}
+
+		if (typeof error === 'object') {
+			return !(Array.isArray(error) && error.length === 0)
+		}
+
+		return error !== 0
+	} catch {
+		return false
+	}
+}
+
+const isRefusedAck = (ack: unknown): boolean => {
+	if (ack === undefined) {
+		return false
+	}
+
+	if (ack === null || typeof ack !== 'object') {
+		return true
+	}
+
+	try {
+		return Array.isArray(ack) || isDefinitiveRefusalRecord(ack)
+	} catch {
+		return true
+	}
+}
+
 const judgeLifecycleAck = (ack: unknown, service: string, phase: 'start' | 'dispose'): void => {
-	if (ack === false || ack === null) {
+	if (isRefusedAck(ack)) {
 		throw new KernelError(`service/${phase}-refused`, `the service "${service}" refused to ${phase}`, { service, phase })
 	}
 }

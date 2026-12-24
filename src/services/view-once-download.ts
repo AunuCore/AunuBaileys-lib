@@ -108,6 +108,36 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 	}
 }
 
+// fix2189 (HB-909 addendum 10): a record or bytes value
+// carrying a definitive refusal field — acknowledged:false
+// or a present, non-empty error/errors — states its own
+// failure, so lawful credentials riding beside it must
+// not be read as usable, sufficient, or downloadable. A
+// throwing accessor is unreadable, hence refused, never a
+// raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 // HB-1018 addendum 25: C0/DEL controls are not whitespace, so a
 // trim check alone let them ride into stored identifiers.
 const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
@@ -167,6 +197,8 @@ interface MediaCredentialSnapshot {
 	directPath: unknown
 	caption: unknown
 	usable: boolean
+	/** fix2189 (HB-909 addendum 10): the slot record or its credential bytes carried a definitive refusal field. */
+	definitive: boolean
 }
 
 type ViewOnceMedia =
@@ -1187,6 +1219,30 @@ export class ViewOnceDownloader {
 			return false
 		}
 
+		// fix2189 (HB-909 addendum 10): a copy carrying a
+		// definitive refusal field (record or content)
+		// never enters the recent store — remembering it
+		// could evict the good copy it claims to replace.
+		// fix2237 (HB-631 addendum 36): the same holds for
+		// a refused media slot or its credential bytes,
+		// which the store writer now refuses outright —
+		// the internal path skips it quietly instead of
+		// recording a store refusal.
+		let messageContent: unknown
+		try {
+			messageContent = message.content
+		} catch {
+			messageContent = undefined
+		}
+
+		if (
+			hasDefinitiveRefusal(message) ||
+			hasDefinitiveRefusal(messageContent) ||
+			mediaCandidatesOfContent(messageContent).some((candidate) => candidate.snapshot.definitive)
+		) {
+			return true
+		}
+
 		// HB-1004 addendum 179: one pinned identity feeds both
 		// the eviction lookup and the remember — re-reading the
 		// identity inside remember() let a flipping chatId
@@ -1308,6 +1364,16 @@ export class ViewOnceDownloader {
 			fail('view-once-refetch-failed', 'the view-once re-fetch port refused the re-fetch')
 		}
 
+		// fix2189 (HB-909 addendum 10): a re-fetched record
+		// carrying a definitive refusal field is the same
+		// refusal in record shape — it is neither accepted
+		// nor remembered, and the original copy stands for
+		// the caller's verdicts, exactly like an unusable
+		// re-fetch answer below.
+		if (hasDefinitiveRefusal(refetched)) {
+			return message
+		}
+
 		// HB-1007 addendum 8: the re-fetched copy must be the
 		// message that was asked for — a port answering a
 		// different message (another chat, another id) used to
@@ -1325,6 +1391,18 @@ export class ViewOnceDownloader {
 		try {
 			refetchedContent = isRecord(refetched) ? refetched.content : undefined
 		} catch {
+			return message
+		}
+
+		// fix2189 (HB-909 addendum 10): the refusal may sit
+		// on the content, the selected media slot, or its
+		// credential bytes instead of the record — each
+		// leaves the re-fetch unaccepted and unremembered.
+		if (hasDefinitiveRefusal(refetchedContent)) {
+			return message
+		}
+
+		if (mediaOfContent(refetchedContent, isRecord(refetched) && isEnvelopeMarkedViewOnce(refetched))?.snapshot.definitive === true) {
 			return message
 		}
 
@@ -1417,6 +1495,18 @@ export class ViewOnceDownloader {
 					snapshot = recovered.snapshot
 				}
 			}
+		}
+
+		// fix2189 (HB-909 addendum 10): a selected slot
+		// carrying a definitive refusal field has no
+		// downloadable media, however complete its
+		// credentials read — a clean remembered copy
+		// above is the only way past this gate.
+		if (snapshot.definitive) {
+			fail('view-once-no-media', 'the view-once media slot carried a definitive refusal', {
+				chatId: messageChatId,
+				id: messageId
+			})
 		}
 
 		const mediaKey = snapshot.mediaKey
@@ -1550,6 +1640,13 @@ export class ViewOnceDownloader {
 			fail('view-once-invalid-response', 'the download port did not return bytes')
 		}
 
+		// fix2189 (HB-909 addendum 10): download bytes
+		// carrying a definitive refusal field are a failed
+		// download, not view-once media.
+		if (hasDefinitiveRefusal(data)) {
+			fail('view-once-invalid-response', 'the download port returned bytes carrying a definitive refusal')
+		}
+
 		// HB-676 addendum 120: zero bytes is not a download —
 		// an empty answer used to resolve as a successful
 		// view-once download carrying no media at all, with
@@ -1671,26 +1768,40 @@ const snapshotMediaCredentials = (mediaInput: ImageInput | VideoInput): MediaCre
 	}
 	const copyBytes = (value: unknown): unknown =>
 		isBytes(value) && trueByteLength(value) === 32 ? new Uint8Array(value) : value
-	const mediaKey = copyBytes(read('mediaKey'))
-	const fileSha256 = copyBytes(read('fileSha256'))
-	const fileEncSha256 = copyBytes(read('fileEncSha256'))
+	const mediaKeyRaw = read('mediaKey')
+	const fileSha256Raw = read('fileSha256')
+	const fileEncSha256Raw = read('fileEncSha256')
+	const mediaKey = copyBytes(mediaKeyRaw)
+	const fileSha256 = copyBytes(fileSha256Raw)
+	const fileEncSha256 = copyBytes(fileEncSha256Raw)
 	const url = read('url')
 	const directPath = read('directPath')
 	const caption = read('caption')
 	const hashUsable = (value: unknown): boolean =>
 		value === undefined || (isBytes(value) && trueByteLength(value) === 32)
+	// fix2189 (HB-909 addendum 10): the slot record and
+	// its credential bytes are judged on the raw reads —
+	// the copies above shed any refusal field the port
+	// attached, so judging the snapshot alone would read
+	// a refused slot as credentialed.
+	const definitive =
+		hasDefinitiveRefusal(media) ||
+		hasDefinitiveRefusal(mediaKeyRaw) ||
+		hasDefinitiveRefusal(fileSha256Raw) ||
+		hasDefinitiveRefusal(fileEncSha256Raw)
 	// HB-878 addendum 32 (fix1672): the credential verdicts
 	// judge the server-issued domain too — a stored
 	// base64-query locator read as uncredentialed while the
 	// downloader would have accepted it.
 	const usable =
+		!definitive &&
 		((isBytes(mediaKey) &&
 			trueByteLength(mediaKey) === 32 &&
 			hashUsable(fileSha256) &&
 			hashUsable(fileEncSha256)) ||
 			isPlaintextHashPair(fileSha256, fileEncSha256)) &&
 		(isValidMediaDownloadUrl(url) || isValidServerIssuedDirectPath(directPath))
-	return { mediaKey, fileSha256, fileEncSha256, url, directPath, caption, usable }
+	return { mediaKey, fileSha256, fileEncSha256, url, directPath, caption, usable, definitive }
 }
 
 const hasUsableMediaCredentialsInContent = (content: unknown, envelopeMarked = false): boolean => {
@@ -1705,6 +1816,13 @@ const hasUsableMediaCredentialsInContent = (content: unknown, envelopeMarked = f
 	// addendum 9), so judging the selected candidate keeps
 	// that case credentialed and refuses only the shadowed
 	// one.
+	// fix2189 (HB-909 addendum 10): a content record
+	// carrying a definitive refusal field is not
+	// credentialed, whatever its slot carries.
+	if (hasDefinitiveRefusal(content)) {
+		return false
+	}
+
 	const selected = mediaOfContent(content, envelopeMarked)
 	return selected !== undefined && selected.snapshot.usable
 }
@@ -1715,6 +1833,13 @@ export const hasUsableMediaCredentials = (message: unknown): boolean => {
 	// "not usable", never a raw escape.
 	try {
 		if (!isRecord(message)) {
+			return false
+		}
+
+		// fix2189 (HB-909 addendum 10): a message record
+		// carrying a definitive refusal field is not
+		// credentialed, whatever its content carries.
+		if (hasDefinitiveRefusal(message)) {
 			return false
 		}
 
@@ -1748,12 +1873,19 @@ const isSufficientStoredMessageInner = (message: unknown): boolean => {
 		return false
 	}
 
+	// fix2189 (HB-909 addendum 10): a message or content
+	// record carrying a definitive refusal field is not
+	// sufficient, whatever payload rides beside it.
+	if (hasDefinitiveRefusal(message)) {
+		return false
+	}
+
 	// HB-1004 addendum 38: snapshot the content exactly once
 	// and judge that one object — re-reading message.content
 	// for the keys, the slot check, and the credential check
 	// let a getter present a placeholder stub as sufficient.
 	const content = message.content
-	if (!isRecord(content)) {
+	if (!isRecord(content) || hasDefinitiveRefusal(content)) {
 		return false
 	}
 
@@ -2285,6 +2417,23 @@ export class RecentMessageStore {
 			!isRecord(content)
 		) {
 			fail('recent-store-invalid-message', 'RecentMessageStore.remember requires a stored message with id, chatId and content')
+		}
+
+		// fix2237 (HB-631 addendum 36): a record, content,
+		// media slot, or credential bytes carrying a
+		// definitive refusal field states its own failure —
+		// the deep copy below would shed the bytes' field
+		// and store the copy as view-once credentials, so
+		// the judgement stands before any copy or store
+		// write, with the invalid-message verdict an
+		// error-only record already earns. Nothing is
+		// stored, and a held good copy is untouched.
+		if (
+			hasDefinitiveRefusal(message) ||
+			hasDefinitiveRefusal(content) ||
+			mediaCandidatesOfContent(content).some((candidate) => candidate.snapshot.definitive)
+		) {
+			fail('recent-store-invalid-message', 'RecentMessageStore.remember refuses a message carrying a definitive refusal')
 		}
 
 		const copy = copyMessageData(message) as StoredMessage

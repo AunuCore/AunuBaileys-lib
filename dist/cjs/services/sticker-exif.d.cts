@@ -44,15 +44,6 @@ export declare const webpCanvasSize: (webp: Uint8Array) => {
  * input is simply not animated (false, never a throw).
  */
 export declare const webpIsAnimated: (webp: Uint8Array) => boolean;
-/**
- * Wraps a JSON document in the recorded EXIF payload shape: a
- * little-endian TIFF header with a single IFD entry (tag 0x5741,
- * type 7 = undefined byte blob) whose value is the JSON text, stored
- * right after the IFD at offset 26. Byte layout: 'II', u16LE 0x2a,
- * u32LE IFD0 offset 8, u16LE entry count 1, then the 12-byte entry
- * (tag, type, value length, value offset 26), u32LE next-IFD 0,
- * payload.
- */
 export declare const buildExifChunkData: (document: Record<string, unknown>) => Uint8Array;
 /**
  * Builds the EXIF chunk data for a sticker metadata document

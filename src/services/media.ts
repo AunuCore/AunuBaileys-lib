@@ -1180,6 +1180,15 @@ export const computeMediaEncSha256 = (mediaKey: Uint8Array, mediaType: MediaType
 		throw new KernelError('service/invalid-request', 'computeMediaEncSha256 requires non-empty plaintext bytes', {})
 	}
 
+	// fix2233 (HB-957 addendum 16): a media key or plaintext
+	// carrying a definitive refusal field states its own
+	// failure — no descriptor hash is minted from material
+	// the caller declared failed, the same invalid-request
+	// verdict an error-only input already earns.
+	if (hasDefinitiveRefusal(mediaKey) || hasDefinitiveRefusal(plaintext)) {
+		throw new KernelError('service/invalid-request', 'computeMediaEncSha256 input carried a definitive refusal', {})
+	}
+
 	// fix2083 (HB-957 addendum 11): the plaintext length is
 	// capped before the copy/encrypt/hash, at the upload
 	// ceiling — this exported helper was the one media
@@ -1311,6 +1320,52 @@ const isUsableResponseOutcome = (ok: unknown, status: unknown): boolean =>
 	status >= 100 &&
 	status <= 599 &&
 	(ok !== true || (status >= 200 && status <= 299))
+
+// fix2150 (HB-878 addendum 41) + fix2185 (HB-609
+// addendum 164) + fix2186 (HB-974 addendum 88): a record
+// carrying a definitive refusal field — acknowledged:false
+// or a present, non-empty error/errors — states its own
+// failure, so lawful material riding beside it (a locator,
+// an auth, a host, an ok/status pair) must not be read as
+// success. This is the ack judgement of fix2136/2137/2140
+// applied to the media surfaces. A throwing accessor is
+// unreadable, hence refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
+// fix2238 (HB-609 addendum 165): the same judgement over a
+// node's attrs record, where the auth/hostname material
+// actually rides — a refusal field there states the
+// reading failed however lawful the sibling attrs look.
+// An unreadable attrs record is refused, never a raw
+// escape.
+const hasDefinitiveRefusalAttrs = (node: unknown): boolean => {
+	try {
+		return hasDefinitiveRefusal((node as { attrs?: unknown }).attrs)
+	} catch {
+		return true
+	}
+}
 
 /** Redirect statuses a media fetch may be asked to follow. */
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
@@ -2379,6 +2434,23 @@ export class MediaService implements DomainService {
 		// query stops the refresh here — the cache dispose
 		// cleared must not be re-filled by a dead generation.
 		this.assertNotDisposed(generation)
+		// fix2185 (HB-609 addendum 164): a result record (or
+		// its content array) carrying a definitive refusal
+		// field states the refresh failed — no candidate
+		// under it may install auth/hosts into the cache.
+		// fix2238 (HB-609 addendum 165): its attrs record is
+		// judged the same way.
+		let resultContent: unknown
+		try {
+			resultContent = result.content
+		} catch {
+			resultContent = undefined
+		}
+
+		if (hasDefinitiveRefusal(result) || hasDefinitiveRefusal(resultContent) || hasDefinitiveRefusalAttrs(result)) {
+			throw new KernelError('service/invalid-response', 'media_conn response carried a definitive refusal', {})
+		}
+
 		// HB-609 addendum 55: the first media_conn child used
 		// to win outright — a malformed first child (no auth,
 		// no usable host) failed the refresh while a valid
@@ -2409,6 +2481,23 @@ export class MediaService implements DomainService {
 			}
 
 			if (connTag !== 'media_conn') {
+				continue
+			}
+
+			// fix2185 (HB-609 addendum 164): a candidate (or
+			// its content array) carrying a definitive
+			// refusal field falls like a candidate with no
+			// readable auth — its auth/hosts never install.
+			// fix2238 (HB-609 addendum 165): its attrs record
+			// (the auth's own record) is judged the same way.
+			let candidateContent: unknown
+			try {
+				candidateContent = candidate.content
+			} catch {
+				candidateContent = undefined
+			}
+
+			if (hasDefinitiveRefusal(candidate) || hasDefinitiveRefusal(candidateContent) || hasDefinitiveRefusalAttrs(candidate)) {
 				continue
 			}
 
@@ -2455,6 +2544,17 @@ export class MediaService implements DomainService {
 				if (hostTag !== 'host') {
 					continue
 				}
+
+				// fix2185 (HB-609 addendum 164): a host child
+				// carrying a definitive refusal field falls
+				// like an unreadable hostname — it never joins
+				// the cached allowlist. fix2238 (HB-609
+				// addendum 165): its attrs record (the
+				// hostname's own record) is judged the same.
+				if (hasDefinitiveRefusal(entry) || hasDefinitiveRefusalAttrs(entry)) {
+					continue
+				}
+
 				const hostname = plainHostnameOrUndefined(attrOf(entry, 'hostname') ?? '')
 				if (hostname === undefined) {
 					continue
@@ -2568,6 +2668,17 @@ export class MediaService implements DomainService {
 			throw new KernelError('service/invalid-request', 'uploadMedia requires non-empty bytes', {})
 		}
 
+		// fix2231 (HB-878 addendum 42): plaintext bytes
+		// carrying a definitive refusal field state their
+		// own failure — the snapshot copy below would shed
+		// the field and upload the blob as stored, so the
+		// judgement stands on the caller's bytes at the
+		// head, with the invalid-request verdict an
+		// error-only input already earns.
+		if (hasDefinitiveRefusal(bytes)) {
+			throw new KernelError('service/invalid-request', 'uploadMedia bytes carried a definitive refusal', {})
+		}
+
 		// HB-982 addendum 109: the upload side had no
 		// intrinsic byte cap — host bytes of any size were
 		// copied through encryption, hashing and the
@@ -2625,6 +2736,15 @@ export class MediaService implements DomainService {
 			suppliedMediaKey = options.mediaKey
 		} catch {
 			throw new KernelError('service/invalid-request', 'uploadMedia options could not be read', {})
+		}
+
+		// fix2231 (HB-878 addendum 42): a supplied media key
+		// carrying a definitive refusal field is judged on
+		// the snapshot read, before resolveUploadMediaKey's
+		// copy sheds the field and encrypts under a key the
+		// caller declared failed.
+		if (hasDefinitiveRefusal(suppliedMediaKey)) {
+			throw new KernelError('service/invalid-request', 'uploadMedia media key carried a definitive refusal', {})
 		}
 
 		// HB-975 addendum 20: a present-but-non-boolean newsletter
@@ -2796,6 +2916,17 @@ export class MediaService implements DomainService {
 							throw new KernelError('service/upload-failed', 'media upload response carried no usable ok/status', {})
 						}
 
+						// fix2186 (HB-974 addendum 88): the
+						// response record itself carrying a
+						// definitive refusal field is a failed
+						// transfer however usable its ok/status
+						// read — the body is discarded unread,
+						// like an unusable outcome's.
+						if (hasDefinitiveRefusal(response)) {
+							discardBody(response)
+							throw new KernelError('service/upload-failed', 'media upload response carried a definitive refusal', {})
+						}
+
 						responseOk = okRaw as boolean
 						responseStatus = statusRaw as number
 					} catch (error) {
@@ -2837,6 +2968,17 @@ export class MediaService implements DomainService {
 					}
 
 					const record = payload as Record<string, unknown>
+					// fix2150 (HB-878 addendum 41): a payload
+					// carrying a definitive refusal field
+					// states the upload failed — a locator
+					// riding beside it must not resolve as a
+					// stored blob. Judged before locator
+					// extraction, with the same terminal
+					// verdict an error-only payload earns.
+					if (hasDefinitiveRefusal(record)) {
+						throw new KernelError('service/invalid-response', 'media upload response carried a definitive refusal', {})
+					}
+
 					// HB-878 addendum 6: an empty-string locator is an
 					// absent locator — the presence check below already
 					// treats '' as absent (`!directPath && !mediaUrl`),
@@ -3147,19 +3289,42 @@ export class MediaService implements DomainService {
 		// throwing request getter escaped raw instead of the
 		// structured invalid-request verdict.
 		let request: DownloadRequest
+		// fix2232 (HB-876 addendum 5): the credential/hash
+		// bytes are judged for a definitive refusal field
+		// on the raw snapshot reads — the copies below shed
+		// any refusal field, so judging the snapshot alone
+		// would decrypt and integrity-verify against
+		// material the caller declared failed. The flag
+		// rides out of the guarded read so the verdict
+		// keeps its own message.
+		let requestBytesDefinitive = false
 		try {
+			const urlRaw: unknown = callerRequest.url
+			const directPathRaw: unknown = callerRequest.directPath
+			const mediaKeyRaw: unknown = callerRequest.mediaKey
+			const mediaTypeRaw: unknown = callerRequest.mediaType
+			const mediaHostRaw: unknown = callerRequest.mediaHost
+			const allowedMediaHostsRaw: unknown = callerRequest.allowedMediaHosts
+			const fileSha256Raw: unknown = callerRequest.fileSha256
+			const fileEncSha256Raw: unknown = callerRequest.fileEncSha256
+			requestBytesDefinitive =
+				hasDefinitiveRefusal(mediaKeyRaw) || hasDefinitiveRefusal(fileSha256Raw) || hasDefinitiveRefusal(fileEncSha256Raw)
 			request = {
-				url: callerRequest.url,
-				directPath: callerRequest.directPath,
-				mediaKey: copyBytes(callerRequest.mediaKey),
-				mediaType: callerRequest.mediaType,
-				mediaHost: callerRequest.mediaHost,
-				allowedMediaHosts: callerRequest.allowedMediaHosts,
-				fileSha256: copyBytes(callerRequest.fileSha256),
-				fileEncSha256: copyBytes(callerRequest.fileEncSha256)
+				url: urlRaw,
+				directPath: directPathRaw,
+				mediaKey: copyBytes(mediaKeyRaw),
+				mediaType: mediaTypeRaw,
+				mediaHost: mediaHostRaw,
+				allowedMediaHosts: allowedMediaHostsRaw,
+				fileSha256: copyBytes(fileSha256Raw),
+				fileEncSha256: copyBytes(fileEncSha256Raw)
 			} as DownloadRequest
 		} catch {
 			throw new KernelError('service/invalid-request', 'downloadMedia request could not be read', {})
+		}
+
+		if (requestBytesDefinitive) {
+			throw new KernelError('service/invalid-request', 'downloadMedia request bytes carried a definitive refusal', {})
 		}
 
 		// A non-string directPath is truthy host data that would
@@ -3606,6 +3771,17 @@ export class MediaService implements DomainService {
 					const statusRaw: unknown = response.status
 					if (!isUsableResponseOutcome(okRaw, statusRaw)) {
 						throw new KernelError('service/download-failed', 'media download response carried no usable ok/status', {})
+					}
+
+					// fix2186 (HB-974 addendum 88): the
+					// response record itself carrying a
+					// definitive refusal field is a failed
+					// transfer however usable its ok/status
+					// read — the catch below discards the
+					// unread body, like an unusable
+					// outcome's.
+					if (hasDefinitiveRefusal(response)) {
+						throw new KernelError('service/download-failed', 'media download response carried a definitive refusal', {})
 					}
 
 					responseOk = okRaw as boolean

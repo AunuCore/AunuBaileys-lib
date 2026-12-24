@@ -288,6 +288,33 @@ interface PinnedSignalStoreSlots {
 	listIds: SignalStore['listIds']
 }
 
+/**
+ * fix2143-fix2146 / fix2173-fix2176 / fix2178: the one
+ * definitive-refusal predicate every judged store answer is
+ * assessed by — acknowledged === false, or a non-empty error
+ * field beside whatever lawful material the answer carries.
+ * It applies to records, arrays and byte arrays alike: the
+ * store declaring its own read failed is the same verdict in
+ * every container shape, and lawful stored material carries
+ * neither field. A throwing field getter proves nothing and
+ * is guarded, exactly as the record judgement always did.
+ */
+const hasDefinitiveRefusalFields = (value: unknown): boolean => {
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown }
+		const error = record.error
+		return (
+			record.acknowledged === false ||
+			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0))
+		)
+	} catch {
+		return false
+	}
+}
+
 const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): SignalStore => {
 	if (store === null || (typeof store !== 'object' && typeof store !== 'function')) {
 		return store
@@ -401,18 +428,20 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 				// corrupt, instead of the store-failed verdict
 				// a refused read takes. A throwing field
 				// getter proves nothing and is guarded.
-				let definitiveRecord = false
-				if ((definitiveRecordRefusal || write || refuseFalseNullCode !== undefined) && lawfulObject) {
-					try {
-						const record = answer as { acknowledged?: unknown; error?: unknown }
-						const error = record.error
-						definitiveRecord =
-							record.acknowledged === false ||
-							(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0))
-					} catch {
-						definitiveRecord = false
-					}
-				}
+				// fix2173 (HB-625 addendum 29) / fix2174
+				// (HB-695 addendum 20) / fix2178 (HB-913
+				// addendum 10): the judgement covers array
+				// answers too — a lawful enumeration carrying
+				// a definitive field was trusted as the store
+				// inventory (bootstrap, rotation, the retired
+				// set, the identity sweep and the secret
+				// purge all acted on a read the store
+				// declared failed), because arrays are not
+				// lawfulObjects and skipped the record arm.
+				const definitiveRecord =
+					(definitiveRecordRefusal || write || refuseFalseNullCode !== undefined) &&
+					(lawfulObject || answerIsArray) &&
+					hasDefinitiveRefusalFields(answer)
 
 				const refused =
 					definitiveRecord || (write || strictLoadAnswer ? !(answer === undefined || lawfulObject) : answer === false || answer === null)
@@ -446,7 +475,12 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		loadPreKey: (keyId) => callSlot('loadPreKey', () => store.loadPreKey, (fn) => fn.call(store, keyId), false, 'store-failed', true),
 		savePreKey: (record) => callSlot('savePreKey', () => store.savePreKey, (fn) => fn.call(store, record), true),
 		removePreKey: (keyId) => callSlot('removePreKey', () => store.removePreKey, (fn) => fn.call(store, keyId), true),
-		preKeyIds: () => callSlot('preKeyIds', () => store.preKeyIds, (fn) => fn.call(store)),
+		// fix2143 (HB-625 addendum 27): judged like the other
+		// refusal loads — false/null and definitive answers
+		// (record or array, fix2173) refuse store-failed; a
+		// lawful id array stays lawful and other shapes keep
+		// corrupt-pre-key.
+		preKeyIds: () => callSlot('preKeyIds', () => store.preKeyIds, (fn) => fn.call(store), false, 'store-failed'),
 		loadSignedPreKey: (keyId) => callSlot('loadSignedPreKey', () => store.loadSignedPreKey, (fn) => fn.call(store, keyId), false, 'store-failed', true),
 		saveSignedPreKey: (record) => callSlot('saveSignedPreKey', () => store.saveSignedPreKey, (fn) => fn.call(store, record), true),
 		// fix2110 (HB-660 addendum 17): judged like the other
@@ -469,13 +503,23 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		saveSenderKeyState: (stateKey, state) =>
 			callSlot('saveSenderKeyState', () => store.saveSenderKeyState, (fn) => fn.call(store, stateKey, state), true),
 		...(typeof pinned.signedPreKeyIds === 'function'
-			? { signedPreKeyIds: () => callSlot('signedPreKeyIds', () => pinned.signedPreKeyIds, (fn) => fn.call(store)) }
+			// fix2144 (HB-625 addendum 28): judged like preKeyIds
+			// (fix2143) — a definitive enumeration refuses
+			// store-failed, not corrupt-signed-pre-key.
+			? { signedPreKeyIds: () => callSlot('signedPreKeyIds', () => pinned.signedPreKeyIds, (fn) => fn.call(store), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.sessionAddresses === 'function'
-			? { sessionAddresses: () => callSlot('sessionAddresses', () => pinned.sessionAddresses, (fn) => fn.call(store)) }
+			// fix2178 (HB-913 addendum 10): judged like the other
+			// enumerations — a definitive answer refuses
+			// store-failed on the sweep seam, so no session is
+			// removed on a list the store declared failed.
+			? { sessionAddresses: () => callSlot('sessionAddresses', () => pinned.sessionAddresses, (fn) => fn.call(store), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.peerIdentityIds === 'function'
-			? { peerIdentityIds: () => callSlot('peerIdentityIds', () => pinned.peerIdentityIds, (fn) => fn.call(store)) }
+			// fix2178 (HB-913 addendum 10): judged like
+			// sessionAddresses — a definitive pin enumeration
+			// refuses store-failed and removes no pin.
+			? { peerIdentityIds: () => callSlot('peerIdentityIds', () => pinned.peerIdentityIds, (fn) => fn.call(store), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.removeSession === 'function'
 			? { removeSession: (address: string) => callSlot('removeSession', () => pinned.removeSession, (fn) => fn.call(store, address), true) }
@@ -490,6 +534,10 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			? { savePreKeyHighWater: (mark: number) => callSlot('savePreKeyHighWater', () => pinned.savePreKeyHighWater, (fn) => fn.call(store, mark), true) }
 			: {}),
 		...(typeof pinned.loadRetiredSenderKeyIds === 'function'
+			// fix2174 (HB-695 addendum 20): the array arm of the
+			// definitive judgement covers this slot too — a
+			// retired-id list carrying a definitive field
+			// refuses store-failed, never distribution-stale.
 			? { loadRetiredSenderKeyIds: (stateKey: string) => callSlot('loadRetiredSenderKeyIds', () => pinned.loadRetiredSenderKeyIds, (fn) => fn.call(store, stateKey), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.saveRetiredSenderKeyIds === 'function'
@@ -514,7 +562,10 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		// the enumeration the migration emptiness proof
 		// reads through the raw store.
 		...(typeof pinned.senderKeyStateKeys === 'function'
-			? { senderKeyStateKeys: () => callSlot('senderKeyStateKeys', () => pinned.senderKeyStateKeys, (fn) => fn.call(store)) }
+			// fix2173 (HB-625 addendum 29): judged like the other
+			// enumerations — a definitive key list refuses
+			// store-failed instead of reading as the inventory.
+			? { senderKeyStateKeys: () => callSlot('senderKeyStateKeys', () => pinned.senderKeyStateKeys, (fn) => fn.call(store), false, 'store-failed') }
 			: {}),
 		// HB-795 addendum 93: the message-secret slot and
 		// the ids-only enumeration ride the pinned
@@ -527,13 +578,21 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 			? { saveMessageSecret: (chatId: string, messageId: string, secret: Uint8Array, expiresAtMs?: number) => callSlot('saveMessageSecret', () => pinned.saveMessageSecret, (fn) => fn.call(store, chatId, messageId, secret, expiresAtMs), true) }
 			: {}),
 		...(typeof pinned.loadMessageSecret === 'function'
-			? { loadMessageSecret: (chatId: string, messageId: string) => callSlot('loadMessageSecret', () => pinned.loadMessageSecret, (fn) => fn.call(store, chatId, messageId)) }
+			// fix2145 (HB-795 addendum 147): judged like the other
+			// refusal loads — false/null and definitive answers
+			// refuse store-failed; undefined stays absent and a
+			// malformed secret keeps corrupt-message-secret.
+			? { loadMessageSecret: (chatId: string, messageId: string) => callSlot('loadMessageSecret', () => pinned.loadMessageSecret, (fn) => fn.call(store, chatId, messageId), false, 'store-failed') }
 			: {}),
 		...(typeof pinned.removeMessageSecret === 'function'
 			? { removeMessageSecret: (chatId: string, messageId: string) => callSlot('removeMessageSecret', () => pinned.removeMessageSecret, (fn) => fn.call(store, chatId, messageId), true) }
 			: {}),
 		...(typeof pinned.listIds === 'function'
-			? { listIds: (type: SignalStoreKeyType) => callSlot('listIds', () => pinned.listIds, (fn) => fn.call(store, type)) }
+			// fix2146 (HB-795 addendum 148): judged like the other
+			// enumerations — a definitive id list refuses
+			// store-failed, not corrupt-message-secret, and the
+			// purge removes nothing on it (fix2173).
+			? { listIds: (type: SignalStoreKeyType) => callSlot('listIds', () => pinned.listIds, (fn) => fn.call(store, type), false, 'store-failed') }
 			: {})
 	}
 }
@@ -596,7 +655,10 @@ const reqMessageSecretId = (value: unknown, what: string): string => {
 // derivable material every other 32-byte key boundary in
 // the tree refuses. The fill refuses here too.
 const reqMessageSecretBytes = (value: unknown, what: string): Uint8Array => {
-	if (!isBytes(value) || byteLengthOf(value) !== 32) {
+	// fix2218 (HB-795 addendum 150): lawful secret bytes
+	// carrying a definitive field are material declared
+	// failed, not a secret to retain.
+	if (!isBytes(value) || byteLengthOf(value) !== 32 || hasDefinitiveRefusalFields(value)) {
 		throw new SignalError('invalid-record', `${what} must be a 32-byte Uint8Array`)
 	}
 
@@ -1097,7 +1159,10 @@ const MAX_PLAINTEXT_BYTES = 2_097_152
 const MAX_CIPHERTEXT_BODY_BYTES = 4 * 1024 * 1024
 
 const validatePlaintext = (value: unknown, operation: string): Uint8Array => {
-	if (!isBytes(value) || byteLengthOf(value) < 0 || byteLengthOf(value) > MAX_PLAINTEXT_BYTES) {
+	// fix2216 (HB-1004 addendum 396): lawful plaintext bytes
+	// carrying a definitive field are material declared
+	// failed, not plaintext to encrypt.
+	if (!isBytes(value) || byteLengthOf(value) < 0 || byteLengthOf(value) > MAX_PLAINTEXT_BYTES || hasDefinitiveRefusalFields(value)) {
 		throw new SignalError('invalid-argument', `${operation}: plaintext must be a Uint8Array of at most ${MAX_PLAINTEXT_BYTES} bytes`, { operation })
 	}
 	// HB-1004 addendum 6: copy at the call boundary. The locked
@@ -1115,7 +1180,10 @@ const validatePlaintext = (value: unknown, operation: string): Uint8Array => {
 }
 
 const validateCiphertextBody = (value: unknown, operation: string): Uint8Array => {
-	if (!isBytes(value) || byteLengthOf(value) <= 0 || byteLengthOf(value) > MAX_CIPHERTEXT_BODY_BYTES) {
+	// fix2216 (HB-1004 addendum 396): lawful ciphertext bytes
+	// carrying a definitive field are material declared
+	// failed, not a body to decrypt.
+	if (!isBytes(value) || byteLengthOf(value) <= 0 || byteLengthOf(value) > MAX_CIPHERTEXT_BODY_BYTES || hasDefinitiveRefusalFields(value)) {
 		throw new SignalError('invalid-ciphertext', `${operation}: ciphertext body must be a non-empty Uint8Array of at most ${MAX_CIPHERTEXT_BODY_BYTES} bytes`, {
 			operation
 		})
@@ -2407,6 +2475,13 @@ const assertStoredIdentity = (identity: StoredIdentityKeyPair): StoredIdentityKe
 			'stored identity key pair could not be read'
 		)
 	}
+	// fix2176 (HB-1015 addendum 119): the nested bytes are
+	// judged like the top-level record — lawful key bytes
+	// carrying a definitive field are material from a read
+	// the store declared failed, not an installation identity.
+	if (hasDefinitiveRefusalFields(publicKey) || hasDefinitiveRefusalFields(privateKey)) {
+		throw new SignalError('corrupt-identity', 'stored identity key bytes carry a definitive store refusal')
+	}
 	if (
 		!isPublicKey(publicKey) ||
 		!isBytes(privateKey) ||
@@ -2480,6 +2555,16 @@ const assertStoredPreKey = (record: PreKeyRecord): PreKeyRecord => {
 	const keyPair: unknown = readStored(() => (isRecord(record) ? record.keyPair : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
 	const publicKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.publicKey : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
 	const privateKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.privateKey : undefined), 'corrupt-pre-key', 'stored pre-key record could not be read')
+	// fix2175 (HB-1015 addendum 118): the nested keyPair is
+	// judged like the top-level record — lawful key material
+	// beside a definitive field is a failed read, not a
+	// stored pre-key to hand out. fix2221 (HB-1015 addendum
+	// 123): the bytes inside the keyPair are judged too.
+	if (hasDefinitiveRefusalFields(keyPair) || hasDefinitiveRefusalFields(publicKey) || hasDefinitiveRefusalFields(privateKey)) {
+		throw new SignalError('corrupt-pre-key', 'stored pre-key key pair carries a definitive store refusal', {
+			keyId: typeof keyId === 'number' ? keyId : null
+		})
+	}
 	if (
 		!isIntegerInRange(keyId, 0, MAX_KEY_ID) ||
 		!isPublicKey(publicKey) ||
@@ -2516,6 +2601,22 @@ const assertStoredSignedPreKey = (record: SignedPreKeyRecord): SignedPreKeyRecor
 	const publicKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.publicKey : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
 	const privateKey: unknown = readStored(() => (isRecord(keyPair) ? keyPair.privateKey : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
 	const signature: unknown = readStored(() => (isRecord(record) ? record.signature : undefined), 'corrupt-signed-pre-key', 'stored signed pre-key record could not be read')
+	// fix2175 (HB-1015 addendum 118): the nested keyPair is
+	// judged like the top-level record — lawful key material
+	// beside a definitive field is a failed read, not a
+	// signed pre-key to publish. fix2221 (HB-1015 addendum
+	// 123): the bytes inside the keyPair and the signature
+	// bytes are judged too.
+	if (
+		hasDefinitiveRefusalFields(keyPair) ||
+		hasDefinitiveRefusalFields(publicKey) ||
+		hasDefinitiveRefusalFields(privateKey) ||
+		hasDefinitiveRefusalFields(signature)
+	) {
+		throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key key pair carries a definitive store refusal', {
+			keyId: typeof keyId === 'number' ? keyId : null
+		})
+	}
 	if (
 		// HB-870 addendum 2: id 0 is corrupt in a STORED record
 		// too, not only at mint and bundle-validation time — a
@@ -2575,6 +2676,13 @@ const snapshotSignedPreKeyRecord = (record: SignedPreKeyRecord): SignedPreKeyRec
 	// error the shape guard raises — never the raw host throw.
 	try {
 		const keyPair: unknown = record.keyPair
+		// fix2175 (HB-1015 addendum 118): judge the nested
+		// keyPair BEFORE the snapshot copies only its key
+		// bytes — copying first dropped the definitive field
+		// and the guard downstream never saw the refusal.
+		if (hasDefinitiveRefusalFields(keyPair)) {
+			throw new SignalError('corrupt-signed-pre-key', 'stored signed pre-key key pair carries a definitive store refusal')
+		}
 		return {
 			keyId: record.keyId,
 			keyPair: (isRecord(keyPair)
@@ -3492,6 +3600,20 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 	const distributionMessage: unknown = readState(() => state.distributionMessage)
 	const skippedEvictedThrough: unknown = readState(() => state.skippedEvictedThrough)
 	const skippedEvictedRangesRaw: unknown = readState(() => state.skippedEvictedRanges)
+	// fix2220 (HB-695 addendum 22): the nested bytes and
+	// arrays are judged like the top-level record — lawful
+	// chain material beside a definitive field is a failed
+	// read, not a sender-key state to encrypt under.
+	if (
+		hasDefinitiveRefusalFields(chainKey) ||
+		hasDefinitiveRefusalFields(signingPublicKey) ||
+		hasDefinitiveRefusalFields(signingPrivateKey) ||
+		hasDefinitiveRefusalFields(distributionMessage) ||
+		hasDefinitiveRefusalFields(skippedRaw) ||
+		hasDefinitiveRefusalFields(skippedEvictedRangesRaw)
+	) {
+		fail('nested key material carries a definitive store refusal')
+	}
 	if (!isIntegerInRange(keyId, 0, 0xffffffff)) fail('keyId is out of range')
 	if (!isIntegerInRange(iteration, 0, MAX_KEY_ID)) fail('iteration is out of range')
 	// HB-627 addendum 8: the eviction watermark is shape-checked
@@ -3552,6 +3674,12 @@ const assertSenderKeyState = (state: SenderKeyState, stateKey: string): SenderKe
 		}
 		const entryIteration: unknown = readState(() => (isRecord(entry) ? entry.iteration : undefined))
 		const entryMessageKey: unknown = readState(() => (isRecord(entry) ? entry.messageKey : undefined))
+		// fix2220 (HB-695 addendum 22): a skipped message key
+		// carrying a definitive field is judged like the
+		// state's other nested bytes.
+		if (hasDefinitiveRefusalFields(entryMessageKey)) {
+			fail('a skipped message key carries a definitive store refusal')
+		}
 		if (!isIntegerInRange(entryIteration, 0, MAX_KEY_ID) || !isBytes(entryMessageKey) || byteLengthOf(entryMessageKey) !== 32) {
 			fail('a skipped message key entry is malformed')
 		}
@@ -7357,7 +7485,12 @@ export class EngineSignalProvider implements SignalProvider {
 		if (!isIntegerInRange(registrationId, 1, MAX_REGISTRATION_ID)) {
 			fail(`registrationId must be an integer in [1, ${MAX_REGISTRATION_ID}]`)
 		}
-		if (!isPublicKey(identityKey)) {
+		// fix2215 (HB-729 addendum 62): the bundle's nested
+		// bytes are judged like a definitive record — lawful
+		// key material beside a definitive field is material
+		// declared failed, not a bundle to build a session
+		// and pin TOFU from.
+		if (!isPublicKey(identityKey) || hasDefinitiveRefusalFields(identityKey)) {
 			fail('identityKey must be a 33-byte prefixed curve public key')
 		}
 		if (!isRecord(signedRaw)) fail('signedPreKey must be an object')
@@ -7371,8 +7504,10 @@ export class EngineSignalProvider implements SignalProvider {
 		// so a bundle carrying it can never be decrypted by the
 		// peer that receives it (see generateSignedPreKey).
 		if (!isIntegerInRange(signedKeyId, 1, MAX_KEY_ID)) fail('signedPreKey.keyId is out of range')
-		if (!isPublicKey(signedPublicKey)) fail('signedPreKey.publicKey must be a 33-byte prefixed curve public key')
-		if (!isBytes(signedSignature) || byteLengthOf(signedSignature) !== 64) {
+		if (!isPublicKey(signedPublicKey) || hasDefinitiveRefusalFields(signedPublicKey)) {
+			fail('signedPreKey.publicKey must be a 33-byte prefixed curve public key')
+		}
+		if (!isBytes(signedSignature) || byteLengthOf(signedSignature) !== 64 || hasDefinitiveRefusalFields(signedSignature)) {
 			fail('signedPreKey.signature must be 64 bytes')
 		}
 		const validated: PeerPreKeyBundle = {
@@ -7398,7 +7533,9 @@ export class EngineSignalProvider implements SignalProvider {
 			// 0 is genuinely missing fails with Bad MAC instead of
 			// an error naming the id.
 			if (!isIntegerInRange(oneTimeKeyId, 1, MAX_KEY_ID)) fail('oneTimePreKey.keyId is out of range')
-			if (!isPublicKey(oneTimePublicKey)) fail('oneTimePreKey.publicKey must be a 33-byte prefixed curve public key')
+			if (!isPublicKey(oneTimePublicKey) || hasDefinitiveRefusalFields(oneTimePublicKey)) {
+				fail('oneTimePreKey.publicKey must be a 33-byte prefixed curve public key')
+			}
 			validated.oneTimePreKey = {
 				keyId: oneTimeKeyId as number,
 				publicKey: new Uint8Array(oneTimePublicKey as Uint8Array)
@@ -7667,7 +7804,13 @@ export class EngineSignalProvider implements SignalProvider {
 			// into zero/short bytes that flowed into
 			// edit/revoke proofs. Judge the answer; garbage
 			// is this site's corrupt verdict.
-			if (!isBytes(secret)) {
+			// fix2218 (HB-795 addendum 150): lawful secret
+			// bytes carrying a definitive field are not a
+			// lawful secret. The adopted slot's judgement
+			// (fix2145) refuses them as store-failed first;
+			// this guard keeps the verdict if an answer ever
+			// reaches here unjudged.
+			if (!isBytes(secret) || hasDefinitiveRefusalFields(secret)) {
 				throw new SignalError('corrupt-message-secret', 'the store returned a message secret that is not a byte array')
 			}
 
@@ -12029,7 +12172,10 @@ export class EngineSignalProvider implements SignalProvider {
 			fail('keyId is out of range')
 		}
 		const list = (value: unknown, what: string, accounts = false): string[] => {
-			if (!isArrayValue(value)) {
+			// fix2219 (HB-1044 addendum 25): a lawful holders
+			// array carrying a definitive field is a list
+			// declared failed, not a departure baseline.
+			if (!isArrayValue(value) || hasDefinitiveRefusalFields(value)) {
 				fail(`${what} must be an array`)
 			}
 			const out: string[] = []
@@ -12526,7 +12672,10 @@ export class EngineSignalProvider implements SignalProvider {
 		// time; the locked body decodes them after queueing, and a
 		// caller mutating its array in between must not change
 		// which chain gets installed.
-		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) <= 0) {
+		// fix2217 (HB-695 addendum 21): lawful distribution
+		// bytes carrying a definitive field are material
+		// declared failed, not a chain to install.
+		if (!isBytes(distributionMessage) || byteLengthOf(distributionMessage) <= 0 || hasDefinitiveRefusalFields(distributionMessage)) {
 			throw new SignalError('invalid-distribution', 'group distribution message must be a non-empty Uint8Array')
 		}
 

@@ -158,6 +158,35 @@ const hostRead = <T>(read: () => T, code: string, message: string): T => {
 	}
 }
 
+// fix2209/2210 (HB-1004 addenda 394/395): material carrying a definitive refusal
+// field — acknowledged:false or a non-empty error — is a
+// failed read in record form, however lawful the material
+// beside it looks; accepting it ran on values their own
+// source declared failed. Only those definitive fields
+// judge, matching the ack predicate elsewhere in the tree;
+// a throwing field getter propagates to the caller's
+// structured refusal, like every other material read here.
+const hasDefinitiveRefusalField = (value: object): boolean => {
+	const record = value as Record<string, unknown>
+	if (record['acknowledged'] === false) {
+		return true
+	}
+
+	const error = record['error']
+	if (error === undefined || error === null || error === false || error === '') {
+		return false
+	}
+
+	if (typeof error === 'object') {
+		return !(isArrayValue(error) && (error as unknown[]).length === 0)
+	}
+
+	return error !== 0
+}
+
+const isDefinitiveMaterial = (value: unknown): boolean =>
+	value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value)
+
 // HB-729 addendum 27: the Noise surfaces read their known
 // option keys and dropped the rest in silence — a typo'd
 // partial-frame deadline fell back to 30 s, a typo'd cert
@@ -1078,6 +1107,28 @@ export const verifyCertChain = (
 	const leafSignatureRaw = hostRead(() => (leaf && typeof leaf === 'object' && !isArrayValue(leaf) ? leaf.signature : undefined), 'bad-certificate', certFail)
 	const intermediateDetailsRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !isArrayValue(intermediate) ? intermediate.details : undefined), 'bad-certificate', certFail)
 	const intermediateSignatureRaw = hostRead(() => (intermediate && typeof intermediate === 'object' && !isArrayValue(intermediate) ? intermediate.signature : undefined), 'bad-certificate', certFail)
+	// fix2210 (HB-1004 addendum 395): a definitive refusal
+	// field at any level — chain, leaf, intermediate, their
+	// byte fields, or the root key bytes — refuses the chain
+	// like the error-only answer already did; a certified
+	// key must not come from a read declared failed.
+	const chainRefused = hostRead(
+		() =>
+			isDefinitiveMaterial(chain) ||
+			isDefinitiveMaterial(leaf) ||
+			isDefinitiveMaterial(intermediate) ||
+			isDefinitiveMaterial(leafDetailsRaw) ||
+			isDefinitiveMaterial(leafSignatureRaw) ||
+			isDefinitiveMaterial(intermediateDetailsRaw) ||
+			isDefinitiveMaterial(intermediateSignatureRaw) ||
+			isDefinitiveMaterial(rootPublicKey),
+		'bad-certificate',
+		certFail
+	)
+	if (chainRefused) {
+		throw new SessionError('bad-certificate', 'certificate chain carries a definitive refusal field')
+	}
+
 	if (
 		!chain ||
 		typeof chain !== 'object' ||
@@ -1195,8 +1246,19 @@ const snapshotKeyPair = (value: unknown): KeyPairBytes | undefined => {
 	let publicKey: unknown
 	let privateKey: unknown
 	try {
+		// fix2209 (HB-1004 addendum 394): the pair record and
+		// each key half take the definitive judgement — the
+		// responder shares this snapshot, so both roles refuse
+		// material declared failed at construction.
+		if (hasDefinitiveRefusalField(value)) {
+			return undefined
+		}
+
 		publicKey = pair.publicKey
 		privateKey = pair.privateKey
+		if (isDefinitiveMaterial(publicKey) || isDefinitiveMaterial(privateKey)) {
+			return undefined
+		}
 	} catch {
 		return undefined
 	}
@@ -1238,10 +1300,25 @@ const snapshotCertChain = (value: unknown): CertChain | undefined => {
 	try {
 		const leaf = chain.leaf as { details?: unknown; signature?: unknown } | undefined
 		const intermediate = chain.intermediate as { details?: unknown; signature?: unknown } | undefined
+		// fix2210 (HB-1004 addendum 395): the responder's
+		// snapshot takes the same definitive judgement as
+		// verifyCertChain, at every level of the chain.
+		if (hasDefinitiveRefusalField(value) || isDefinitiveMaterial(leaf) || isDefinitiveMaterial(intermediate)) {
+			return undefined
+		}
+
 		leafDetails = leaf && typeof leaf === 'object' ? leaf.details : undefined
 		leafSignature = leaf && typeof leaf === 'object' ? leaf.signature : undefined
 		intermediateDetails = intermediate && typeof intermediate === 'object' ? intermediate.details : undefined
 		intermediateSignature = intermediate && typeof intermediate === 'object' ? intermediate.signature : undefined
+		if (
+			isDefinitiveMaterial(leafDetails) ||
+			isDefinitiveMaterial(leafSignature) ||
+			isDefinitiveMaterial(intermediateDetails) ||
+			isDefinitiveMaterial(intermediateSignature)
+		) {
+			return undefined
+		}
 	} catch {
 		return undefined
 	}
@@ -1320,10 +1397,21 @@ export class NoiseInitiator {
 		const certRootPublicKey = hostRead(() => options.certRootPublicKey, 'bad-noise-options', optFail)
 		const certRootSerial = hostRead(() => options.certRootSerial, 'bad-noise-options', optFail)
 		const certNowSeconds = hostRead(() => options.certNowSeconds, 'bad-noise-options', optFail)
+		// fix2209 (HB-1004 addendum 394): the payload record
+		// and the prologue / cert-root bytes take the
+		// definitive judgement the key pairs take in
+		// snapshotKeyPair — construction must not run a
+		// handshake over material declared failed.
+		const materialRefused = hostRead(
+			() => isDefinitiveMaterial(clientPayload) || isDefinitiveMaterial(prologue) || isDefinitiveMaterial(certRootPublicKey),
+			'bad-noise-options',
+			optFail
+		)
 		// HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
 		// prologue or cert root is refused here, structured,
 		// instead of reaching Buffer.from as a raw throw.
 		if (
+			materialRefused ||
 			!identity ||
 			(ephemeralOption !== undefined && !ephemeral) ||
 			!isByteArray(prologue) ||
@@ -1496,7 +1584,10 @@ export class NoiseResponder {
 		const ephemeral = ephemeralOption === undefined ? undefined : snapshotKeyPair(ephemeralOption)
 		const prologue = hostRead(() => options.prologue, 'bad-noise-options', optFail)
 		const certChain = snapshotCertChain(hostRead(() => options.certChain, 'bad-noise-options', optFail))
-		if (!identity || (ephemeralOption !== undefined && !ephemeral) || !isByteArray(prologue) || intrinsicByteLength(prologue) < 0 || !certChain) {
+		// fix2209 (HB-1004 addendum 394): the responder's
+		// prologue bytes take the initiator's judgement.
+		const prologueRefused = hostRead(() => isDefinitiveMaterial(prologue), 'bad-noise-options', optFail)
+		if (prologueRefused || !identity || (ephemeralOption !== undefined && !ephemeral) || !isByteArray(prologue) || intrinsicByteLength(prologue) < 0 || !certChain) {
 			throw new SessionError('bad-noise-options', 'NoiseResponder requires an options object with identity, prologue and certChain')
 		}
 
