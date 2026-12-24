@@ -181,16 +181,24 @@ const MAX_TIMER_MS = 2_147_483_647;
  * every container shape, and lawful stored material carries
  * neither field. A throwing field getter proves nothing and
  * is guarded, exactly as the record judgement always did.
+ * fix2275 (HB-695 addendum 23): the errors spelling joins
+ * the judgement under the same empty domain — the deep
+ * sender-key arms carrying it still encrypted. fix2269
+ * (HB-975 addendum 97): a callable carrying a definitive
+ * field is judged too — a host hook is material like any
+ * other, and typeof alone let it through.
  */
 const hasDefinitiveRefusalFields = (value) => {
-    if (typeof value !== 'object' || value === null) {
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
         return false;
     }
     try {
         const record = value;
         const error = record.error;
+        const errors = record.errors;
         return (record.acknowledged === false ||
-            (error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)));
+            (error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
     }
     catch {
         return false;
@@ -4023,6 +4031,12 @@ export class EngineSignalProvider {
                 received: store === null ? 'null' : isArrayValue(store) ? 'array' : typeof store
             });
         }
+        // fix2269 (HB-975 addendum 97): a lawful store carrying
+        // a definitive field is a store the host declared
+        // failed, not one to serve identity from.
+        if (hasDefinitiveRefusalFields(store)) {
+            throw new SignalError('invalid-argument', 'EngineSignalProvider store carries a definitive refusal');
+        }
         // HB-975 addendum 53: the REQUIRED slots were never
         // validated — a store missing them (or carrying a
         // non-function in one) constructed cleanly and failed
@@ -4059,6 +4073,13 @@ export class EngineSignalProvider {
                     slot,
                     received: slotValue === null ? 'null' : typeof slotValue
                 });
+            }
+            // fix2325 (HB-975 addendum 110): the method function
+            // itself is judged too — a lawful slot carrying a
+            // definitive field is a slot the host declared
+            // failed, not one to serve identity from.
+            if (hasDefinitiveRefusalFields(slotValue)) {
+                throw new SignalError('invalid-argument', `EngineSignalProvider store.${slot} carries a definitive refusal`, { slot });
             }
         }
         // HB-975 addendum 18: an optional store slot that is
@@ -4109,6 +4130,12 @@ export class EngineSignalProvider {
                     slot,
                     received: typeof slotValue
                 });
+            }
+            // fix2325 (HB-975 addendum 110): an optional slot's
+            // method function takes the same judgement as a
+            // required one, before adoption pins it.
+            if (slotValue !== undefined && hasDefinitiveRefusalFields(slotValue)) {
+                throw new SignalError('invalid-argument', `EngineSignalProvider store.${slot} carries a definitive refusal`, { slot });
             }
             pinnedSlots[slot] = slotValue;
         }
@@ -4162,6 +4189,12 @@ export class EngineSignalProvider {
             throw new SignalError('invalid-argument', 'EngineSignalProvider options.onStoreFailure must be a function', {
                 received: typeof onStoreFailure
             });
+        }
+        // fix2269 (HB-975 addendum 97): the same judgement for
+        // the seam itself — a lawful hook carrying a definitive
+        // field is a seam the host declared failed.
+        if (onStoreFailure !== undefined && hasDefinitiveRefusalFields(onStoreFailure)) {
+            throw new SignalError('invalid-argument', 'EngineSignalProvider options.onStoreFailure carries a definitive refusal');
         }
         // HB-775 addendum 8 (fix1804): bind the seam to the
         // options object it was read from — a method hook

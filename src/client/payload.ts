@@ -85,6 +85,41 @@ const hostRead = <T>(read: () => T): T => {
 	}
 }
 
+// fix2261 (HB-1035 addendum 64): material carrying a definitive
+// refusal field — acknowledged:false or a non-empty error — is
+// a failed read in record form, however lawful the credentials
+// beside it look; composing over it ran a login/registration
+// on values their own source declared failed. Only those
+// definitive fields judge, matching the session ack predicate
+// (error 0/[] stay no-data); a throwing field getter takes the
+// caller's structured refusal through hostRead.
+const hasDefinitiveRefusalField = (value: object): boolean => {
+	const record = value as Record<string, unknown>
+	if (record['acknowledged'] === false) {
+		return true
+	}
+
+	const error = record['error']
+	if (error === undefined || error === null || error === false || error === '') {
+		return false
+	}
+
+	if (typeof error === 'object') {
+		return !(isArrayValue(error) && (error as unknown[]).length === 0)
+	}
+
+	return error !== 0
+}
+
+const isDefinitiveMaterial = (value: unknown): boolean =>
+	value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value)
+
+const refuseDefinitiveMaterial = (value: unknown, what: string): void => {
+	if (hostRead(() => isDefinitiveMaterial(value))) {
+		throw new SessionError('bad-credentials', `${what} carries a definitive refusal record`)
+	}
+}
+
 /** userAgent.platform default: the web client platform code on the wire. */
 const DEFAULT_PLATFORM = 14
 /** userAgent.releaseChannel default: the release channel code on the wire. */
@@ -558,6 +593,9 @@ const intrinsicByteLength = (bytes: Uint8Array): number => {
 }
 
 const requireKeyBytes = (value: Uint8Array, label: string, lengths: readonly number[]): Uint8Array => {
+	// fix2261: key/signature bytes carrying a definitive
+	// refusal field refuse like the records above them.
+	refuseDefinitiveMaterial(value, label)
 	// HB-1004 addendum 248: the instanceof gate itself is
 	// guarded — a revoked view threw raw here, replacing the
 	// structured bad-credentials verdict the gate produces.
@@ -814,6 +852,9 @@ export const composeClientPayload = (
 		throw new SessionError('bad-credentials', 'cannot compose a client payload without credentials')
 	}
 
+	// fix2261: see the predicate above — the creds record and
+	// its nested me/registration material all take the judgement.
+	refuseDefinitiveMaterial(creds, 'credentials')
 	const meRaw = hostRead(() => creds.me)
 	let me: { id: string; name?: string } | undefined
 	// HB-975 addendum 70: only an absent me is absent — a
@@ -825,6 +866,7 @@ export const composeClientPayload = (
 			throw new SessionError('bad-credentials', 'credentials.me.id must be a string')
 		}
 
+		refuseDefinitiveMaterial(meRaw, 'credentials.me')
 		const meId = hostRead(() => meRaw.id)
 		const meName = hostRead(() => meRaw.name)
 		// HB-1018 add. 12: same identity rule as the creds boundary
@@ -1011,6 +1053,9 @@ export const composeClientPayload = (
 		)
 	}
 
+	refuseDefinitiveMaterial(registration, 'registration material')
+	refuseDefinitiveMaterial(signedPreKeyRaw, 'signedPreKey')
+
 	const signedPreKey = hostRead(() => ({
 		keyId: signedPreKeyRaw.keyId,
 		publicKey: signedPreKeyRaw.publicKey,
@@ -1026,6 +1071,7 @@ export const composeClientPayload = (
 		throw new SessionError('bad-credentials', `registrationId must be an integer in [0, 16383], got ${sliceWellFormed(safeStringify(registrationId), 512)}`)
 	}
 	const identityKeyRaw = hostRead(() => creds.identityKey)
+	refuseDefinitiveMaterial(identityKeyRaw, 'identityKey')
 	const identityPublicKey = hostRead(() => (identityKeyRaw && typeof identityKeyRaw === 'object' && !isArrayValue(identityKeyRaw) ? identityKeyRaw.publicKey : undefined))
 	const versionString = `${appVersion.primary}.${appVersion.secondary}.${appVersion.tertiary}`
 	payload.pull = false

@@ -25,12 +25,45 @@ const typedArrayByteLength = Object.getOwnPropertyDescriptor(
 )?.get as ((this: Uint8Array) => number) | undefined
 
 /**
+ * The definitive-refusal judgement the signal boundaries
+ * share (fix2326-fix2332): acknowledged === false, or a
+ * non-empty error/errors field beside whatever lawful
+ * material the value carries — record, array, entry or
+ * bytes alike. The empty domain (0, '', [], false, null,
+ * undefined) is not definitive, and a throwing field getter
+ * proves nothing and is guarded.
+ */
+const hasDefinitiveRefusalFields = (value: unknown): boolean => {
+	if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+		return false
+	}
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		const error = record.error
+		const errors = record.errors
+		return (
+			record.acknowledged === false ||
+			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+			(errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0))
+		)
+	} catch {
+		return false
+	}
+}
+
+/**
  * The view's real byte length, immune to own-property shadowing.
  * HB-1004 addendum 146: the intrinsic getter throws a raw
  * TypeError on a Proxy-wrapped view (incompatible receiver);
  * that is malformed key material, refused structurally.
  */
 export const intrinsicByteLength = (bytes: Uint8Array): number => {
+	// fix2331 (HB-625 addendum 36): lawful bytes carrying a
+	// definitive field are material declared failed, measured
+	// no more than a view that cannot be measured at all.
+	if (hasDefinitiveRefusalFields(bytes)) {
+		throw new SignalError('invalid-record', 'key material carries a definitive refusal')
+	}
 	try {
 		return typedArrayByteLength ? typedArrayByteLength.call(bytes) : bytes.byteLength
 	} catch {
@@ -179,6 +212,9 @@ export const isLowOrderCurvePoint = (uCoordinate: Uint8Array): boolean => {
  * top byte 0x7f), most significant byte first.
  */
 export const isCanonicalCurvePoint = (uCoordinate: Uint8Array): boolean => {
+	// fix2331 (HB-625 addendum 36): a definitive field beside
+	// a canonical u is not a public key to pin or compare.
+	if (hasDefinitiveRefusalFields(uCoordinate)) return false
 	try {
 		if (intrinsicByteLength(uCoordinate) !== 32) return false
 		const u = new Uint8Array(uCoordinate)
@@ -205,6 +241,13 @@ export const isCanonicalCurvePoint = (uCoordinate: Uint8Array): boolean => {
  * that refused all-zero material refuses these fills too.
  */
 export const isZeroOrErasedFillBytes = (bytes: Uint8Array): boolean => {
+	// fix2331 (HB-625 addendum 36): this predicate's refusal
+	// verdict is true — every caller refuses the material it
+	// answers true for — so definitive bytes answer true
+	// rather than laundering fill into an accepted false. A
+	// non-bytes error-only value keeps its false: it is not
+	// material at all, and shape guards judge it elsewhere.
+	if (bytes instanceof Uint8Array && hasDefinitiveRefusalFields(bytes)) return true
 	try {
 		const copy = new Uint8Array(bytes)
 		if (copy.byteLength === 0) return false
@@ -269,6 +312,13 @@ export interface EvictedIterationRange {
 export const MAX_EVICTED_RANGES = 256
 
 export const mergeEvictedRanges = (ranges: EvictedIterationRange[]): EvictedIterationRange[] => {
+	// fix2326 (HB-627 addendum 40): a definitive array or
+	// entry is an eviction record declared failed, not one to
+	// merge from — refused structured, where an error-only
+	// value used to escape as a raw TypeError.
+	if (hasDefinitiveRefusalFields(ranges) || (Array.isArray(ranges) && ranges.some((range) => hasDefinitiveRefusalFields(range)))) {
+		throw new SignalError('invalid-record', 'evicted ranges carry a definitive refusal')
+	}
 	const sorted = [...ranges].sort((a, b) => a.from - b.from || a.through - b.through)
 	const merged: EvictedIterationRange[] = []
 	for (const range of sorted) {
@@ -324,22 +374,39 @@ export const mergeEvictedRanges = (ranges: EvictedIterationRange[]): EvictedIter
  * hostile iterator is never consulted either.
  */
 export const evictedRangesContain = (ranges: EvictedIterationRange[], iteration: number): boolean => {
+	// fix2326 (HB-627 addendum 40): a definitive array or
+	// entry answers false, the error-only verdict — a failed
+	// eviction record proves no iteration was shed. The scan
+	// stays inside the same examined budget, so a definitive
+	// entry past a matching one still refuses the list.
+	if (hasDefinitiveRefusalFields(ranges)) return false
 	let examined = 0
+	let contained = false
 	for (let index = 0; index < ranges.length; index += 1) {
 		examined += 1
 		if (examined > MAX_EVICTED_RANGES) break
 		const range = ranges[index] as EvictedIterationRange
-		if (iteration >= range.from && iteration <= range.through) return true
+		if (hasDefinitiveRefusalFields(range)) return false
+		if (iteration >= range.from && iteration <= range.through) contained = true
 	}
 
-	return false
+	return contained
 }
 
 export const noteEvictedRange = (
 	ranges: EvictedIterationRange[] | undefined,
 	from: number,
 	through: number
-): EvictedIterationRange[] => (from > through ? [...(ranges ?? [])] : mergeEvictedRanges([...(ranges ?? []), { from, through }]))
+): EvictedIterationRange[] => {
+	// fix2326 (HB-627 addendum 40): judged before the no-op
+	// span copies the ranges back — the spread into
+	// mergeEvictedRanges would drop an array-level field, and
+	// a definitive entry must not ride either path.
+	if (hasDefinitiveRefusalFields(ranges) || (Array.isArray(ranges) && ranges.some((range) => hasDefinitiveRefusalFields(range)))) {
+		throw new SignalError('invalid-record', 'evicted ranges carry a definitive refusal')
+	}
+	return from > through ? [...(ranges ?? [])] : mergeEvictedRanges([...(ranges ?? []), { from, through }])
+}
 
 /** The ranges a legacy scalar-only record stands for. */
 export const legacyEvictedRanges = (evictedThrough: number | undefined): EvictedIterationRange[] =>
@@ -363,6 +430,13 @@ export const senderEvictionCoherent = (
 	watermark: number | undefined,
 	oldestRetainedIteration: number | undefined
 ): boolean => {
+	// fix2327 (HB-627 addendum 41): a definitive array or
+	// entry is incoherent, whatever the watermark says — the
+	// false verdict callers already fail on, where an
+	// error-only value used to escape as a raw TypeError.
+	if (hasDefinitiveRefusalFields(ranges) || (Array.isArray(ranges) && ranges.some((range) => hasDefinitiveRefusalFields(range)))) {
+		return false
+	}
 	if (ranges === undefined) return true
 	if (ranges.length === 0) return watermark === undefined
 	if (watermark === undefined) return true
@@ -390,6 +464,12 @@ export const tombstoneEvictionCoherent = (
 	watermark: number,
 	wholeChain: boolean
 ): boolean => {
+	// fix2327 (HB-627 addendum 41): judged before the
+	// whole-chain shortcut — a definitive eviction record
+	// coheres with no watermark.
+	if (hasDefinitiveRefusalFields(ranges) || (Array.isArray(ranges) && ranges.some((range) => hasDefinitiveRefusalFields(range)))) {
+		return false
+	}
 	if (ranges === undefined || wholeChain) return true
 	if (ranges.length === 0) return false
 	let largestThrough = -1
@@ -682,6 +762,25 @@ export const assertSenderKeyStateConsistent = (
 	state: SenderKeyState,
 	fail: (reason: string) => never
 ): void => {
+	// fix2330 (HB-695 addendum 24): the state record, its
+	// chainKey and signingPrivateKey bytes, and the
+	// skippedMessageKeys array are judged here at the save
+	// boundary — lawful material beside a definitive field
+	// is a state declared failed, refused through the
+	// caller's fail verdict where an error-only record used
+	// to escape as a raw TypeError.
+	if (hasDefinitiveRefusalFields(state)) {
+		fail('sender-key state carries a definitive refusal')
+	}
+	if (hasDefinitiveRefusalFields(state.chainKey)) {
+		fail('chainKey carries a definitive refusal')
+	}
+	if (state.signingPrivateKey !== undefined && hasDefinitiveRefusalFields(state.signingPrivateKey)) {
+		fail('signingPrivateKey carries a definitive refusal')
+	}
+	if (hasDefinitiveRefusalFields(state.skippedMessageKeys)) {
+		fail('skippedMessageKeys carries a definitive refusal')
+	}
 	// HB-627 addendum 11: the list is oldest-first by
 	// contract (SenderKeyState documents it, every eviction
 	// takes the front). An unsorted list made shift()
@@ -953,6 +1052,12 @@ const PAIR_VERDICT_CACHE_MAX = 8192
 const pairVerdictCache = new Map<string, boolean>()
 
 export const isKeyPairConsistent = (publicKey: Uint8Array, privateKey: Uint8Array): boolean => {
+	// fix2328 (HB-625 addendum 34): definitive bytes on either
+	// half are an inconsistent pair, judged before the
+	// memoised verdict below can answer for the same bytes.
+	if (hasDefinitiveRefusalFields(publicKey) || hasDefinitiveRefusalFields(privateKey)) {
+		return false
+	}
 	// HB-974 addendum 67: the pair proof below cannot tell a
 	// genuine pair from the zero private key paired with its
 	// publicly derivable public key — the clamp makes the
@@ -1055,6 +1160,17 @@ export const assertSignedPreKeySignatureConsistent = (
 	identityPublicKey: Uint8Array | undefined,
 	fail: (reason: string) => never
 ): void => {
+	// fix2329 (HB-625 addendum 35): definitive bytes on any
+	// arm fail here, before the no-identity early return —
+	// material declared failed is not left for a later load
+	// guard to refuse.
+	if (
+		hasDefinitiveRefusalFields(publicKey) ||
+		hasDefinitiveRefusalFields(signature) ||
+		(identityPublicKey !== undefined && hasDefinitiveRefusalFields(identityPublicKey))
+	) {
+		fail('signed pre-key material carries a definitive refusal')
+	}
 	if (identityPublicKey === undefined) {
 		return
 	}
@@ -1153,6 +1269,16 @@ export const assertSerializedSessionConsistent = (
 	const envelopeSessions = rec(envelope['_sessions'], 'a session record must hold a non-empty _sessions map of session records')
 	if (Object.keys(envelopeSessions).length === 0 || Object.keys(envelopeSessions).length > 128) {
 		fail('a session record must hold between 1 and 128 session entries')
+	}
+	// fix2332 (HB-1015 addendum 136): each entry record is
+	// judged on the parsed map, before deserialisation drops
+	// the foreign field — a lawful entry beside a definitive
+	// field is a session declared failed, like the envelope
+	// and the map itself already were.
+	for (const entryValue of Object.values(envelopeSessions)) {
+		if (hasDefinitiveRefusalFields(entryValue)) {
+			fail('a session entry carries a definitive refusal')
+		}
 	}
 
 	let record: ReturnType<typeof engine.SessionRecord.deserialize>

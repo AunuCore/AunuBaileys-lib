@@ -166,9 +166,15 @@ const isRecordValue = (value: unknown): value is Record<string, unknown> => {
 // fix2226). Only the definitive fields are judged; a
 // throwing field getter leaves the material unreadable,
 // which this parser already treats as stating nothing,
-// so it fails closed for that material alone.
+// so it fails closed for that material alone. fix2279
+// (batch 3.1.6) extends the same judgement to constructor
+// material; a callable slot carrying the field is judged
+// like any other material. fix2336–fix2339 extend it to
+// the nested material under already-judged children: sync
+// children and blocklist items, Mex update nodes, and
+// group participant / device entries.
 const hasDefinitiveRefusalField = (value: unknown): boolean => {
-	if (typeof value !== 'object' || value === null) {
+	if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
 		return false
 	}
 
@@ -681,6 +687,16 @@ export class NotificationsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'NotificationsService port.onNode must be a function', {})
 		}
 
+		// fix2279 (HB-775 addendum 38): constructor material
+		// carrying a definitive refusal field beside its
+		// lawful slots was never issued — the port, bus,
+		// onNode/emit slots and each callback take the same
+		// refusal as an error-only port, before any binding
+		// or snapshot.
+		if (hasDefinitiveRefusalField(port) || hasDefinitiveRefusalField(onNodeSlot)) {
+			throw new KernelError('service/invalid-request', 'NotificationsService port carried a definitive refusal field', {})
+		}
+
 		try {
 			this.portOnNode = (onNodeSlot as unknown as SessionPort['onNode']).bind(port)
 		} catch {
@@ -701,6 +717,11 @@ export class NotificationsService implements DomainService {
 
 			if (!isLiveFunction(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'NotificationsService bus must be an event bus with an emit() method', {})
+			}
+
+			// fix2279: the bus and its emit slot, as the port.
+			if (hasDefinitiveRefusalField(bus) || hasDefinitiveRefusalField(emitSlot)) {
+				throw new KernelError('service/invalid-request', 'NotificationsService bus carried a definitive refusal field', {})
 			}
 
 			try {
@@ -758,6 +779,11 @@ export class NotificationsService implements DomainService {
 			}
 			if (callback !== undefined && !isLiveFunction(callback)) {
 				throw new KernelError('service/invalid-request', `NotificationsService options.${field} must be a function when provided`, { field })
+			}
+
+			// fix2279: each callback slot itself.
+			if (callback !== undefined && hasDefinitiveRefusalField(callback)) {
+				throw new KernelError('service/invalid-request', `NotificationsService options.${field} carried a definitive refusal field`, { field })
 			}
 
 			if (callback !== undefined) {
@@ -1251,6 +1277,14 @@ export class NotificationsService implements DomainService {
 					if (entryTag !== 'participant') {
 						continue
 					}
+					// fix2338 (HB-657 addendum 15): a participant
+					// entry carrying a definitive refusal field
+					// stated its roster change did not land — it
+					// is skipped like a ghost entry, so no
+					// participant rides the emit on it.
+					if (hasDefinitiveRefusalField(entry)) {
+						continue
+					}
 					const identities = participantIdentitiesOf(entry)
 					// HB-795 addendum 77: the dedupe keys fold
 					// the hosted class — the same person
@@ -1288,6 +1322,12 @@ export class NotificationsService implements DomainService {
 					}
 
 					if (entryTag !== 'participant') {
+						continue
+					}
+					// fix2338: the modify branch's participant
+					// entries take the same definitive judgement
+					// as the participant-action branch above.
+					if (hasDefinitiveRefusalField(entry)) {
 						continue
 					}
 					const identities = participantIdentitiesOf(entry)
@@ -1718,6 +1758,14 @@ export class NotificationsService implements DomainService {
 			if (!spendExamined(budget) || capExhausted) {
 				break
 			}
+			// fix2336 (HB-657 addendum 14): a sync child
+			// carrying a definitive refusal field stated its
+			// collection, disappearing-mode or blocklist
+			// change did not land — it is skipped like an
+			// unrecorded child, with no callback or emit.
+			if (hasDefinitiveRefusalField(child)) {
+				continue
+			}
 			// HB-982 addendum 80: the handled cap counted
 			// every collection child before the dirty
 			// filter and the dedupe, so 1024 duplicates
@@ -1811,6 +1859,13 @@ export class NotificationsService implements DomainService {
 					if (itemTag !== 'item') {
 						continue
 					}
+					// fix2336: a blocklist item carrying a
+					// definitive refusal field stated its delta
+					// did not land — it is skipped like an
+					// unrecorded item, with no emit.
+					if (hasDefinitiveRefusalField(item)) {
+						continue
+					}
 					const jid = attrOf(item, 'jid')
 					// HB-657 addendum 3: a blocklist entry names a
 					// blocked USER — a group/newsletter jid here
@@ -1899,6 +1954,14 @@ export class NotificationsService implements DomainService {
 			}
 
 			if (collectionTag !== 'collection') {
+				continue
+			}
+
+			// fix2336: a server_sync collection carrying a
+			// definitive refusal field stated no dirty mark
+			// landed — it is skipped like an unrecorded
+			// child, with no callback.
+			if (hasDefinitiveRefusalField(collection)) {
 				continue
 			}
 
@@ -2253,6 +2316,15 @@ export class NotificationsService implements DomainService {
 				continue
 			}
 
+			// fix2337 (HB-856 addendum 7): an update node
+			// carrying a definitive refusal field stated its
+			// capping/reachout push did not land — it states
+			// nothing, not even the quota-less/fact-less
+			// fallback emit, and the scan continues past it.
+			if (hasDefinitiveRefusalField(update)) {
+				continue
+			}
+
 			// HB-1088 allocation: the reachout-timelock push
 			// shares the Mex notification envelope; its
 			// payload parses through the reachout parser
@@ -2552,6 +2624,14 @@ export class NotificationsService implements DomainService {
 				}
 
 				if (deviceTag !== 'device') {
+					continue
+				}
+				// fix2339 (HB-657 addendum 16): a device entry
+				// carrying a definitive refusal field stated
+				// its device change did not land — it is
+				// skipped like a foreign device, so no
+				// callback invalidates the host cache on it.
+				if (hasDefinitiveRefusalField(device)) {
 					continue
 				}
 				const jid = attrOf(device, 'jid')

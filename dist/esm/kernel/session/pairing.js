@@ -44,6 +44,44 @@ const hasDefinitiveRefusalField = (value) => {
     return error !== 0;
 };
 const isDefinitiveMaterial = (value) => value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value);
+// fix2318 (HB-907 addendum 7): the same definitive fields
+// riding on the lawful clock function state that clock
+// failed, so chargeAttempt must never run on it. This is the
+// hasDefinitiveRefusalField judgement above (acknowledged
+// false, or a non-empty error/errors; this file's legacy
+// error: 0 / [] no-data reading stays lawful) applied to a
+// callable. A throwing field getter proves nothing and is
+// guarded, so construction keeps its structured verdict.
+const hasDefinitiveFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined &&
+            error !== null &&
+            error !== false &&
+            error !== '' &&
+            error !== 0 &&
+            !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record.errors;
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== false &&
+            errors !== '' &&
+            errors !== 0 &&
+            !(isArrayValue(errors) && errors.length === 0));
+    }
+    catch {
+        return false;
+    }
+};
 // Exactly the ten states of spec/pairing-state-machine.md Bagian 4, in
 // spec order — including `closed`, the deliberate end-of-session marker.
 // Frozen (HB-988 addendum 7): `as const` binds only the type —
@@ -241,7 +279,9 @@ export class PairingMachine {
             this.attemptWindowMs > MAX_ATTEMPT_WINDOW_MS) {
             throw new SessionError('bad-pairing-config', `attemptWindowMs must be an integer in ${MIN_ATTEMPT_WINDOW_MS}..${MAX_ATTEMPT_WINDOW_MS}, got ${sliceWellFormed(safeStringify(attemptWindowMs), 512)}`);
         }
-        if (nowOption !== undefined && typeof nowOption !== 'function') {
+        // fix2318: a clock carrying a definitive failure field
+        // is a clock stated failed, like a non-function clock.
+        if (nowOption !== undefined && (typeof nowOption !== 'function' || hasDefinitiveFields(nowOption))) {
             throw new SessionError('bad-pairing-config', 'the pairing clock override must be a function');
         }
         // The injected clock's RETURN value is sanitized at this

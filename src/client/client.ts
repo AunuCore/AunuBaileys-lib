@@ -179,6 +179,40 @@ const isRefusedSyncAck = (ack: unknown): boolean =>
 	// false/null, instead of riding the thenable adoption.
 	(typeof ack === 'object' && ack !== null && !isVoidOrObjectAck(ack))
 
+// fix2322 (HB-676 addendum 266): the same definitive fields
+// riding on otherwise lawful material — the transportFactory
+// and fetchLatestVersion functions, the credsStore
+// load/save/clear methods, the tcTokenStore get/set methods
+// — state that material failed, so it must never become the
+// client's foundation. This is the isVoidOrObjectAck field
+// judgement above (acknowledged false, or a non-empty
+// error/errors; this file's legacy error: 0 / [] reading
+// stays definitive, unlike the session domain) applied to
+// callables. A throwing field getter is a refusal, exactly
+// as in the ack judgement above.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (error !== undefined && error !== null && error !== '' && error !== false) {
+			return true
+		}
+
+		const errors = record.errors
+		return errors !== undefined && errors !== null && errors !== '' && errors !== false
+	} catch {
+		return true
+	}
+}
+
 const isByteArray = (value: unknown): value is Uint8Array => {
 	try {
 		return value instanceof Uint8Array
@@ -2606,11 +2640,18 @@ class ClientFacade implements Client, SessionPort {
 			// method wearing a function's typeof.
 			if (
 				isArrayValue(store) ||
+				// fix2264 (HB-676 addendum 263): a lawful store
+				// beside a definitive refusal field is a
+				// foundation declared failed — it takes the
+				// same config verdict as the error-only store.
+				!isVoidOrObjectAck(store) ||
 				typeof load !== 'function' ||
 				!isLiveFunction(load) ||
+				hasDefinitiveFields(load) ||
 				typeof save !== 'function' ||
 				!isLiveFunction(save) ||
-				(clear !== undefined && !isLiveFunction(clear)) ||
+				hasDefinitiveFields(save) ||
+				(clear !== undefined && (!isLiveFunction(clear) || hasDefinitiveFields(clear))) ||
 				(loadPairingWindow !== undefined && !isLiveFunction(loadPairingWindow)) ||
 				(savePairingWindow !== undefined && !isLiveFunction(savePairingWindow)) ||
 				(clearPairingWindow !== undefined && !isLiveFunction(clearPairingWindow))
@@ -2722,6 +2763,25 @@ class ClientFacade implements Client, SessionPort {
 		// manager stays absent and the port surface answers
 		// undefined/false — the pre-tc-token behaviour.
 		if (tcTokenStoreOption !== undefined) {
+			// fix2264: see the credsStore judgement above.
+			if (!isVoidOrObjectAck(tcTokenStoreOption)) {
+				throw new ConfigError('bad-client-options', 'createClient tcTokenStore must be an auth key/value store with get and set functions')
+			}
+
+			// fix2322: the store's get/set methods take the
+			// client-domain judgement here — the manager below
+			// reads error: 0 / [] as no-data, so a method stated
+			// failed in this domain would otherwise be bound.
+			const tcTokenGet = hostRead(() =>
+				tcTokenStoreOption && typeof tcTokenStoreOption === 'object' ? tcTokenStoreOption.get : undefined
+			)
+			const tcTokenSet = hostRead(() =>
+				tcTokenStoreOption && typeof tcTokenStoreOption === 'object' ? tcTokenStoreOption.set : undefined
+			)
+			if (hasDefinitiveFields(tcTokenGet) || hasDefinitiveFields(tcTokenSet)) {
+				throw new ConfigError('bad-client-options', 'createClient tcTokenStore must be an auth key/value store with get and set functions')
+			}
+
 			try {
 				this.tcTokenManager = new TcTokenManager({
 					store: tcTokenStoreOption,
@@ -2758,7 +2818,9 @@ class ClientFacade implements Client, SessionPort {
 		} catch {
 			throw new ConfigError('bad-client-options', 'createClient headers must carry bounded name/value strings within the header caps')
 		}
-		if (transportFactoryOption !== undefined && !isLiveFunction(transportFactoryOption)) {
+		// fix2322: a factory carrying a definitive failure
+		// field is a factory stated failed.
+		if (transportFactoryOption !== undefined && (!isLiveFunction(transportFactoryOption) || hasDefinitiveFields(transportFactoryOption))) {
 			throw new ConfigError('bad-client-options', 'createClient transportFactory must be a function when supplied')
 		}
 
@@ -2778,7 +2840,9 @@ class ClientFacade implements Client, SessionPort {
 		// HB-1004 addendum 248: a revoked or Proxy-wrapped view
 		// takes the same structured refusal as a non-view — the
 		// raw instanceof/Buffer.from pair escaped TypeError.
-		if (routingInfoOption !== undefined && (!isByteArray(routingInfoOption) || bundleByteLength(routingInfoOption) < 0)) {
+		// fix2264: routing/cert-root bytes beside a definitive
+		// refusal field take the same config verdict.
+		if (routingInfoOption !== undefined && (!isByteArray(routingInfoOption) || bundleByteLength(routingInfoOption) < 0 || !isVoidOrObjectAck(routingInfoOption))) {
 			throw new ConfigError('bad-client-options', 'createClient routingInfo must be a Uint8Array when supplied')
 		}
 
@@ -2803,7 +2867,9 @@ class ClientFacade implements Client, SessionPort {
 		// function, so a string/revoked option passed the
 		// resolver's gate and its .call throw was swallowed by
 		// the floor degradation, killing auto-catch silently.
-		if (fetchLatestVersionOption !== undefined && !isLiveFunction(fetchLatestVersionOption)) {
+		// fix2322: a version fetch carrying a definitive
+		// failure field is a fetch stated failed.
+		if (fetchLatestVersionOption !== undefined && (!isLiveFunction(fetchLatestVersionOption) || hasDefinitiveFields(fetchLatestVersionOption))) {
 			throw new ConfigError('bad-client-options', 'createClient fetchLatestVersion must be a function when supplied')
 		}
 
@@ -2885,7 +2951,7 @@ class ClientFacade implements Client, SessionPort {
 		// never handshake, and refusing it only inside the
 		// Noise initiator burned the pairing budget on a
 		// permanently invalid configuration.
-		if (certRootPublicKeyOption !== undefined && (!isByteArray(certRootPublicKeyOption) || bundleByteLength(certRootPublicKeyOption) !== 32)) {
+		if (certRootPublicKeyOption !== undefined && (!isByteArray(certRootPublicKeyOption) || bundleByteLength(certRootPublicKeyOption) !== 32 || !isVoidOrObjectAck(certRootPublicKeyOption))) {
 			throw new ConfigError('bad-client-options', 'createClient certRootPublicKey must be a 32-byte Uint8Array when supplied')
 		}
 

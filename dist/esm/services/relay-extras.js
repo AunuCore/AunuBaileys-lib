@@ -67,6 +67,37 @@ const isRefusedAck = (ack) => {
         return true;
     }
 };
+// fix2260/fix2310/fix2311/fix2312/fix2313/fix2314/fix2315
+// (batch 3.1.6): the same definitive fields riding on
+// otherwise lawful material — a JID/device array, a sender
+// or port object, a send/processor function, audio bytes —
+// state that material failed, so it must never drive a
+// relay or a port call. This is the isRefusedAck field
+// judgement above (acknowledged false, or a non-empty
+// error/errors; this file's legacy error: 0 / [] reading
+// stays definitive) applied to material shapes the ack
+// predicate refuses wholesale. A throwing accessor is a
+// refusal, never a raw escape.
+const hasDefinitiveFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined && error !== null && error !== '' && error !== false) {
+            return true;
+        }
+        const errors = record.errors;
+        return errors !== undefined && errors !== null && errors !== '' && errors !== false;
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addendum 346: typeof alone answers 'function' for a
 // revoked callable Proxy, yet every call on it throws — a dead
 // port accepted on typeof reported a misleading port failure
@@ -340,12 +371,16 @@ const errorMayStillDeliver = (error, code) => {
 const pinSend = (sender) => {
     // HB-975 addendum 28: an array carrying a send property is
     // not a sender port.
-    if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender)) {
+    // fix2310/fix2314/fix2315: a sender object or send
+    // function carrying definitive failure fields is no
+    // sender either — the caller's own no-sender verdict
+    // judges it, before any send.
+    if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender) || hasDefinitiveFields(sender)) {
         return undefined;
     }
     try {
         const send = sender.send;
-        return isLiveFunction(send) ? send : undefined;
+        return isLiveFunction(send) && !hasDefinitiveFields(send) ? send : undefined;
     }
     catch {
         return undefined;
@@ -441,7 +476,10 @@ export const validateBroadcastJidList = (input) => {
     }
 };
 const validateBroadcastJidListInner = (input) => {
-    if (!isArrayValue(input) || input.length === 0) {
+    // fix2260: a lawful list array carrying definitive
+    // failure fields is a list stated failed — it takes
+    // the malformed-list verdict, never the relay.
+    if (!isArrayValue(input) || input.length === 0 || hasDefinitiveFields(input)) {
         return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs');
     }
     if (input.length > MAX_BROADCAST_JIDS * 64) {
@@ -693,13 +731,26 @@ export const broadcastJidList = async (sender, jidList, content, options) => {
 };
 /** Local v3 bound on the member devices one list distribution names. */
 export const MAX_BROADCAST_LIST_DEVICES = 1024;
-/** Pin one named method of a sender port, read exactly once (the pinSend discipline, per method name). */
+/**
+ * Pin one named method of a sender port, read exactly once
+ * (the pinSend discipline, per method name). fix2311: a
+ * sender or method carrying definitive failure fields
+ * answers null, distinct from an absent method's undefined,
+ * so an optional method stated failed is refused at the
+ * gate instead of silently skipped.
+ */
 const pinPortMethod = (sender, method) => {
     if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender)) {
         return undefined;
     }
+    if (hasDefinitiveFields(sender)) {
+        return null;
+    }
     try {
         const fn = sender[method];
+        if (hasDefinitiveFields(fn)) {
+            return null;
+        }
         return isLiveFunction(fn) ? fn : undefined;
     }
     catch {
@@ -742,7 +793,9 @@ export const validateBroadcastListDevices = (input) => {
     }
 };
 const validateBroadcastListDevicesInner = (input) => {
-    if (!isArrayValue(input) || input.length === 0) {
+    // fix2311: a lawful devices array carrying definitive
+    // failure fields is a device list stated failed.
+    if (!isArrayValue(input) || input.length === 0 || hasDefinitiveFields(input)) {
         return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list distribution needs a non-empty array of member device JIDs');
     }
     if (input.length > MAX_BROADCAST_LIST_DEVICES * 64) {
@@ -838,10 +891,16 @@ export class BroadcastListRelay {
         }
         const sender = this.sender;
         const sendSenderKey = pinPortMethod(sender, 'sendSenderKey');
-        if (sendSenderKey === undefined) {
+        if (sendSenderKey === undefined || sendSenderKey === null) {
             return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no sendSenderKey() method');
         }
         const distributeSenderKey = pinPortMethod(sender, 'distributeSenderKey');
+        // fix2311: an optional distribution method stated
+        // failed (null) is refused, never silently skipped
+        // while the send proceeds undistributed.
+        if (distributeSenderKey === null) {
+            return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no distributeSenderKey() method');
+        }
         const listJid = validateBroadcastListJid(listJidInput);
         const devices = validateBroadcastListDevices(deviceJidsInput);
         const legacyInteractive = legacyOption !== false;
@@ -937,7 +996,7 @@ export class BroadcastListRelay {
         }
         const sender = this.sender;
         const retryToDevice = pinPortMethod(sender, 'retryToDevice');
-        if (retryToDevice === undefined) {
+        if (retryToDevice === undefined || retryToDevice === null) {
             return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no retryToDevice() method');
         }
         const listJid = validateBroadcastListJid(listJidInput);
@@ -1012,7 +1071,9 @@ const isBytes = (value) => {
 // surfaces' 16 MiB) judged before either copy is made.
 const MAX_AUDIO_NORMALIZE_BYTES = 16 * 1024 * 1024;
 const reqAudioBytes = (value) => {
-    if (!isBytes(value) || actualByteLength(value) === 0) {
+    // fix2313: lawful audio bytes carrying definitive
+    // failure fields are audio stated failed.
+    if (!isBytes(value) || actualByteLength(value) === 0 || hasDefinitiveFields(value)) {
         return serviceFail('audio-normalize-invalid-audio', 'audio normalisation needs a non-empty Uint8Array of audio bytes');
     }
     if (actualByteLength(value) > MAX_AUDIO_NORMALIZE_BYTES) {
@@ -1044,6 +1105,12 @@ export class AudioNormalizer {
         // processor-failed verdict where an absent processor
         // takes no-processor. A present non-function keeps
         // the guarded-call processor-failed verdict.
+        // fix2313: a processor function carrying definitive
+        // failure fields is a processor stated failed — the
+        // processor-failed verdict, before any processing.
+        if (hasDefinitiveFields(this.processor)) {
+            return serviceFail('audio-normalize-processor-failed', 'the audio normalisation processor failed');
+        }
         if (this.processor === undefined || (typeof this.processor === 'function' && !isLiveFunction(this.processor))) {
             return serviceFail('audio-normalize-no-processor', 'no audio normalisation processor is configured: the recorded surface is loudness normalisation, but no processing engine is recorded in this tree, so a processor port must be injected');
         }
@@ -1259,7 +1326,9 @@ export class KeepInChat {
         const setKept = port !== undefined && isRecord(port)
             ? hostRead(() => port.setKept, () => serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected'))
             : undefined;
-        if (typeof setKept !== 'function' || !isLiveFunction(setKept)) {
+        // fix2312: a port object or setKept function carrying
+        // definitive failure fields is no port.
+        if (typeof setKept !== 'function' || !isLiveFunction(setKept) || hasDefinitiveFields(port) || hasDefinitiveFields(setKept)) {
             return serviceFail('keep-in-chat-no-port', 'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected');
         }
         let timer;
@@ -1540,7 +1609,9 @@ export const sendViewOnceText = async (sender, jidInput, text, version, options)
     // sender used to throw a raw TypeError out of this public API;
     // the module's sibling surfaces already refuse a missing port
     // structurally (broadcast-no-sender, keep-in-chat-no-port).
-    if (typeof sender !== 'function') {
+    // fix2315: a sender function carrying definitive
+    // failure fields is no sender.
+    if (typeof sender !== 'function' || hasDefinitiveFields(sender)) {
         return serviceFail('view-once-no-sender', 'sendViewOnceText requires a sender function to deliver the view-once proto bytes');
     }
     const jid = reqJid(jidInput, 'jid');

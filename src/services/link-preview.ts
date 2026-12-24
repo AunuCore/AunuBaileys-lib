@@ -69,6 +69,45 @@ const isBytes = (value: unknown): value is Uint8Array => {
 	}
 }
 
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// fix2292 (HB-729 addendum 63): bytes carrying a definitive
+// refusal field — acknowledged:false or a present,
+// non-empty error/errors — state their own failure, so a
+// lawful thumbnail riding beside it must not build a
+// preview as success. This is the ack judgement of
+// fix2136/2137 applied to the thumbnail byte surface. A
+// throwing accessor is unreadable, hence refused, never a
+// raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 const isKernelError = (value: unknown): value is KernelError => {
 	try {
 		return value instanceof KernelError
@@ -208,6 +247,18 @@ export const buildSocialPreview = (input: SocialPreviewInput): SocialPreviewResu
 	if (jpegThumbnail !== undefined) {
 		if (!isBytes(jpegThumbnail)) {
 			return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail must be a non-empty Uint8Array', {
+				what: 'socialPreview.jpegThumbnail'
+			})
+		}
+
+		// fix2292 (HB-729 addendum 63): thumbnail bytes
+		// carrying a definitive refusal field state their
+		// own failure — no preview is built from material
+		// declared failed, the same invalid-input verdict an
+		// error-only thumbnail already earns. The judgement
+		// stands before the intrinsic copy would shed it.
+		if (hasDefinitiveRefusal(jpegThumbnail)) {
+			return fail('social-preview-invalid-input', 'socialPreview.jpegThumbnail carried a definitive refusal', {
 				what: 'socialPreview.jpegThumbnail'
 			})
 		}

@@ -107,9 +107,13 @@ const isLiveCallable = (value: unknown): boolean => {
 // as a lawful answer. Only those definitive fields
 // judge; an empty error (undefined/null/false/''/0/[])
 // states nothing, and a throwing getter proves nothing.
+// fix2277/fix2281/fix2283/fix2335 (batch 3.1.6) extend the
+// same judgement to constructor material, copied metadata
+// and outbound participant lists; a callable slot carrying
+// the field is judged like any other material.
 const hasDefinitiveFields = (value: unknown): boolean => {
 	try {
-		if (typeof value !== 'object' || value === null) {
+		if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
 			return false
 		}
 
@@ -1538,7 +1542,22 @@ export const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => {
 	// (cache/emit paths) materialised a hostile record's
 	// roster and key bytes whole, without either cap.
 	try {
+		// fix2281 (HB-795 addendum 155): metadata carrying a
+		// definitive refusal field — on the record, its
+		// roster, a participant, the encryption-keys
+		// container, a key record or the key bytes — states
+		// its sender's verdict that the material was not
+		// issued, so no level of it copies as a lawful
+		// record.
+		if (hasDefinitiveFields(metadata)) {
+			throw new KernelError('groups/invalid-response', 'group metadata carried a definitive refusal field', {})
+		}
+
 		const participants = metadata.participants
+		if (hasDefinitiveFields(participants)) {
+			throw new KernelError('groups/invalid-response', 'group metadata participants carried a definitive refusal field', {})
+		}
+
 		if (participants.length > MAX_PARTICIPANTS) {
 			throw new KernelError('groups/invalid-response', `group metadata participants exceed the ${MAX_PARTICIPANTS}-participant copy cap`, {
 				cap: MAX_PARTICIPANTS,
@@ -1558,6 +1577,19 @@ export const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => {
 		}
 
 		if (encryptionKeys !== undefined) {
+			// fix2281: the keys container, each key record
+			// and the key bytes themselves are judged before
+			// any key material is copied.
+			if (
+				hasDefinitiveFields(encryptionKeys) ||
+				hasDefinitiveFields(encryptionKeys.groupEncryptionKey) ||
+				hasDefinitiveFields(encryptionKeys.groupEncryptionKey.key) ||
+				(encryptionKeys.membershipFormKey !== undefined &&
+					(hasDefinitiveFields(encryptionKeys.membershipFormKey) || hasDefinitiveFields(encryptionKeys.membershipFormKey.key)))
+			) {
+				throw new KernelError('groups/invalid-response', 'group metadata encryption keys carried a definitive refusal field', {})
+			}
+
 			assertKeyWithinCap(encryptionKeys.groupEncryptionKey.key)
 			if (encryptionKeys.membershipFormKey !== undefined) {
 				assertKeyWithinCap(encryptionKeys.membershipFormKey.key)
@@ -1572,6 +1604,13 @@ export const copyGroupMetadata = (metadata: GroupMetadata): GroupMetadata => {
 				throw new KernelError('groups/invalid-response', `group metadata participants exceed the ${MAX_PARTICIPANTS}-participant copy cap`, {
 					cap: MAX_PARTICIPANTS
 				})
+			}
+
+			// fix2281: a participant entry carrying the
+			// refusal beside its identity is not a roster
+			// entry the copy may carry.
+			if (hasDefinitiveFields(participant)) {
+				throw new KernelError('groups/invalid-response', 'group metadata participant carried a definitive refusal field', {})
 			}
 
 			copiedParticipants.push({ ...participant })
@@ -2975,6 +3014,15 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'GroupsService port.query must be a function', {})
 		}
 
+		// fix2277 (HB-975 addendum 98): a port or query slot
+		// carrying a definitive refusal field beside its
+		// lawful material was never issued — it takes the
+		// same refusal as an error-only port, before any
+		// binding or subscription.
+		if (hasDefinitiveFields(port) || hasDefinitiveFields(querySlot)) {
+			throw new KernelError('service/invalid-request', 'GroupsService port carried a definitive refusal field', {})
+		}
+
 		if (bus !== undefined) {
 			if (!isRecordValue(bus)) {
 				throw new KernelError('service/invalid-request', 'GroupsService bus must be an event bus with on() and emit() methods', {})
@@ -2997,6 +3045,13 @@ export class GroupsService implements DomainService {
 			// into the same structured refusal.
 			if (typeof onSlot !== 'function' || !isLiveCallable(onSlot) || typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'GroupsService bus must be an event bus with on() and emit() methods', {})
+			}
+
+			// fix2277: the bus and its on/emit slots take the
+			// same definitive judgement as the port above,
+			// before the emit slot is bound.
+			if (hasDefinitiveFields(bus) || hasDefinitiveFields(onSlot) || hasDefinitiveFields(emitSlot)) {
+				throw new KernelError('service/invalid-request', 'GroupsService bus carried a definitive refusal field', {})
 			}
 
 			try {
@@ -4542,6 +4597,14 @@ export class GroupsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'createGroup requires an array of participant jids', {})
 		}
 
+		// fix2283 (HB-851 addendum 6): a participants array
+		// carrying a definitive refusal field beside lawful
+		// jids states the list was not issued — it refuses
+		// before any query departs.
+		if (hasDefinitiveFields(participants)) {
+			throw new KernelError('service/invalid-request', 'createGroup participants carried a definitive refusal field', {})
+		}
+
 		// HB-1004 add. 30: snapshot the elements once, before
 		// validation — the wire map used to re-read the caller's
 		// array, so an element getter valid at validation could
@@ -4921,6 +4984,13 @@ export class GroupsService implements DomainService {
 		// escaped raw without a code. The read takes the
 		// structured refusal.
 		if (isArrayValue(participants)) {
+			// fix2283 (HB-851 addendum 6): the same definitive
+			// judgement as createGroup — a refused list
+			// departs in no batch.
+			if (hasDefinitiveFields(participants)) {
+				throw new KernelError('service/invalid-request', 'participantsUpdate participants carried a definitive refusal field', {})
+			}
+
 			let claimedUpdateLength: number
 			try {
 				claimedUpdateLength = participants.length
@@ -5458,6 +5528,15 @@ export class GroupsService implements DomainService {
 		// instead of departing whole.
 		if (!isArrayValue(participants)) {
 			throw new KernelError('service/invalid-request', 'requestParticipantsUpdate requires at least one participant', {})
+		}
+
+		// fix2335 (HB-851 addendum 8): a participants array
+		// carrying a definitive refusal field beside lawful
+		// jids states the list was not issued — the approve
+		// roster must not be driven by it, so it refuses
+		// before any query departs (the fix2283 judgement).
+		if (hasDefinitiveFields(participants)) {
+			throw new KernelError('service/invalid-request', 'requestParticipantsUpdate participants carried a definitive refusal field', {})
 		}
 
 		const participantList: string[] = []

@@ -2330,6 +2330,15 @@ export const extractViewOnceFromRawMessage = (rawBytes, base) => {
     if (!isBytes(rawBytes) || trueByteLength(rawBytes) <= 0) {
         return undefined;
     }
+    // fix2290 (HB-631 addendum 37): raw bytes or a base
+    // record carrying a definitive refusal field state
+    // their own failure — the lawful view-once material
+    // beside it must not recover credentials, the undefined
+    // verdict error-only input already earns. The judgement
+    // stands before the parse copy would shed the field.
+    if (hasDefinitiveRefusal(rawBytes) || hasDefinitiveRefusal(base)) {
+        return undefined;
+    }
     // HB-1004 addendum 38: snapshot the base fields exactly
     // once — validating id/chatId and then re-reading them
     // for the recovered message let a getter substitute a

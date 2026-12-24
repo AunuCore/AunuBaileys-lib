@@ -196,7 +196,11 @@ const isRefusedAck = (ack) => {
 // hence refused, never a raw escape.
 const hasDefinitiveRefusal = (value) => {
     try {
-        if (value === null || typeof value !== 'object') {
+        // fix2291 (HB-975 addendum 101): a port function is a
+        // record for this judgement too — an upload/send/
+        // convert/sleep/now function carrying the field
+        // states its own failure exactly as bytes do.
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
             return false;
         }
         const record = value;
@@ -685,17 +689,27 @@ export class PhotoReactions {
         const sleepOption = hostRead(() => (optionsRecord ? optionsRecord.sleep : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         const nowOption = hostRead(() => (optionsRecord ? optionsRecord.now : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
         const portTimeoutOption = hostRead(() => (optionsRecord ? optionsRecord.portTimeoutMs : undefined), 'photo-reaction-invalid-options', 'PhotoReactions options could not be read (an accessor threw)');
-        if (typeof upload !== 'function' || !isLiveCallable(upload) || typeof send !== 'function' || !isLiveCallable(send)) {
+        // fix2291 (HB-975 addendum 101): a port function
+        // carrying a definitive refusal field states its own
+        // failure — lawful wiring beside it must not
+        // construct, the same invalid-options verdict an
+        // error-only port already earns.
+        if (typeof upload !== 'function' ||
+            !isLiveCallable(upload) ||
+            hasDefinitiveRefusal(upload) ||
+            typeof send !== 'function' ||
+            !isLiveCallable(send) ||
+            hasDefinitiveRefusal(send)) {
             fail('photo-reaction-invalid-options', 'PhotoReactions requires upload and send ports');
         }
         // HB-676 addendum 7: the injected sleep is validated like
         // the upload/send ports — a truthy non-function sleep used
         // to pass construction and escape the send loop as a raw
         // "sleep is not a function" TypeError with no code.
-        if (sleepOption !== undefined && (typeof sleepOption !== 'function' || !isLiveCallable(sleepOption))) {
+        if (sleepOption !== undefined && (typeof sleepOption !== 'function' || !isLiveCallable(sleepOption) || hasDefinitiveRefusal(sleepOption))) {
             fail('photo-reaction-invalid-options', 'PhotoReactions sleep must be a function when supplied');
         }
-        if (convertToSticker !== undefined && (typeof convertToSticker !== 'function' || !isLiveCallable(convertToSticker))) {
+        if (convertToSticker !== undefined && (typeof convertToSticker !== 'function' || !isLiveCallable(convertToSticker) || hasDefinitiveRefusal(convertToSticker))) {
             fail('photo-reaction-invalid-options', 'PhotoReactions convertToSticker must be a function when supplied');
         }
         // HB-1004 addendum 315: a revoked clock passed the
@@ -703,7 +717,7 @@ export class PhotoReactions {
         // config/invalid-clock — the construction verdict
         // takes the liveness probe the sibling ports take,
         // so the failure is this surface's invalid-options.
-        if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
+        if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption) || hasDefinitiveRefusal(nowOption))) {
             fail('photo-reaction-invalid-options', 'PhotoReactions now must be a function when supplied');
         }
         this.portTimeoutMs = sanitizePortTimeoutMs(portTimeoutOption);

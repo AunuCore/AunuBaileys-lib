@@ -96,9 +96,13 @@ const closeIterator = (iterator) => {
 // ARRAY (a key list, a rows/docs/batch array) are the same
 // refusal beside lawful elements, so arrays judge here too;
 // only an unprobeable (revoked) value is left to the shape
-// probes at each site.
+// probes at each site. fix2293-fix2297 (HB-1015 addenda
+// 130-133, HB-1089 addendum 3): the same fields riding on a
+// lawful adapter/client FUNCTION are the same refusal beside
+// a callable — functions judge here too, so every snapshot
+// site below reuses this one predicate for its methods.
 const isDefinitiveRefusalRecord = (value) => {
-    if (value === null || typeof value !== 'object' || probeIsArray(value) === undefined) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function') || probeIsArray(value) === undefined) {
         return false;
     }
     try {
@@ -2034,6 +2038,16 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
             received: typeof drainSlot
         });
     }
+    // fix2293 (HB-1015 addendum 130): a lawful adapter
+    // function carrying a definitive refusal field is the
+    // backend declaring that operation failed — it must not
+    // be bound into the snapshot beside the judged store
+    // object (fix2239). Same verdict as a non-function.
+    for (const method of [get, set, del, list, listForTrim, dispose, drainSlot]) {
+        if (method !== undefined && isDefinitiveRefusalRecord(method)) {
+            throw new ConfigError('invalid-auth-store', 'makeAuthStateFromStore store method carried a definitive refusal record');
+        }
+    }
     // HB-676 addenda 58/65/72: adopt every backend result at
     // this one boundary — native await assimilation discards
     // whatever a foreign then() returns, so a backend answering
@@ -2362,6 +2376,14 @@ const buildAuthState = (store, options, ownsStore, extraOptionKeys = []) => {
         // time, counted but never delivered.
         if (onEvict !== undefined && !isLiveFunction(onEvict)) {
             throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict must be a function', { received: typeof onEvict });
+        }
+        // fix2293 (HB-1015 addendum 130): a lawful onEvict
+        // hook carrying a definitive refusal field declared
+        // itself failed — judged on the read function before
+        // the bind below would strip the field. Same verdict
+        // as a non-function hook.
+        if (onEvict !== undefined && isDefinitiveRefusalRecord(onEvict)) {
+            throw new ConfigError('invalid-eviction-hook', 'makeAuthStateFromStore onEvict carried a definitive refusal record');
         }
         // HB-775 addendum 4 (fix1797): the hook is bound to
         // the options object it was read from, like every
@@ -6521,6 +6543,14 @@ export const useSingleFileAuthState = (path, options = {}) => {
  * the store's `?` placeholders positionally.
  */
 export const makeNodeSqliteClient = (database) => {
+    // fix2244 (HB-1015 addendum 128): a lawful database
+    // handle carrying a definitive refusal field beside
+    // prepare is the backend declaring itself failed — it
+    // must not serve creds/signal reads. Same verdict as
+    // an error-only database.
+    if (isDefinitiveRefusalRecord(database)) {
+        throw new ConfigError('invalid-sql-client', 'makeNodeSqliteClient database carried a definitive refusal record');
+    }
     // HB-1004 addendum 351: read prepare exactly once under
     // guard and judge liveness — a throwing prepare getter
     // (or a revoked handle) escaped raw past the typeof gate,
@@ -6534,12 +6564,23 @@ export const makeNodeSqliteClient = (database) => {
     catch {
         throw new ConfigError('invalid-sql-client', 'makeNodeSqliteClient database methods could not be read');
     }
-    if (typeof prepareMethod !== 'function' || !isLiveFunction(prepareMethod)) {
+    // fix2300 (HB-1015 addendum 135): a lawful prepare
+    // function carrying a definitive refusal field declared
+    // itself failed — judged on the read function, same
+    // verdict as a non-function prepare.
+    if (typeof prepareMethod !== 'function' || !isLiveFunction(prepareMethod) || isDefinitiveRefusalRecord(prepareMethod)) {
         throw new ConfigError('invalid-sql-client', 'makeNodeSqliteClient needs a node:sqlite DatabaseSync handle');
     }
     const pinnedPrepare = prepareMethod;
     const prepare = (sql) => {
         const statement = pinnedPrepare.call(database, sql);
+        // fix2244 (HB-1015 addendum 128): a lawful statement
+        // carrying a definitive refusal field beside run/all
+        // declared this prepare failed — its rows are not
+        // stored facts. Same verdict as an unusable statement.
+        if (isDefinitiveRefusalRecord(statement)) {
+            throw new ConfigError('invalid-sql-client', 'the node:sqlite handle returned a statement carrying a definitive refusal record');
+        }
         let run;
         let all;
         try {
@@ -6549,7 +6590,16 @@ export const makeNodeSqliteClient = (database) => {
         catch {
             throw new ConfigError('invalid-sql-client', 'the node:sqlite handle returned an unusable statement');
         }
-        if (typeof run !== 'function' || !isLiveFunction(run) || typeof all !== 'function' || !isLiveFunction(all)) {
+        // fix2300 (HB-1015 addendum 135): lawful run/all
+        // functions carrying a definitive refusal field
+        // declared themselves failed — judged on the read
+        // functions before either is bound into the adapter.
+        if (typeof run !== 'function' ||
+            !isLiveFunction(run) ||
+            isDefinitiveRefusalRecord(run) ||
+            typeof all !== 'function' ||
+            !isLiveFunction(all) ||
+            isDefinitiveRefusalRecord(all)) {
             throw new ConfigError('invalid-sql-client', 'the node:sqlite handle returned an unusable statement');
         }
         return {
@@ -6580,6 +6630,13 @@ export const makeNodeSqliteClient = (database) => {
             if (!isRows) {
                 throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned no row array');
             }
+            // fix2244 (HB-1015 addendum 128): a definitive
+            // field on the rows array itself is the same
+            // refusal beside lawful rows — judged before the
+            // count/mapping below reads any row from it.
+            if (isDefinitiveRefusalRecord(rows)) {
+                throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned rows carrying a definitive refusal record');
+            }
             // fix2086 (HB-982 addendum 244): the row count is
             // judged before any copy is built — the bare .map
             // materialised a second whole copy of however many
@@ -6608,6 +6665,14 @@ export const makeNodeSqliteClient = (database) => {
                 }
                 catch {
                     throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned an unreadable row');
+                }
+                // fix2244 (HB-1015 addendum 128): a definitive
+                // field on a row is judged here, before the
+                // {k, v} mapping below strips it and the store's
+                // own row judgement (fix2192) can no longer see
+                // the refusal beside the lawful value.
+                if (isDefinitiveRefusalRecord(row)) {
+                    throw new ConfigError('invalid-sql-client', 'the node:sqlite query returned a row carrying a definitive refusal record');
                 }
                 let k;
                 let v;
@@ -6660,6 +6725,14 @@ const checkSqlClient = (client, factory, backendTimeoutMs) => {
     }
     if (typeof execute !== 'function' || typeof query !== 'function') {
         throw new ConfigError('invalid-sql-client', `${factory} needs a SqlAuthClient with execute/query methods`);
+    }
+    // fix2294 (HB-1015 addendum 131): a lawful execute/query
+    // function carrying a definitive refusal field declared
+    // that operation failed — it must not be bound into the
+    // snapshot beside the judged client object (fix2240).
+    // Same verdict as a non-function.
+    if (isDefinitiveRefusalRecord(execute) || isDefinitiveRefusalRecord(query)) {
+        throw new ConfigError('invalid-sql-client', `${factory} SqlAuthClient method carried a definitive refusal record`);
     }
     // HB-676 addenda 58/65: adopt the client results so a
     // then() returning a rejected promise cannot orphan.
@@ -7274,6 +7347,17 @@ export class MongoKeyValueStore {
         if (typeof findOne !== 'function' || typeof updateOne !== 'function' || typeof deleteOne !== 'function' || !isLiveFunction(find)) {
             throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState needs a MongoAuthCollection with findOne/updateOne/deleteOne/find methods');
         }
+        // fix2295 (HB-1015 addendum 132): a lawful collection
+        // function carrying a definitive refusal field
+        // declared that operation failed — it must not be
+        // bound into the snapshot beside the judged
+        // collection object (fix2241). Same verdict as a
+        // non-function.
+        for (const method of [findOne, updateOne, deleteOne, find]) {
+            if (isDefinitiveRefusalRecord(method)) {
+                throw new ConfigError('invalid-mongo-collection', 'useMongoAuthState MongoAuthCollection method carried a definitive refusal record');
+            }
+        }
         // HB-676 addenda 58/65: adopt the collection results
         // so a then() returning a rejected promise cannot orphan.
         // HB-676 addendum 91: callBackend also wraps a method's
@@ -7543,8 +7627,19 @@ export class MongoKeyValueStore {
         // fix2192 (HB-1015 addendum 121): a definitive field on
         // the cursor itself refuses the enumeration — its
         // documents are not a listing beside a declared failure.
-        if (isDefinitiveRefusalRecord(cursor)) {
-            closeCursor();
+        // fix2299 (HB-1015 addendum 134): the pinned cursor
+        // functions judge the same way — a lawful
+        // toArray/next/close carrying a definitive field
+        // declared itself failed and must not walk or close
+        // the listing. Only functions judge: a non-function
+        // next still selects the toArray walk below. A
+        // definitive close is never invoked; a lawful close
+        // still tears the cursor down.
+        if (isDefinitiveRefusalRecord(cursor) ||
+            [next, close, toArray].some((method) => typeof method === 'function' && isDefinitiveRefusalRecord(method))) {
+            if (typeof close !== 'function' || !isDefinitiveRefusalRecord(close)) {
+                closeCursor();
+            }
             fail('corrupt-record', 'a document auth-state cursor carried a definitive refusal record');
         }
         const keys = [];
@@ -7746,8 +7841,14 @@ export class MongoKeyValueStore {
         // fix2192 (HB-1015 addendum 121): see list() — a
         // definitive field on the trim cursor refuses the
         // listing before any victim is counted from it.
-        if (isDefinitiveRefusalRecord(cursor)) {
-            closeCursor();
+        // fix2299 (HB-1015 addendum 134): see list() — the
+        // pinned cursor functions judge the same way, and a
+        // definitive close is never invoked.
+        if (isDefinitiveRefusalRecord(cursor) ||
+            [next, close, toArray].some((method) => typeof method === 'function' && isDefinitiveRefusalRecord(method))) {
+            if (typeof close !== 'function' || !isDefinitiveRefusalRecord(close)) {
+                closeCursor();
+            }
             fail('corrupt-record', 'a document auth-state cursor carried a definitive refusal record');
         }
         const keys = [];
@@ -7909,6 +8010,14 @@ export class RedisKeyValueStore {
     }
     constructor(client, keyPrefix = 'auth:', backendTimeoutMs = DEFAULT_BACKEND_TIMEOUT_MS) {
         assertBackendTimeoutMs(backendTimeoutMs);
+        // fix2242 (HB-1015 addendum 127): a lawful client
+        // object carrying a definitive refusal field beside
+        // its methods is the backend declaring itself failed
+        // — it must not serve creds/signal reads or key
+        // enumeration. Same verdict as an error-only client.
+        if (isDefinitiveRefusalRecord(client)) {
+            throw new ConfigError('invalid-redis-client', 'useRedisAuthState RedisAuthClient carried a definitive refusal record');
+        }
         // HB-1004 add. 39: read each method once, validate the
         // locals, and keep bound snapshots (see MongoKeyValueStore).
         // HB-1004 addendum 131: the method reads are guarded — a
@@ -7944,6 +8053,16 @@ export class RedisKeyValueStore {
         // present-but-dead scan is the same config mistake.
         if (scan !== undefined && !isLiveFunction(scan)) {
             throw new ConfigError('invalid-redis-client', 'useRedisAuthState needs RedisAuthClient.scan to be a function when present');
+        }
+        // fix2296 (HB-1015 addendum 133): a lawful client
+        // function carrying a definitive refusal field
+        // declared that command failed — it must not be bound
+        // into the snapshot beside the judged client object
+        // (fix2242). Same verdict as a non-function.
+        for (const method of [get, set, del, keys, scan]) {
+            if (method !== undefined && isDefinitiveRefusalRecord(method)) {
+                throw new ConfigError('invalid-redis-client', 'useRedisAuthState RedisAuthClient method carried a definitive refusal record');
+            }
         }
         // HB-1018 addendum 40: a lone surrogate cannot ride in
         // the negated shape class without also refusing valid
@@ -8469,6 +8588,14 @@ export class ObjectStorageKeyValueStore {
     writeTracker = { pending: new Set() };
     constructor(client, keyPrefix = 'auth:', backendTimeoutMs = DEFAULT_BACKEND_TIMEOUT_MS) {
         assertBackendTimeoutMs(backendTimeoutMs);
+        // fix2243 (HB-1089 addendum 2): a lawful client object
+        // carrying a definitive refusal field beside its
+        // methods is the backend declaring itself failed — it
+        // must not serve creds/signal reads or key
+        // enumeration. Same verdict as an error-only client.
+        if (isDefinitiveRefusalRecord(client)) {
+            throw new ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState ObjectStorageClient carried a definitive refusal record');
+        }
         // HB-1004 add. 39/131 shape: read each method once,
         // under a guard, validate the locals, keep bound
         // snapshots through the backend funnel.
@@ -8488,6 +8615,16 @@ export class ObjectStorageKeyValueStore {
         }
         if (typeof getObject !== 'function' || typeof putObject !== 'function' || typeof deleteObject !== 'function' || typeof listObjects !== 'function') {
             throw new ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState needs an ObjectStorageClient with getObject/putObject/deleteObject/listObjects methods');
+        }
+        // fix2297 (HB-1089 addendum 3): a lawful client
+        // function carrying a definitive refusal field
+        // declared that operation failed — it must not be
+        // bound into the snapshot beside the judged client
+        // object (fix2243). Same verdict as a non-function.
+        for (const method of [getObject, putObject, deleteObject, listObjects]) {
+            if (isDefinitiveRefusalRecord(method)) {
+                throw new ConfigError('invalid-object-storage-client', 'useObjectStorageAuthState ObjectStorageClient method carried a definitive refusal record');
+            }
         }
         if (typeof keyPrefix !== 'string' || !OBJECT_PREFIX_SHAPE.test(keyPrefix) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(keyPrefix)) {
             throw new ConfigError('invalid-object-storage-prefix', 'object-storage keyPrefix must be 1-64 characters without whitespace or control characters', { keyPrefix: echoRejectedValue(keyPrefix) });

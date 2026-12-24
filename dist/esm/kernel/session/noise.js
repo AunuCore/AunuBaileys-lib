@@ -149,6 +149,45 @@ const hasDefinitiveRefusalField = (value) => {
     return error !== 0;
 };
 const isDefinitiveMaterial = (value) => value !== null && typeof value === 'object' && hasDefinitiveRefusalField(value);
+// fix2321 (HB-1004 addendum 400): the same definitive fields
+// riding on lawful handshake flight bytes state those bytes
+// failed, so no flight may run over them. This is the
+// hasDefinitiveRefusalField judgement above (acknowledged
+// false, or a non-empty error/errors; this file's legacy
+// error: 0 / [] no-data reading stays lawful) applied at the
+// three accept boundaries, before the flight is decoded. A
+// throwing field getter proves nothing and is guarded; the
+// decoder still judges whatever bytes remain.
+const hasDefinitiveFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined &&
+            error !== null &&
+            error !== false &&
+            error !== '' &&
+            error !== 0 &&
+            !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record.errors;
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== false &&
+            errors !== '' &&
+            errors !== 0 &&
+            !(isArrayValue(errors) && errors.length === 0));
+    }
+    catch {
+        return false;
+    }
+};
 // HB-729 addendum 27: the Noise surfaces read their known
 // option keys and dropped the rest in silence — a typo'd
 // partial-frame deadline fell back to 30 s, a typo'd cert
@@ -256,6 +295,12 @@ export const buildStreamIntro = (routingInfo) => {
     if (routingInfo !== undefined && !isByteArray(routingInfo)) {
         throw new SessionError('bad-routing-info', 'routing info must be a Uint8Array of wire bytes');
     }
+    // fix2265 (HB-527 addendum 10): lawful bytes beside a
+    // definitive refusal field are material declared failed —
+    // intro/frame/reassembly refuse like the error-only shapes.
+    if (routingInfo !== undefined && hostRead(() => isDefinitiveMaterial(routingInfo), 'bad-routing-info', 'routing info could not be read (an accessor threw)')) {
+        throw new SessionError('bad-routing-info', 'routing info carries a definitive refusal field');
+    }
     const routingLength = routingInfo === undefined ? 0 : intrinsicByteLength(routingInfo);
     // HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
     // routing blob is malformed input, not an absent one.
@@ -289,6 +334,10 @@ export const buildStreamIntro = (routingInfo) => {
 export const frameMessage = (payload) => {
     if (!isByteArray(payload)) {
         throw new SessionError('bad-frame', 'a frame payload must be a Uint8Array of wire bytes');
+    }
+    // fix2265: see buildStreamIntro.
+    if (hostRead(() => isDefinitiveMaterial(payload), 'bad-frame', 'a frame payload could not be read (an accessor threw)')) {
+        throw new SessionError('bad-frame', 'a frame payload carries a definitive refusal field');
     }
     const payloadLength = intrinsicByteLength(payload);
     // HB-1004 addendum 149: an unmeasurable (Proxy-wrapped)
@@ -423,6 +472,11 @@ export class FrameReassembler {
             throw new SessionError('bad-frame', 'a frame chunk must be a Uint8Array of wire bytes', {
                 received: chunk === null ? 'null' : typeof chunk
             });
+        }
+        // fix2265: see buildStreamIntro — judged before the
+        // chunk is absorbed, so nothing of it enters the stream.
+        if (hostRead(() => isDefinitiveMaterial(chunk), 'bad-frame', 'a frame chunk could not be read (an accessor threw)')) {
+            throw new SessionError('bad-frame', 'a frame chunk carries a definitive refusal field');
         }
         // HB-1004 addendum 90: count the intrinsic length — a
         // shadowed claim of 0 dropped a real chunk silently, and
@@ -738,6 +792,13 @@ export class TransportCipher {
             intrinsicByteLength(recvKey) !== 32) {
             throw new SessionError('bad-counter', 'transport cipher keys must be 32-byte arrays');
         }
+        // fix2266 (HB-1004 addendum 397): lawful key/plaintext/
+        // ciphertext bytes beside a definitive refusal field
+        // are material declared failed — they refuse like the
+        // error-only shapes, before any counter moves.
+        if (hostRead(() => isDefinitiveMaterial(sendKey) || isDefinitiveMaterial(recvKey), 'bad-counter', 'transport cipher keys could not be read (an accessor threw)')) {
+            throw new SessionError('bad-counter', 'transport cipher keys carry a definitive refusal field');
+        }
         this.sendKey = Buffer.from(intrinsicSubarray(sendKey, 0, intrinsicByteLength(sendKey)));
         this.recvKey = Buffer.from(intrinsicSubarray(recvKey, 0, intrinsicByteLength(recvKey)));
         // fix1782 (HB-975 addendum 94): equal direction keys share
@@ -780,6 +841,10 @@ export class TransportCipher {
         if (!isByteArray(plaintext) || intrinsicByteLength(plaintext) < 0) {
             throw new SessionError('bad-frame', 'transport plaintext must be a Uint8Array of wire bytes');
         }
+        // fix2266: see the constructor judgement.
+        if (hostRead(() => isDefinitiveMaterial(plaintext), 'bad-frame', 'transport plaintext could not be read (an accessor threw)')) {
+            throw new SessionError('bad-frame', 'transport plaintext carries a definitive refusal field');
+        }
         const ciphertext = aesGcmEncrypt(this.sendKey, counterIv(this.sendCounter), plaintext);
         this.sendCounter += 1;
         return ciphertext;
@@ -787,6 +852,10 @@ export class TransportCipher {
     decrypt(ciphertext) {
         if (!isByteArray(ciphertext) || intrinsicByteLength(ciphertext) < 0) {
             throw new SessionError('bad-frame', 'transport ciphertext must be a Uint8Array of wire bytes');
+        }
+        // fix2266: see the constructor judgement.
+        if (hostRead(() => isDefinitiveMaterial(ciphertext), 'bad-frame', 'transport ciphertext could not be read (an accessor threw)')) {
+            throw new SessionError('bad-frame', 'transport ciphertext carries a definitive refusal field');
         }
         if (this.recvCounter > MAX_FRAME_COUNTER) {
             throw new SessionError('counter-exhausted', 'transport receive counter is exhausted — negotiate a new session instead of reusing a nonce');
@@ -826,6 +895,16 @@ export class TransportCipher {
      */
     decryptAhead(ciphertext, maxGap) {
         if (!isByteArray(ciphertext) || intrinsicByteLength(ciphertext) < 0) {
+            return undefined;
+        }
+        // fix2266: definitive ciphertext answers undefined,
+        // like every input the in-order decrypt refuses.
+        try {
+            if (isDefinitiveMaterial(ciphertext)) {
+                return undefined;
+            }
+        }
+        catch {
             return undefined;
         }
         if (!Number.isSafeInteger(maxGap) || maxGap < 1) {
@@ -1240,6 +1319,11 @@ export class NoiseInitiator {
         }
     }
     acceptServerHelloInner(messageBytes) {
+        // fix2321: server-hello bytes carrying a definitive
+        // failure field are a flight stated failed.
+        if (hasDefinitiveFields(messageBytes)) {
+            throw new SessionError('bad-protobuf', 'a server hello flight carries a definitive refusal field');
+        }
         const message = decodeHandshakeMessage(messageBytes);
         if (message.kind !== 'serverHello') {
             throw new SessionError('malformed-handshake', `expected a server hello, got ${message.kind}`);
@@ -1340,6 +1424,11 @@ export class NoiseResponder {
         }
     }
     acceptClientHelloInner(messageBytes) {
+        // fix2321: client-hello bytes carrying a definitive
+        // failure field are a flight stated failed.
+        if (hasDefinitiveFields(messageBytes)) {
+            throw new SessionError('bad-protobuf', 'a client hello flight carries a definitive refusal field');
+        }
         const message = decodeHandshakeMessage(messageBytes);
         if (message.kind !== 'clientHello') {
             throw new SessionError('malformed-handshake', `expected a client hello, got ${message.kind}`);
@@ -1365,6 +1454,11 @@ export class NoiseResponder {
         }
     }
     acceptClientFinishInner(messageBytes) {
+        // fix2321: client-finish bytes carrying a definitive
+        // failure field are a flight stated failed.
+        if (hasDefinitiveFields(messageBytes)) {
+            throw new SessionError('bad-protobuf', 'a client finish flight carries a definitive refusal field');
+        }
         const message = decodeHandshakeMessage(messageBytes);
         if (message.kind !== 'clientFinish') {
             throw new SessionError('malformed-handshake', `expected a client finish, got ${message.kind}`);

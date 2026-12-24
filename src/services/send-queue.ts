@@ -90,6 +90,38 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 }
 
+// fix2309 (batch 3.1.6): the same definitive fields
+// riding on otherwise lawful material — the port, now, sleep and canonicalizeChatId functions —
+// state that material failed, so it must never be used.
+// This is the isRefusedAck field judgement above
+// (acknowledged false, or a non-empty error/errors; this
+// file's legacy error: 0 / [] reading stays definitive)
+// applied to material shapes the ack predicate refuses
+// wholesale. A throwing accessor is a refusal, never a
+// raw escape.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (error !== undefined && error !== null && error !== '' && error !== false) {
+			return true
+		}
+
+		const errors = record.errors
+		return errors !== undefined && errors !== null && errors !== '' && errors !== false
+	} catch {
+		return true
+	}
+}
+
 // HB-1004 addendum 225: a revoked callable proxy throws on typeof
 // probing paths that touch its prototype; probe liveness guarded.
 const isLiveFunction = (value: unknown): value is (...args: never[]) => unknown => {
@@ -593,7 +625,10 @@ export class SendQueue {
 	private resolveArrival: (() => void) | undefined
 
 	constructor(port: SendQueuePort, options: SendQueueOptions = {}) {
-		if (!isLiveFunction(port)) {
+		// fix2309: queue functions carrying definitive
+		// failure fields are functions stated failed — the
+		// invalid-options verdict, at construction.
+		if (!isLiveFunction(port) || hasDefinitiveFields(port)) {
 			fail('send-queue-invalid-options', 'SendQueue requires a send port function')
 		}
 
@@ -665,7 +700,7 @@ export class SendQueue {
 		// dead canonicalizer/clock/wait and the failure
 		// surfaced later as a raw throw or a silent
 		// degradation to spelling-only keying / wall clock.
-		if (canonicalizeChatIdOption !== undefined && !isLiveFunction(canonicalizeChatIdOption)) {
+		if (canonicalizeChatIdOption !== undefined && (!isLiveFunction(canonicalizeChatIdOption) || hasDefinitiveFields(canonicalizeChatIdOption))) {
 			fail('send-queue-invalid-options', 'canonicalizeChatId must be a function when supplied', { canonicalizeChatId: typeof canonicalizeChatIdOption })
 		}
 
@@ -681,11 +716,11 @@ export class SendQueue {
 		// a non-function now/sleep used to pass construction and then
 		// throw inside pump(), where the failure dropped a shifted
 		// entry and orphaned the caller's promise.
-		if (nowOption !== undefined && !isLiveFunction(nowOption)) {
+		if (nowOption !== undefined && (!isLiveFunction(nowOption) || hasDefinitiveFields(nowOption))) {
 			fail('send-queue-invalid-options', 'now must be a function when supplied', { now: typeof nowOption })
 		}
 
-		if (sleepOption !== undefined && !isLiveFunction(sleepOption)) {
+		if (sleepOption !== undefined && (!isLiveFunction(sleepOption) || hasDefinitiveFields(sleepOption))) {
 			fail('send-queue-invalid-options', 'sleep must be a function when supplied', { sleep: typeof sleepOption })
 		}
 

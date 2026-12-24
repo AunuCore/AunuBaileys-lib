@@ -83,6 +83,40 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 }
 
+// fix2260/fix2310/fix2311/fix2312/fix2313/fix2314/fix2315
+// (batch 3.1.6): the same definitive fields riding on
+// otherwise lawful material — a JID/device array, a sender
+// or port object, a send/processor function, audio bytes —
+// state that material failed, so it must never drive a
+// relay or a port call. This is the isRefusedAck field
+// judgement above (acknowledged false, or a non-empty
+// error/errors; this file's legacy error: 0 / [] reading
+// stays definitive) applied to material shapes the ack
+// predicate refuses wholesale. A throwing accessor is a
+// refusal, never a raw escape.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (error !== undefined && error !== null && error !== '' && error !== false) {
+			return true
+		}
+
+		const errors = record.errors
+		return errors !== undefined && errors !== null && errors !== '' && errors !== false
+	} catch {
+		return true
+	}
+}
+
 // HB-1004 addendum 346: typeof alone answers 'function' for a
 // revoked callable Proxy, yet every call on it throws — a dead
 // port accepted on typeof reported a misleading port failure
@@ -394,13 +428,17 @@ const errorMayStillDeliver = (error: unknown, code: string): boolean => {
 const pinSend = <S extends { send: (...args: never[]) => Promise<unknown> }>(sender: unknown): S['send'] | undefined => {
 	// HB-975 addendum 28: an array carrying a send property is
 	// not a sender port.
-	if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender)) {
+	// fix2310/fix2314/fix2315: a sender object or send
+	// function carrying definitive failure fields is no
+	// sender either — the caller's own no-sender verdict
+	// judges it, before any send.
+	if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender) || hasDefinitiveFields(sender)) {
 		return undefined
 	}
 
 	try {
 		const send = (sender as S).send
-		return isLiveFunction(send) ? send : undefined
+		return isLiveFunction(send) && !hasDefinitiveFields(send) ? send : undefined
 	} catch {
 		return undefined
 	}
@@ -593,7 +631,10 @@ export const validateBroadcastJidList = (input: unknown): string[] => {
 }
 
 const validateBroadcastJidListInner = (input: unknown): string[] => {
-	if (!isArrayValue(input) || input.length === 0) {
+	// fix2260: a lawful list array carrying definitive
+	// failure fields is a list stated failed — it takes
+	// the malformed-list verdict, never the relay.
+	if (!isArrayValue(input) || input.length === 0 || hasDefinitiveFields(input)) {
 		return serviceFail('broadcast-invalid-list', 'a broadcast relay needs a non-empty array of broadcast JIDs')
 	}
 
@@ -919,14 +960,29 @@ export interface BroadcastListRelayResult {
 	failures: BroadcastRelayFailure[]
 }
 
-/** Pin one named method of a sender port, read exactly once (the pinSend discipline, per method name). */
-const pinPortMethod = (sender: unknown, method: string): ((...args: never[]) => Promise<unknown>) | undefined => {
+/**
+ * Pin one named method of a sender port, read exactly once
+ * (the pinSend discipline, per method name). fix2311: a
+ * sender or method carrying definitive failure fields
+ * answers null, distinct from an absent method's undefined,
+ * so an optional method stated failed is refused at the
+ * gate instead of silently skipped.
+ */
+const pinPortMethod = (sender: unknown, method: string): ((...args: never[]) => Promise<unknown>) | undefined | null => {
 	if (sender === null || sender === undefined || typeof sender !== 'object' || isArrayValue(sender)) {
 		return undefined
 	}
 
+	if (hasDefinitiveFields(sender)) {
+		return null
+	}
+
 	try {
 		const fn = (sender as Record<string, unknown>)[method]
+		if (hasDefinitiveFields(fn)) {
+			return null
+		}
+
 		return isLiveFunction(fn) ? (fn as (...args: never[]) => Promise<unknown>) : undefined
 	} catch {
 		return undefined
@@ -972,7 +1028,9 @@ export const validateBroadcastListDevices = (input: unknown): string[] => {
 }
 
 const validateBroadcastListDevicesInner = (input: unknown): string[] => {
-	if (!isArrayValue(input) || input.length === 0) {
+	// fix2311: a lawful devices array carrying definitive
+	// failure fields is a device list stated failed.
+	if (!isArrayValue(input) || input.length === 0 || hasDefinitiveFields(input)) {
 		return serviceFail('broadcast-list-invalid-devices', 'a broadcast-list distribution needs a non-empty array of member device JIDs')
 	}
 
@@ -1079,11 +1137,17 @@ export class BroadcastListRelay {
 
 		const sender = this.sender as BroadcastListSender
 		const sendSenderKey = pinPortMethod(sender, 'sendSenderKey')
-		if (sendSenderKey === undefined) {
+		if (sendSenderKey === undefined || sendSenderKey === null) {
 			return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no sendSenderKey() method')
 		}
 
 		const distributeSenderKey = pinPortMethod(sender, 'distributeSenderKey')
+		// fix2311: an optional distribution method stated
+		// failed (null) is refused, never silently skipped
+		// while the send proceeds undistributed.
+		if (distributeSenderKey === null) {
+			return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no distributeSenderKey() method')
+		}
 		const listJid = validateBroadcastListJid(listJidInput)
 		const devices = validateBroadcastListDevices(deviceJidsInput)
 		const legacyInteractive = legacyOption !== false
@@ -1190,7 +1254,7 @@ export class BroadcastListRelay {
 
 		const sender = this.sender as BroadcastListSender
 		const retryToDevice = pinPortMethod(sender, 'retryToDevice')
-		if (retryToDevice === undefined) {
+		if (retryToDevice === undefined || retryToDevice === null) {
 			return serviceFail('broadcast-list-no-sender', 'this broadcast-list relay sender port has no retryToDevice() method')
 		}
 
@@ -1314,7 +1378,9 @@ const isBytes = (value: unknown): value is Uint8Array => {
 const MAX_AUDIO_NORMALIZE_BYTES = 16 * 1024 * 1024
 
 const reqAudioBytes = (value: unknown): Uint8Array => {
-	if (!isBytes(value) || actualByteLength(value) === 0) {
+	// fix2313: lawful audio bytes carrying definitive
+	// failure fields are audio stated failed.
+	if (!isBytes(value) || actualByteLength(value) === 0 || hasDefinitiveFields(value)) {
 		return serviceFail('audio-normalize-invalid-audio', 'audio normalisation needs a non-empty Uint8Array of audio bytes')
 	}
 
@@ -1354,6 +1420,13 @@ export class AudioNormalizer {
 		// processor-failed verdict where an absent processor
 		// takes no-processor. A present non-function keeps
 		// the guarded-call processor-failed verdict.
+		// fix2313: a processor function carrying definitive
+		// failure fields is a processor stated failed — the
+		// processor-failed verdict, before any processing.
+		if (hasDefinitiveFields(this.processor)) {
+			return serviceFail('audio-normalize-processor-failed', 'the audio normalisation processor failed')
+		}
+
 		if (this.processor === undefined || (typeof this.processor === 'function' && !isLiveFunction(this.processor))) {
 			return serviceFail(
 				'audio-normalize-no-processor',
@@ -1627,7 +1700,9 @@ export class KeepInChat {
 							)
 					)
 				: undefined
-		if (typeof setKept !== 'function' || !isLiveFunction(setKept)) {
+		// fix2312: a port object or setKept function carrying
+		// definitive failure fields is no port.
+		if (typeof setKept !== 'function' || !isLiveFunction(setKept) || hasDefinitiveFields(port) || hasDefinitiveFields(setKept)) {
 			return serviceFail(
 				'keep-in-chat-no-port',
 				'no keep-in-chat port is configured: the keep-in-chat wire shape is not recorded in this tree, so a port must be injected'
@@ -1993,7 +2068,9 @@ export const sendViewOnceText = async (
 	// sender used to throw a raw TypeError out of this public API;
 	// the module's sibling surfaces already refuse a missing port
 	// structurally (broadcast-no-sender, keep-in-chat-no-port).
-	if (typeof sender !== 'function') {
+	// fix2315: a sender function carrying definitive
+	// failure fields is no sender.
+	if (typeof sender !== 'function' || hasDefinitiveFields(sender)) {
 		return serviceFail('view-once-no-sender', 'sendViewOnceText requires a sender function to deliver the view-once proto bytes')
 	}
 

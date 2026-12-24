@@ -124,6 +124,35 @@ const isRefusedAck = (ack) => {
         return true;
     }
 };
+// fix2316 (batch 3.1.6): the same definitive fields
+// riding on otherwise lawful material — a builder sender object or its send function —
+// state that material failed, so it must never be used.
+// This is the isRefusedAck field judgement above
+// (acknowledged false, or a non-empty error/errors; this
+// file's legacy error: 0 / [] reading stays definitive)
+// applied to material shapes the ack predicate refuses
+// wholesale. A throwing accessor is a refusal, never a
+// raw escape.
+const hasDefinitiveFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined && error !== null && error !== '' && error !== false) {
+            return true;
+        }
+        const errors = record.errors;
+        return errors !== undefined && errors !== null && errors !== '' && errors !== false;
+    }
+    catch {
+        return true;
+    }
+};
 const isRecord = (value) => {
     try {
         return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -344,7 +373,11 @@ const sendVia = async (sender, jidInput, built, options) => {
     catch {
         return fail('builder-invalid-sender', 'this builder was created with a sender port whose send() could not be read');
     }
-    if (!isLiveFunction(send)) {
+    // fix2316: a sender object or send function carrying
+    // definitive failure fields is no sender — the
+    // invalid-sender verdict at this shared gate, before
+    // any send, for every builder riding it.
+    if (!isLiveFunction(send) || hasDefinitiveFields(sender) || hasDefinitiveFields(send)) {
         return fail('builder-invalid-sender', 'this builder was created with a sender port that has no send() method');
     }
     // Parity options (HB-743 / HB-745): build() built this content

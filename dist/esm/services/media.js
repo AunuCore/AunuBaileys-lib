@@ -586,6 +586,14 @@ const sanitizeCustomUploadHosts = (value) => {
     if (!valueIsArray) {
         throw new KernelError('service/invalid-request', 'customUploadHosts must be an array of hostnames when supplied', {});
     }
+    // fix2286 (HB-878 addendum 44): a host array carrying a
+    // definitive refusal field states its own failure — the
+    // lawful hosts beside it must not enter the upload
+    // rotation, the same invalid-request verdict an
+    // error-only list already earns.
+    if (hasDefinitiveRefusal(value)) {
+        throw new KernelError('service/invalid-request', 'customUploadHosts carried a definitive refusal', {});
+    }
     // HB-982 addendum 57: the cap counts entries that pass the
     // filter/dedupe — scanning only the first 256 raw entries let
     // 256 empty (or duplicate) hosts shadow a valid custom host
@@ -1078,7 +1086,11 @@ const isUsableResponseOutcome = (ok, status) => typeof ok === 'boolean' &&
 // unreadable, hence refused, never a raw escape.
 const hasDefinitiveRefusal = (value) => {
     try {
-        if (value === null || typeof value !== 'object') {
+        // fix2285 (HB-975 addendum 100): a port function is a
+        // record for this judgement too — a query/emit/fetch/
+        // now function carrying the field states its own
+        // failure exactly as a port/bus record does.
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
             return false;
         }
         const record = value;
@@ -1195,7 +1207,18 @@ export class MediaService {
             // answered typeof 'function' here and then threw
             // raw out of the first media_conn refresh.
             const query = port ? port.query : undefined;
-            portUsable = !!port && !isArrayValue(port) && typeof query === 'function' && isLiveCallable(query);
+            // fix2285 (HB-975 addendum 100): a port record or
+            // its query function carrying a definitive refusal
+            // field states its own failure — lawful wiring
+            // beside it must not construct, the same
+            // invalid-request verdict an error-only port earns.
+            portUsable =
+                !!port &&
+                    !isArrayValue(port) &&
+                    !hasDefinitiveRefusal(port) &&
+                    typeof query === 'function' &&
+                    isLiveCallable(query) &&
+                    !hasDefinitiveRefusal(query);
         }
         catch {
             portUsable = false;
@@ -1207,8 +1230,17 @@ export class MediaService {
         if (!busUsable) {
             try {
                 const emit = bus.emit;
+                // fix2285 (HB-975 addendum 100): the bus record
+                // and its emit function take the port judgement
+                // above.
                 busUsable =
-                    typeof bus === 'object' && bus !== null && !isArrayValue(bus) && typeof emit === 'function' && isLiveCallable(emit);
+                    typeof bus === 'object' &&
+                        bus !== null &&
+                        !isArrayValue(bus) &&
+                        !hasDefinitiveRefusal(bus) &&
+                        typeof emit === 'function' &&
+                        isLiveCallable(emit) &&
+                        !hasDefinitiveRefusal(emit);
             }
             catch {
                 busUsable = false;
@@ -1258,7 +1290,10 @@ export class MediaService {
         // surfacing as misleading host-failure codes
         // ('service/download-failed' / 'service/upload-failed')
         // indistinguishable from a real outage.
-        if (fetchOption !== undefined && (typeof fetchOption !== 'function' || !isLiveCallable(fetchOption))) {
+        // fix2285 (HB-975 addendum 100): a fetch function
+        // carrying a definitive refusal field is refused like
+        // the port functions above, never bound.
+        if (fetchOption !== undefined && (typeof fetchOption !== 'function' || !isLiveCallable(fetchOption) || hasDefinitiveRefusal(fetchOption))) {
             throw new KernelError('service/invalid-request', 'MediaService fetch must be a function when supplied', {
                 received: typeof fetchOption
             });
@@ -1282,7 +1317,9 @@ export class MediaService {
         // HB-1004 addendum 306: the clock takes the same live
         // verdict as fetch above — a revoked callable answered
         // typeof 'function' and only failed at first use.
-        if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption))) {
+        // fix2285 (HB-975 addendum 100): the clock function
+        // takes the fetch judgement above.
+        if (nowOption !== undefined && (typeof nowOption !== 'function' || !isLiveCallable(nowOption) || hasDefinitiveRefusal(nowOption))) {
             throw new KernelError('service/invalid-request', 'MediaService now must be a function when supplied', {
                 received: typeof nowOption
             });

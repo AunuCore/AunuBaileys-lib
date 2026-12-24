@@ -266,6 +266,39 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 }
 
+// fix2245 (HB-975 addendum 96): the same definitive fields
+// riding on lawful apply material — the result record, the
+// targets record, a component array — are the owner's
+// refusal beside the material, never material to apply.
+// Unlike an ack, an array here is lawful material, so only
+// the fields judge; empty error spellings stay lawful and a
+// throwing definitive-field getter reads as the refusal
+// (fail-closed), mirroring isRefusedAck above.
+const isDefinitiveRefusalMaterial = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function') || probeIsArray(value) === undefined) {
+		return false
+	}
+
+	try {
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		return (
+			error !== undefined &&
+			error !== null &&
+			error !== '' &&
+			error !== false &&
+			error !== 0 &&
+			!(probeIsArray(error) === true && (error as unknown[]).length === 0)
+		)
+	} catch {
+		return true
+	}
+}
+
 const isKernelError = (error: unknown): error is KernelError => {
 	try {
 		return error instanceof KernelError
@@ -2407,6 +2440,18 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 		throw migrationError('bad-targets', 'applyMigration needs a conversion result plus credsStore and signalStore targets with their save methods')
 	}
 
+	// fix2245 (HB-975 addendum 96): a definitive field on
+	// the targets or result record refuses before any
+	// snapshot read or save — the host must not drop the
+	// legacy source over material declared failed.
+	if (isDefinitiveRefusalMaterial(targets)) {
+		badTargets()
+	}
+
+	if (isDefinitiveRefusalMaterial(result)) {
+		throw migrationError('bad-result', 'applyMigration result carried a definitive refusal record')
+	}
+
 	// HB-1004 addendum 162: the snapshot reads are guarded — a
 	// throwing targets getter escaped as a raw host Error instead
 	// of migration/bad-targets, breaking the structured-failure
@@ -2580,6 +2625,24 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 	const appStateSyncKeysRaw: unknown = readResult(() => result.appStateSyncKeys)
 	const appStateSyncVersionsRaw: unknown = readResult(() => result.appStateSyncVersions)
 	const nextPreKeyIdRaw: unknown = readResult(() => result.nextPreKeyId)
+
+	// fix2245 (HB-975 addendum 96): a definitive field on a
+	// component array judges like the result record — the
+	// pinned array the snapshot below reads is the one
+	// judged, before any validation or save.
+	for (const [component, field] of [
+		[preKeysRaw, 'preKeys'],
+		[sessionsRaw, 'sessions'],
+		[peerIdentitiesRaw, 'peerIdentities'],
+		[senderKeysRaw, 'senderKeys'],
+		[lidMappingsRaw, 'lidMappings'],
+		[appStateSyncKeysRaw, 'appStateSyncKeys'],
+		[appStateSyncVersionsRaw, 'appStateSyncVersions']
+	] as const) {
+		if (isDefinitiveRefusalMaterial(component)) {
+			badResult(`applyMigration result.${field} carried a definitive refusal record`, field)
+		}
+	}
 
 	// HB-1004 addendum 162: byte fields are measured and copied
 	// intrinsically — `value.length` and `new Uint8Array(value)`

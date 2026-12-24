@@ -147,6 +147,43 @@ const isLiveFunction = (value) => {
         return false;
     }
 };
+// fix2320 (HB-975 addendum 109): definitive failure fields
+// — acknowledged false, or a non-empty error/errors —
+// riding on a lawful handler function state that handler
+// failed, so it must never be registered or counted. The
+// empty domain matches the kernel ack judgement (0, '' and
+// [] are no-data, not refusals). A throwing field getter
+// proves nothing and is guarded.
+const hasDefinitiveFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined &&
+            error !== null &&
+            error !== false &&
+            error !== '' &&
+            error !== 0 &&
+            !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record.errors;
+        return (errors !== undefined &&
+            errors !== null &&
+            errors !== false &&
+            errors !== '' &&
+            errors !== 0 &&
+            !(isArrayValue(errors) && errors.length === 0));
+    }
+    catch {
+        return false;
+    }
+};
 /**
  * Snapshot and validate caller-supplied upgrade headers
  * (HB-982 addendum 48): at most MAX_WS_HEADERS entries, bounded
@@ -1244,7 +1281,9 @@ export class WsTransport {
     }
     /** HB-975 add. 4: a non-function handler is a dead registration; refuse it structured instead of counting it. */
     requireHandler(handler) {
-        if (!isLiveFunction(handler)) {
+        // fix2320: a handler carrying a definitive failure field
+        // is a handler stated failed, like a non-function.
+        if (!isLiveFunction(handler) || hasDefinitiveFields(handler)) {
             throw new TransportError('bad-handler', 'a transport handler must be a function');
         }
     }

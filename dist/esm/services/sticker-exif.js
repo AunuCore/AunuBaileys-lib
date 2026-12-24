@@ -1242,6 +1242,16 @@ const readWebpExifView = (webp) => {
     if (!isBytes(webp)) {
         return undefined;
     }
+    // fix2289 (HB-957 addendum 20): the definitive judgement
+    // stands at this shared EXIF read gate itself, before
+    // any walk — bytes declared failed surface no pack
+    // metadata and no sound-sha256, the undefined verdict
+    // error-only bytes already earn. (The intrinsic-copy
+    // gate of fix2235 already reached this verdict
+    // downstream; the read gate now states it directly.)
+    if (hasDefinitiveRefusal(webp)) {
+        return undefined;
+    }
     // HB-1037 addendum 8: the EXIF read stands on the same
     // container coherence the canvas/inspect readers
     // require — walking chunks alone surfaced metadata

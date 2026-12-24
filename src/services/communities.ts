@@ -76,9 +76,13 @@ const isLiveCallable = (value: unknown): boolean => {
 // as a lawful answer. Only those definitive fields
 // judge; an empty error (undefined/null/false/''/0/[])
 // states nothing, and a throwing getter proves nothing.
+// fix2333/fix2334 (batch 3.1.6) extend the same judgement
+// to constructor material and outbound participant lists;
+// a callable slot carrying the field is judged like any
+// other material.
 const hasDefinitiveFields = (value: unknown): boolean => {
 	try {
-		if (typeof value !== 'object' || value === null) {
+		if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
 			return false
 		}
 
@@ -609,6 +613,15 @@ const assertInviteCode = (value: unknown, what: string): string => {
 const assertParticipants = (participants: string[], what: string): string[] => {
 	if (!isArrayValue(participants)) {
 		throw new KernelError('service/invalid-request', `${what} requires at least one participant`, {})
+	}
+
+	// fix2334 (HB-851 addendum 7): a participants array
+	// carrying a definitive refusal field beside lawful
+	// jids states the list was not issued — it refuses
+	// before any query departs, on all three paths that
+	// share this gate.
+	if (hasDefinitiveFields(participants)) {
+		throw new KernelError('service/invalid-request', `${what} participants carried a definitive refusal field`, {})
 	}
 
 	// HB-1004 add. 30: snapshot the elements once, before
@@ -1993,6 +2006,15 @@ export class CommunitiesService implements DomainService {
 			throw new KernelError('service/invalid-request', 'CommunitiesService port.query must be a function', {})
 		}
 
+		// fix2333 (HB-975 addendum 111): a port or query slot
+		// carrying a definitive refusal field beside its
+		// lawful material was never issued — it takes the
+		// same refusal as an error-only port, before any
+		// binding or subscription.
+		if (hasDefinitiveFields(port) || hasDefinitiveFields(querySlot)) {
+			throw new KernelError('service/invalid-request', 'CommunitiesService port carried a definitive refusal field', {})
+		}
+
 		if (bus !== undefined) {
 			if (!isRecordValue(bus)) {
 				throw new KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {})
@@ -2012,6 +2034,13 @@ export class CommunitiesService implements DomainService {
 			// structured refusal.
 			if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'CommunitiesService bus must be an event bus with an emit() method', {})
+			}
+
+			// fix2333: the bus and its emit slot take the
+			// same definitive judgement as the port above,
+			// before the emit slot is bound.
+			if (hasDefinitiveFields(bus) || hasDefinitiveFields(emitSlot)) {
+				throw new KernelError('service/invalid-request', 'CommunitiesService bus carried a definitive refusal field', {})
 			}
 
 			try {

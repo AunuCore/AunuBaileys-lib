@@ -36,6 +36,45 @@ const fail = (code: string, message: string, context?: Record<string, unknown>):
 	throw new KernelError(`media/${code}`, message, context)
 }
 
+const isArrayValue = (value: unknown): value is unknown[] => {
+	try {
+		return Array.isArray(value)
+	} catch {
+		return false
+	}
+}
+
+// fix2287 (HB-801 addendum 14): bytes carrying a definitive
+// refusal field — acknowledged:false or a present,
+// non-empty error/errors — state their own failure, so a
+// lawful stream riding beside it must not parse, prove a
+// duration, or repacketize as success. This is the ack
+// judgement of fix2136/2137 applied to the OGG byte
+// surface. A throwing accessor is unreadable, hence
+// refused, never a raw escape.
+const hasDefinitiveRefusal = (value: unknown): boolean => {
+	try {
+		if (value === null || typeof value !== 'object') {
+			return false
+		}
+
+		const record = value as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		if (Boolean(error) && !(isArrayValue(error) && error.length === 0)) {
+			return true
+		}
+
+		const errors = record['errors']
+		return Boolean(errors) && !(isArrayValue(errors) && errors.length === 0)
+	} catch {
+		return true
+	}
+}
+
 /**
  * fix2151 (HB-982 addendum 255): the reader's input cap,
  * judged from the intrinsic length before any copy — the
@@ -680,6 +719,16 @@ const parseOggOpusInternal = (input: Uint8Array): OggOpusParseInternal => {
 	const inputLength = isBytes(input) ? intrinsicByteLength(input) : -1
 	if (!isBytes(input) || inputLength < 0) {
 		fail('invalid-input', 'parseOggOpusPackets requires the OGG stream as bytes', {})
+	}
+
+	// fix2287 (HB-801 addendum 14): the definitive judgement
+	// stands at this shared parse gate, before the intrinsic
+	// copy would shed the field — each caller then takes its
+	// own no-data verdict (zero packets here, an undefined
+	// duration, repacketize's untouched copy), the verdict
+	// error-only bytes already earn.
+	if (hasDefinitiveRefusal(input)) {
+		return { packets: [], serial: 0, preSkip: 0, complete: false, durationSamples: undefined, streamCount: 1 }
 	}
 
 	// fix2151 (HB-982 addendum 255): the cap binds before

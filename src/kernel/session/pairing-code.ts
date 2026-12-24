@@ -110,6 +110,53 @@ const isRefusedAck = (ack: unknown): boolean =>
 	ack !== undefined &&
 	(typeof ack !== 'object' || ack === null || isArrayValue(ack) || isDefinitiveRefusalRecord(ack))
 
+// fix2317 (HB-945 addendum 7): the same definitive fields
+// riding on otherwise lawful material — the port/host method
+// functions and the now/setTimer/clearTimer functions — state
+// that material failed, so it must never become the manager's
+// foundation. This is the isDefinitiveRefusalRecord field
+// judgement above (acknowledged false, or a non-empty
+// error/errors; this file's legacy error: 0 / [] no-data
+// reading stays lawful) applied to callables, which the ack
+// predicate refuses wholesale. A throwing field getter
+// proves nothing and is guarded.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (
+			error !== undefined &&
+			error !== null &&
+			error !== false &&
+			error !== '' &&
+			error !== 0 &&
+			!(isArrayValue(error) && error.length === 0)
+		) {
+			return true
+		}
+
+		const errors = record.errors
+		return (
+			errors !== undefined &&
+			errors !== null &&
+			errors !== false &&
+			errors !== '' &&
+			errors !== 0 &&
+			!(isArrayValue(errors) && errors.length === 0)
+		)
+	} catch {
+		return false
+	}
+}
+
 const isByteArray = (value: unknown): value is Uint8Array => {
 	try {
 		return value instanceof Uint8Array
@@ -718,9 +765,17 @@ const bytesOf = (node: BinaryNode | undefined, snapshots?: NodeSnapshots): Buffe
 		return undefined
 	}
 
+	// fix2262 (HB-1015 addendum 129): a ref/link node or its
+	// ref bytes carrying a definitive refusal field is a
+	// fallen candidate, not a usable ref — the nested walk
+	// takes the judgement fix2170 gave the top-level answer.
+	if (isDefinitiveRefusalRecord(node)) {
+		return undefined
+	}
+
 	const content = snapshotNode(node, snapshots).content
 	if (isByteArray(content)) {
-		return refToBuffer(content)
+		return isDefinitiveRefusalRecord(content) ? undefined : refToBuffer(content)
 	}
 
 	if (typeof content === 'string' && content.length > 0) {
@@ -761,6 +816,17 @@ export const extractPairingReference = (node: BinaryNode | undefined): Buffer | 
 		return undefined
 	}
 
+	// fix2262: children ride only through a lawful content
+	// array — a definitive array falls with its candidates,
+	// and a definitive node is not descended into at all.
+	const judgedChildrenOf = (candidate: BinaryNode): unknown[] => {
+		const content = snapshotNode(candidate, snapshots).content
+		if (isArrayValue(content) && isDefinitiveRefusalRecord(content)) {
+			return []
+		}
+
+		return childEntriesOf(candidate, snapshots)
+	}
 	const visited = new WeakSet<object>()
 	const stack: Array<{ node: BinaryNode; depth: number }> = [{ node, depth: 0 }]
 	while (stack.length > 0) {
@@ -770,8 +836,12 @@ export const extractPairingReference = (node: BinaryNode | undefined): Buffer | 
 		}
 
 		visited.add(current.node)
+		if (isDefinitiveRefusalRecord(current.node)) {
+			continue
+		}
+
 		if (snapshotNode(current.node, snapshots).tag === 'link_code_companion_reg') {
-			for (const entry of childEntriesOf(current.node, snapshots)) {
+			for (const entry of judgedChildrenOf(current.node)) {
 				if (!isChildNode(entry, snapshots) || snapshotNode(entry, snapshots).tag !== 'ref') {
 					continue
 				}
@@ -788,7 +858,7 @@ export const extractPairingReference = (node: BinaryNode | undefined): Buffer | 
 			}
 		}
 
-		const children = childEntriesOf(current.node, snapshots)
+		const children = judgedChildrenOf(current.node)
 		for (let index = children.length - 1; index >= 0; index -= 1) {
 			const entry = children[index]
 			if (isChildNode(entry, snapshots)) {
@@ -1226,7 +1296,9 @@ export class PairingCodeManager {
 			['setTimer', setTimerOption],
 			['clearTimer', clearTimerOption]
 		] as const) {
-			if (value !== undefined && !isLiveFunction(value)) {
+			// fix2317: a timer/clock function carrying a definitive
+			// failure field is a function stated failed.
+			if (value !== undefined && (!isLiveFunction(value) || hasDefinitiveFields(value))) {
 				throw new SessionError('bad-pairing-code-options', `PairingCodeManager option "${name}" must be a function when supplied`, {
 					received: typeof value
 				})
@@ -1236,8 +1308,25 @@ export class PairingCodeManager {
 		const port = hostRead(() => options.port, 'bad-pairing-code-options', optFail) as PairingCodePort | undefined
 		const portQuery = hostRead(() => (port && typeof port === 'object' ? port.query : undefined), 'bad-pairing-code-options', optFail)
 		const portSendNode = hostRead(() => (port && typeof port === 'object' ? port.sendNode : undefined), 'bad-pairing-code-options', optFail)
-		if (!port || typeof port !== 'object' || isArrayValue(port) || typeof portQuery !== 'function' || !isLiveFunction(portQuery) || typeof portSendNode !== 'function' || !isLiveFunction(portSendNode)) {
+		if (
+			!port ||
+			typeof port !== 'object' ||
+			isArrayValue(port) ||
+			typeof portQuery !== 'function' ||
+			!isLiveFunction(portQuery) ||
+			hasDefinitiveFields(portQuery) ||
+			typeof portSendNode !== 'function' ||
+			!isLiveFunction(portSendNode) ||
+			hasDefinitiveFields(portSendNode)
+		) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager requires a port with query/sendNode functions')
+		}
+
+		// fix2263 (HB-945 addendum 6): a lawful port/host beside
+		// a definitive refusal field is a foundation declared
+		// failed — it refuses like the error-only port.
+		if (isDefinitiveRefusalRecord(port)) {
+			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager port carries a definitive refusal record')
 		}
 
 		const host = hostRead(() => options.host, 'bad-pairing-code-options', optFail) as PairingCodeCredsHost | undefined
@@ -1253,7 +1342,7 @@ export class PairingCodeManager {
 		// reissue budget — the same silent-drop addendum
 		// 327 refuses for onCredsRestored. Only an absent
 		// hook defaults to none.
-		if (hostOnCodeIssuing !== undefined && !isLiveFunction(hostOnCodeIssuing)) {
+		if (hostOnCodeIssuing !== undefined && (!isLiveFunction(hostOnCodeIssuing) || hasDefinitiveFields(hostOnCodeIssuing))) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuing must be a function when supplied', {
 				received: hostOnCodeIssuing === null ? 'null' : typeof hostOnCodeIssuing
 			})
@@ -1266,7 +1355,7 @@ export class PairingCodeManager {
 		// gate's budget charge and repeated refusals
 		// wedged the attempt the refund exists to free.
 		// Only an absent hook defaults to none.
-		if (hostOnCodeIssuanceRefused !== undefined && !isLiveFunction(hostOnCodeIssuanceRefused)) {
+		if (hostOnCodeIssuanceRefused !== undefined && (!isLiveFunction(hostOnCodeIssuanceRefused) || hasDefinitiveFields(hostOnCodeIssuanceRefused))) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCodeIssuanceRefused must be a function when supplied', {
 				received: hostOnCodeIssuanceRefused === null ? 'null' : typeof hostOnCodeIssuanceRefused
 			})
@@ -1277,7 +1366,7 @@ export class PairingCodeManager {
 		// host method refused — the host believed its restore
 		// announcement was wired and it never ran. Only an
 		// absent hook defaults to none.
-		if (hostOnCredsRestored !== undefined && !isLiveFunction(hostOnCredsRestored)) {
+		if (hostOnCredsRestored !== undefined && (!isLiveFunction(hostOnCredsRestored) || hasDefinitiveFields(hostOnCredsRestored))) {
 			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager host onCredsRestored must be a function when supplied', {
 				received: hostOnCredsRestored === null ? 'null' : typeof hostOnCredsRestored
 			})
@@ -1289,17 +1378,26 @@ export class PairingCodeManager {
 			isArrayValue(host) ||
 			typeof hostGetCreds !== 'function' ||
 			!isLiveFunction(hostGetCreds) ||
+			hasDefinitiveFields(hostGetCreds) ||
 			typeof hostSetCreds !== 'function' ||
 			!isLiveFunction(hostSetCreds) ||
+			hasDefinitiveFields(hostSetCreds) ||
 			typeof hostSaveCreds !== 'function' ||
 			!isLiveFunction(hostSaveCreds) ||
+			hasDefinitiveFields(hostSaveCreds) ||
 			typeof hostIsRegistered !== 'function' ||
-			!isLiveFunction(hostIsRegistered)
+			!isLiveFunction(hostIsRegistered) ||
+			hasDefinitiveFields(hostIsRegistered)
 		) {
 			throw new SessionError(
 				'bad-pairing-code-options',
 				'PairingCodeManager requires a creds host with getCreds/setCreds/saveCreds/isRegistered functions'
 			)
+		}
+
+		// fix2263: see the port judgement above.
+		if (isDefinitiveRefusalRecord(host)) {
+			throw new SessionError('bad-pairing-code-options', 'PairingCodeManager creds host carries a definitive refusal record')
 		}
 
 		this.port = {

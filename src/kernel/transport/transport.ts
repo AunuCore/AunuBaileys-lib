@@ -103,6 +103,50 @@ const isLiveFunction = (value: unknown): boolean => {
 	}
 }
 
+// fix2319 (HB-930 addendum 5): definitive failure fields —
+// acknowledged false, or a non-empty error/errors — riding
+// on the lawful reconnect callback state that callback
+// failed, so it must never be scheduled. The empty domain
+// matches the kernel ack judgement (0, '' and [] are
+// no-data, not refusals). A throwing field getter proves
+// nothing and is guarded.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (
+			error !== undefined &&
+			error !== null &&
+			error !== false &&
+			error !== '' &&
+			error !== 0 &&
+			!(isArrayValue(error) && error.length === 0)
+		) {
+			return true
+		}
+
+		const errors = record.errors
+		return (
+			errors !== undefined &&
+			errors !== null &&
+			errors !== false &&
+			errors !== '' &&
+			errors !== 0 &&
+			!(isArrayValue(errors) && errors.length === 0)
+		)
+	} catch {
+		return false
+	}
+}
+
 const BACKOFF_OPTION_KEYS = new Set(['baseMs', 'factor', 'maxMs'])
 
 const requireBackoffOptions = (options: BackoffOptions | undefined): BackoffOptions => {
@@ -201,7 +245,9 @@ export class ReconnectTimer {
 		// HB-975 addendum 23: a non-function callback used to
 		// schedule, count an attempt, and die silently inside the
 		// timer's catch — the reconnect simply never happened.
-		if (!isLiveFunction(callback)) {
+		// fix2319: a callback carrying a definitive failure
+		// field is a callback stated failed.
+		if (!isLiveFunction(callback) || hasDefinitiveFields(callback)) {
 			throw new TransportError('bad-options', 'ReconnectTimer requires a callback function')
 		}
 

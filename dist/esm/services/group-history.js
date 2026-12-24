@@ -80,10 +80,14 @@ const isBytes = (value) => {
 // it rides on, never read as a lawful input. Only those
 // definitive fields judge; an empty error
 // (undefined/null/false/''/0/[]) states nothing, and a
-// throwing getter proves nothing.
+// throwing getter proves nothing. fix2340/fix2341
+// (batch 3.1.6) extend the same judgement to the retry
+// authorization material and the poll add-option record;
+// a callable hook carrying the field is judged like any
+// other material.
 const hasDefinitiveFields = (value) => {
     try {
-        if (typeof value !== 'object' || value === null) {
+        if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
             return false;
         }
         const record = value;
@@ -509,6 +513,13 @@ export const buildPollAddOptionLists = (selected) => {
         if (!isRecord(inner)) {
             continue;
         }
+        // fix2341 (HB-795 addendum 157): a pollCreation
+        // record carrying a definitive refusal field beside
+        // its lawful name/options stated the poll was not
+        // issued — it builds no list, like a ghost poll.
+        if (hasDefinitiveFields(inner)) {
+            continue;
+        }
         let name;
         let options;
         try {
@@ -536,6 +547,11 @@ export const buildPollAddOptionLists = (selected) => {
         }
         catch {
             optionsIsArray = false;
+        }
+        // fix2341: the options array takes the same
+        // definitive judgement as the record above.
+        if (optionsIsArray && hasDefinitiveFields(options)) {
+            continue;
         }
         if (typeof name !== 'string' || name.length > GROUP_HISTORY_MAX_POLL_TEXT_LENGTH || !optionsIsArray) {
             continue;
@@ -679,6 +695,14 @@ const addressForms = (jid, alternatesOf) => {
         forms.add(ownKey);
     }
     if (alternatesOf !== undefined) {
+        // fix2340 (HB-849 addendum 41): a hook carrying a
+        // definitive refusal field beside its lawful answer
+        // was never issued — no address form stands on it,
+        // not even the address's own key, so the verdict
+        // fails closed.
+        if (hasDefinitiveFields(alternatesOf)) {
+            return new Set();
+        }
         // HB-1004 addendum 354 (fix1506): the hook's answer
         // is host data — only an array is iterated. A
         // non-iterable answer (42, null, an object) used
@@ -707,6 +731,13 @@ const addressForms = (jid, alternatesOf) => {
         }
         catch {
             answered = undefined;
+        }
+        // fix2340: an alternates array carrying a definitive
+        // refusal field beside lawful entries states the
+        // linkage was not issued — no address form stands
+        // on it, so the verdict fails closed.
+        if (answered !== undefined && hasDefinitiveFields(answered)) {
+            return new Set();
         }
         if (answered !== undefined) {
             let length;
@@ -747,6 +778,13 @@ const addressForms = (jid, alternatesOf) => {
  */
 export const authorizeGroupHistoryRetry = (input) => {
     if (!isRecord(input)) {
+        return false;
+    }
+    // fix2340 (HB-849 addendum 41): an input carrying a
+    // definitive refusal field beside its lawful addresses
+    // was never issued — the authorization verdict must
+    // not stand on it, so it fails closed like a stranger.
+    if (hasDefinitiveFields(input)) {
         return false;
     }
     const read = (field) => {

@@ -116,6 +116,42 @@ const hasDefinitiveFailureFields = (value) => {
     }
 };
 /**
+ * The same judgement over host-supplied constructor and
+ * subscription material (fix2301-fix2308, batch 3.1.6):
+ * a port/bus/identity/signal/store/history record, or a
+ * function slot on one of them, carrying acknowledged
+ * false or a non-empty error/errors field beside lawful
+ * wiring states its own failure, so the wiring beside it
+ * must not be bound or installed — the error-only record
+ * already earns messages/invalid-input at those sites.
+ * Unlike the wire-material predicate above, a callable
+ * is judged like any other material and an empty refusal
+ * (error 0, an empty list, an empty string) states
+ * nothing; a throwing field accessor is a failure
+ * verdict here too, never a raw throw out of the
+ * predicate.
+ */
+const hasDefinitiveHostFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const error = record.error;
+        if (error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(isArrayValue(error) && error.length === 0)) {
+            return true;
+        }
+        const errors = record.errors;
+        return errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(isArrayValue(errors) && errors.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
+/**
  * The readable-fields variant for stanza content bytes
  * (fix2198): content whose fields cannot be read at all —
  * a revoked proxy — is unprobeable data, which the
@@ -4683,7 +4719,11 @@ export class MessagesService {
         // only an omitted/undefined options argument, never null.)
         // HB-975 addenda 22/28/33: an array is not a port, an
         // options record, or a bus.
-        if (port === null || port === undefined || typeof port !== 'object' || isArrayValue(port)) {
+        // fix2301 (HB-975 addendum 102): a port record carrying
+        // the definitive refusal fields beside lawful wiring
+        // states its own failure — it is refused here, never
+        // bound and used by the receive path.
+        if (port === null || port === undefined || typeof port !== 'object' || isArrayValue(port) || hasDefinitiveHostFields(port)) {
             throw new KernelError('messages/invalid-input', 'MessagesService requires a session port object');
         }
         if (options === null || typeof options !== 'object' || isArrayValue(options)) {
@@ -4704,12 +4744,20 @@ export class MessagesService {
         // passed construction and threw a raw TypeError out of
         // the commit-failure path after the frame had left.
         const busEmit = hostRead(() => bus?.emit);
+        // fix2301 (HB-975 addendum 102): the bus record takes
+        // the port judgement above. fix2302 (HB-975 addendum
+        // 103): so do its on/emit functions — a callable
+        // carrying the refusal fields is judged like any
+        // other material, never bound.
         if (bus === null ||
             bus === undefined ||
             typeof bus !== 'object' ||
             isArrayValue(bus) ||
+            hasDefinitiveHostFields(bus) ||
             !isLiveFunction(busOn) ||
-            !isLiveFunction(busEmit)) {
+            !isLiveFunction(busEmit) ||
+            hasDefinitiveHostFields(busOn) ||
+            hasDefinitiveHostFields(busEmit)) {
             throw new KernelError('messages/invalid-input', 'MessagesService requires an event bus with on() and emit() methods');
         }
         const portOnNode = hostRead(() => port.onNode);
@@ -4734,13 +4782,22 @@ export class MessagesService {
             lidFor: hostRead(() => portIdentity?.lidFor),
             linkAltClaim: hostRead(() => portIdentity?.linkAltClaim)
         };
+        // fix2301 (HB-975 addendum 102): the identity record
+        // takes the port judgement above. fix2303 (HB-1027
+        // addendum 12): so do pnFor/lidFor/linkAltClaim — a
+        // resolver carrying the refusal fields must not
+        // answer LID/PN resolution on the receive path.
         if (portIdentity === null ||
             portIdentity === undefined ||
             typeof portIdentity !== 'object' ||
             isArrayValue(portIdentity) ||
+            hasDefinitiveHostFields(portIdentity) ||
             !isLiveFunction(identityMethods.pnFor) ||
             !isLiveFunction(identityMethods.lidFor) ||
-            !isLiveFunction(identityMethods.linkAltClaim)) {
+            !isLiveFunction(identityMethods.linkAltClaim) ||
+            hasDefinitiveHostFields(identityMethods.pnFor) ||
+            hasDefinitiveHostFields(identityMethods.lidFor) ||
+            hasDefinitiveHostFields(identityMethods.linkAltClaim)) {
             throw new KernelError('messages/invalid-input', 'MessagesService requires a session port whose identity map implements pnFor(), lidFor() and linkAltClaim()');
         }
         // The port's mandatory methods are validated at construction
@@ -4757,38 +4814,68 @@ export class MessagesService {
         // degradation all dereference it — and a port without it used
         // to pass construction, then throw a raw TypeError out of the
         // first send() and dead-letter as messages/unknown-error.
-        if (!isLiveFunction(portOnNode) || !isLiveFunction(portCreds) || !isLiveFunction(portSendNode)) {
+        // fix2302 (HB-975 addendum 103): the required port
+        // functions take the bus-function judgement above —
+        // an onNode/creds/sendNode carrying the refusal
+        // fields is refused here, never bound and used.
+        if (!isLiveFunction(portOnNode) ||
+            !isLiveFunction(portCreds) ||
+            !isLiveFunction(portSendNode) ||
+            hasDefinitiveHostFields(portOnNode) ||
+            hasDefinitiveHostFields(portCreds) ||
+            hasDefinitiveHostFields(portSendNode)) {
             throw new KernelError('messages/invalid-input', 'MessagesService requires a session port with onNode(), creds() and sendNode() methods');
         }
         // HB-975 addendum 22: a present-but-non-function tracked
         // send silently degraded to the untracked path.
-        if (portSendNodeTracked !== undefined && !isLiveFunction(portSendNodeTracked)) {
+        // fix2308 (HB-975 addendum 104): a supplied sendNodeTracked
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portSendNodeTracked !== undefined && (!isLiveFunction(portSendNodeTracked) || hasDefinitiveHostFields(portSendNodeTracked))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port sendNodeTracked must be a function when supplied');
         }
         // HB-1056: the iq query joins the same optional boundary
         // — absent means bundle fetches stay unavailable (the
         // pre-existing caller/receipt-driven establishment),
         // present-but-not-a-function is a host mistake.
-        if (portQuery !== undefined && !isLiveFunction(portQuery)) {
+        // fix2308 (HB-975 addendum 104): a supplied query
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portQuery !== undefined && (!isLiveFunction(portQuery) || hasDefinitiveHostFields(portQuery))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port query must be a function when supplied');
         }
         // HB-1035 addendum 14: the optional app-state ports take
         // the same present-but-non-function refusal.
-        if (portNoteAppStateSyncKeyShare !== undefined && !isLiveFunction(portNoteAppStateSyncKeyShare)) {
+        // fix2308 (HB-975 addendum 104): a supplied noteAppStateSyncKeyShare
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portNoteAppStateSyncKeyShare !== undefined && (!isLiveFunction(portNoteAppStateSyncKeyShare) || hasDefinitiveHostFields(portNoteAppStateSyncKeyShare))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port noteAppStateSyncKeyShare must be a function when supplied');
         }
-        if (portNoteHistorySyncCommitted !== undefined && !isLiveFunction(portNoteHistorySyncCommitted)) {
+        // fix2308 (HB-975 addendum 104): a supplied noteHistorySyncCommitted
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portNoteHistorySyncCommitted !== undefined && (!isLiveFunction(portNoteHistorySyncCommitted) || hasDefinitiveHostFields(portNoteHistorySyncCommitted))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port noteHistorySyncCommitted must be a function when supplied');
         }
-        if (portOnAppStateKeyRequest !== undefined && !isLiveFunction(portOnAppStateKeyRequest)) {
+        // fix2308 (HB-975 addendum 104): a supplied onAppStateKeyRequest
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portOnAppStateKeyRequest !== undefined && (!isLiveFunction(portOnAppStateKeyRequest) || hasDefinitiveHostFields(portOnAppStateKeyRequest))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port onAppStateKeyRequest must be a function when supplied');
         }
         // HB-1069: the optional tc-token ports take the same
         // present-but-non-function refusal.
-        if (portBuildTcTokenNode !== undefined && !isLiveFunction(portBuildTcTokenNode)) {
+        // fix2308 (HB-975 addendum 104): a supplied buildTcTokenNode
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portBuildTcTokenNode !== undefined && (!isLiveFunction(portBuildTcTokenNode) || hasDefinitiveHostFields(portBuildTcTokenNode))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port buildTcTokenNode must be a function when supplied');
         }
-        if (portIssueTcTokenIfNeeded !== undefined && !isLiveFunction(portIssueTcTokenIfNeeded)) {
+        // fix2308 (HB-975 addendum 104): a supplied issueTcTokenIfNeeded
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (portIssueTcTokenIfNeeded !== undefined && (!isLiveFunction(portIssueTcTokenIfNeeded) || hasDefinitiveHostFields(portIssueTcTokenIfNeeded))) {
             throw new KernelError('messages/invalid-input', 'MessagesService port issueTcTokenIfNeeded must be a function when supplied');
         }
         // The port's signal provider joins the same check
@@ -4821,10 +4908,23 @@ export class MessagesService {
             loadMessageSecret: signal?.loadMessageSecret,
             forgetMessageSecret: signal?.forgetMessageSecret
         }));
+        // fix2301 (HB-975 addendum 102): the signal record
+        // takes the port judgement above. fix2304 (HB-789
+        // addendum 5): so do its receive/retry functions —
+        // decryptFromPeer/decryptFromGroup,
+        // processGroupDistribution, resetPeer and
+        // processPeerBundle carrying the refusal fields are
+        // refused here, so no decryption runs under them.
         if (signal === null ||
             signal === undefined ||
             typeof signal !== 'object' ||
             isArrayValue(signal) ||
+            hasDefinitiveHostFields(signal) ||
+            hasDefinitiveHostFields(signalMethods.decryptFromPeer) ||
+            hasDefinitiveHostFields(signalMethods.decryptFromGroup) ||
+            hasDefinitiveHostFields(signalMethods.processGroupDistribution) ||
+            hasDefinitiveHostFields(signalMethods.resetPeer) ||
+            hasDefinitiveHostFields(signalMethods.processPeerBundle) ||
             !isLiveFunction(signalMethods.encryptForPeer) ||
             !isLiveFunction(signalMethods.encryptForGroup) ||
             !isLiveFunction(signalMethods.createGroupSession) ||
@@ -4840,7 +4940,11 @@ export class MessagesService {
         }
         // HB-975 addendum 22: peerSessionInfo is optional, but a
         // present non-function silently became "no session info".
-        if (signalMethods.peerSessionInfo !== undefined && !isLiveFunction(signalMethods.peerSessionInfo)) {
+        // fix2304 (HB-789 addendum 5): a supplied
+        // peerSessionInfo carrying the refusal fields is
+        // refused like a present non-function.
+        if (signalMethods.peerSessionInfo !== undefined &&
+            (!isLiveFunction(signalMethods.peerSessionInfo) || hasDefinitiveHostFields(signalMethods.peerSessionInfo))) {
             throw new KernelError('messages/invalid-input', 'MessagesService signal peerSessionInfo must be a function when supplied');
         }
         // HB-1044: rotateGroupSession joins the same optional
@@ -4863,6 +4967,18 @@ export class MessagesService {
         if (signalMethods.saveGroupSenderKeyHolders !== undefined && !isLiveFunction(signalMethods.saveGroupSenderKeyHolders)) {
             throw new KernelError('messages/invalid-input', 'MessagesService signal saveGroupSenderKeyHolders must be a function when supplied');
         }
+        // fix2304 (HB-789 addendum 5): the secret-retention
+        // surface is best-effort when absent, but a supplied
+        // load/remember/forgetMessageSecret carrying the
+        // refusal fields is a stated failure, not a silent
+        // stand-in — refused like the receive functions
+        // above. A present non-function without the fields
+        // keeps the stand-in behaviour below.
+        if ((signalMethods.loadMessageSecret !== undefined && hasDefinitiveHostFields(signalMethods.loadMessageSecret)) ||
+            (signalMethods.rememberMessageSecret !== undefined && hasDefinitiveHostFields(signalMethods.rememberMessageSecret)) ||
+            (signalMethods.forgetMessageSecret !== undefined && hasDefinitiveHostFields(signalMethods.forgetMessageSecret))) {
+            throw new KernelError('messages/invalid-input', 'MessagesService signal message-secret functions must not carry definitive failure fields when supplied');
+        }
         this.peerSessionInfoAvailable = isLiveFunction(signalMethods.peerSessionInfo);
         const optNow = hostRead(() => options.now);
         const optSleep = hostRead(() => options.sleep);
@@ -4879,12 +4995,15 @@ export class MessagesService {
         // to pass construction and then throw a raw TypeError out
         // of public methods — and, on the receive path, wedge a
         // sender's queue behind its watchdog with the stanza lost.
-        if (optNow !== undefined && !isLiveFunction(optNow)) {
+        // fix2306 (HB-676 addendum 264): a supplied now/sleep
+        // carrying the refusal fields is refused like a
+        // present non-function, never bound and used.
+        if (optNow !== undefined && (!isLiveFunction(optNow) || hasDefinitiveHostFields(optNow))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option now must be a function when supplied', {
                 nowType: typeof optNow
             });
         }
-        if (optSleep !== undefined && !isLiveFunction(optSleep)) {
+        if (optSleep !== undefined && (!isLiveFunction(optSleep) || hasDefinitiveHostFields(optSleep))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option sleep must be a function when supplied', {
                 sleepType: typeof optSleep
             });
@@ -4903,21 +5022,35 @@ export class MessagesService {
         const storeUpsert = hostRead(() => storeCandidate?.upsert);
         const storeGet = hostRead(() => storeCandidate?.get);
         const storeGetInbound = hostRead(() => storeCandidate?.getInbound);
+        // fix2301 (HB-975 addendum 102): the store record
+        // takes the port judgement above. fix2305 (HB-778
+        // addendum 2): so do upsert/get — a commit function
+        // carrying the refusal fields is refused here, so
+        // no commit runs under it.
         if (storeCandidate === null ||
             typeof storeCandidate !== 'object' ||
             isArrayValue(storeCandidate) ||
+            hasDefinitiveHostFields(storeCandidate) ||
             !isLiveFunction(storeUpsert) ||
-            !isLiveFunction(storeGet)) {
+            !isLiveFunction(storeGet) ||
+            hasDefinitiveHostFields(storeUpsert) ||
+            hasDefinitiveHostFields(storeGet)) {
             throw new KernelError('messages/invalid-input', 'MessagesService option store must be an object with upsert() and get() methods', {
                 storeType: typeof optStore
             });
         }
-        if (storeGetInbound !== undefined && !isLiveFunction(storeGetInbound)) {
+        // fix2305 (HB-778 addendum 2): a supplied getInbound
+        // carrying the refusal fields is refused like a
+        // present non-function.
+        if (storeGetInbound !== undefined && (!isLiveFunction(storeGetInbound) || hasDefinitiveHostFields(storeGetInbound))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option store getInbound must be a function when supplied', {
                 getInboundType: typeof storeGetInbound
             });
         }
-        if (optBotMessageSecret !== undefined && !isLiveFunction(optBotMessageSecret)) {
+        // fix2306 (HB-676 addendum 264): a supplied
+        // botMessageSecret carrying the refusal fields is
+        // refused like a present non-function.
+        if (optBotMessageSecret !== undefined && (!isLiveFunction(optBotMessageSecret) || hasDefinitiveHostFields(optBotMessageSecret))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option botMessageSecret must be a function when supplied', {
                 botMessageSecretType: typeof optBotMessageSecret
             });
@@ -4925,11 +5058,17 @@ export class MessagesService {
         const historyHandleNotification = hostRead(() => optHistorySyncProcessor !== null && typeof optHistorySyncProcessor === 'object'
             ? optHistorySyncProcessor.handleNotification
             : undefined);
+        // fix2301 (HB-975 addendum 102): the
+        // historySyncProcessor record takes the port
+        // judgement above. fix2306 (HB-676 addendum 264):
+        // so does its handleNotification function.
         if (optHistorySyncProcessor !== undefined &&
             (optHistorySyncProcessor === null ||
                 typeof optHistorySyncProcessor !== 'object' ||
                 isArrayValue(optHistorySyncProcessor) ||
-                !isLiveFunction(historyHandleNotification))) {
+                hasDefinitiveHostFields(optHistorySyncProcessor) ||
+                !isLiveFunction(historyHandleNotification) ||
+                hasDefinitiveHostFields(historyHandleNotification))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option historySyncProcessor must be an object with a handleNotification() method', { historySyncProcessorType: typeof optHistorySyncProcessor });
         }
         // HB-975 addendum 22: present-but-invalid scalar options
@@ -4947,12 +5086,16 @@ export class MessagesService {
                 readReceiptsPrivacyType: typeof optReadReceiptsPrivacy
             });
         }
-        if (optDeviceRoster !== undefined && !isLiveFunction(optDeviceRoster)) {
+        // fix2306 (HB-676 addendum 264): a supplied
+        // deviceRoster/groupParticipants carrying the
+        // refusal fields is refused like a present
+        // non-function.
+        if (optDeviceRoster !== undefined && (!isLiveFunction(optDeviceRoster) || hasDefinitiveHostFields(optDeviceRoster))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option deviceRoster must be a function when supplied', {
                 deviceRosterType: typeof optDeviceRoster
             });
         }
-        if (optGroupParticipants !== undefined && !isLiveFunction(optGroupParticipants)) {
+        if (optGroupParticipants !== undefined && (!isLiveFunction(optGroupParticipants) || hasDefinitiveHostFields(optGroupParticipants))) {
             throw new KernelError('messages/invalid-input', 'MessagesService option groupParticipants must be a function when supplied', {
                 groupParticipantsType: typeof optGroupParticipants
             });
@@ -5426,7 +5569,14 @@ export class MessagesService {
             // verdict — `typeof` answers 'function' for a
             // revoked callable, whose handler then leaked
             // across restarts beside its replacement.
-            if (!isLiveFunction(unsubscribe)) {
+            // fix2307 (HB-899 addendum 22): an unsubscribe
+            // carrying the definitive refusal fields states
+            // its own failure — it is refused before the
+            // subscription commits, so the atomic rollback
+            // unwinds whatever already installed and dispose
+            // never runs under it. (The ack an unsubscribe
+            // RETURNS is judged separately at release.)
+            if (!isLiveFunction(unsubscribe) || hasDefinitiveHostFields(unsubscribe)) {
                 throw new KernelError('messages/invalid-input', 'a subscription must return an unsubscribe function', {
                     unsubscribeType: unsubscribe === null ? 'null' : typeof unsubscribe
                 });
@@ -5883,6 +6033,18 @@ export class MessagesService {
                 if (list === undefined) {
                     continue;
                 }
+                // fix2255 (HB-1057 addendum 11) + fix2256
+                // (HB-1082 addendum 9): a fan-out list carrying
+                // the definitive failure fields is a list its
+                // caller stated failed — peerDevices/ownDevices
+                // (fix2255) and statusAudience/statusMentions
+                // (fix2256) alike. Judge the caller's original
+                // before the bounded snapshot copy below drops
+                // the fields; it takes the same invalid-input
+                // verdict as a malformed list.
+                if (hasDefinitiveFailureFields(list)) {
+                    throw new KernelError('messages/invalid-input', `send option ${field} carries definitive failure fields and cannot name a fan-out list`);
+                }
                 if (isArrayValue(list)) {
                     const bounded = [];
                     const seenEntries = new Set();
@@ -5935,6 +6097,16 @@ export class MessagesService {
             // the builder judges the entries, this copy
             // only pins what validation saw.
             const allowedMediaHosts = rawOpts['allowedMediaHosts'];
+            // fix2258 (HB-878 addendum 43): an allowedMediaHosts
+            // array carrying the definitive failure fields is a
+            // host list its caller stated failed — it must not
+            // widen the media locator policy. Judge the
+            // caller's original before the snapshot copy drops
+            // the fields, with the same invalid-input verdict a
+            // malformed host list takes below.
+            if (hasDefinitiveFailureFields(allowedMediaHosts)) {
+                throw new KernelError('messages/invalid-input', 'send option allowedMediaHosts carries definitive failure fields and cannot widen the media host policy');
+            }
             if (allowedMediaHosts !== undefined) {
                 snapshotOpts.allowedMediaHosts = snapshotPlainValue(allowedMediaHosts);
             }
@@ -8770,6 +8942,15 @@ export class MessagesService {
         if (typeof userJid !== 'string' || !isDigitUserAddress(userJid) || !isArrayValue(devices)) {
             return;
         }
+        // fix2257 (HB-1057 addendum 12): a devices array
+        // carrying the definitive failure fields is a roster
+        // its host stated failed — storing it would fan later
+        // sends out over a refused list, which may name a
+        // revoked device. It is ignored whole, exactly like
+        // every malformed roster.
+        if (hasDefinitiveFailureFields(devices)) {
+            return;
+        }
         const roster = this.validatedDeviceEntries(devices, userJid);
         if (roster === undefined || roster.length === 0) {
             return;
@@ -9258,8 +9439,22 @@ export class MessagesService {
      */
     parseFetchedBundle(reply, deviceJid) {
         try {
+            // fix2259 (HB-1056 addendum 9): a bundle answer
+            // whose reply node or content array carries the
+            // definitive failure fields is material stated
+            // failed — no candidate inside it may build a
+            // peer session. Definitive list/user candidates
+            // below drop the same way, per candidate.
+            if (hasDefinitiveNodeOrContentFields(reply)) {
+                return undefined;
+            }
             const userCandidates = [];
             for (const listNode of nodeChildrenByTag(reply, new Set(['list']), 64, MAX_BUNDLE_CHILDREN_EXAMINED)) {
+                // fix2259: a definitive list container
+                // contributes no user candidates.
+                if (hasDefinitiveNodeOrContentFields(listNode)) {
+                    continue;
+                }
                 userCandidates.push(...nodeChildrenByTag(listNode, new Set(['user']), 64, MAX_BUNDLE_CHILDREN_EXAMINED));
             }
             userCandidates.push(...nodeChildrenByTag(reply, new Set(['user']), 64, MAX_BUNDLE_CHILDREN_EXAMINED));
@@ -9275,6 +9470,12 @@ export class MessagesService {
             // carries no `<user>` entry at all.
             const ordered = userCandidates.length > 0
                 ? userCandidates.filter((candidate) => {
+                    // fix2259: a definitive user candidate
+                    // (node or content array) is no bundle
+                    // source, however lawful its jid reads.
+                    if (hasDefinitiveNodeOrContentFields(candidate)) {
+                        return false;
+                    }
                     const jid = cleanAttrString(candidate, 'jid');
                     return jid !== undefined && this.sameAccount(jid, deviceJid) && deviceIndexOf(jid) === deviceIndexOf(deviceJid);
                 })
@@ -9293,9 +9494,22 @@ export class MessagesService {
     }
     /** One bundle candidate node (HB-1056): registration plus key material, parsed by the retry-receipt bundle machinery. */
     parseBundleCandidate(node) {
+        // fix2259 (HB-1056 addendum 9): a definitive bundle
+        // candidate node or content array parses to nothing,
+        // and a definitive registration candidate below
+        // contributes no registration id — the fetched-bundle
+        // twin of the retry-receipt bundle judgement
+        // (fix2199), whose keys arm already judges its own
+        // candidates.
+        if (hasDefinitiveNodeOrContentFields(node)) {
+            return undefined;
+        }
         const children = nodeChildrenByTag(node, new Set(['registration', 'keys']), 64, MAX_BUNDLE_CHILDREN_EXAMINED);
         let registrationId;
         for (const registrationNode of children.filter((child) => child.tag === 'registration')) {
+            if (hasDefinitiveNodeOrContentFields(registrationNode)) {
+                continue;
+            }
             const candidate = uintFromBytesBE(registrationNode.content);
             if (candidate !== undefined && candidate >= 1 && candidate <= 16383) {
                 registrationId = candidate;
@@ -10519,6 +10733,19 @@ export class MessagesService {
             for (const key of bundleKeys) {
                 const bundle = bundles[key];
                 if (bundle !== undefined) {
+                    // fix2254 (HB-636 addendum 61): a group
+                    // member's supplied bundle (or its nested
+                    // signed/one-time pre-key record) carrying
+                    // the definitive failure fields is bundle
+                    // material stated failed — injecting it
+                    // rebuilt the member's session from a
+                    // refused read, the group twin of the 1:1
+                    // peerBundle judgement (fix2201). The
+                    // candidate drops; a lawful bundle under
+                    // another key form may still answer.
+                    if (hasDefinitiveBundleFields(bundle)) {
+                        continue;
+                    }
                     return bundle;
                 }
             }
@@ -11325,6 +11552,19 @@ export class MessagesService {
             this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
             return;
         }
+        // fix2247 (HB-609 addendum 166): a message stanza
+        // carrying the definitive failure fields is a stanza
+        // stated failed — decrypting, committing and
+        // receipting it accepted a message its own node
+        // declared failed. It takes the structural verdict
+        // above, without a failure strike, exactly like a
+        // chat outside the known domains. The newsletter
+        // branch judges its own node (fix2248); definitive
+        // enc candidates drop at the pin below.
+        if (chatKind !== 'newsletter' && hasDefinitiveFailureFields(node)) {
+            this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
+            return;
+        }
         // A newsletter channel is not a 1:1 peer (HB-691): channel
         // posts do not arrive as signal ciphertext from a session the
         // channel never built with us, so decrypting under a ghost
@@ -11335,6 +11575,16 @@ export class MessagesService {
         // surface for channels is a separate coverage decision; this
         // pipeline has none.)
         if (chatKind === 'newsletter') {
+            // fix2248 (HB-691 addendum 1): a channel stanza
+            // carrying the definitive failure fields is a post
+            // stated failed — committing and announcing it put
+            // refused channel content in the store and on the
+            // bus. It takes the structural verdict a
+            // plaintext-less channel stanza takes below.
+            if (hasDefinitiveFailureFields(node)) {
+                this.busEmit('messages.decrypt-failure', { chatId, id, code: 'messages/unsupported-chat' });
+                return;
+            }
             // D-1703-A: a channel stanza carrying a <plaintext> child is
             // not signal ciphertext at all — the donor-recorded receive
             // shape carries the already-plain message proto there.
@@ -11377,7 +11627,13 @@ export class MessagesService {
                 catch {
                     continue;
                 }
-                if (tag === 'plaintext' && isBytesValue(content)) {
+                // fix2248: a plaintext candidate whose child
+                // node or content bytes carry the definitive
+                // failure fields drops, exactly like an
+                // unreadable child; a lawful sibling candidate
+                // may still carry the post. Unreadable content
+                // fields stay mere no-data, never a verdict.
+                if (tag === 'plaintext' && isBytesValue(content) && !hasDefinitiveFailureFields(child) && !hasReadableDefinitiveFailureFields(content)) {
                     plainBytesList.push(content);
                 }
             }
@@ -11783,13 +12039,28 @@ export class MessagesService {
                 tag,
                 content,
                 bytes: isBytesValue(content) && actualByteLength(content) > 0,
-                msmsgTyped: tag === 'enc' && attrString(snapshot, 'type') === 'msmsg'
+                msmsgTyped: tag === 'enc' && attrString(snapshot, 'type') === 'msmsg',
+                // fix2247 + fix2249: the pin snapshot rebuilds
+                // the child as {tag, attrs, content}, which
+                // would launder the live child's definitive
+                // failure fields — capture the judgement here,
+                // on the child node and on its content bytes,
+                // so the enc (fix2247) and msmsg (fix2249)
+                // candidate walks below can drop a candidate
+                // stated failed. Unreadable content fields
+                // stay mere no-data, never a verdict.
+                definitive: hasDefinitiveFailureFields(child) || hasReadableDefinitiveFailureFields(content)
             });
         }
-        const botPinned = pinned.find((entry) => entry.tag === 'msmsg' && entry.bytes) ??
-            pinned.find((entry) => entry.msmsgTyped && entry.bytes) ??
-            pinned.find((entry) => entry.tag === 'msmsg') ??
-            pinned.find((entry) => entry.msmsgTyped);
+        // fix2249 (HB-1038 addendum 20): a definitive msmsg
+        // candidate is no bot payload — opening it announced
+        // and receipted a payload its own child declared
+        // failed. It drops from every preference class; a
+        // lawful sibling candidate may still open.
+        const botPinned = pinned.find((entry) => entry.tag === 'msmsg' && entry.bytes && !entry.definitive) ??
+            pinned.find((entry) => entry.msmsgTyped && entry.bytes && !entry.definitive) ??
+            pinned.find((entry) => entry.tag === 'msmsg' && !entry.definitive) ??
+            pinned.find((entry) => entry.msmsgTyped && !entry.definitive);
         const botNode = botPinned?.node;
         // HB-1038 addendum 15 (fix1291): every
         // bytes-carrying msmsg candidate, in the pinned
@@ -11799,8 +12070,8 @@ export class MessagesService {
         // broken first msmsg no longer shadows a
         // genuine second one.
         const botCandidateNodes = [
-            ...pinned.filter((entry) => entry.tag === 'msmsg' && entry.bytes),
-            ...pinned.filter((entry) => entry.msmsgTyped && entry.bytes)
+            ...pinned.filter((entry) => entry.tag === 'msmsg' && entry.bytes && !entry.definitive),
+            ...pinned.filter((entry) => entry.msmsgTyped && entry.bytes && !entry.definitive)
         ].map((entry) => entry.node);
         // HB-1038 addendum 6: a second msmsg-typed enc is bot
         // payload, never the signal enc — selecting it routed
@@ -11810,7 +12081,11 @@ export class MessagesService {
         // enc candidate is kept in document order — the
         // decrypt dispatch below iterates them, so a broken
         // first enc no longer shadows a genuine second one.
-        const encCandidates = pinned.filter((entry) => entry !== botPinned && !entry.msmsgTyped && entry.tag === 'enc' && entry.bytes);
+        // fix2247: a definitive enc candidate drops from the
+        // decrypt walk the same way — a lawful sibling enc may
+        // still carry the message, and a stanza whose only enc
+        // stated failure reaches the no-enc verdict below.
+        const encCandidates = pinned.filter((entry) => entry !== botPinned && !entry.msmsgTyped && entry.tag === 'enc' && entry.bytes && !entry.definitive);
         const encPinned = encCandidates[0];
         const encNode = encPinned?.node;
         // HB-1064: the hidden decrypt-failure shape — a
@@ -16437,7 +16712,15 @@ export class MessagesService {
                             id: original.id,
                             timeoutMs: this.lockTimeoutMs
                         }));
-                    if (isBytesValue(retained) && actualByteLength(retained) === 32) {
+                    // fix2250 (HB-795 addendum 154): retained
+                    // secret bytes carrying the definitive
+                    // failure fields are a secret read its owner
+                    // stated failed — opening the edit with them
+                    // announced an update on a refused secret.
+                    // They answer unavailable, exactly like a
+                    // non-bytes answer, and the walk may still
+                    // find a lawful secret under another chat.
+                    if (isBytesValue(retained) && actualByteLength(retained) === 32 && !hasDefinitiveFailureFields(retained)) {
                         editSecret = retained;
                         break;
                     }
@@ -19269,6 +19552,20 @@ export class MessagesService {
             });
             return;
         }
+        // fix2251 (HB-614 addendum 32): a retry receipt node
+        // carrying the definitive failure fields is a request
+        // stated failed — answering it spent the re-send cap
+        // and framed a re-send on a refused request. It drops
+        // observably, exactly like a receipt naming an unknown
+        // id, before any cap charge or bundle injection.
+        if (hasDefinitiveFailureFields(node)) {
+            this.busEmit('messages.retry-not-found', {
+                chatId: peerChat,
+                messageId,
+                reason: 'not-in-store'
+            });
+            return;
+        }
         // A retry receipt from OURSELVES is dropped whole
         // (HB-684 addendum 3): the 1:1 branch had no self guard,
         // so a companion's retry receipt naming us was processed
@@ -20471,6 +20768,16 @@ export class MessagesService {
             // a valid second one and the stale session the
             // receipt proved was never reset.
             for (const registrationNode of nodeChildrenByTag(node, REGISTRATION_TAGS, 64, MAX_BUNDLE_CHILDREN_EXAMINED)) {
+                // fix2253 (HB-609 addendum 167): a registration
+                // candidate whose child node or content bytes
+                // carry the definitive failure fields is
+                // staleness evidence stated failed — reading it
+                // reset a healthy peer session before the
+                // re-send. The candidate drops; a lawful sibling
+                // may still prove staleness.
+                if (hasDefinitiveNodeOrContentFields(registrationNode)) {
+                    continue;
+                }
                 // HB-974 addendum 8: the bare registration takes
                 // the shared 1..16383 domain — a wider wire value
                 // read as positive evidence of staleness and
@@ -22792,6 +23099,17 @@ export class MessagesService {
      */
     async handleServerAck(node) {
         if (this.disposed || this.pinnedAttr(node, 'class') !== 'message') {
+            return;
+        }
+        // fix2252 (HB-1043 addendum 58): an ack whose node or
+        // error child carries the definitive failure fields is
+        // a verdict stated failed — surfacing it emitted
+        // send-rejected and dead-lettered on a refused ack,
+        // burning the one-time rejection verdict. It is
+        // ignored whole, exactly like an ack of a foreign
+        // class: no park, no retire, no clean-ack acceptance.
+        if (hasDefinitiveFailureFields(node) ||
+            nodeChildrenByTag(node, new Set(['error']), 64).some((child) => hasDefinitiveNodeOrContentFields(child))) {
             return;
         }
         const generation = this.generation;

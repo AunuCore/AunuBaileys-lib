@@ -96,6 +96,37 @@ const hostRead = <T>(read: () => T): T => {
 	}
 }
 
+// fix2268 (HB-513 addendum 4): a record carrying a definitive
+// refusal field — acknowledged:false or a non-empty error —
+// is a failed read in record form, however lawful the payload
+// beside it looks; encoding it put declared-failed material
+// on the wire. Only those definitive fields judge, matching
+// the session ack predicate (error 0/[] stay no-data); a
+// throwing field getter takes the structured refusal above.
+const hasDefinitiveRefusalField = (value: object): boolean => {
+	const record = value as Record<string, unknown>
+	if (record['acknowledged'] === false) {
+		return true
+	}
+
+	const error = record['error']
+	if (error === undefined || error === null || error === false || error === '') {
+		return false
+	}
+
+	if (typeof error === 'object') {
+		return !(Array.isArray(error) && error.length === 0)
+	}
+
+	return error !== 0
+}
+
+const refuseDefinitiveRecord = (value: unknown, what: string): void => {
+	if (value !== null && typeof value === 'object' && hostRead(() => hasDefinitiveRefusalField(value))) {
+		throw new SessionError('bad-protobuf-value', `${what} carries a definitive refusal record`)
+	}
+}
+
 // ---- generic writer -------------------------------------------------------
 
 /** Largest single length-delimited field the writer emits — aligned with the session frame cap. */
@@ -796,6 +827,8 @@ export interface ClientPayloadData {
 }
 
 const encodeAppVersion = (av: AppVersionData): Uint8Array => {
+	// fix2268: nested records judge before any field is written.
+	refuseDefinitiveRecord(av, 'app version')
 	const primary = hostRead(() => av.primary)
 	const secondary = hostRead(() => av.secondary)
 	const tertiary = hostRead(() => av.tertiary)
@@ -842,6 +875,7 @@ const decodeAppVersion = (data: Uint8Array): AppVersionData => {
 }
 
 const encodeUserAgent = (ua: UserAgentData): Uint8Array => {
+	refuseDefinitiveRecord(ua, 'user agent')
 	// HB-1004 addendum 252: every field is read once into a
 	// local — the presence check and the encode used to read
 	// the same getter twice, so a flipping accessor could
@@ -960,6 +994,7 @@ const decodeUserAgent = (data: Uint8Array): UserAgentData => {
 }
 
 const encodeHistorySyncConfig = (config: HistorySyncConfigData): Uint8Array => {
+	refuseDefinitiveRecord(config, 'history sync config')
 	const storageQuotaMb = hostRead(() => config.storageQuotaMb)
 	const inlineInitialPayloadInE2EeMsg = hostRead(() => config.inlineInitialPayloadInE2EeMsg)
 	const supportCallLogHistory = hostRead(() => config.supportCallLogHistory)
@@ -1055,6 +1090,7 @@ const decodeHistorySyncConfig = (data: Uint8Array): HistorySyncConfigData => {
 }
 
 const encodeDeviceProps = (props: DevicePropsData): Uint8Array => {
+	refuseDefinitiveRecord(props, 'device props')
 	const os = hostRead(() => props.os)
 	const version = hostRead(() => props.version)
 	const platformType = hostRead(() => props.platformType)
@@ -1140,6 +1176,7 @@ const DEVICE_PAIRING_FIELD_LENGTHS = {
 } as const
 
 const encodeDevicePairingRegistration = (registration: DevicePairingRegistrationData): Uint8Array => {
+	refuseDefinitiveRecord(registration, 'device pairing registration')
 	const eRegid = hostRead(() => registration.eRegid)
 	const eKeytype = hostRead(() => registration.eKeytype)
 	const eIdent = hostRead(() => registration.eIdent)
@@ -1158,6 +1195,7 @@ const encodeDevicePairingRegistration = (registration: DevicePairingRegistration
 		['buildHash', buildHash]
 	] as const) {
 		const expected = DEVICE_PAIRING_FIELD_LENGTHS[label]
+		refuseDefinitiveRecord(value, `device pairing registration field ${label}`)
 		if (!isByteArray(value) || intrinsicByteLength(value) !== expected) {
 			throw new SessionError('bad-protobuf-value', `device pairing registration field ${label} must be exactly ${expected} bytes`)
 		}
@@ -1235,6 +1273,10 @@ export const encodeClientPayload = (payload: ClientPayloadData): Uint8Array => {
 	// Nested payloads snapshot the same way in their own
 	// encoders, so a revoked webInfo/userAgent object takes
 	// the structured refusal too.
+	// fix2268: the payload record and its nested records
+	// (userAgent/appVersion/webInfo/devicePairingData, judged
+	// in their encoders) refuse before any field is written.
+	refuseDefinitiveRecord(payload, 'client payload')
 	const username = hostRead(() => payload.username)
 	const passive = hostRead(() => payload.passive)
 	const userAgent = hostRead(() => payload.userAgent)
@@ -1260,6 +1302,7 @@ export const encodeClientPayload = (payload: ClientPayloadData): Uint8Array => {
 	}
 
 	if (webInfo) {
+		refuseDefinitiveRecord(webInfo, 'web info')
 		const webSubPlatform = hostRead(() => webInfo.webSubPlatform)
 		const webWriter = new ProtoWriter()
 		if (webSubPlatform !== undefined) {

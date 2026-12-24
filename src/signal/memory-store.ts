@@ -107,17 +107,23 @@ const isByteArray = (value: unknown): value is Uint8Array => {
 // lawful material. It is mirrored here because the provider
 // imports this store, not the other way round; the empty-error
 // domain matches exactly. A throwing field getter proves
-// nothing and is guarded.
+// nothing and is guarded. fix2270-fix2273 (HB-775 addendum
+// 37 / HB-625 addenda 31-33): the errors spelling and
+// callable carriers join the judgement, mirroring the
+// provider, so a hook or nested arm declared failed is
+// refused at this boundary too.
 const hasDefinitiveRefusalFields = (value: unknown): boolean => {
-	if (typeof value !== 'object' || value === null) {
+	if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
 		return false
 	}
 	try {
-		const record = value as { acknowledged?: unknown; error?: unknown }
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
 		const error = record.error
+		const errors = record.errors
 		return (
 			record.acknowledged === false ||
-			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0))
+			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+			(errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0))
 		)
 	} catch {
 		return false
@@ -179,6 +185,16 @@ const hostRead = <T>(read: () => T): T => {
 const reqBytes = (value: unknown, what: string, exactLength?: number, maxLength?: number): Uint8Array => {
 	if (!isByteArray(value)) {
 		throw new SignalError('invalid-record', `${what} must be a byte array`, { what })
+	}
+
+	// fix2271 (HB-625 addendum 31) / fix2272 (addendum 32) /
+	// fix2273 (addendum 33): lawful key bytes carrying a
+	// definitive field are material declared failed, not a
+	// record to store — judged here so every byte field of
+	// every save (identity, pre-key, signed pre-key,
+	// message secret, sender-key state) takes the verdict.
+	if (hasDefinitiveRefusalFields(value)) {
+		throw new SignalError('invalid-record', `${what} carries a definitive refusal`, { what })
 	}
 
 	// HB-1004 addendum 66: measure the view intrinsically — a
@@ -439,7 +455,10 @@ const EVICTED_RANGE_SAVE_KEYS: ReadonlySet<string> = new Set(['from', 'through']
 
 /** HB-627 addenda 19/20: validate and copy one evicted-ranges list at a save boundary. */
 const copyEvictedRanges = (raw: unknown, what: string, maxThrough: number): EvictedIterationRange[] => {
-	if (!isArrayValue(raw)) {
+	// fix2273 (HB-625 addendum 33): a lawful ranges array
+	// carrying a definitive field is a list declared
+	// failed, not an eviction record to store.
+	if (!isArrayValue(raw) || hasDefinitiveRefusalFields(raw)) {
 		throw new SignalError('invalid-record', `${what} must be an array of evicted ranges`)
 	}
 
@@ -499,7 +518,10 @@ const copySenderKeyState = (state: SenderKeyState): SenderKeyState => {
 	const skippedEvictedThrough: unknown = hostRead(() => state.skippedEvictedThrough)
 	const skippedEvictedRangesRaw: unknown = hostRead(() => state.skippedEvictedRanges)
 	const skippedRaw: unknown = hostRead(() => state.skippedMessageKeys)
-	if (!isArrayValue(skippedRaw)) {
+	// fix2273 (HB-625 addendum 33): a lawful skipped list
+	// carrying a definitive field is a list declared
+	// failed, not retained message keys to store.
+	if (!isArrayValue(skippedRaw) || hasDefinitiveRefusalFields(skippedRaw)) {
 		throw new SignalError('invalid-record', 'a sender-key state needs a skippedMessageKeys array')
 	}
 	// HB-982 addendum 12: the cap binds BEFORE the snapshot spread
@@ -857,6 +879,12 @@ export class InMemorySignalStore implements SignalStore {
 			throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict must be a function', {
 				received: typeof onEvict
 			})
+		}
+		// fix2270 (HB-775 addendum 37): a lawful hook carrying
+		// a definitive field is a hook the host declared
+		// failed, not one to bind.
+		if (onEvict !== undefined && hasDefinitiveRefusalFields(onEvict)) {
+			throw new ConfigError('invalid-eviction-hook', 'InMemorySignalStore onEvict carries a definitive refusal')
 		}
 
 		// HB-775 addendum 17 (fix1817): bind the hook to the
@@ -1614,7 +1642,10 @@ export class InMemorySignalStore implements SignalStore {
 			return holder === `${name}.${deviceId}`
 		}
 		const validateList = (raw: unknown, what: string, accounts = false): string[] => {
-			if (!isArrayValue(raw)) {
+			// fix2273 (HB-625 addendum 33): a lawful holders
+			// list carrying a definitive field is a list
+			// declared failed, not a departure baseline.
+			if (!isArrayValue(raw) || hasDefinitiveRefusalFields(raw)) {
 				throw new SignalError('invalid-record', `${what} must be an array`)
 			}
 			const copied: string[] = []

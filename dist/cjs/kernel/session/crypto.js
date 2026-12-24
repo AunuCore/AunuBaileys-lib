@@ -9,6 +9,31 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.xeddsaSign = exports.xeddsaVerify = exports.counterIv = exports.hkdfSha256 = exports.sha256 = exports.aesGcmDecrypt = exports.aesGcmEncrypt = exports.ed25519Verify = exports.ed25519Sign = exports.x25519SharedSecret = exports.isBlacklistedCurvePoint = exports.isPubliclyDerivableX25519PrivateKey = exports.deriveX25519PublicKey = exports.generateEd25519KeyPair = exports.generateX25519KeyPair = void 0;
 const node_crypto_1 = require("node:crypto");
 const errors_js_1 = require("../errors.js");
+// fix2276 (HB-1004 addendum 398): the definitive-refusal
+// judgement the signal boundaries apply, mirrored for key
+// material — acknowledged === false, or a non-empty
+// error/errors field beside lawful bytes or a lawful pair
+// record, is material the caller declared failed. The
+// empty domain matches the signal predicate exactly (0,
+// '' and [] are not refusals), and a throwing field getter
+// proves nothing and is guarded; the shape guards below
+// still judge whatever material remains.
+const hasDefinitiveRefusalFields = (value) => {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    try {
+        const record = value;
+        const error = record.error;
+        const errors = record.errors;
+        return (record.acknowledged === false ||
+            (error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+            (errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0)));
+    }
+    catch {
+        return false;
+    }
+};
 // HB-1004 addendum 150: byte lengths at this boundary are
 // measured through the intrinsic TypedArray getter, never the
 // shadowable `length` property — a 5-byte view carrying an own
@@ -99,6 +124,11 @@ exports.generateEd25519KeyPair = generateEd25519KeyPair;
 // knowing the public half this derivation exists to compute.
 const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
 const deriveX25519PublicKey = (privateKey) => {
+    // fix2276 (HB-1004 addendum 398): lawful private bytes
+    // carrying a definitive field derive nothing.
+    if (hasDefinitiveRefusalFields(privateKey)) {
+        throw new errors_js_1.SessionError('bad-key-material', 'an X25519 private key carries a definitive refusal');
+    }
     if (intrinsicLength(privateKey) !== 32) {
         throw new errors_js_1.SessionError('bad-key-material', 'an X25519 private key must be 32 bytes to derive its public key');
     }
@@ -244,6 +274,11 @@ const copyKeyBytes = (bytes) => {
 };
 /** X25519 Diffie-Hellman: 32-byte shared secret. */
 const x25519SharedSecret = (own, peerPublic) => {
+    // fix2276 (HB-1004 addendum 398): lawful peer bytes
+    // carrying a definitive field agree on nothing.
+    if (hasDefinitiveRefusalFields(peerPublic)) {
+        throw new errors_js_1.SessionError('bad-peer-key', 'X25519 peer key carries a definitive refusal');
+    }
     const peerLength = intrinsicLength(peerPublic);
     if (peerLength !== 32) {
         throw new errors_js_1.SessionError('bad-peer-key', `X25519 peer key must be 32 bytes, got ${peerLength}`);
@@ -255,6 +290,11 @@ const x25519SharedSecret = (own, peerPublic) => {
     // halves must measure exactly 32 intrinsic bytes and
     // the public half must be the one the private half
     // derives.
+    // fix2276 (HB-1004 addendum 398): the own pair record
+    // and its key bytes take the same judgement.
+    if (hasDefinitiveRefusalFields(own)) {
+        throw new errors_js_1.SessionError('bad-key-material', 'the own X25519 key pair carries a definitive refusal');
+    }
     let ownPublic;
     let ownPrivate;
     try {
@@ -263,6 +303,9 @@ const x25519SharedSecret = (own, peerPublic) => {
     }
     catch {
         throw new errors_js_1.SessionError('bad-key-material', 'the own X25519 key pair could not be read (an accessor threw)');
+    }
+    if (hasDefinitiveRefusalFields(ownPublic) || hasDefinitiveRefusalFields(ownPrivate)) {
+        throw new errors_js_1.SessionError('bad-key-material', 'the own X25519 key pair carries a definitive refusal');
     }
     if (ownPublic === undefined ||
         ownPrivate === undefined ||
@@ -322,9 +365,28 @@ const x25519SharedSecret = (own, peerPublic) => {
 exports.x25519SharedSecret = x25519SharedSecret;
 const ed25519Sign = (pair, data) => {
     try {
-        return (0, node_crypto_1.sign)(null, data, privateKeyObject('Ed25519', pair));
+        // fix2276 (HB-1004 addendum 398): a lawful pair
+        // record, its key bytes, or the data bytes carrying
+        // a definitive field sign nothing. The fields are
+        // read once so the judged halves are the signed
+        // halves.
+        const publicKey = pair?.publicKey;
+        const privateKey = pair?.privateKey;
+        if (hasDefinitiveRefusalFields(pair) ||
+            hasDefinitiveRefusalFields(publicKey) ||
+            hasDefinitiveRefusalFields(privateKey) ||
+            hasDefinitiveRefusalFields(data)) {
+            throw new errors_js_1.SessionError('sign-failed', 'Ed25519 signing failed — the signing material carries a definitive refusal');
+        }
+        if (publicKey === undefined || privateKey === undefined) {
+            throw new errors_js_1.SessionError('sign-failed', 'Ed25519 signing failed — the signing key pair is malformed');
+        }
+        return (0, node_crypto_1.sign)(null, data, privateKeyObject('Ed25519', { publicKey, privateKey }));
     }
-    catch {
+    catch (error) {
+        if (error instanceof errors_js_1.SessionError) {
+            throw error;
+        }
         throw new errors_js_1.SessionError('sign-failed', 'Ed25519 signing failed — the signing key pair is malformed');
     }
 };

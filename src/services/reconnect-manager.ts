@@ -117,6 +117,53 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 }
 
+// fix2323 (HB-791 addendum 4): the same definitive fields
+// riding on otherwise lawful material — the connect factory,
+// the seven hook/port functions, the antiBan.codes array —
+// state that material failed, so it must never drive the
+// reconnect loop. This is the isDefinitiveRefusalRecord
+// field judgement above (acknowledged false, or a non-empty
+// error/errors; this file's legacy error: 0 / [] no-data
+// reading stays lawful) applied to callables and the codes
+// array. A throwing field getter proves nothing and is
+// guarded.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (
+			error !== undefined &&
+			error !== null &&
+			error !== false &&
+			error !== '' &&
+			error !== 0 &&
+			!(isArrayValue(error) && error.length === 0)
+		) {
+			return true
+		}
+
+		const errors = record.errors
+		return (
+			errors !== undefined &&
+			errors !== null &&
+			errors !== false &&
+			errors !== '' &&
+			errors !== 0 &&
+			!(isArrayValue(errors) && errors.length === 0)
+		)
+	} catch {
+		return false
+	}
+}
+
 const isKernelError = (value: unknown): value is KernelError => {
 	try {
 		return value instanceof KernelError
@@ -398,7 +445,9 @@ const sanitizeAntiBan = (value: ReconnectAntiBanOptions | false | undefined): An
 			rawCodesLength = -1
 		}
 
-		if (!isArrayValue(rawCodes) || rawCodesLength < 0 || rawCodesLength > 32 * 64) {
+		// fix2323: a codes array carrying a definitive failure
+		// field is a policy stated failed.
+		if (!isArrayValue(rawCodes) || hasDefinitiveFields(rawCodes) || rawCodesLength < 0 || rawCodesLength > 32 * 64) {
 			fail('reconnect-invalid-options', 'antiBan.codes must be a non-empty array of integer close codes when present')
 		}
 
@@ -683,7 +732,10 @@ class ReconnectManagerImpl implements ReconnectManager {
 		const antiBanOption = hostRead(() => options.antiBan)
 		const onWaiting = hostRead(() => options.onWaiting)
 		const now = hostRead(() => options.now)
-		if (!isLiveFunction(connect)) {
+		// fix2323: a connect factory carrying a definitive
+		// failure field is a factory stated failed; the hook
+		// and port slots below take the same judgement.
+		if (!isLiveFunction(connect) || hasDefinitiveFields(connect)) {
 			fail('reconnect-invalid-options', 'createReconnectManager requires an options object with a connect function')
 		}
 
@@ -694,31 +746,31 @@ class ReconnectManagerImpl implements ReconnectManager {
 		// isLoggedOutClose never true, so a logged-out session
 		// reconnected until the budget ran out). Same refusal as
 		// the ports below.
-		if (onSocket !== undefined && !isLiveFunction(onSocket)) {
+		if (onSocket !== undefined && (!isLiveFunction(onSocket) || hasDefinitiveFields(onSocket))) {
 			fail('reconnect-invalid-options', 'onSocket must be a function when present', { onSocket: typeof onSocket })
 		}
 
-		if (versionProvider !== undefined && !isLiveFunction(versionProvider)) {
+		if (versionProvider !== undefined && (!isLiveFunction(versionProvider) || hasDefinitiveFields(versionProvider))) {
 			fail('reconnect-invalid-options', 'versionProvider must be a function when present', { versionProvider: typeof versionProvider })
 		}
 
-		if (onGiveUp !== undefined && !isLiveFunction(onGiveUp)) {
+		if (onGiveUp !== undefined && (!isLiveFunction(onGiveUp) || hasDefinitiveFields(onGiveUp))) {
 			fail('reconnect-invalid-options', 'onGiveUp must be a function when present', { onGiveUp: typeof onGiveUp })
 		}
 
-		if (isLoggedOutClose !== undefined && !isLiveFunction(isLoggedOutClose)) {
+		if (isLoggedOutClose !== undefined && (!isLiveFunction(isLoggedOutClose) || hasDefinitiveFields(isLoggedOutClose))) {
 			fail('reconnect-invalid-options', 'isLoggedOutClose must be a function when present', { isLoggedOutClose: typeof isLoggedOutClose })
 		}
 
-		if (sleep !== undefined && !isLiveFunction(sleep)) {
+		if (sleep !== undefined && (!isLiveFunction(sleep) || hasDefinitiveFields(sleep))) {
 			fail('reconnect-invalid-options', 'sleep must be a function when present', { sleep: typeof sleep })
 		}
 
-		if (now !== undefined && !isLiveFunction(now)) {
+		if (now !== undefined && (!isLiveFunction(now) || hasDefinitiveFields(now))) {
 			fail('reconnect-invalid-options', 'now must be a function when present', { now: typeof now })
 		}
 
-		if (onWaiting !== undefined && !isLiveFunction(onWaiting)) {
+		if (onWaiting !== undefined && (!isLiveFunction(onWaiting) || hasDefinitiveFields(onWaiting))) {
 			fail('reconnect-invalid-options', 'onWaiting must be a function when present', { onWaiting: typeof onWaiting })
 		}
 

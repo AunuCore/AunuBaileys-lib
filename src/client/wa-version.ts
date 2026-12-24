@@ -151,7 +151,10 @@ const isByteArray = (value: unknown): value is Uint8Array => {
 // to the version fetch answers). A throwing accessor
 // proves nothing lawful either, so it refuses too.
 const hasDefinitiveRefusalFields = (value: unknown): boolean => {
-	if (value === null || typeof value !== 'object') {
+	// fix2267 (HB-872 addendum 7): a fetchLatest function can
+	// carry the definitive fields too — functions judge like
+	// records, not as lawful ports by typeof alone.
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
 		return false
 	}
 
@@ -1026,6 +1029,17 @@ export const createConnectVersionResolver = (options: ConnectVersionResolverOpti
 	}
 	if (fetchLatestOption !== undefined && !isLivePortFunction(fetchLatestOption)) {
 		throw new SessionError('bad-version-options', 'connect version resolver fetchLatest must be a function when present')
+	}
+
+	// fix2267: a lawful storage/fetchLatest port beside a
+	// definitive refusal field is a foundation declared
+	// failed — it refuses like the error-only storage.
+	if (fetchLatestOption !== undefined && hasDefinitiveRefusalFields(fetchLatestOption)) {
+		throw new SessionError('bad-version-options', 'connect version resolver fetchLatest carries a definitive refusal record')
+	}
+
+	if (storageOption !== undefined && hasDefinitiveRefusalFields(storageOption)) {
+		throw new SessionError('bad-version-options', 'connect version resolver storage carries a definitive refusal record')
 	}
 
 	if (storageOption !== undefined) {

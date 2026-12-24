@@ -742,6 +742,15 @@ export const makeStatusStore = (options?: { maxEntries?: number }): StatusStore 
 				throw new KernelError('service/invalid-request', 'a status entry needs a content object', {})
 			}
 
+			// fix2298 (HB-818 addendum 3): the direct-entry
+			// content judges like the extractor's (fix2194) —
+			// lawful content beside a definitive field, and
+			// error-only content, refuse instead of saving
+			// with the refusal field copied into the store.
+			if (isDefinitiveRefusalRecord(content)) {
+				throw new KernelError('service/invalid-request', 'a status entry content carried a definitive refusal record', {})
+			}
+
 			const copiedDirectContent = copyContentValue(content)
 			if (
 				typeof copiedDirectContent !== 'object' ||

@@ -129,6 +129,32 @@ export interface OutboundAddressDecision {
 	held?: boolean
 }
 
+// fix2274 (HB-1018 addendum 129): the definitive-refusal
+// judgement the signal boundaries apply, mirrored for the
+// outbound input record — acknowledged === false, or a
+// non-empty error/errors field beside lawful fields, is an
+// input the caller declared failed. The empty domain
+// matches the signal predicate exactly (0, '' and [] are
+// not refusals), and a throwing field getter proves
+// nothing and is guarded.
+const hasDefinitiveRefusalFields = (value: unknown): boolean => {
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		const error = record.error
+		const errors = record.errors
+		return (
+			record.acknowledged === false ||
+			(error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(Array.isArray(error) && error.length === 0)) ||
+			(errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '' && !(Array.isArray(errors) && errors.length === 0))
+		)
+	} catch {
+		return false
+	}
+}
+
 /**
  * Decide the wire address for an outbound content kind. When a PN-only
  * kind targets a LID and the PN form is known, the PN form wins. When it
@@ -161,6 +187,12 @@ export const resolveOutboundAddress = (input: OutboundAddressInput): OutboundAdd
 			'identity/invalid-outbound-input',
 			'outbound address input could not be read (an accessor threw)'
 		)
+	}
+	// fix2274 (HB-1018 addendum 129): a lawful input carrying
+	// a definitive field is an input declared failed, not an
+	// addressing decision to act on.
+	if (hasDefinitiveRefusalFields(input)) {
+		throw new KernelError('identity/invalid-outbound-input', 'outbound address input carries a definitive refusal')
 	}
 	// HB-1018 addendum 8: whitespace is not an address, a kind, or an
 	// alternate — a whitespace-only address resolved to itself, an

@@ -45,9 +45,13 @@ test('fix1391: a revoked keep-in-chat setKept takes the no-port verdict', async 
 	assert.equal(await codeOf(() => keep.keepMessage(KEY)), 'service/keep-in-chat-no-port')
 })
 
-test('fix1391: a revoked audio processor takes the no-processor verdict', async () => {
+test('fix1391: a revoked audio processor takes the processor-failed verdict', async () => {
+	// Amended batch 3.1.6 (fix2313): a revoked processor is unreadable
+	// definitive material in the relay domain (getter throws = refusal), so
+	// it takes the same verdict as an error-only processor instead of the
+	// absent-processor verdict.
 	const normalizer = new AudioNormalizer(revokedFunction())
-	assert.equal(await codeOf(() => normalizer.normalizeAudio(AUDIO)), 'service/audio-normalize-no-processor')
+	assert.equal(await codeOf(() => normalizer.normalizeAudio(AUDIO)), 'service/audio-normalize-processor-failed')
 })
 
 test('fix1391 control: live ports still work', async () => {

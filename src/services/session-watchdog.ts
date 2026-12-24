@@ -142,6 +142,52 @@ const isRefusedAck = (ack: unknown): boolean => {
 	}
 }
 
+// fix2324 (HB-795 addendum 156): the same definitive fields
+// riding on otherwise lawful material — the bus object, its
+// emit function, the isConnected/isHealthy/now probes —
+// state that material failed, so the watchdog must never
+// report over it. This is the isDefinitiveRefusalRecord
+// field judgement above (acknowledged false, or a non-empty
+// error/errors; this file's legacy error: 0 / [] no-data
+// reading stays lawful) applied to the bus and callables. A
+// throwing field getter proves nothing and is guarded.
+const hasDefinitiveFields = (value: unknown): boolean => {
+	if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+		return false
+	}
+
+	try {
+		const record = value as { acknowledged?: unknown; error?: unknown; errors?: unknown }
+		if (record.acknowledged === false) {
+			return true
+		}
+
+		const error = record.error
+		if (
+			error !== undefined &&
+			error !== null &&
+			error !== false &&
+			error !== '' &&
+			error !== 0 &&
+			!(isArrayValue(error) && error.length === 0)
+		) {
+			return true
+		}
+
+		const errors = record.errors
+		return (
+			errors !== undefined &&
+			errors !== null &&
+			errors !== false &&
+			errors !== '' &&
+			errors !== 0 &&
+			!(isArrayValue(errors) && errors.length === 0)
+		)
+	} catch {
+		return false
+	}
+}
+
 const isKernelErrorValue = (value: unknown): value is KernelError => {
 	try {
 		return value instanceof KernelError
@@ -497,7 +543,9 @@ export class SessionWatchdogService implements DomainService {
 		const emit = hostRead(() =>
 			typeof bus === 'object' && bus !== null && !isArrayValue(bus) ? (bus as TypedBus<ServiceEventMap>).emit : undefined
 		)
-		if (!isLiveFunction(emit)) {
+		// fix2324: a bus or emit function carrying a definitive
+		// failure field is a bus stated failed.
+		if (!isLiveFunction(emit) || hasDefinitiveFields(bus) || hasDefinitiveFields(emit)) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService requires a bus with an emit function', {})
 		}
 
@@ -523,19 +571,19 @@ export class SessionWatchdogService implements DomainService {
 		// default — a host that wired isConnected to a config
 		// string got deaf reports on no evidence. Only an absent
 		// probe defaults.
-		if (isConnected !== undefined && !isLiveFunction(isConnected)) {
+		if (isConnected !== undefined && (!isLiveFunction(isConnected) || hasDefinitiveFields(isConnected))) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService isConnected must be a function when supplied', {
 				received: typeof isConnected
 			})
 		}
 
-		if (isHealthy !== undefined && !isLiveFunction(isHealthy)) {
+		if (isHealthy !== undefined && (!isLiveFunction(isHealthy) || hasDefinitiveFields(isHealthy))) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService isHealthy must be a function when supplied', {
 				received: typeof isHealthy
 			})
 		}
 
-		if (now !== undefined && !isLiveFunction(now)) {
+		if (now !== undefined && (!isLiveFunction(now) || hasDefinitiveFields(now))) {
 			throw new KernelError('service/invalid-request', 'SessionWatchdogService now must be a function when supplied', {
 				received: typeof now
 			})

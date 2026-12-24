@@ -118,9 +118,13 @@ const isRecordValue = (value: unknown): value is Record<string, unknown> => {
 // ack judgement above to stored entries, issuance nodes and
 // the favorites list). Only the definitive fields are
 // judged; a throwing field getter proves nothing and is
-// guarded, never a raw throw.
+// guarded, never a raw throw. fix2278/fix2280/fix2282/
+// fix2284 (batch 3.1.6) extend the same judgement to
+// constructor material, wallpaper key bytes and the
+// encoded index; a callable slot carrying the field is
+// judged like any other material.
 const hasDefinitiveRefusalField = (value: unknown): boolean => {
-	if (typeof value !== 'object' || value === null) {
+	if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
 		return false
 	}
 
@@ -465,6 +469,15 @@ const copyChatThemeWallpaper = (record: Record<string, unknown>): ChatThemeWallp
 			throw new KernelError('service/invalid-request', 'chat theme wallpaper could not be read', {})
 		}
 		if (value !== undefined) {
+			// fix2282 (HB-982 addendum 260): key/hash bytes
+			// carrying a definitive refusal field beside
+			// their lawful bytes were not issued — they take
+			// the builder's invalid-bytes verdict here,
+			// before the snapshot copies them.
+			if (hasDefinitiveRefusalField(value)) {
+				throw new KernelError('content/invalid-bytes', `chat theme wallpaper ${field} carried a definitive refusal field`, {})
+			}
+
 			// HB-1004 addendum 151: new Uint8Array(value) on
 			// a Proxy-wrapped view threw a raw TypeError out
 			// of the snapshot, outside the per-field guard.
@@ -575,6 +588,15 @@ export class ChatsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'ChatsService requires a session port', {})
 		}
 
+		// fix2278 (HB-975 addendum 99): constructor material
+		// carrying a definitive refusal field beside its
+		// lawful slots was never issued — the port, bus,
+		// patcher and each bound slot take the same refusal
+		// as an error-only record, before any binding.
+		if (hasDefinitiveRefusalField(port)) {
+			throw new KernelError('service/invalid-request', 'ChatsService port carried a definitive refusal field', {})
+		}
+
 		// HB-1004 addendum 158: the slot reads are pinned
 		// under a guard — a throwing emit/applyPatch
 		// getter used to escape construction raw.
@@ -592,6 +614,11 @@ export class ChatsService implements DomainService {
 
 			if (typeof emitSlot !== 'function' || !isLiveCallable(emitSlot)) {
 				throw new KernelError('service/invalid-request', 'ChatsService bus must be an event bus with an emit() method', {})
+			}
+
+			// fix2278: the bus and its emit slot, as the port.
+			if (hasDefinitiveRefusalField(bus) || hasDefinitiveRefusalField(emitSlot)) {
+				throw new KernelError('service/invalid-request', 'ChatsService bus carried a definitive refusal field', {})
 			}
 
 			// HB-775 addendum 33 (fix1971): a bind that throws
@@ -619,6 +646,11 @@ export class ChatsService implements DomainService {
 
 			if (typeof applyPatchSlot !== 'function' || !isLiveCallable(applyPatchSlot)) {
 				throw new KernelError('service/invalid-request', 'ChatsService patcher must be an app-state patcher with an applyPatch() method', {})
+			}
+
+			// fix2278: the patcher and its applyPatch slot.
+			if (hasDefinitiveRefusalField(patcher) || hasDefinitiveRefusalField(applyPatchSlot)) {
+				throw new KernelError('service/invalid-request', 'ChatsService patcher carried a definitive refusal field', {})
 			}
 
 			try {
@@ -650,6 +682,11 @@ export class ChatsService implements DomainService {
 			if (purgeSlot !== undefined) {
 				if (typeof purgeSlot !== 'function' || !isLiveCallable(purgeSlot)) {
 					throw new KernelError('service/invalid-request', 'ChatsService hooks.purgeChatSecrets must be a function', {})
+				}
+
+				// fix2278: the purge hook slot itself.
+				if (hasDefinitiveRefusalField(purgeSlot)) {
+					throw new KernelError('service/invalid-request', 'ChatsService hooks.purgeChatSecrets carried a definitive refusal field', {})
 				}
 				// HB-775 addendum 34 (fix1972): a bind that throws
 				// escaped construction raw, like the applyPatch
@@ -1472,6 +1509,14 @@ export class ChatsService implements DomainService {
 			throw new KernelError('service/invalid-request', 'encodeIndex requires an array of strings', {})
 		}
 
+		// fix2284 (HB-1004 addendum 399): an index array
+		// carrying a definitive refusal field beside lawful
+		// entries states the index was not issued — it
+		// encodes nothing.
+		if (hasDefinitiveRefusalField(index)) {
+			throw new KernelError('service/invalid-request', 'encodeIndex index carried a definitive refusal field', {})
+		}
+
 		const snapshot: string[] = []
 		try {
 			let examined = 0
@@ -2095,6 +2140,16 @@ export class TcTokenManager {
 			throw new KernelError('service/invalid-request', 'TcTokenManager requires a store with get and set functions', {})
 		}
 
+		// fix2280 (HB-1069 addendum 30): deps material
+		// carrying a definitive refusal field beside its
+		// lawful slots was never issued — the store, its
+		// get/set slots, and the query/now/resolver slots
+		// below take the same refusal as an error-only
+		// store, before any binding.
+		if (hasDefinitiveRefusalField(store) || hasDefinitiveRefusalField(getSlot) || hasDefinitiveRefusalField(setSlot)) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager store carried a definitive refusal field', {})
+		}
+
 		try {
 			this.storeGet = (getSlot as TcTokenStorePort['get']).bind(store)
 			this.storeSet = (setSlot as TcTokenStorePort['set']).bind(store)
@@ -2116,6 +2171,17 @@ export class TcTokenManager {
 
 		if (resolveIssuanceJid !== undefined && (typeof resolveIssuanceJid !== 'function' || !isLiveCallable(resolveIssuanceJid))) {
 			throw new KernelError('service/invalid-request', 'TcTokenManager resolveIssuanceJid must be a function when supplied', {})
+		}
+
+		// fix2280: the query, now and resolver slots, as the
+		// store above.
+		if (
+			hasDefinitiveRefusalField(query) ||
+			hasDefinitiveRefusalField(now) ||
+			hasDefinitiveRefusalField(resolveStorageJid) ||
+			hasDefinitiveRefusalField(resolveIssuanceJid)
+		) {
+			throw new KernelError('service/invalid-request', 'TcTokenManager deps carried a definitive refusal field', {})
 		}
 
 		if (issueToLid !== undefined && typeof issueToLid !== 'boolean') {

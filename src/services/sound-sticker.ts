@@ -254,6 +254,15 @@ export const computeSoundSha256 = (audioBytes: Uint8Array): string => {
 		return invalid('computeSoundSha256 requires the audio bytes as a Uint8Array')
 	}
 
+	// fix2288 (HB-957 addendum 19): audio bytes carrying a
+	// definitive refusal field state their own failure — no
+	// hash is minted from material declared failed, the
+	// same invalid-request verdict an error-only input
+	// already earns.
+	if (hasDefinitiveRefusal(audioBytes)) {
+		return invalid('computeSoundSha256 input carried a definitive refusal')
+	}
+
 	return createHash('sha256').update(audioBytes).digest('hex')
 }
 
@@ -272,7 +281,10 @@ export const computeSoundSha256 = (audioBytes: Uint8Array): string => {
  * cannot be determined when a VP8X header is needed.
  */
 export const stampSoundSha256IntoWebP = (webp: Uint8Array, soundSha256Hex: string): Uint8Array => {
-	if (!isBytes(webp) || !isWebPBuffer(webp)) {
+	// fix2288 (HB-957 addendum 19): WebP bytes carrying a
+	// definitive refusal field take the audio judgement
+	// above — no stamp lands on material declared failed.
+	if (!isBytes(webp) || hasDefinitiveRefusal(webp) || !isWebPBuffer(webp)) {
 		return invalid('sound sticker EXIF can only be written into a WebP image')
 	}
 

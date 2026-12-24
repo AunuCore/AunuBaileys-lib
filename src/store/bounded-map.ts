@@ -15,6 +15,37 @@ import { settleThenable } from '../kernel/thenable.js'
 const echoRejectedValue = (value: unknown): string => sliceWellFormed(safeStringify(value), 512)
 const contextRejectedValue = (value: unknown): unknown => (typeof value === 'number' ? value : echoRejectedValue(value))
 
+// fix2246 (HB-974 addendum 89): a definitive record —
+// { acknowledged: false } or a non-empty error field —
+// riding on a lawful clock/hook function is that
+// function's own refusal, never a callable to bind. Empty
+// error spellings stay lawful; a throwing definitive-field
+// getter reads as the refusal (fail-closed).
+const isDefinitiveRefusalFunction = (value: unknown): boolean => {
+	if (typeof value !== 'function') {
+		return false
+	}
+
+	try {
+		const record = value as unknown as Record<string, unknown>
+		if (record['acknowledged'] === false) {
+			return true
+		}
+
+		const error = record['error']
+		let errorIsEmptyArray = false
+		try {
+			errorIsEmptyArray = Array.isArray(error) && error.length === 0
+		} catch {
+			errorIsEmptyArray = false
+		}
+
+		return error !== undefined && error !== null && error !== '' && error !== false && error !== 0 && !errorIsEmptyArray
+	} catch {
+		return true
+	}
+}
+
 export interface BoundedMapOptions<K, V> {
 	/** Maximum live entries; inserting beyond this evicts least-recently-used entries. */
 	maxEntries: number
@@ -234,13 +265,17 @@ export class BoundedMap<K, V> {
 				return false
 			}
 		}
-		if (now !== undefined && !isLiveFunction(now)) {
+		// fix2246 (HB-974 addendum 89): a definitive field on
+		// the clock/hook function refuses like a non-function,
+		// judged on the read function before the bind below
+		// would strip the field.
+		if (now !== undefined && (!isLiveFunction(now) || isDefinitiveRefusalFunction(now))) {
 			throw new ConfigError('invalid-clock', 'BoundedMap now must be a function returning milliseconds', {
 				received: typeof now
 			})
 		}
 
-		if (onEvict !== undefined && !isLiveFunction(onEvict)) {
+		if (onEvict !== undefined && (!isLiveFunction(onEvict) || isDefinitiveRefusalFunction(onEvict))) {
 			throw new ConfigError('invalid-eviction-hook', 'BoundedMap onEvict must be a function', {
 				received: typeof onEvict
 			})
