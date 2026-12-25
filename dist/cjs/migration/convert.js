@@ -203,17 +203,101 @@ const hasDefinitiveTargetAnswerFields = (value) => {
         return true;
     }
 };
-const isDefinitiveThenableAnswer = (value) => {
-    if (!hasDefinitiveTargetAnswerFields(value)) {
-        return false;
-    }
-    try {
-        return typeof value.then === 'function';
-    }
-    catch {
-        return true;
-    }
-};
+// fix2551 (HB-975 addendum 131): judging only the answer
+// carrier the target returns is not enough — a lawful
+// outer thenable fulfilling with a definitive thenable
+// had that inner carrier adopted sight unseen, and the
+// save it carried counted as landed beside the refusal
+// it declared. Adoption therefore judges every thenable
+// level before calling its then(): a definitive level
+// settles (so no rejection orphans) and reports the
+// refusal instead of its fulfilment, while a plain
+// definitive record is the resolved value itself and
+// keeps its downstream verdict. Cycle and depth bounds
+// mirror the kernel adoption this replaces at this slot.
+const MAX_JUDGED_ADOPTION_DEPTH = 64;
+const adoptJudgedAnswer = (answer) => new Promise((resolve, reject) => {
+    const step = (value, seen, depth) => {
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+            resolve({ definitive: false, value: value });
+            return;
+        }
+        if (seen.has(value)) {
+            reject(new TypeError('thenable adoption cycle detected'));
+            return;
+        }
+        if (depth > MAX_JUDGED_ADOPTION_DEPTH) {
+            reject(new TypeError('thenable adoption chain exceeded the depth cap'));
+            return;
+        }
+        let then;
+        try {
+            then = value.then;
+        }
+        catch (error) {
+            // A definitive carrier whose then getter
+            // throws has still declared its refusal;
+            // a lawful one rejects as native
+            // assimilation would.
+            if (hasDefinitiveTargetAnswerFields(value)) {
+                resolve({ definitive: true });
+                return;
+            }
+            reject(error);
+            return;
+        }
+        if (typeof then !== 'function') {
+            resolve({ definitive: false, value: value });
+            return;
+        }
+        if (hasDefinitiveTargetAnswerFields(value)) {
+            let callbackFired = false;
+            try {
+                const returned = then.call(value, (fulfilled) => {
+                    if (!callbackFired) {
+                        callbackFired = true;
+                        (0, thenable_js_1.settleThenable)(fulfilled);
+                    }
+                }, () => {
+                    callbackFired = true;
+                });
+                (0, thenable_js_1.settleThenable)(returned);
+            }
+            catch {
+                // The definitive verdict stands however
+                // the refused carrier settles.
+            }
+            resolve({ definitive: true });
+            return;
+        }
+        seen.add(value);
+        let callbackFired = false;
+        let returned;
+        try {
+            returned = then.call(value, (fulfilled) => {
+                if (callbackFired) {
+                    return;
+                }
+                callbackFired = true;
+                step(fulfilled, seen, depth + 1);
+            }, (error) => {
+                if (callbackFired) {
+                    return;
+                }
+                callbackFired = true;
+                reject(error);
+            });
+        }
+        catch (error) {
+            if (!callbackFired) {
+                reject(error);
+                return;
+            }
+        }
+        (0, thenable_js_1.settleThenable)(returned);
+    };
+    step(answer, new Set(), 0);
+});
 const isKernelError = (error) => {
     try {
         return error instanceof errors_js_1.KernelError;
@@ -2925,13 +3009,15 @@ const applyMigrationInner = async (result, targets, preRead) => {
     // retired ids, tombstones) await host calls inside
     // their own async bodies, so they judge through this
     // same gate instead of a bare await.
+    // fix2551 (HB-975 addendum 131): the judgement runs at
+    // every thenable level of the answer, not only the
+    // carrier the target returns.
     const awaitTargetAnswer = async (slot, answer) => {
-        const adopted = (0, thenable_js_1.adoptThenable)(answer);
-        if (isDefinitiveThenableAnswer(answer)) {
-            void adopted.then(() => undefined, () => undefined);
+        const outcome = await adoptJudgedAnswer(answer);
+        if (outcome.definitive) {
             return nonEmptyTarget(`${slot} could not be read to prove it empty`);
         }
-        return adopted;
+        return outcome.value;
     };
     const probeTarget = async (slot, read) => {
         try {
@@ -3215,7 +3301,6 @@ const applyMigrationInner = async (result, targets, preRead) => {
         let refusedCarrier = false;
         try {
             const answer = invoke();
-            const adopted = (0, thenable_js_1.adoptThenable)(answer);
             // fix2483: a definitive save answer Promise is
             // the target declaring the write failed beside
             // its lawful settlement — the same apply-failed
@@ -3223,12 +3308,15 @@ const applyMigrationInner = async (result, targets, preRead) => {
             // the summary never counts it as landed. The
             // adopted settlement keeps handlers, so a late
             // rejection never orphans.
-            if (isDefinitiveThenableAnswer(answer)) {
+            // fix2551 (HB-975 addendum 131): the judgement
+            // runs at every thenable level of the answer,
+            // not only the carrier the target returns.
+            const outcome = await adoptJudgedAnswer(answer);
+            if (outcome.definitive) {
                 refusedCarrier = true;
-                void adopted.then(() => undefined, () => undefined);
             }
             else {
-                ack = await adopted;
+                ack = outcome.value;
             }
         }
         catch (error) {

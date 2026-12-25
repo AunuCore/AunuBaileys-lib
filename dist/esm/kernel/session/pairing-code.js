@@ -11,7 +11,7 @@
 import { randomBytes } from 'node:crypto';
 import { KernelError, safeErrorMessage, SessionError } from '../errors.js';
 import { hasLoneSurrogate, sliceWellFormed } from '../safe-render.js';
-import { adoptThenable } from '../thenable.js';
+import { adoptThenable, settleThenable } from '../thenable.js';
 import { sameCredentialsSnapshot, snapshotCredentials } from './creds.js';
 import { generateX25519KeyPair, x25519SharedSecret } from './crypto.js';
 const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array).prototype, 'byteLength')?.get;
@@ -133,6 +133,29 @@ const hasDefinitiveFields = (value) => {
     }
     catch {
         return false;
+    }
+};
+// fix2579-fix2581 (batch 3.1.9): a lawful answer inside a
+// Promise carrying a definitive refusal field on the
+// Promise object itself declared that call failed beside
+// its lawful settlement — every slot below judged the
+// settled value, never the carrier. Only a thenable
+// carrier judges here: a plain (non-thenable) answer is
+// the settled value itself and keeps its downstream
+// verdict, and a throwing then getter beside a definitive
+// field reads as the refusal. The judgement is captured
+// before adoption; the adopted settlement is swallowed
+// wherever the verdict leaves before it lands, so a late
+// rejection never orphans.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveFields(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
     }
 };
 const isByteArray = (value) => {
@@ -1542,7 +1565,18 @@ export class PairingCodeManager {
      * structured and the caller's rollback proceeds.
      */
     async queryBounded(node) {
-        const query = adoptThenable(this.port.query(node, this.timeoutMs));
+        // fix2579 (HB-1015 addendum 167): the settled node
+        // was judged, the Promise carrying it was not — a
+        // definitive carrier is the shapeless error-only
+        // answer's pairing-no-ref verdict, never a code
+        // bound to the ref inside it. A plain definitive
+        // node keeps its fix2170 node-error verdict below.
+        const answer = this.port.query(node, this.timeoutMs);
+        if (isDefinitiveThenableAnswer(answer)) {
+            settleThenable(answer);
+            throw new SessionError('pairing-no-ref', 'the companion-hello response carried no usable pairing reference');
+        }
+        const query = adoptThenable(answer);
         // The bound timer arms only for a query still pending
         // after the microtask drain a settling query needs:
         // a fast answer never spends a timer call (the
@@ -2298,7 +2332,17 @@ export class PairingCodeManager {
             // unhandled rejection (a process crash
             // under Node's default) instead of
             // reaching the flight's own catch below.
-            return adoptThenable(this.port.sendNode(finishNode)).then((ack) => {
+            // fix2581 (HB-676 addendum 288): the settled
+            // finish ack was judged, the Promise
+            // carrying it was not — a definitive carrier
+            // is the refused finish the error-only ack
+            // already was, recorded by the catch below.
+            const answer = this.port.sendNode(finishNode);
+            if (isDefinitiveThenableAnswer(answer)) {
+                settleThenable(answer);
+                throw new SessionError('pairing-finish-send-failed', 'the session port refused the companion finish node');
+            }
+            return adoptThenable(answer).then((ack) => {
                 // HB-676 addendum 170 (fix1848): a false/null
                 // ack refused the finish flight — record it
                 // like a throw instead of reporting a landed
@@ -2487,7 +2531,17 @@ export class PairingCodeManager {
         // that comparison into false equality, skipping the
         // repair and diverging the store permanently.
         const underlying = this.saveChain.then(async () => {
-            const ack = await adoptThenable(this.host.saveCreds(snapshotCredentials(snapshot)));
+            // fix2580 (HB-1015 addendum 168): the settled
+            // save ack was judged, the Promise carrying
+            // it was not — a definitive carrier is the
+            // refused save the error-only ack already
+            // was, on the same creds-save-failed path.
+            const answer = this.host.saveCreds(snapshotCredentials(snapshot));
+            if (isDefinitiveThenableAnswer(answer)) {
+                settleThenable(answer);
+                throw new SessionError('creds-save-failed', 'the credential store refused to save the credentials', { operation: 'saveCreds' });
+            }
+            const ack = await adoptThenable(answer);
             // HB-1015 addendum 49 (fix1849): a false/null ack
             // is the host store's definitive "not written"
             // verdict — it used to resolve the pairing code

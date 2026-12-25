@@ -102,6 +102,101 @@ const hasDefinitiveRefusalFields = (value) => {
         return false;
     }
 };
+// fix2550 (HB-872 addendum 15): judging only the answer
+// carrier the port returns is not enough — a lawful outer
+// thenable fulfilling with a definitive thenable had that
+// inner carrier adopted sight unseen, and the version it
+// carried was adopted and persisted beside the refusal it
+// declared. Adoption therefore judges every thenable
+// level before calling its then(): a definitive level
+// settles (so no rejection orphans) and reports the
+// refusal instead of its fulfilment, while a plain
+// definitive record is the resolved value itself and
+// keeps its downstream verdict. Cycle and depth bounds
+// mirror the kernel adoption this replaces at this slot.
+const MAX_JUDGED_ADOPTION_DEPTH = 64;
+const adoptJudgedAnswer = (answer) => new Promise((resolve, reject) => {
+    const step = (value, seen, depth) => {
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+            resolve({ definitive: false, value: value });
+            return;
+        }
+        if (seen.has(value)) {
+            reject(new TypeError('thenable adoption cycle detected'));
+            return;
+        }
+        if (depth > MAX_JUDGED_ADOPTION_DEPTH) {
+            reject(new TypeError('thenable adoption chain exceeded the depth cap'));
+            return;
+        }
+        let then;
+        try {
+            then = value.then;
+        }
+        catch (error) {
+            // A definitive carrier whose then getter
+            // throws has still declared its refusal;
+            // a lawful one rejects as native
+            // assimilation would.
+            if (hasDefinitiveRefusalFields(value)) {
+                resolve({ definitive: true });
+                return;
+            }
+            reject(error);
+            return;
+        }
+        if (typeof then !== 'function') {
+            resolve({ definitive: false, value: value });
+            return;
+        }
+        if (hasDefinitiveRefusalFields(value)) {
+            let callbackFired = false;
+            try {
+                const returned = then.call(value, (fulfilled) => {
+                    if (!callbackFired) {
+                        callbackFired = true;
+                        (0, thenable_js_1.settleThenable)(fulfilled);
+                    }
+                }, () => {
+                    callbackFired = true;
+                });
+                (0, thenable_js_1.settleThenable)(returned);
+            }
+            catch {
+                // The definitive verdict stands however
+                // the refused carrier settles.
+            }
+            resolve({ definitive: true });
+            return;
+        }
+        seen.add(value);
+        let callbackFired = false;
+        let returned;
+        try {
+            returned = then.call(value, (fulfilled) => {
+                if (callbackFired) {
+                    return;
+                }
+                callbackFired = true;
+                step(fulfilled, seen, depth + 1);
+            }, (error) => {
+                if (callbackFired) {
+                    return;
+                }
+                callbackFired = true;
+                reject(error);
+            });
+        }
+        catch (error) {
+            if (!callbackFired) {
+                reject(error);
+                return;
+            }
+        }
+        (0, thenable_js_1.settleThenable)(returned);
+    };
+    step(answer, new Set(), 0);
+});
 // A primitive or array ack is the same definitive refusal
 // false/null already were; only a void or plain-object ack
 // is lawful at the judged sites below.
@@ -756,25 +851,22 @@ class VersionStoreImpl {
         // error-only fetch answer takes; the read path reads
         // it as nothing stored and the write paths as a
         // failed best-effort write, exactly like a rejection.
-        // The adopted settlement keeps handlers, so a late
-        // rejection never orphans.
-        if (hasDefinitiveRefusalFields(pending)) {
-            let thenable = false;
-            try {
-                thenable = typeof pending.then === 'function';
-            }
-            catch {
-                thenable = true;
-            }
-            if (thenable) {
-                void (0, thenable_js_1.adoptThenable)(pending).then(() => undefined, () => undefined);
-                fail('version-invalid', 'a version store port answer carried a definitive refusal record');
-            }
-        }
+        // fix2550 (HB-872 addendum 15): the same judgement
+        // runs at every thenable level of the answer, not
+        // only the carrier the port returns — a definitive
+        // thenable nested as a fulfilment adopted and
+        // persisted beside its refusal. The judged adoption
+        // keeps handlers on every level, so a late rejection
+        // never orphans.
         let timer;
         try {
             return await Promise.race([
-                (0, thenable_js_1.adoptThenable)(pending).then((value) => ({ ok: true, value })),
+                adoptJudgedAnswer(pending).then((outcome) => {
+                    if (outcome.definitive) {
+                        return fail('version-invalid', 'a version store port answer carried a definitive refusal record');
+                    }
+                    return { ok: true, value: outcome.value };
+                }),
                 new Promise((resolve) => {
                     timer = setTimeout(() => resolve({ ok: false }), this.portTimeoutMs);
                 })

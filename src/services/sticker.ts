@@ -104,7 +104,23 @@ const awaitPortBounded = async <T>(start: () => Promise<T> | T, timeoutMs: numbe
 			}, timeoutMs)
 			let started: Promise<T>
 			try {
-				started = adoptThenable(start())
+				const answer = start()
+				// fix2542/fix2543: judge the answer carrier
+				// before adopting it — a definitive Promise
+				// resolves here as the error-only answer its
+				// slot already refuses (descriptor or ack),
+				// and its settlement is swallowed so a late
+				// rejection cannot orphan.
+				if (isDefinitiveThenableAnswer(answer)) {
+					void adoptThenable(answer).then(
+						() => undefined,
+						() => undefined
+					)
+					resolve({ error: 'the port answered a definitive refusal' } as unknown as T)
+					return
+				}
+
+				started = adoptThenable(answer)
 			} catch (error) {
 				reject(error)
 				return
@@ -166,6 +182,28 @@ const hasDefinitiveRefusal = (value: unknown): boolean => {
 }
 
 const isRefusedAck = (ack: unknown): boolean => ack !== undefined && (!isRecord(ack) || hasDefinitiveRefusal(ack))
+
+// fix2542/fix2543 (HB-957 addendum 29 / HB-676 addendum 282):
+// the answer carrier itself takes the definitive judgement
+// before adoption sheds its fields — a lawful
+// value inside a Promise/thenable carrying a definitive
+// refusal field is the port stating its own failure, so
+// the slot verdict below must not read the value as
+// success. A plain (non-thenable) definitive value keeps
+// the downstream judgement it already had; only the
+// carrier needs judging here. A throwing `then` getter
+// beside definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value: unknown): boolean => {
+	if (!hasDefinitiveRefusal(value)) {
+		return false
+	}
+
+	try {
+		return typeof (value as { then?: unknown }).then === 'function'
+	} catch {
+		return true
+	}
+}
 
 // HB-1004 addenda 217/234/236: the shape probes themselves
 // throw on a revoked proxy — a value that cannot answer its own

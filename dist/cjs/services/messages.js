@@ -3716,6 +3716,37 @@ const settleEmitResult = (result) => {
  * signal operation itself succeeded.
  */
 const adoptSignalMethod = (fn) => (...args) => (0, thenable_js_1.adoptThenable)(fn(...args));
+/**
+ * Judge a host answer itself before it is adopted or awaited
+ * (fix2555-fix2574 and fix2635-fix2641, batch 3.1.9):
+ * the settled value was
+ * judged at these slots, the Promise/thenable carrying it
+ * was not — a lawful plaintext, ack, record or key material
+ * inside a Promise carrying the definitive failure fields
+ * was acted on although the provider stated the operation
+ * failed. A definitive answer is settled first so its
+ * rejection cannot orphan, then replaced with the error-only
+ * record, so the slot's existing judgement produces exactly
+ * the verdict an error-only answer earns there. The empty
+ * spellings (error 0 or '', an empty errors list,
+ * acknowledged true) state nothing and stay lawful, which
+ * is the host-fields predicate's own domain.
+ */
+const judgeDefinitiveAnswer = (result) => {
+    if (!hasDefinitiveHostFields(result)) {
+        return result;
+    }
+    settleThenable(result, undefined, () => { });
+    return { acknowledged: false };
+};
+/**
+ * The judged twin of adoptSignalMethod for the signal slots
+ * whose answers fix2555-fix2574 and fix2635-fix2639
+ * judge: the raw result is
+ * judged before adoption, so a definitive Promise never
+ * reaches the slot's await as lawful material.
+ */
+const adoptJudgedSignalMethod = (fn) => (...args) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(fn(...args)));
 class MessagesService {
     name = 'messages';
     /**
@@ -5170,17 +5201,33 @@ class MessagesService {
         this.portOnNode = portOnNode.bind(port);
         this.portCredsFn = portCreds.bind(port);
         this.portSendNode = portSendNode.bind(port);
+        // fix2573: the tracked ack Promise itself is judged
+        // before adoption — a lawful ack inside a definitive
+        // Promise read as sent; the error-only sentinel takes
+        // the tracked arm's send-failed verdict instead.
         this.portSendNodeTracked =
             isLiveFunction(portSendNodeTracked)
-                ? (node) => (0, thenable_js_1.adoptThenable)(portSendNodeTracked.call(port, node))
+                ? (node) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(portSendNodeTracked.call(port, node)))
                 : undefined;
+        // fix2641: the bundle-fetch answer Promise itself is
+        // judged before adoption — a lawful iq node inside a
+        // definitive Promise parsed into a peer bundle; the
+        // error-only sentinel is no usable iq response, so
+        // the fetch fails as an error-only answer already did.
+        // This wrapper's only consumer is the bundle fetch.
         this.portQuery =
             isLiveFunction(portQuery)
-                ? (node, timeoutMs) => (0, thenable_js_1.adoptThenable)(portQuery.call(port, node, timeoutMs))
+                ? (node, timeoutMs) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(portQuery.call(port, node, timeoutMs)))
                 : undefined;
+        // fix2637: the key-share ack Promise itself is judged
+        // before adoption — a void ack inside a definitive
+        // Promise read as keys landed; the error-only sentinel
+        // is a non-void ack, so the share branch takes its
+        // commit-failed verdict instead. This wrapper's only
+        // consumer is that branch.
         this.portNoteAppStateSyncKeyShare =
             isLiveFunction(portNoteAppStateSyncKeyShare)
-                ? (keys, origin) => (0, thenable_js_1.adoptThenable)(portNoteAppStateSyncKeyShare.call(port, keys, origin))
+                ? (keys, origin) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(portNoteAppStateSyncKeyShare.call(port, keys, origin)))
                 : undefined;
         this.portNoteHistorySyncCommitted =
             isLiveFunction(portNoteHistorySyncCommitted)
@@ -5190,9 +5237,13 @@ class MessagesService {
             isLiveFunction(portOnAppStateKeyRequest)
                 ? (handler) => portOnAppStateKeyRequest.call(port, handler)
                 : undefined;
+        // fix2574: the token-node Promise itself is judged
+        // before adoption — a lawful node inside a definitive
+        // Promise attached; the error-only sentinel fails
+        // node validation, so the stanza departs tokenless.
         this.portBuildTcTokenNode =
             isLiveFunction(portBuildTcTokenNode)
-                ? (jid) => (0, thenable_js_1.adoptThenable)(portBuildTcTokenNode.call(port, jid))
+                ? (jid) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(portBuildTcTokenNode.call(port, jid)))
                 : undefined;
         this.portIssueTcTokenIfNeeded =
             isLiveFunction(portIssueTcTokenIfNeeded)
@@ -5223,29 +5274,51 @@ class MessagesService {
         });
         this.serviceBusEmit = boundBusEmit;
         this.signal = {
-            encryptForPeer: adoptSignalMethod(signalMethods.encryptForPeer.bind(signal)),
-            encryptForGroup: adoptSignalMethod(signalMethods.encryptForGroup.bind(signal)),
-            createGroupSession: adoptSignalMethod(signalMethods.createGroupSession.bind(signal)),
+            // fix2565-fix2568: the encrypt/create/rotate answer
+            // Promises are judged before adoption like the
+            // decrypt slots below — lawful ciphertext or session
+            // material inside a definitive Promise framed
+            // although the provider stated the operation failed.
+            encryptForPeer: adoptJudgedSignalMethod(signalMethods.encryptForPeer.bind(signal)),
+            encryptForGroup: adoptJudgedSignalMethod(signalMethods.encryptForGroup.bind(signal)),
+            createGroupSession: adoptJudgedSignalMethod(signalMethods.createGroupSession.bind(signal)),
             // HB-1044: a provider without the rotation surface
             // gets a fail-closed stand-in — encrypting under a
             // chain a departed member still holds would leak
             // the group silently, so the shrink-triggered
             // rotation refuses the send instead.
             rotateGroupSession: isLiveFunction(signalMethods.rotateGroupSession)
-                ? adoptSignalMethod(signalMethods.rotateGroupSession.bind(signal))
+                ? adoptJudgedSignalMethod(signalMethods.rotateGroupSession.bind(signal))
                 : async () => {
                     throw new errors_js_1.KernelError('messages/sender-key-rotation-unsupported', 'the signal provider cannot rotate the group sender key, so the group send is refused rather than encrypted under a chain a departed member still holds');
                 },
-            processPeerBundle: adoptSignalMethod(signalMethods.processPeerBundle.bind(signal)),
-            decryptFromPeer: adoptSignalMethod(signalMethods.decryptFromPeer.bind(signal)),
-            decryptFromGroup: adoptSignalMethod(signalMethods.decryptFromGroup.bind(signal)),
-            processGroupDistribution: adoptSignalMethod(signalMethods.processGroupDistribution.bind(signal)),
-            resetPeer: adoptSignalMethod(signalMethods.resetPeer.bind(signal)),
-            ownPreKeyBundle: adoptSignalMethod(signalMethods.ownPreKeyBundle.bind(signal)),
-            identityKeyPair: adoptSignalMethod(signalMethods.identityKeyPair.bind(signal)),
-            registrationId: adoptSignalMethod(signalMethods.registrationId.bind(signal)),
+            // fix2635: the bundle-injection ack Promise is
+            // judged before adoption — a void ack inside a
+            // definitive Promise read as a landed bundle; the
+            // error-only sentinel is a non-void ack, so the
+            // retry injection (and the send-path establishment
+            // ack, which judges the same way) refuses it.
+            processPeerBundle: adoptJudgedSignalMethod(signalMethods.processPeerBundle.bind(signal)),
+            // fix2555-fix2564: these seven slots judge the
+            // answer Promise itself before adoption (see
+            // judgeDefinitiveAnswer), as do the encrypt/create/
+            // rotate/holders slots fix2565-fix2572 judge and
+            // the bundle/session-info/secret slots
+            // fix2635/fix2636/fix2639 judge; the remaining
+            // signal slots keep plain adoption.
+            decryptFromPeer: adoptJudgedSignalMethod(signalMethods.decryptFromPeer.bind(signal)),
+            decryptFromGroup: adoptJudgedSignalMethod(signalMethods.decryptFromGroup.bind(signal)),
+            processGroupDistribution: adoptJudgedSignalMethod(signalMethods.processGroupDistribution.bind(signal)),
+            resetPeer: adoptJudgedSignalMethod(signalMethods.resetPeer.bind(signal)),
+            ownPreKeyBundle: adoptJudgedSignalMethod(signalMethods.ownPreKeyBundle.bind(signal)),
+            identityKeyPair: adoptJudgedSignalMethod(signalMethods.identityKeyPair.bind(signal)),
+            registrationId: adoptJudgedSignalMethod(signalMethods.registrationId.bind(signal)),
+            // fix2636: the session-info Promise is judged
+            // before adoption — lawful info inside a definitive
+            // Promise proved a stale session; the error-only
+            // sentinel is no evidence to every guarded consumer.
             peerSessionInfo: isLiveFunction(signalMethods.peerSessionInfo)
-                ? adoptSignalMethod(signalMethods.peerSessionInfo.bind(signal))
+                ? adoptJudgedSignalMethod(signalMethods.peerSessionInfo.bind(signal))
                 : async () => undefined,
             // HB-1044 addendum 1: a provider without the holder
             // surface gets no-op stand-ins — departure detection
@@ -5254,8 +5327,12 @@ class MessagesService {
             loadGroupSenderKeyHolders: isLiveFunction(signalMethods.loadGroupSenderKeyHolders)
                 ? adoptSignalMethod(signalMethods.loadGroupSenderKeyHolders.bind(signal))
                 : async () => undefined,
+            // fix2572: the holders-save ack Promise is judged
+            // before adoption — the error-only sentinel is a
+            // non-void ack, so persistHoldersSnapshot takes its
+            // store-failed verdict instead of reading persisted.
             saveGroupSenderKeyHolders: isLiveFunction(signalMethods.saveGroupSenderKeyHolders)
-                ? adoptSignalMethod(signalMethods.saveGroupSenderKeyHolders.bind(signal))
+                ? adoptJudgedSignalMethod(signalMethods.saveGroupSenderKeyHolders.bind(signal))
                 : async () => undefined,
             // HB-795 addendum 91: secret retention is best-effort
             // surface — a provider without it retains nothing,
@@ -5265,8 +5342,13 @@ class MessagesService {
             rememberMessageSecret: isLiveFunction(signalMethods.rememberMessageSecret)
                 ? adoptSignalMethod(signalMethods.rememberMessageSecret.bind(signal))
                 : async () => undefined,
+            // fix2639: the retained-secret Promise is judged
+            // before adoption — a lawful secret inside a
+            // definitive Promise opened the encrypted edit; the
+            // error-only sentinel is no secret to the edit walk,
+            // its only consumer.
             loadMessageSecret: isLiveFunction(signalMethods.loadMessageSecret)
-                ? adoptSignalMethod(signalMethods.loadMessageSecret.bind(signal))
+                ? adoptJudgedSignalMethod(signalMethods.loadMessageSecret.bind(signal))
                 : async () => undefined,
             forgetMessageSecret: isLiveFunction(signalMethods.forgetMessageSecret)
                 ? adoptSignalMethod(signalMethods.forgetMessageSecret.bind(signal))
@@ -5308,13 +5390,20 @@ class MessagesService {
                 : optBotMessageSecret.bind(options);
         this.viewOnceResend = optViewOnceResend === true;
         this.historySyncProcessor = optHistorySyncProcessor;
+        // fix2570/fix2571: the roster/participants answer
+        // Promises are judged before adoption — a lawful list
+        // inside a definitive Promise fanned out or expanded
+        // an audience although the host stated the read
+        // failed; the error-only sentinel degrades the roster
+        // and refuses the participants, as an error-only
+        // answer already did at those funnels.
         this.deviceRosterFn =
             isLiveFunction(optDeviceRoster)
-                ? (jid) => (0, thenable_js_1.adoptThenable)(optDeviceRoster.call(options, jid))
+                ? (jid) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(optDeviceRoster.call(options, jid)))
                 : undefined;
         this.groupParticipantsFn =
             isLiveFunction(optGroupParticipants)
-                ? (groupJid) => (0, thenable_js_1.adoptThenable)(optGroupParticipants.call(options, groupJid))
+                ? (groupJid) => (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(optGroupParticipants.call(options, groupJid)))
                 : undefined;
         this.historyHandleNotification =
             isLiveFunction(historyHandleNotification)
@@ -7267,7 +7356,13 @@ class MessagesService {
                 // dead letter. Await whatever it returns, thenable or
                 // not, so a failure enters retry/dead-letter exactly
                 // like a synchronous throw.
-                judgeAck(await (0, thenable_js_1.adoptThenable)(this.portSendNode(node)));
+                // fix2569: the untracked ack Promise itself is
+                // judged before adoption — a lawful ack inside a
+                // definitive Promise read as sent; the error-only
+                // sentinel takes judgeAck's send-failed verdict.
+                // Judged here, not at the bind: portSendNode also
+                // serves the receipt handoffs, a different slot.
+                judgeAck(await (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(this.portSendNode(node))));
             }
         };
         // The bound races the handoff against a timer only —
@@ -14229,8 +14324,13 @@ class MessagesService {
                 // ack bound. Expiry takes the same
                 // never-committed verdict as a processor
                 // throw.
+                // fix2560: the verdict Promise is judged
+                // before adoption — a true inside a
+                // definitive Promise is the refused
+                // verdict, exactly like the error-only
+                // answer, so no handled marker commits.
                 handled =
-                    (await this.withServiceTimeout((0, thenable_js_1.adoptThenable)(this.historyHandleNotification({ notification, fromMe: fromSelf })), () => new errors_js_1.KernelError('messages/history-processor-timeout', `the history processor did not settle within ${this.lockTimeoutMs}ms`, {
+                    (await this.withServiceTimeout((0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(this.historyHandleNotification({ notification, fromMe: fromSelf }))), () => new errors_js_1.KernelError('messages/history-processor-timeout', `the history processor did not settle within ${this.lockTimeoutMs}ms`, {
                         chatId: commitChatId,
                         id,
                         timeoutMs: this.lockTimeoutMs
@@ -16001,7 +16101,13 @@ class MessagesService {
         // structured lookup-timeout verdict, which every
         // caller already routes through its store-failure
         // degradation (not-committed, HB-703).
-        const stored = (await this.awaitStoreLookup(this.storeGetFn(chatId, id), () => new errors_js_1.KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
+        // fix2638: the lookup Promise is judged before
+        // adoption — a lawful record inside a definitive
+        // Promise re-sent on a retry receipt; the error-only
+        // sentinel is no record (and, on the fail-closed
+        // guard arm, the same lookup-failed verdict an
+        // error-only answer earns there).
+        const stored = (await this.awaitStoreLookup(judgeDefinitiveAnswer(this.storeGetFn(chatId, id)), () => new errors_js_1.KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
             chatId,
             id,
             timeoutMs: this.lockTimeoutMs
@@ -16210,7 +16316,12 @@ class MessagesService {
         // HB-1043 addendum 13: bounded like storeGet — the
         // committed-check funnel hangs the whole stanza
         // behind a never-settling inbound lookup.
-        const stored = (await this.awaitStoreLookup(this.storeGetInboundFn(chatId, id), () => new errors_js_1.KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
+        // fix2559: the lookup Promise is judged before
+        // adoption — a record inside a definitive Promise
+        // is no durable record, exactly like the error-only
+        // answer, so decryption is never skipped on a read
+        // the store stated failed.
+        const stored = (await this.awaitStoreLookup(judgeDefinitiveAnswer(this.storeGetInboundFn(chatId, id)), () => new errors_js_1.KernelError('messages/store-lookup-timeout', `the store lookup for ${id} did not settle within ${this.lockTimeoutMs}ms`, {
             chatId,
             id,
             timeoutMs: this.lockTimeoutMs
@@ -16237,7 +16348,11 @@ class MessagesService {
         // lands late is recognised by the redelivery's
         // committed-check, exactly like a slow commit
         // racing disposal.
-        const work = (0, thenable_js_1.adoptThenable)(this.storeUpsertFn(chatId, message));
+        // fix2558: the ack Promise is judged before
+        // adoption — a void ack inside a definitive Promise
+        // takes the commit-failed verdict below, exactly
+        // like the error-only ack.
+        const work = (0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(this.storeUpsertFn(chatId, message)));
         const timeoutVerdict = () => new errors_js_1.KernelError('messages/store-commit-timeout', `the store commit for ${message.id} did not settle within ${this.lockTimeoutMs}ms`, {
             chatId,
             id: message.id,
@@ -16919,7 +17034,12 @@ class MessagesService {
             // Expiry lands in the same catch as a throw:
             // no secret, the payload stays pending for
             // the redelivery.
-            const resolved = await this.withServiceTimeout((0, thenable_js_1.adoptThenable)(this.botMessageSecret({ chatId, id, sender })), () => new errors_js_1.KernelError('messages/bot-secret-timeout', `the bot message secret resolver did not settle within ${this.lockTimeoutMs}ms`, {
+            // fix2640: the resolver Promise itself is judged
+            // before adoption — a lawful secret inside a
+            // definitive Promise opened the payload; the
+            // error-only sentinel is no secret, so the payload
+            // answers unavailable as an error-only answer did.
+            const resolved = await this.withServiceTimeout((0, thenable_js_1.adoptThenable)(judgeDefinitiveAnswer(this.botMessageSecret({ chatId, id, sender }))), () => new errors_js_1.KernelError('messages/bot-secret-timeout', `the bot message secret resolver did not settle within ${this.lockTimeoutMs}ms`, {
                 chatId,
                 id,
                 timeoutMs: this.lockTimeoutMs

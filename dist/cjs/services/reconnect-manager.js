@@ -152,6 +152,29 @@ const hasDefinitiveFields = (value) => {
         return false;
     }
 };
+// fix2575-fix2578 (batch 3.1.9): a lawful answer inside a
+// Promise carrying a definitive refusal field on the
+// Promise object itself declared that call failed beside
+// its lawful settlement — every slot below judged the
+// settled value, never the carrier. Only a thenable
+// carrier judges here: a plain (non-thenable) answer is
+// the settled value itself and keeps its downstream
+// verdict, and a throwing then getter beside a definitive
+// field reads as the refusal. The judgement is captured
+// before adoption; the adopted settlement is swallowed
+// wherever the verdict leaves before it lands, so a late
+// rejection never orphans.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveFields(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
+    }
+};
 const isKernelError = (value) => {
     try {
         return value instanceof errors_js_1.KernelError;
@@ -971,8 +994,20 @@ class ReconnectManagerImpl {
                 // failed fetch once the bound elapses — the attempt
                 // proceeds without a version instead of the loop
                 // parking on the await forever.
-                const provided = await this.settleWithin(this.options.versionProvider(), this.versionTimeoutMs);
-                version = provided.ok ? sanitizeVersion(provided.value) : undefined;
+                // fix2575 (HB-798 addendum 7): the settled
+                // version array was judged, the Promise
+                // carrying it was not — a definitive carrier
+                // is the failed fetch the error-only answer
+                // already was, so no version binds.
+                const answer = this.options.versionProvider();
+                if (isDefinitiveThenableAnswer(answer)) {
+                    (0, thenable_js_1.settleThenable)(answer);
+                    version = undefined;
+                }
+                else {
+                    const provided = await this.settleWithin(answer, this.versionTimeoutMs);
+                    version = provided.ok ? sanitizeVersion(provided.value) : undefined;
+                }
             }
             catch {
                 // A failed version fetch never blocks a connect attempt
@@ -1001,7 +1036,17 @@ class ReconnectManagerImpl {
             // The factory result is adopted once and shared with
             // the late-arrival guard below, so a foreign
             // thenable's then() runs exactly once.
-            const adopted = (0, thenable_js_1.adoptThenable)(this.options.connect(version !== undefined ? { version } : {}));
+            // fix2576 (HB-791 addendum 7): the settled
+            // socket was judged, the Promise carrying it
+            // was not — a definitive carrier is the failed
+            // attempt the error-only answer already was,
+            // and its socket is never connected.
+            const factoryAnswer = this.options.connect(version !== undefined ? { version } : {});
+            if (isDefinitiveThenableAnswer(factoryAnswer)) {
+                (0, thenable_js_1.settleThenable)(factoryAnswer);
+                return { kind: 'failed', closeInfo: undefined };
+            }
+            const adopted = (0, thenable_js_1.adoptThenable)(factoryAnswer);
             const built = await this.settleWithin(adopted, this.connectTimeoutMs);
             if (!built.ok) {
                 // HB-992 addendum 4: the bound elapsed (or
@@ -1149,7 +1194,17 @@ class ReconnectManagerImpl {
             // connect() never settles parked the whole loop (and
             // start()) forever. A timeout is a failed attempt,
             // handled by the same teardown below.
-            const connectSettled = (0, thenable_js_1.adoptThenable)(socket.connect());
+            // fix2577 (HB-676 addendum 286): the settled
+            // connect ack was judged, the Promise carrying
+            // it was not — a definitive carrier is the
+            // refused connect the error-only ack already
+            // was, on the same teardown path below.
+            const connectAnswer = socket.connect();
+            if (isDefinitiveThenableAnswer(connectAnswer)) {
+                (0, thenable_js_1.settleThenable)(connectAnswer);
+                throw new Error('socket connect was refused by the socket');
+            }
+            const connectSettled = (0, thenable_js_1.adoptThenable)(connectAnswer);
             const connected = await this.settleWithin(connectSettled, this.connectTimeoutMs);
             // HB-676 addendum 169 (fix1847): a connect resolving
             // false/null is the socket's definitive "not
@@ -1750,7 +1805,21 @@ class ReconnectManagerImpl {
                 // may give up waiting, but the loop must
                 // not build a replacement over a socket
                 // whose end() is still running.
-                const endAck = (0, thenable_js_1.adoptThenable)(socket.end());
+                // fix2578 (HB-676 addendum 287): the settled
+                // end ack was judged, the Promise carrying
+                // it was not — a definitive carrier is the
+                // refused end the error-only ack already
+                // was, so the one retry below runs and a
+                // second refusal unmarks the socket.
+                const endAnswer = socket.end();
+                if (isDefinitiveThenableAnswer(endAnswer)) {
+                    (0, thenable_js_1.settleThenable)(endAnswer);
+                    if (endAttempt === 1) {
+                        this.endedSockets.delete(socket);
+                    }
+                    continue;
+                }
+                const endAck = (0, thenable_js_1.adoptThenable)(endAnswer);
                 const endSettled = endAck.then(() => undefined, () => undefined);
                 // HB-798 addendum 5 (fix1714): the tracked
                 // settlement carries a deadline — endTimeoutMs

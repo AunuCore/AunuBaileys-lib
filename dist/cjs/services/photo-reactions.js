@@ -241,6 +241,29 @@ const isThenableValue = (value) => {
     const read = tryReadThen(value);
     return read.ok && typeof read.then === 'function';
 };
+// fix2617-fix2620 (HB-957 addenda 35/36, HB-676
+// addenda 292/293): the answer carrier itself takes
+// the definitive judgement before adoption sheds its
+// fields — a lawful value inside a Promise/thenable
+// carrying a definitive refusal field is the port
+// stating its own failure, so the slot verdict below
+// must not read the value as success. A plain
+// (non-thenable) definitive value keeps the downstream
+// judgement it already had; only the carrier needs
+// judging here. A throwing `then` getter beside
+// definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveRefusal(value)) {
+        return false;
+    }
+    const read = tryReadThen(value);
+    return !read.ok || typeof read.then === 'function';
+};
+// A refused carrier's settlement is swallowed so a
+// late rejection cannot orphan behind the verdict.
+const swallowAnswerSettlement = (value) => {
+    void (0, thenable_js_1.adoptThenable)(value).then(() => undefined, () => undefined);
+};
 const isolateUnsubscribeResult = (result) => {
     try {
         if (!isThenableValue(result)) {
@@ -1106,7 +1129,19 @@ class PhotoReactions {
                 this.disposedWaiters.add(onDisposed);
                 let started;
                 try {
-                    started = (0, thenable_js_1.adoptThenable)(start());
+                    const answer = start();
+                    // fix2617-fix2619: judge the answer
+                    // carrier before adopting it — a
+                    // definitive Promise resolves here as
+                    // the error-only answer its slot
+                    // already refuses (converted bytes,
+                    // upload descriptor, or send ack).
+                    if (isDefinitiveThenableAnswer(answer)) {
+                        swallowAnswerSettlement(answer);
+                        resolve({ error: 'the port answered a definitive refusal' });
+                        return;
+                    }
+                    started = (0, thenable_js_1.adoptThenable)(answer);
                 }
                 catch (error) {
                     reject(error);
@@ -1139,7 +1174,17 @@ class PhotoReactions {
                 this.disposedWaiters.add(onDisposed);
             });
             try {
-                const ack = await Promise.race([(0, thenable_js_1.adoptThenable)(this.options.sleep(ms)), disposedPromise]);
+                const answer = this.options.sleep(ms);
+                // fix2620: judge the answer carrier
+                // before adopting it — a definitive
+                // Promise never waited, whatever void
+                // it settles with, so it takes the
+                // refused-wait throw below.
+                if (isDefinitiveThenableAnswer(answer)) {
+                    swallowAnswerSettlement(answer);
+                    throw new Error('the photo-reaction sleep port refused the wait');
+                }
+                const ack = await Promise.race([(0, thenable_js_1.adoptThenable)(answer), disposedPromise]);
                 // HB-676 addendum 228 (fix2027): only a void
                 // sleep ack is a slept wait — a non-void answer
                 // (false/null included) never waited, so the

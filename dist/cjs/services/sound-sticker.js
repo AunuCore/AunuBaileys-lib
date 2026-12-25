@@ -94,7 +94,20 @@ const awaitPortBounded = async (start, timeoutMs, what) => {
             }, timeoutMs);
             let started;
             try {
-                started = (0, thenable_js_1.adoptThenable)(start());
+                const answer = start();
+                // fix2612: judge the answer carrier before
+                // adopting it — a definitive Promise resolves
+                // here as the error-only ack its slot already
+                // refuses, and its settlement is swallowed so
+                // a late rejection cannot orphan. (The upload
+                // pair is judged in startUpload, where the raw
+                // carrier is still visible.)
+                if (isDefinitiveThenableAnswer(answer)) {
+                    void (0, thenable_js_1.adoptThenable)(answer).then(() => undefined, () => undefined);
+                    resolve({ error: 'the port answered a definitive refusal' });
+                    return;
+                }
+                started = (0, thenable_js_1.adoptThenable)(answer);
             }
             catch (error) {
                 reject(error);
@@ -154,6 +167,27 @@ const hasDefinitiveRefusal = (value) => {
     }
 };
 const isRefusedAck = (ack) => ack !== undefined && (!isRecord(ack) || hasDefinitiveRefusal(ack));
+// fix2611/fix2612 (HB-957 addendum 30 / HB-676 addendum 291):
+// the answer carrier itself takes the definitive judgement
+// before adoption sheds its fields — a lawful
+// value inside a Promise/thenable carrying a definitive
+// refusal field is the port stating its own failure, so
+// the slot verdict below must not read the value as
+// success. A plain (non-thenable) definitive value keeps
+// the downstream judgement it already had; only the
+// carrier needs judging here. A throwing `then` getter
+// beside definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveRefusal(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addenda 217/234/236: the shape probes themselves
 // throw on a revoked proxy — a value that cannot answer its own
 // shape is simply not that shape, so the caller's structured
@@ -862,7 +896,19 @@ const buildSoundSticker = async (upload, stickerInput, audioInput, optionsInput,
     // a plain value instead of a promise.
     const startUpload = (start) => {
         try {
-            return (0, thenable_js_1.adoptThenable)(start());
+            const answer = start();
+            // fix2611: judge the upload answer carrier
+            // before adopting it — a definitive Promise
+            // becomes the error-only descriptor
+            // validateUploadedMedia already refuses, and
+            // its settlement is swallowed so a late
+            // rejection cannot orphan. The sibling upload
+            // still settles and rides the verdict as before.
+            if (isDefinitiveThenableAnswer(answer)) {
+                void (0, thenable_js_1.adoptThenable)(answer).then(() => undefined, () => undefined);
+                return Promise.resolve({ error: 'the sound sticker upload port answered a definitive refusal' });
+            }
+            return (0, thenable_js_1.adoptThenable)(answer);
         }
         catch (error) {
             return Promise.reject(error);

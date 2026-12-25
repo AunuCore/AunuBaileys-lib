@@ -85,7 +85,19 @@ const awaitPortBounded = async (start, timeoutMs, what) => {
             }, timeoutMs);
             let started;
             try {
-                started = adoptThenable(start());
+                const answer = start();
+                // fix2542/fix2543: judge the answer carrier
+                // before adopting it — a definitive Promise
+                // resolves here as the error-only answer its
+                // slot already refuses (descriptor or ack),
+                // and its settlement is swallowed so a late
+                // rejection cannot orphan.
+                if (isDefinitiveThenableAnswer(answer)) {
+                    void adoptThenable(answer).then(() => undefined, () => undefined);
+                    resolve({ error: 'the port answered a definitive refusal' });
+                    return;
+                }
+                started = adoptThenable(answer);
             }
             catch (error) {
                 reject(error);
@@ -144,6 +156,27 @@ const hasDefinitiveRefusal = (value) => {
     }
 };
 const isRefusedAck = (ack) => ack !== undefined && (!isRecord(ack) || hasDefinitiveRefusal(ack));
+// fix2542/fix2543 (HB-957 addendum 29 / HB-676 addendum 282):
+// the answer carrier itself takes the definitive judgement
+// before adoption sheds its fields — a lawful
+// value inside a Promise/thenable carrying a definitive
+// refusal field is the port stating its own failure, so
+// the slot verdict below must not read the value as
+// success. A plain (non-thenable) definitive value keeps
+// the downstream judgement it already had; only the
+// carrier needs judging here. A throwing `then` getter
+// beside definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveRefusal(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
+    }
+};
 // HB-1004 addenda 217/234/236: the shape probes themselves
 // throw on a revoked proxy — a value that cannot answer its own
 // shape is simply not that shape, so the caller's structured

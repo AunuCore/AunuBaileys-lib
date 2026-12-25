@@ -20,7 +20,7 @@ import { basename, dirname, join } from 'node:path';
 import { ConfigError, KernelError, safeErrorMessage, safeStringify } from '../kernel/errors.js';
 import { hasLoneSurrogate, sliceWellFormed } from '../kernel/safe-render.js';
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js';
-import { adoptThenable, settleThenable } from '../kernel/thenable.js';
+import { settleThenable } from '../kernel/thenable.js';
 import { isFarFuturePairingWindowStart, MAX_PAIRING_ATTEMPTS, normalizeCredentials, snapshotCredentials } from '../kernel/session/creds.js';
 import { assertKeyPairConsistent, assertSenderKeyStateConsistent, assertSerializedSessionConsistent, assertSignedPreKeySignatureConsistent, intrinsicByteLength, isCanonicalCurvePoint, isLowOrderCurvePoint, isZeroOrErasedFillBytes, legacyEvictedRanges, MAX_EVICTED_RANGES, mergeEvictedRanges, tombstoneEvictionCoherent } from '../signal/signal-store.js';
 // ---- errors, guards ---------------------------------------------------------
@@ -261,29 +261,98 @@ const acquireJudgedIterator = (value, what) => {
     const judgedNext = nextMethod;
     return { iterator: judgedIterator, next: () => judgedNext.call(judgedIterator) };
 };
-// fix2475-fix2479 (HB-1015 addenda 146-150): a lawful
-// backend answer Promise carrying a definitive field
-// on the Promise object itself declared that call
-// failed beside its lawful settlement — the funnel
-// awaited it and stored/read the value as fact. Only
-// a thenable carrier judges here: a plain (non-thenable)
-// answer is the resolved value itself and keeps its
-// downstream corrupt-record/write-failed verdict, and
-// a resolved definitive record is judged there too.
-// The empty spellings stay lawful, and a throwing
-// then getter beside a definitive field reads as the
-// refusal (this file's fail-closed backend domain).
-const isDefinitiveThenableAnswer = (value) => {
-    if (!hasDefinitiveBackendFields(value)) {
-        return false;
+const readJudgedThen = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return { kind: 'plain' };
     }
+    const fieldsDefinitive = hasDefinitiveBackendFields(value);
+    let then;
     try {
-        return typeof value.then === 'function';
+        then = value.then;
     }
-    catch {
-        return true;
+    catch (error) {
+        return { kind: 'unreadable', error, definitive: fieldsDefinitive };
     }
+    if (typeof then !== 'function') {
+        return { kind: 'plain' };
+    }
+    return {
+        kind: 'thenable',
+        then: then,
+        definitive: fieldsDefinitive || hasDefinitiveBackendFields(then)
+    };
 };
+const isDefinitiveThenableAnswer = (value) => {
+    const judged = readJudgedThen(value);
+    return judged.kind !== 'plain' && judged.definitive;
+};
+// The rejection a definitive answer layer settles with;
+// each slot maps it to its own verdict (backend-failed
+// in the funnel, drain-failed in the drain slot), the
+// same verdict its error-only contrast already takes.
+const DEFINITIVE_ANSWER = Symbol('definitive-answer');
+const MAX_JUDGED_ADOPT_DEPTH = 64;
+const adoptJudgedAnswer = (value, seen = new Set(), depth = 0) => new Promise((resolve, reject) => {
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+        if (seen.has(value)) {
+            reject(new TypeError('thenable adoption cycle detected'));
+            return;
+        }
+        if (depth > MAX_JUDGED_ADOPT_DEPTH) {
+            reject(new TypeError('thenable adoption chain exceeded the depth cap'));
+            return;
+        }
+    }
+    const judged = readJudgedThen(value);
+    if (judged.kind === 'plain') {
+        resolve(value);
+        return;
+    }
+    if (judged.kind === 'unreadable') {
+        reject(judged.definitive ? DEFINITIVE_ANSWER : judged.error);
+        return;
+    }
+    seen.add(value);
+    let callbackFired = false;
+    let returned;
+    try {
+        returned = judged.then.call(value, (fulfilled) => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            void adoptJudgedAnswer(fulfilled, seen, depth + 1).then((settled) => {
+                if (judged.definitive) {
+                    reject(DEFINITIVE_ANSWER);
+                }
+                else {
+                    resolve(settled);
+                }
+            }, (error) => {
+                reject(judged.definitive ? DEFINITIVE_ANSWER : error);
+            });
+        }, (error) => {
+            if (callbackFired) {
+                return;
+            }
+            callbackFired = true;
+            reject(judged.definitive ? DEFINITIVE_ANSWER : error);
+        });
+    }
+    catch (error) {
+        // Native settlement locks in at the first
+        // callback: a thenable that fulfilled and then
+        // threw has fulfilled, and the throw is
+        // discarded, like the kernel adoption.
+        if (!callbackFired) {
+            reject(judged.definitive ? DEFINITIVE_ANSWER : error);
+            return;
+        }
+    }
+    // Whatever then() handed back is settled and
+    // swallowed so it cannot orphan a rejection.
+    settleThenable(returned);
+});
 // fix2415-fix2418: a lawful step beside a definitive
 // field is a refused walk, even a done step — the answer
 // declared itself failed before the walk could stand on
@@ -319,8 +388,8 @@ const assertTrimAccept = (accept, what) => {
  * structured verdict); anything else becomes
  * `auth-state/backend-failed` carrying a sanitized reason. The
  * invoke thunk keeps a synchronous throw inside the wrap, and
- * adoptThenable keeps the HB-676 addenda 58/65/72 thenable
- * settlement.
+ * the judged adoption keeps the HB-676 addenda 58/65/72
+ * thenable settlement.
  */
 /** HB-1043 addendum 12: default bound on one host-backend call. Mirrors the file-lock deadline — a legitimate backend call (a lock wait, a large file rewrite) settles well inside it, and a host with slower storage raises it through backendTimeoutMs. */
 export const DEFAULT_BACKEND_TIMEOUT_MS = 60_000;
@@ -386,7 +455,15 @@ const callBackend = async (operation, invoke, timeoutMs = DEFAULT_BACKEND_TIMEOU
         // settlement can be registered — the race alone
         // forgot the loser the moment the timer won.
         const answer = invoke();
-        const raw = adoptThenable(answer);
+        // fix2545-fix2549: the carrier verdict is snapshotted
+        // BEFORE adoption — a custom thenable's then() runs
+        // synchronously under adoption and can drop its own
+        // definitive field before resolving, so a judgement
+        // after adoption saw a clean carrier. The judged
+        // adoption below re-judges every fulfilment layer
+        // the same way before adopting it.
+        const definitiveAnswer = isDefinitiveThenableAnswer(answer);
+        const raw = adoptJudgedAnswer(answer);
         if (writeTracker !== undefined) {
             trackBackendWrite(writeTracker, raw);
         }
@@ -398,7 +475,7 @@ const callBackend = async (operation, invoke, timeoutMs = DEFAULT_BACKEND_TIMEOU
         // The adopted raw settlement keeps handlers (and the
         // write tracker above), so a late landing is drained
         // and a late rejection never orphans.
-        if (isDefinitiveThenableAnswer(answer)) {
+        if (definitiveAnswer) {
             void raw.then(() => undefined, () => undefined);
             return fail('backend-failed', `the auth-state backend ${operation} answered a definitive refusal record`, { operation });
         }
@@ -455,16 +532,17 @@ const callBackend = async (operation, invoke, timeoutMs = DEFAULT_BACKEND_TIMEOU
             // the race's read and this one hung the call
             // past the bound the funnel promises. Race it
             // against the same deadline; the losing
-            // assimilation keeps its handlers through
-            // adoptThenable, so a late settlement is never
-            // an orphan rejection.
+            // assimilation keeps its handlers through the
+            // judged adoption, so a late settlement is never
+            // an orphan rejection and a definitive carrier
+            // surfacing only at this layer still refuses.
             const remainingMs = Math.min(deadlineMs - performance.now(), MAX_BACKEND_TIMER_MS);
             if (timer !== undefined) {
                 clearTimeout(timer);
                 timer = undefined;
             }
             const assimilation = await Promise.race([
-                adoptThenable(result).then((value) => ({ ok: true, value })),
+                adoptJudgedAnswer(result).then((value) => ({ ok: true, value })),
                 new Promise((resolve) => {
                     timer = setTimeout(() => resolve({ ok: false }), Math.max(remainingMs, 0));
                 })
@@ -495,6 +573,9 @@ const callBackend = async (operation, invoke, timeoutMs = DEFAULT_BACKEND_TIMEOU
         return result;
     }
     catch (err) {
+        if (err === DEFINITIVE_ANSWER) {
+            return fail('backend-failed', `the auth-state backend ${operation} answered a definitive refusal record`, { operation });
+        }
         if (isKernelError(err)) {
             throw err;
         }
@@ -2247,16 +2328,34 @@ const checkStoreShape = (store, backendTimeoutMs, shared) => {
     if (isLiveFunction(drainSlot)) {
         storeDrain = async () => {
             const drainAnswer = drainSlot.call(store);
-            const adoptedDrain = adoptThenable(drainAnswer);
+            // fix2624: the carrier verdict is snapshotted
+            // BEFORE adoption, like the funnel — a custom
+            // thenable's then() runs synchronously under
+            // adoption and can drop its own definitive field
+            // before resolving the void ack, so a judgement
+            // after adoption read the drain as landed. The
+            // judged adoption re-judges every fulfilment
+            // layer before adopting it.
+            const definitiveDrain = isDefinitiveThenableAnswer(drainAnswer);
+            const adoptedDrain = adoptJudgedAnswer(drainAnswer);
             // fix2475 same-class: a definitive drain answer
             // Promise is the host declaring the drain failed
             // beside its lawful settlement — the same
             // drain-failed verdict a refused ack takes below.
-            if (isDefinitiveThenableAnswer(drainAnswer)) {
+            if (definitiveDrain) {
                 void adoptedDrain.then(() => undefined, () => undefined);
                 fail('drain-failed', 'the auth-state backend drain answered a definitive refusal record', { operation: 'drainBackendWrites' });
             }
-            const ack = await adoptedDrain;
+            let ack;
+            try {
+                ack = await adoptedDrain;
+            }
+            catch (error) {
+                if (error === DEFINITIVE_ANSWER) {
+                    fail('drain-failed', 'the auth-state backend drain answered a definitive refusal record', { operation: 'drainBackendWrites' });
+                }
+                throw error;
+            }
             // HB-1015 addendum 59 (fix1873): a false/null
             // drain ack is the host store's definitive
             // "not drained" verdict — the chain and

@@ -207,6 +207,27 @@ const sanitizePortTimeoutMs = (value) => {
     }
     return Math.max(1, Math.min(MAX_PORT_TIMEOUT_MS, Math.round(value)));
 };
+// fix2613-fix2616 (HB-957 addenda 31-34): the answer carrier
+// itself takes the definitive judgement before adoption sheds
+// its fields — a lawful
+// value inside a Promise/thenable carrying a definitive
+// refusal field is the port stating its own failure, so
+// the slot verdict below must not read the value as
+// success. A plain (non-thenable) definitive value keeps
+// the downstream judgement it already had; only the
+// carrier needs judging here. A throwing `then` getter
+// beside definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveRefusal(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
+    }
+};
 /**
  * HB-1043 addendum 47: one host-port await under a time
  * bound — a port that never settles used to hang the
@@ -223,7 +244,21 @@ const awaitPortBounded = async (start, timeoutMs, what) => {
             }, timeoutMs);
             let started;
             try {
-                started = adoptThenable(start());
+                const answer = start();
+                // fix2613-fix2616: judge the answer carrier
+                // before adopting it — a definitive Promise
+                // resolves here as the error-only answer its
+                // slot already judges (unusable conversion,
+                // invalid upload descriptor, or the soft
+                // no-thumbnail degradation), and its
+                // settlement is swallowed so a late rejection
+                // cannot orphan.
+                if (isDefinitiveThenableAnswer(answer)) {
+                    void adoptThenable(answer).then(() => undefined, () => undefined);
+                    resolve({ error: 'the port answered a definitive refusal' });
+                    return;
+                }
+                started = adoptThenable(answer);
             }
             catch (error) {
                 reject(error);

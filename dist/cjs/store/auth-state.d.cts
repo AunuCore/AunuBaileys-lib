@@ -11,8 +11,8 @@ import { type SignalStore } from '../signal/signal-store.js';
  * structured verdict); anything else becomes
  * `auth-state/backend-failed` carrying a sanitized reason. The
  * invoke thunk keeps a synchronous throw inside the wrap, and
- * adoptThenable keeps the HB-676 addenda 58/65/72 thenable
- * settlement.
+ * the judged adoption keeps the HB-676 addenda 58/65/72
+ * thenable settlement.
  */
 /** HB-1043 addendum 12: default bound on one host-backend call. Mirrors the file-lock deadline — a legitimate backend call (a lock wait, a large file rewrite) settles well inside it, and a host with slower storage raises it through backendTimeoutMs. */
 export declare const DEFAULT_BACKEND_TIMEOUT_MS = 60000;

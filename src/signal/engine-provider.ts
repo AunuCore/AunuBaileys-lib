@@ -348,6 +348,23 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 		}
 		try {
 			const rawAnswer: unknown = invoke(fn as (this: SignalStore, ...args: unknown[]) => T)
+			// fix2587-fix2597 (HB-1015 addenda 171-173, HB-660
+			// addenda 22-24, HB-625 addenda 49-50, HB-795
+			// addendum 170, HB-913 addendum 11, HB-695 addendum
+			// 27): the container verdict is taken BEFORE
+			// adoption, not read off the container after
+			// settlement — a definitive thenable whose then()
+			// strips its own error/errors/acknowledged field
+			// before fulfilling presented a clean container to
+			// the post-settlement read, so identity, pre-key,
+			// signed-pre-key, session, peer-identity,
+			// enumeration, high-water, message-secret, removal
+			// and retired-id answers the store declared failed
+			// were trusted as durable/lawful. The snapshot is
+			// the verdict; empty definitive fields stay lawful
+			// under the same predicate.
+			const judged = definitiveRecordRefusal || write || refuseFalseNullCode !== undefined
+			const containerDefinitive = judged && hasDefinitiveRefusalFields(rawAnswer)
 			const adopted = adoptThenable(rawAnswer as T)
 			if (!write && refuseFalseNullCode === undefined) {
 				return adopted
@@ -466,8 +483,7 @@ const adoptSignalStore = (store: SignalStore, pinned: PinnedSignalStoreSlots): S
 				// plain container with empty definitive
 				// fields stays lawful.
 				const definitiveRecord =
-					(definitiveRecordRefusal || write || refuseFalseNullCode !== undefined) &&
-					(((lawfulObject || answerIsArray) && hasDefinitiveRefusalFields(answer)) || hasDefinitiveRefusalFields(rawAnswer))
+					judged && (((lawfulObject || answerIsArray) && hasDefinitiveRefusalFields(answer)) || containerDefinitive)
 
 				const refused =
 					definitiveRecord || (write || strictLoadAnswer ? !(answer === undefined || lawfulObject) : answer === false || answer === null)

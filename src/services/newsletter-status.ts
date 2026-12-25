@@ -129,6 +129,38 @@ const hasDefinitiveRefusal = (value: unknown): boolean => {
 	}
 }
 
+// fix2621-fix2623 (HB-1007 addendum 13, HB-676
+// addenda 294/295): the answer carrier itself takes
+// the definitive judgement before adoption sheds its
+// fields — a lawful value inside a Promise/thenable
+// carrying a definitive refusal field is the port
+// stating its own failure, so the slot verdict below
+// must not read the value as success. A plain
+// (non-thenable) definitive value keeps the downstream
+// judgement it already had; only the carrier needs
+// judging here. A throwing `then` getter beside
+// definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value: unknown): boolean => {
+	if (!hasDefinitiveRefusal(value)) {
+		return false
+	}
+
+	try {
+		return typeof (value as { then?: unknown }).then === 'function'
+	} catch {
+		return true
+	}
+}
+
+// A refused carrier's settlement is swallowed so a
+// late rejection cannot orphan behind the verdict.
+const swallowAnswerSettlement = (value: unknown): void => {
+	void adoptThenable(value as PromiseLike<unknown>).then(
+		() => undefined,
+		() => undefined
+	)
+}
+
 const isKernelErrorValue = (error: unknown): error is KernelError => {
 	try {
 		return error instanceof KernelError
@@ -1506,7 +1538,18 @@ export class ChannelStatusService implements DomainService {
 		// escaping raw.
 		let metadata: NewsletterMetadata
 		try {
-			metadata = await adoptThenable(this.fetchMetadata(jid))
+			const answer = this.fetchMetadata(jid)
+			// fix2621: judge the answer carrier before
+			// adopting it — a definitive Promise
+			// answers here as the error-only metadata
+			// the mismatch verdict below already
+			// refuses, before the role gate.
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowAnswerSettlement(answer)
+				metadata = { error: 'the port answered a definitive refusal' } as unknown as NewsletterMetadata
+			} else {
+				metadata = await adoptThenable(answer)
+			}
 		} catch (error) {
 			if (isKernelErrorValue(error)) {
 				throw error
@@ -1574,7 +1617,19 @@ export class ChannelStatusService implements DomainService {
 		// sends (addendum 83), and a non-structured failure
 		// takes this surface's own send-failed verdict.
 		try {
-			const ack: unknown = await adoptThenable(this.portSendNode(node) as unknown)
+			const answer: unknown = this.portSendNode(node)
+			// fix2622: judge the answer carrier before
+			// adopting it — a definitive Promise
+			// answers here as the error-only ack the
+			// refused-ack verdict below already
+			// refuses, before any emit.
+			let ack: unknown
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowAnswerSettlement(answer)
+				ack = { error: 'the port answered a definitive refusal' }
+			} else {
+				ack = await adoptThenable(answer)
+			}
 			// HB-676 addendum 177 (fix1884): a false/null ack is
 			// the port's definitive "not sent" verdict — the
 			// post used to resolve and emit as published. It
@@ -1657,7 +1712,18 @@ export class ChannelStatusService implements DomainService {
 		let result: BinaryNode
 		try {
 			const query = (querySlot as SessionPort['query']).bind(this.port)
-			result = await adoptThenable(query(node))
+			const answer = query(node)
+			// fix2623: judge the answer carrier before
+			// adopting it — a definitive Promise is a
+			// failed query, so it answers here as the
+			// server error node assertIqOk below
+			// already refuses with iq/error.
+			if (isDefinitiveThenableAnswer(answer)) {
+				swallowAnswerSettlement(answer)
+				result = { tag: 'iq', attrs: { type: 'error' }, content: [{ tag: 'error', attrs: {} }] }
+			} else {
+				result = await adoptThenable(answer)
+			}
 		} catch (error) {
 			if (isKernelErrorValue(error)) {
 				throw error

@@ -26,7 +26,7 @@ import path from 'node:path'
 import { classifyAddress, type IdentityMap } from '../identity/identity.js'
 import { KernelError, safeErrorMessage } from '../kernel/errors.js'
 import { storedJsonHasDuplicateKeys } from '../kernel/stored-json.js'
-import { adoptThenable } from '../kernel/thenable.js'
+import { adoptThenable, settleThenable } from '../kernel/thenable.js'
 import {
 	MAX_APP_STATE_COLLECTIONS,
 	MAX_APP_STATE_SYNC_KEYS,
@@ -335,17 +335,128 @@ const hasDefinitiveTargetAnswerFields = (value: unknown): boolean => {
 	}
 }
 
-const isDefinitiveThenableAnswer = (value: unknown): boolean => {
-	if (!hasDefinitiveTargetAnswerFields(value)) {
-		return false
-	}
+type JudgedAdoption<T> = { definitive: true } | { definitive: false; value: T }
 
-	try {
-		return typeof (value as { then?: unknown }).then === 'function'
-	} catch {
-		return true
-	}
-}
+type JudgedThenFunction = (
+	this: unknown,
+	onFulfilled: (value: unknown) => void,
+	onRejected: (error: unknown) => void
+) => unknown
+
+// fix2551 (HB-975 addendum 131): judging only the answer
+// carrier the target returns is not enough — a lawful
+// outer thenable fulfilling with a definitive thenable
+// had that inner carrier adopted sight unseen, and the
+// save it carried counted as landed beside the refusal
+// it declared. Adoption therefore judges every thenable
+// level before calling its then(): a definitive level
+// settles (so no rejection orphans) and reports the
+// refusal instead of its fulfilment, while a plain
+// definitive record is the resolved value itself and
+// keeps its downstream verdict. Cycle and depth bounds
+// mirror the kernel adoption this replaces at this slot.
+const MAX_JUDGED_ADOPTION_DEPTH = 64
+
+const adoptJudgedAnswer = <T>(answer: unknown): Promise<JudgedAdoption<T>> =>
+	new Promise<JudgedAdoption<T>>((resolve, reject) => {
+		const step = (value: unknown, seen: Set<object>, depth: number): void => {
+			if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+				resolve({ definitive: false, value: value as T })
+				return
+			}
+
+			if (seen.has(value as object)) {
+				reject(new TypeError('thenable adoption cycle detected'))
+				return
+			}
+
+			if (depth > MAX_JUDGED_ADOPTION_DEPTH) {
+				reject(new TypeError('thenable adoption chain exceeded the depth cap'))
+				return
+			}
+
+			let then: unknown
+			try {
+				then = (value as { then?: unknown }).then
+			} catch (error) {
+				// A definitive carrier whose then getter
+				// throws has still declared its refusal;
+				// a lawful one rejects as native
+				// assimilation would.
+				if (hasDefinitiveTargetAnswerFields(value)) {
+					resolve({ definitive: true })
+					return
+				}
+
+				reject(error)
+				return
+			}
+
+			if (typeof then !== 'function') {
+				resolve({ definitive: false, value: value as T })
+				return
+			}
+
+			if (hasDefinitiveTargetAnswerFields(value)) {
+				let callbackFired = false
+				try {
+					const returned: unknown = (then as JudgedThenFunction).call(
+						value,
+						(fulfilled: unknown) => {
+							if (!callbackFired) {
+								callbackFired = true
+								settleThenable(fulfilled)
+							}
+						},
+						() => {
+							callbackFired = true
+						}
+					)
+					settleThenable(returned)
+				} catch {
+					// The definitive verdict stands however
+					// the refused carrier settles.
+				}
+
+				resolve({ definitive: true })
+				return
+			}
+
+			seen.add(value as object)
+			let callbackFired = false
+			let returned: unknown
+			try {
+				returned = (then as JudgedThenFunction).call(
+					value,
+					(fulfilled: unknown) => {
+						if (callbackFired) {
+							return
+						}
+
+						callbackFired = true
+						step(fulfilled, seen, depth + 1)
+					},
+					(error: unknown) => {
+						if (callbackFired) {
+							return
+						}
+
+						callbackFired = true
+						reject(error)
+					}
+				)
+			} catch (error) {
+				if (!callbackFired) {
+					reject(error)
+					return
+				}
+			}
+
+			settleThenable(returned)
+		}
+
+		step(answer, new Set(), 0)
+	})
 
 const isKernelError = (error: unknown): error is KernelError => {
 	try {
@@ -3591,17 +3702,16 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 	// retired ids, tombstones) await host calls inside
 	// their own async bodies, so they judge through this
 	// same gate instead of a bare await.
+	// fix2551 (HB-975 addendum 131): the judgement runs at
+	// every thenable level of the answer, not only the
+	// carrier the target returns.
 	const awaitTargetAnswer = async <T>(slot: string, answer: T | PromiseLike<T>): Promise<T> => {
-		const adopted = adoptThenable(answer)
-		if (isDefinitiveThenableAnswer(answer)) {
-			void adopted.then(
-				() => undefined,
-				() => undefined
-			)
+		const outcome = await adoptJudgedAnswer<T>(answer)
+		if (outcome.definitive) {
 			return nonEmptyTarget(`${slot} could not be read to prove it empty`)
 		}
 
-		return adopted
+		return outcome.value
 	}
 	const probeTarget = async <T>(slot: string, read: () => Promise<T>): Promise<T> => {
 		try {
@@ -3907,7 +4017,6 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 		let refusedCarrier = false
 		try {
 			const answer = invoke()
-			const adopted = adoptThenable(answer)
 			// fix2483: a definitive save answer Promise is
 			// the target declaring the write failed beside
 			// its lawful settlement — the same apply-failed
@@ -3915,14 +4024,14 @@ const applyMigrationInner = async (result: MigrationResult, targets: MigrationTa
 			// the summary never counts it as landed. The
 			// adopted settlement keeps handlers, so a late
 			// rejection never orphans.
-			if (isDefinitiveThenableAnswer(answer)) {
+			// fix2551 (HB-975 addendum 131): the judgement
+			// runs at every thenable level of the answer,
+			// not only the carrier the target returns.
+			const outcome = await adoptJudgedAnswer<unknown>(answer)
+			if (outcome.definitive) {
 				refusedCarrier = true
-				void adopted.then(
-					() => undefined,
-					() => undefined
-				)
 			} else {
-				ack = await adopted
+				ack = outcome.value
 			}
 		} catch (error) {
 			// HB-676 addendum 133: a KernelError is the

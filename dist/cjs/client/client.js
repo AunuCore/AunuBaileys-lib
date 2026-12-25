@@ -164,6 +164,43 @@ const hasDefinitiveFields = (value) => {
         return true;
     }
 };
+// fix2582-fix2586 / fix2598 (HB-1015 addenda 169-170,
+// HB-676 addenda 289-290, HB-891 addendum 10, HB-895
+// addendum 13): the definitive judgement for an answer's
+// Promise/thenable container, assessed before adoption
+// discards it — a lawful creds record, pairing-window
+// snapshot, connect/sendTracked/close ack or pre-key bundle
+// inside a Promise carrying a definitive field was trusted,
+// because only the settled answer was judged. The empty
+// spellings (error/errors undefined, null, false, 0, '' or
+// [], acknowledged true) state nothing and stay lawful —
+// the canonical empty domain, unlike the legacy
+// hasDefinitiveFields foundation judgement above, which
+// keeps its error: 0 / errors: [] reading for the material
+// it already judges. A throwing field getter is a refusal,
+// exactly as in the ack judgement above. The judged
+// container is settled before the slot verdict throws, so
+// its rejection cannot orphan.
+const hasDefinitiveAnswerFields = (value) => {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+    try {
+        const record = value;
+        if (record.acknowledged === false) {
+            return true;
+        }
+        const errors = record.errors;
+        if (isArrayValue(errors) ? errors.length > 0 : errors !== undefined && errors !== null && errors !== false && errors !== 0 && errors !== '') {
+            return true;
+        }
+        const error = record.error;
+        return error !== undefined && error !== null && error !== false && error !== 0 && error !== '' && !(isArrayValue(error) && error.length === 0);
+    }
+    catch {
+        return true;
+    }
+};
 const isByteArray = (value) => {
     try {
         return value instanceof Uint8Array;
@@ -2937,6 +2974,18 @@ class ClientFacade {
             this.poisonAfterFailedSend(transport);
             return;
         }
+        // fix2585 (HB-891 addendum 10): a lawful ack inside a
+        // Promise carrying a definitive field read as a written
+        // frame with no poison — the pinned then() below judges
+        // only the settled ack. The container takes the
+        // error-only ack's verdict first: settle it so its
+        // rejection cannot orphan, then fail and poison.
+        if (hasDefinitiveAnswerFields(tracked)) {
+            (0, thenable_js_1.settleThenable)(tracked);
+            controls.reject(new errors_js_1.SessionError('send-failed', 'the transport refused the tracked send'));
+            this.poisonAfterFailedSend(transport);
+            return;
+        }
         // HB-891 addendum 3: pin the write verdict's `then` once
         // and verify it is stable. The gate used to read
         // tracked.then for the typeof check and the race below
@@ -3962,6 +4011,18 @@ class ClientFacade {
             }
             catch {
                 return 'unknown';
+            }
+            // fix2586 (HB-676 addendum 290): a lawful close ack
+            // inside a Promise carrying a definitive field read
+            // as closed in one call — adoption below judges only
+            // the settled ack. The container takes the error-only
+            // ack's refused verdict (one retry, then the refusal
+            // stands); the dispose ack riding this same helper
+            // takes the identical teardown judgement. Settled
+            // first so its rejection cannot orphan.
+            if (hasDefinitiveAnswerFields(result)) {
+                (0, thenable_js_1.settleThenable)(result);
+                return 'refused';
             }
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
@@ -7390,7 +7451,20 @@ class ClientFacade {
             // to the structured connect-failed verdict here — the
             // one port whose failures the caller branches on by
             // code. Structured errors keep their identity.
-            const connectAttempt = this.hostCall(() => transport.connect(), 'connect-failed', 'the transport failed to connect')
+            // fix2584 (HB-676 addendum 289): a lawful connect ack
+            // inside a Promise carrying a definitive field read
+            // as connected — hostCall's adoption judges only the
+            // settled ack. The container takes the error-only
+            // ack's connect-failed verdict before adoption,
+            // settled first so its rejection cannot orphan.
+            const connectAttempt = this.hostCall(() => {
+                const answer = transport.connect();
+                if (hasDefinitiveAnswerFields(answer)) {
+                    (0, thenable_js_1.settleThenable)(answer);
+                    throw new errors_js_1.SessionError('connect-failed', 'the transport refused to connect');
+                }
+                return answer;
+            }, 'connect-failed', 'the transport failed to connect')
                 .then((ack) => {
                 // HB-676 addendum 181 (fix1889): a false/null ack
                 // is the transport's definitive "not connected"
@@ -7759,7 +7833,21 @@ class ClientFacade {
             this.credsLoaded = true;
             return;
         }
-        const stored = await this.withStoreTimeout('load', () => this.credsStore.load());
+        // fix2582 (HB-1015 addendum 169): lawful credentials
+        // inside a Promise carrying a definitive field were
+        // loaded and the attempt ran — withStoreTimeout's
+        // adoption judges only the settled answer. The
+        // container takes the error-only record's
+        // creds-load-failed verdict before adoption, settled
+        // first so its rejection cannot orphan.
+        const stored = await this.withStoreTimeout('load', () => {
+            const answer = this.credsStore.load();
+            if (hasDefinitiveAnswerFields(answer)) {
+                (0, thenable_js_1.settleThenable)(answer);
+                throw new errors_js_1.SessionError('creds-load-failed', 'the credential store answered no credentials on load');
+            }
+            return answer;
+        });
         // HB-1015 addendum 72 (fix1913): a false/null answer
         // is not an absent registration — minting a fresh
         // identity over it paired anew over a healthy stored
@@ -7848,7 +7936,19 @@ class ClientFacade {
         if (typeof loadPairingWindow !== 'function') {
             return;
         }
-        const snapshot = await this.withStoreTimeout('loadPairingWindow', () => loadPairingWindow.call(store));
+        // fix2583 (HB-1015 addendum 170): a lawful window
+        // snapshot inside a Promise carrying a definitive
+        // field was restored and the attempt ran — the same
+        // container judgement as the creds load above, with
+        // the error-only record's creds-load-failed verdict.
+        const snapshot = await this.withStoreTimeout('loadPairingWindow', () => {
+            const answer = loadPairingWindow.call(store);
+            if (hasDefinitiveAnswerFields(answer)) {
+                (0, thenable_js_1.settleThenable)(answer);
+                throw new errors_js_1.SessionError('creds-load-failed', 'the credential store answered no pairing window on load');
+            }
+            return answer;
+        });
         // HB-1015 addendum 73 (fix1914): a false/null answer
         // is not an absent attempt window — skipping the
         // restore refunded the full pairing budget after a
@@ -8598,7 +8698,23 @@ class ClientFacade {
             // the race alone forwarded it raw out of connect().
             let bundle;
             try {
-                bundle = await this.raceWithBound(this.hostCall(() => this.signal.ownPreKeyBundle({ oneTimeCount: 0 }), 'prekey-bundle-failed', 'the signal provider failed to answer "ownPreKeyBundle"'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new errors_js_1.SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
+                bundle = await this.raceWithBound(this.hostCall(() => {
+                    const answer = this.signal.ownPreKeyBundle({ oneTimeCount: 0 });
+                    // fix2598 (HB-895 addendum 13): a lawful
+                    // bundle inside a Promise carrying a
+                    // definitive field bound the registration
+                    // payload — snapshotOwnPreKeyBundle judges
+                    // only the settled bundle. The container
+                    // takes the error-only bundle's
+                    // prekey-bundle-failed verdict before
+                    // adoption, settled first so its
+                    // rejection cannot orphan.
+                    if (hasDefinitiveAnswerFields(answer)) {
+                        (0, thenable_js_1.settleThenable)(answer);
+                        throw new errors_js_1.SessionError('prekey-bundle-failed', 'the signal provider resolved "ownPreKeyBundle" with a definitive refusal record');
+                    }
+                    return answer;
+                }, 'prekey-bundle-failed', 'the signal provider failed to answer "ownPreKeyBundle"'), this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS, new errors_js_1.SessionError('prekey-bundle-timeout', `the signal provider did not answer "ownPreKeyBundle" within ${this.connectTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS}ms`));
             }
             catch (err) {
                 if (isKernelError(err)) {

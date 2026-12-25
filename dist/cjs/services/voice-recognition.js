@@ -55,6 +55,26 @@ const hasDefinitiveFailureFields = (value) => {
         return true;
     }
 };
+// fix2544 (HB-676 addendum 283): the answer carrier itself takes
+// the definitive judgement before adoption sheds its fields — a lawful
+// value inside a Promise/thenable carrying a definitive
+// refusal field is the port stating its own failure, so
+// the slot verdict below must not read the value as
+// success. A plain (non-thenable) definitive value keeps
+// the downstream judgement it already had; only the
+// carrier needs judging here. A throwing `then` getter
+// beside definitive fields is unreadable, hence definitive.
+const isDefinitiveThenableAnswer = (value) => {
+    if (!hasDefinitiveFailureFields(value)) {
+        return false;
+    }
+    try {
+        return typeof value.then === 'function';
+    }
+    catch {
+        return true;
+    }
+};
 /**
  * HB-1004 addendum 80: an own-property `length` shadow on a
  * host-supplied Uint8Array lies about the view size — an empty
@@ -202,7 +222,19 @@ class VoiceRecognitionService {
         const engine = this.engine;
         let raw;
         try {
-            raw = await (0, thenable_js_1.adoptThenable)(engine.recognize(validated));
+            const answer = engine.recognize(validated);
+            // fix2544: judge the answer carrier before
+            // adopting it — a definitive Promise becomes
+            // the error-only result validateResult already
+            // refuses, and its settlement is swallowed so
+            // a late rejection cannot orphan.
+            if (isDefinitiveThenableAnswer(answer)) {
+                void (0, thenable_js_1.adoptThenable)(answer).then(() => undefined, () => undefined);
+                raw = { error: 'the recognition engine answered a definitive refusal' };
+            }
+            else {
+                raw = await (0, thenable_js_1.adoptThenable)(answer);
+            }
         }
         catch (err) {
             if (err instanceof errors_js_1.KernelError) {

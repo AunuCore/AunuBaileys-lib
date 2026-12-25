@@ -166,17 +166,174 @@ const hasDefinitiveRefusalFields = (value: unknown): boolean => {
 
 		// fix2451/fix2484 (HB-872 addenda 12/14): the errors
 		// spelling takes the same judgement as error.
+		// fix2552 (HB-872 addendum 16): the empty spellings
+		// error:0 and errors:[] stay lawful, the canonical
+		// judgement the version store and migration target
+		// predicates already apply — an answer declaring no
+		// error in those spellings is not a refusal.
 		const error = record.error
-		if (!(error === undefined || error === null || error === '' || error === false)) {
+		if (
+			!(
+				error === undefined ||
+				error === null ||
+				error === '' ||
+				error === false ||
+				error === 0 ||
+				(isArrayValue(error) && error.length === 0)
+			)
+		) {
 			return true
 		}
 
 		const errors = record.errors
-		return !(errors === undefined || errors === null || errors === '' || errors === false)
+		return !(
+			errors === undefined ||
+			errors === null ||
+			errors === '' ||
+			errors === false ||
+			errors === 0 ||
+			(isArrayValue(errors) && errors.length === 0)
+		)
 	} catch {
 		return true
 	}
 }
+
+type JudgedAdoption<T> = { definitive: true } | { definitive: false; value: T }
+
+type JudgedThenFunction = (
+	this: unknown,
+	onFulfilled: (value: unknown) => void,
+	onRejected: (error: unknown) => void
+) => unknown
+
+// fix2552/fix2553/fix2554 (HB-872 addenda 16-18): judging
+// only the answer carrier a fetch/text/read call returns
+// is not enough — a lawful outer thenable fulfilling with
+// a definitive thenable had that inner carrier adopted
+// sight unseen, and the version it carried was reported
+// as latest beside the refusal it declared; the text and
+// read carriers were not judged at all. Adoption
+// therefore judges every thenable level before calling
+// its then(): a definitive level settles (so no rejection
+// orphans, and its fulfilment still reaches
+// onDefinitiveValue for body discard) and reports the
+// refusal instead of its fulfilment, while a plain
+// definitive record is the resolved value itself and
+// keeps its downstream verdict. Cycle and depth bounds
+// mirror the kernel adoption this replaces at these
+// slots.
+const MAX_JUDGED_ADOPTION_DEPTH = 64
+
+const adoptJudgedAnswer = <T>(
+	answer: unknown,
+	onDefinitiveValue?: (value: unknown) => void
+): Promise<JudgedAdoption<T>> =>
+	new Promise<JudgedAdoption<T>>((resolve, reject) => {
+		const step = (value: unknown, seen: Set<object>, depth: number): void => {
+			if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+				resolve({ definitive: false, value: value as T })
+				return
+			}
+
+			if (seen.has(value as object)) {
+				reject(new TypeError('thenable adoption cycle detected'))
+				return
+			}
+
+			if (depth > MAX_JUDGED_ADOPTION_DEPTH) {
+				reject(new TypeError('thenable adoption chain exceeded the depth cap'))
+				return
+			}
+
+			let then: unknown
+			try {
+				then = (value as { then?: unknown }).then
+			} catch (error) {
+				// A definitive carrier whose then getter
+				// throws has still declared its refusal;
+				// a lawful one rejects as native
+				// assimilation would.
+				if (hasDefinitiveRefusalFields(value)) {
+					resolve({ definitive: true })
+					return
+				}
+
+				reject(error)
+				return
+			}
+
+			if (typeof then !== 'function') {
+				resolve({ definitive: false, value: value as T })
+				return
+			}
+
+			if (hasDefinitiveRefusalFields(value)) {
+				let callbackFired = false
+				try {
+					const returned: unknown = (then as JudgedThenFunction).call(
+						value,
+						(fulfilled: unknown) => {
+							if (!callbackFired) {
+								callbackFired = true
+								settleThenable(fulfilled)
+								try {
+									onDefinitiveValue?.(fulfilled)
+								} catch {
+									// Discard is best-effort; the
+									// definitive verdict stands.
+								}
+							}
+						},
+						() => {
+							callbackFired = true
+						}
+					)
+					settleThenable(returned)
+				} catch {
+					// The definitive verdict stands however
+					// the refused carrier settles.
+				}
+
+				resolve({ definitive: true })
+				return
+			}
+
+			seen.add(value as object)
+			let callbackFired = false
+			let returned: unknown
+			try {
+				returned = (then as JudgedThenFunction).call(
+					value,
+					(fulfilled: unknown) => {
+						if (callbackFired) {
+							return
+						}
+
+						callbackFired = true
+						step(fulfilled, seen, depth + 1)
+					},
+					(error: unknown) => {
+						if (callbackFired) {
+							return
+						}
+
+						callbackFired = true
+						reject(error)
+					}
+				)
+			} catch (error) {
+				if (!callbackFired) {
+					reject(error)
+					return
+				}
+			}
+
+			settleThenable(returned)
+		}
+
+		step(answer, new Set(), 0)
+	})
 
 /**
  * HB-1012 addendum 1: race one body-phase promise against the fetch
@@ -194,6 +351,33 @@ const raceBodyBound = async <T>(pending: Promise<T>, timeoutMs: number): Promise
 			// HB-676 addendum 54: adopt the body-phase result so
 			// a then() returning a rejected promise cannot orphan.
 			adoptThenable(pending),
+			new Promise<undefined>((resolve) => {
+				timer = setTimeout(() => resolve(undefined), timeoutMs)
+			})
+		])
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer)
+		}
+	}
+}
+
+// fix2552/fix2553 (HB-872 addenda 16/17): the same bound
+// as raceBodyBound, over a judged adoption — a definitive
+// fetch or text thenable reports its refusal inside the
+// bound instead of the value it carried. Resolves
+// undefined when the bound elapses first; the losing
+// adoption keeps the race's handlers and its definitive
+// fulfilment still reaches onDefinitiveValue for discard.
+const raceJudgedBound = async <T>(
+	pending: unknown,
+	timeoutMs: number,
+	onDefinitiveValue?: (value: unknown) => void
+): Promise<JudgedAdoption<T> | undefined> => {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await Promise.race([
+			adoptJudgedAnswer<T>(pending, onDefinitiveValue),
 			new Promise<undefined>((resolve) => {
 				timer = setTimeout(() => resolve(undefined), timeoutMs)
 			})
@@ -284,7 +468,18 @@ const readBodyCapped = async (response: WaVersionFetchResponse, timeoutMs: numbe
 						return undefined
 					}
 
-					const chunk = await adoptThenable(read.call(reader))
+					// fix2554 (HB-872 addendum 18): the read
+					// answer thenable is judged at every
+					// adoption level — a lawful chunk inside
+					// a definitive thenable is a body read
+					// marked failed, unreadable like the
+					// error-only chunk below.
+					const readOutcome = await adoptJudgedAnswer<{ done: boolean; value?: Uint8Array }>(read.call(reader))
+					if (readOutcome.definitive) {
+						return undefined
+					}
+
+					const chunk = readOutcome.value
 					// fix2441: a chunk carrying definitive
 					// refusal fields ends the read as
 					// unreadable, done or not.
@@ -364,7 +559,17 @@ const readBodyCapped = async (response: WaVersionFetchResponse, timeoutMs: numbe
 		return undefined
 	}
 
-	const text = await raceBodyBound(textSlot.call(response), timeoutMs)
+	// fix2553 (HB-872 addendum 17): the text answer
+	// thenable is judged at every adoption level — a
+	// lawful body inside a definitive thenable is a body
+	// read marked failed, unreadable like the error-only
+	// text answer.
+	const textOutcome = await raceJudgedBound<string>(textSlot.call(response), timeoutMs)
+	if (textOutcome === undefined || textOutcome.definitive) {
+		return undefined
+	}
+
+	const text = textOutcome.value
 	if (typeof text !== 'string') {
 		return undefined
 	}
@@ -822,9 +1027,16 @@ const fetchWaWebWith = async (resolved: { fetchImpl: WaVersionFetchImpl; timeout
 		// itself takes the definitive judgement — a lawful
 		// promise beside a refusal field is a failed fetch,
 		// its body discarded unread below.
+		// fix2552 (HB-872 addendum 16): the judgement runs
+		// at every thenable level of the fetch answer, not
+		// only the carrier fetchImpl returns; a definitive
+		// level's response is discarded unread through the
+		// fulfilment hook.
 		const pending = fetchImpl(WA_WEB_SW_URL, { signal: AbortSignal.timeout(timeoutMs), headers: { ...WA_WEB_SW_HEADERS } })
-		const definitivePromise = hasDefinitiveRefusalFields(pending)
-		const response = await raceBodyBound(pending, remainingMs())
+		const fetchOutcome = await raceJudgedBound<WaVersionFetchResponse>(pending, remainingMs(), (value) => {
+			void discardBody(value as WaVersionFetchResponse, remainingMs())
+		})
+		const response = fetchOutcome !== undefined && !fetchOutcome.definitive ? fetchOutcome.value : undefined
 		// HB-729 addendum 9: only a literal true is a
 		// successful response — a truthy non-boolean ok
 		// (the string 'false' on a 500) was trusted and
@@ -833,7 +1045,7 @@ const fetchWaWebWith = async (resolved: { fetchImpl: WaVersionFetchImpl; timeout
 		// refusal record is a failed fetch — its body is
 		// discarded unread and the floor stands, exactly
 		// like a not-ok response.
-		if (definitivePromise || !response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
+		if (!response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
 			if (response) {
 				await discardBody(response, remainingMs())
 			}
@@ -910,16 +1122,20 @@ const fetchPinWith = async (resolved: { fetchImpl: WaVersionFetchImpl; timeoutMs
 	try {
 		// fix2484 (HB-872 addendum 14): as the sw.js fetcher
 		// above — the fetch Promise itself is judged.
+		// fix2552 (HB-872 addendum 16): at every thenable
+		// level, as there.
 		const pending = fetchImpl(WA_VERSION_SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) })
-		const definitivePromise = hasDefinitiveRefusalFields(pending)
-		const response = await raceBodyBound(pending, remainingMs())
+		const fetchOutcome = await raceJudgedBound<WaVersionFetchResponse>(pending, remainingMs(), (value) => {
+			void discardBody(value as WaVersionFetchResponse, remainingMs())
+		})
+		const response = fetchOutcome !== undefined && !fetchOutcome.definitive ? fetchOutcome.value : undefined
 		// HB-729 addendum 9: literal true only, as on the
 		// sw.js path above.
 		// fix2171: an ok response carrying a definitive
 		// refusal record is a failed fetch — its body is
 		// discarded unread and the floor stands, exactly
 		// like a not-ok response.
-		if (definitivePromise || !response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
+		if (!response || response.ok !== true || hasDefinitiveRefusalFields(response)) {
 			if (response) {
 				await discardBody(response, remainingMs())
 			}
