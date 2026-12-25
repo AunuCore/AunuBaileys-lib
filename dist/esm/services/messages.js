@@ -12610,13 +12610,24 @@ export class MessagesService {
         // stanza happened to arrive in looks up a session that was
         // established under the other form and fails. Only mappings
         // known before this stanza are used; the participant_alt link
-        // below still runs after decryption, in spec order.
+        // below still runs after decryption, in spec order. The one
+        // exception is fix3535: on a state-absent verdict the
+        // fallback walk consults the participant_alt slot itself,
+        // because a link learned only after decryption is
+        // unreachable when the session sits under the other form.
         const canonicalSenderJid = this.canonicalJid(sender);
         // HB-1045: the decryption slot is the canonical name
         // carrying the sender stanza's device — deriving it from
         // canonicalSenderJid alone would lose the device, because
         // the identity map answers bare forms.
         let senderPeerId = this.canonicalSessionPeerId(sender);
+        // fix3535: set when the participant_alt fallback slot in
+        // the decrypt walk decrypted and its link claim was
+        // accepted and announced, so the post-decrypt identity
+        // normalisation does not announce the same mapping a
+        // second time (a repeated claim answers true and would
+        // re-emit).
+        let participantAltLinkAnnounced = false;
         // Dedup BEFORE decrypt (HB-621 + HB-627): a redelivery of an
         // already-committed message can never survive a second
         // decrypt — the first decrypt consumed the one-time pre-key
@@ -12978,6 +12989,92 @@ export class MessagesService {
                         ((!isGroup && peerFallback) ||
                             (isGroup &&
                                 (firstCode === 'signal/no-sender-key' || firstCode === 'signal/decrypt-failed' || firstCode === 'signal/corrupt-sender-key-state')));
+                    // fix3535: the stanza's own participant_alt slot.
+                    // Production (2026-12-25): a DM arrived addressed
+                    // to the peer's LID form, the only session sat in
+                    // the phone-number slot, and the identity map did
+                    // not know the link yet — canonicalisation uses
+                    // only mappings known before the stanza and the
+                    // participant_alt link is learned only after a
+                    // successful decryption, so the walk above could
+                    // only consult forms the map already linked and
+                    // the verdict was a permanent signal/no-session,
+                    // even though the stanza itself named the form
+                    // whose slot held the session. The bundled retry
+                    // receipt cannot heal that: the re-send arrives
+                    // under the same form and hits the same gap. On
+                    // a state-absent verdict (decided before any
+                    // state is touched, the HB-549 addendum 15
+                    // rationale) the complementary participant_alt
+                    // slot is therefore consulted as the walk's last
+                    // candidate, under the same pin gate as every
+                    // other fallback slot: a pkmsg may only decrypt
+                    // where a session (and its pin) already stands,
+                    // so no unverified form gains a TOFU pin here,
+                    // and a ratchet message can only succeed against
+                    // the session that slot already holds. A success
+                    // is cryptographic proof of the pair, so the
+                    // link is learned through linkAltClaim exactly
+                    // as after any other decrypt — a refused claim
+                    // (another mapping already stands) still commits
+                    // the message and announces nothing. Any other
+                    // failure keeps the walk's standing verdict; a
+                    // liveness failure stays the verdict, as on the
+                    // legacy slots.
+                    const tryParticipantAltSlot = async (triedSlots) => {
+                        if (isGroup || (firstCode !== 'signal/no-session' && firstCode !== 'signal/corrupt-session')) {
+                            return undefined;
+                        }
+                        const alternate = this.pinnedCleanAttr(node, 'participant_alt');
+                        if (alternate === undefined || !isDigitUserAddress(alternate)) {
+                            return undefined;
+                        }
+                        const senderKind = classifyAddress(sender);
+                        const alternateKind = classifyAddress(alternate);
+                        const complementary = (senderKind === 'user-lid' && alternateKind === 'user-pn') ||
+                            (senderKind === 'user-pn' && alternateKind === 'user-lid');
+                        if (!complementary) {
+                            return undefined;
+                        }
+                        // A bare participant_alt names the account,
+                        // not a device: the session that encrypted
+                        // this stanza belongs to the sender stanza's
+                        // device, so the bare form takes that device
+                        // (the alternate-form candidates' derivation).
+                        // An explicit device suffix names its own.
+                        const alternateUser = alternate.slice(0, alternate.lastIndexOf('@'));
+                        const alternateDevice = alternateUser.includes(':') ? deviceIndexOf(alternate) : deviceIndexOf(sender);
+                        const alternateSlot = sessionPeerIdOfName(qualifiedSessionName(alternate), alternateDevice);
+                        if (triedSlots.has(alternateSlot) || !(await this.fallbackSlotMayDecrypt(alternateSlot, candidateType))) {
+                            return undefined;
+                        }
+                        let recovered;
+                        try {
+                            recovered = await this.decryptBounded(this.signal.decryptFromPeer(alternateSlot, candidateType, candidateBody));
+                        }
+                        catch (alternateErr) {
+                            if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(alternateErr))) {
+                                throw alternateErr;
+                            }
+                            return undefined;
+                        }
+                        senderPeerId = alternateSlot;
+                        try {
+                            const pn = senderKind === 'user-pn' ? sender : alternate;
+                            const lid = senderKind === 'user-pn' ? alternate : sender;
+                            // Only a bytes plaintext is proof of the
+                            // pair; a malformed provider answer earns
+                            // no link (the candidate walk judges it).
+                            if (isBytesValue(recovered) && this.portIdentity.linkAltClaim(pn, lid) === true) {
+                                participantAltLinkAnnounced = true;
+                                this.emitService('lid-mapping.update', { mappings: [{ lid, pn }] });
+                            }
+                        }
+                        catch {
+                            // A malformed pairing hint never blocks the message itself.
+                        }
+                        return recovered;
+                    };
                     if (fallbackApplies) {
                         let rawErr;
                         let rawAttempted = false;
@@ -13096,6 +13193,14 @@ export class MessagesService {
                             // the same state-absent gate, so the
                             // qualification does not orphan it.
                             const unqualifiedPeerId = sessionPeerIdOfName(peerIdFromJid(canonicalSenderJid), deviceIndexOf(sender));
+                            // fix3535: every slot this walk may already
+                            // have attempted, so the participant_alt
+                            // candidate never re-attempts one of them.
+                            const participantAltTriedSlots = new Set([senderPeerId, rawPeerId, legacyPeerId, unqualifiedPeerId]);
+                            for (const form of [canonicalSenderJid, ...this.alternateFormsOf(sender), ...this.alternateFormsOf(canonicalSenderJid)]) {
+                                participantAltTriedSlots.add(legacySessionPeerIdOfName(qualifiedSessionName(form)));
+                                participantAltTriedSlots.add(legacySessionPeerIdOfName(peerIdFromJid(form)));
+                            }
                             if (unqualifiedPeerId !== rawPeerId &&
                                 unqualifiedPeerId !== senderPeerId &&
                                 unqualifiedPeerId !== legacyPeerId &&
@@ -13128,6 +13233,10 @@ export class MessagesService {
                                 const alternateLegacyRecovered = await tryAlternateLegacySlots();
                                 if (alternateLegacyRecovered !== undefined) {
                                     return alternateLegacyRecovered;
+                                }
+                                const participantAltRecovered = await tryParticipantAltSlot(participantAltTriedSlots);
+                                if (participantAltRecovered !== undefined) {
+                                    return participantAltRecovered;
                                 }
                                 throw rawAttempted ? rawErr : firstErr;
                             }
@@ -13164,6 +13273,10 @@ export class MessagesService {
                                 const alternateLegacyRecovered = await tryAlternateLegacySlots();
                                 if (alternateLegacyRecovered !== undefined) {
                                     return alternateLegacyRecovered;
+                                }
+                                const participantAltRecovered = await tryParticipantAltSlot(participantAltTriedSlots);
+                                if (participantAltRecovered !== undefined) {
+                                    return participantAltRecovered;
                                 }
                                 throw rawAttempted ? rawErr : firstErr;
                             }
@@ -13267,6 +13380,14 @@ export class MessagesService {
                             }
                         }
                         if (recovered === undefined) {
+                            // fix3535: the stanza's own participant_alt
+                            // slot closes the walk — the identity map
+                            // may not know the link yet, so no alternate
+                            // form above could name it.
+                            const participantAltRecovered = await tryParticipantAltSlot(new Set([senderPeerId, ...alternateCandidates]));
+                            if (participantAltRecovered !== undefined) {
+                                return participantAltRecovered;
+                            }
                             throw firstErr;
                         }
                         senderPeerId = recoveredPeerId;
@@ -13951,7 +14072,10 @@ export class MessagesService {
         // the host a mapping is in effect, and for a refused claim
         // none is.
         const alternate = this.pinnedAttr(node, 'participant_alt');
-        if (alternate !== undefined) {
+        // fix3535: a participant_alt slot recovery already learned
+        // and announced this pair inside the decrypt walk; running
+        // the claim again would announce the same mapping twice.
+        if (alternate !== undefined && !participantAltLinkAnnounced) {
             try {
                 // HB-729 addendum 8: only a literal true accepts
                 // the claim — a truthy non-boolean answer (the
