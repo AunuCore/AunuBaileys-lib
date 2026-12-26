@@ -1098,9 +1098,11 @@ export interface DeadLetterEntry {
  * `altOutcome` what the fallback walk did with the claim:
  * 'absent', 'rejected-form:<attr>', 'not-complementary:<attr>',
  * 'already-tried:<slot>', 'pin-gate-refused:<slot>' or
- * 'decrypt-failed:<code>:<slot>'. Present only when the
- * stanza carried at least one addressing attr beyond
- * from/type; a bare stanza keeps the plain payload.
+ * 'decrypt-failed:<code>:<slot>'. Always present on a
+ * state-absent 1:1 verdict, bare stanza included: the
+ * absence of any addressing attr is itself the evidence,
+ * and withholding it made the production payload
+ * indistinguishable from an instrumentation gap.
  */
 export interface DecryptFailureDiagnostics {
 	attrs: Record<string, string>
@@ -15729,7 +15731,7 @@ export class MessagesService implements DomainService {
 						RECOVERABLE_REDELIVERY_CODES.has(code) &&
 						this.uncommittedRecoverableHas(chatId, sender, canonicalSenderJid, id)
 					) {
-						this.noteValidationFailure(chatId, id, code, verdictHidden)
+						this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 						await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId)
 						return
 					}
@@ -15756,7 +15758,7 @@ export class MessagesService implements DomainService {
 					// heals those.
 					if (isMacValidationFailure(err)) {
 						if (orderInverted) {
-							this.noteValidationFailure(chatId, id, code, verdictHidden)
+							this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 							return ACK_DECLINED
 						}
 
@@ -15799,7 +15801,7 @@ export class MessagesService implements DomainService {
 					// counted.
 					if (isGroupSignatureFailure(err) && classifyAddress(chatId) === 'group') {
 						if (orderInverted) {
-							this.noteValidationFailure(chatId, id, code, verdictHidden)
+							this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 							return ACK_DECLINED
 						}
 
@@ -15848,7 +15850,7 @@ export class MessagesService implements DomainService {
 						classifyAddress(chatId) === 'group'
 					) {
 						if (orderInverted) {
-							this.noteValidationFailure(chatId, id, code, verdictHidden)
+							this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 							return ACK_DECLINED
 						}
 
@@ -15900,7 +15902,7 @@ export class MessagesService implements DomainService {
 					// recovery receipt, so the message
 					// is never lost silently.
 					if (TRANSIENT_INFRA_VERDICT_CODES.has(code)) {
-						this.noteValidationFailure(chatId, id, code, verdictHidden)
+						this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 						if (await this.transientInfraDeclines(chatId, id, canonicalSenderJid, senderPeerId, code)) {
 							return ACK_DECLINED
 						}
@@ -15908,7 +15910,7 @@ export class MessagesService implements DomainService {
 						return
 					}
 
-					this.noteValidationFailure(chatId, id, code, verdictHidden)
+					this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 					// HB-540 addendum 1: a watchdog-proceed stanza
 					// whose absent state is order-dependent (the
 					// distribution ahead of it has not landed)
@@ -15934,7 +15936,7 @@ export class MessagesService implements DomainService {
 					// decrypt site below — record the id exactly like
 					// a parse failure (addendum 4) before surfacing.
 					this.timedOutSet(this.uncommittedRecordKeyOf(chatId, canonicalSenderJid, id))
-					this.noteValidationFailure(chatId, id, code, verdictHidden)
+					this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 					// HB-609 addendum 67: decline the core ack.
 					// Completing normally acked the stanza while
 					// the background operation went on to
@@ -15970,7 +15972,7 @@ export class MessagesService implements DomainService {
 				// the ack-away point.
 				if (code === 'signal/corrupt-skipped-key' && classifyAddress(chatId) === 'group') {
 					if (orderInverted) {
-						this.noteValidationFailure(chatId, id, code, verdictHidden)
+						this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 						return ACK_DECLINED
 					}
 
@@ -16034,12 +16036,12 @@ export class MessagesService implements DomainService {
 							return
 						}
 
-						this.noteValidationFailure(chatId, id, code, verdictHidden)
+						this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 						await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId)
 						return
 					}
 
-					this.noteValidationFailure(chatId, id, code, verdictHidden)
+					this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics)
 					return
 				}
 
@@ -20583,15 +20585,17 @@ export class MessagesService implements DomainService {
 	 */
 	/**
 	 * The stanza diagnostics for a state-absent 1:1 decrypt
-	 * failure (production instrumentation, 2026-12-26), or
-	 * undefined when the stanza carried no addressing attr
-	 * beyond from/type — the plain payload then stands, and
-	 * its plainness is itself the evidence. Values ride only
-	 * for the whitelisted addressing attrs, clean-capped
-	 * like every attr read; every other attr contributes its
-	 * name only.
+	 * failure (production instrumentation, 2026-12-26).
+	 * Always present for that verdict class: a stanza with
+	 * no addressing attr beyond from/type reports the
+	 * absence itself (altOutcome 'absent', attrKeys naming
+	 * what did arrive) — withholding diagnostics there made
+	 * the production payload indistinguishable from an
+	 * instrumentation gap. Values ride only for the
+	 * whitelisted addressing attrs, clean-capped like every
+	 * attr read; every other attr contributes its name only.
 	 */
-	private decryptFailureDiagnostics(node: BinaryNode, altOutcome: string, encType: string | undefined, senderPeerId: string): DecryptFailureDiagnostics | undefined {
+	private decryptFailureDiagnostics(node: BinaryNode, altOutcome: string, encType: string | undefined, senderPeerId: string): DecryptFailureDiagnostics {
 		const addressingAttrs = ['participant', 'participant_alt', 'participant_pn', 'participant_lid', 'addressing_mode']
 		const attrs: Record<string, string> = {}
 		for (const name of ['from', ...addressingAttrs, 'type']) {
@@ -20599,10 +20603,6 @@ export class MessagesService implements DomainService {
 			if (value !== undefined) {
 				attrs[name] = value
 			}
-		}
-
-		if (!addressingAttrs.some((name) => attrs[name] !== undefined)) {
-			return undefined
 		}
 
 		const pinned = this.pinnedNodeAttrs.get(node)

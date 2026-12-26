@@ -13738,7 +13738,7 @@ class MessagesService {
                     // stands (RECOVERABLE_REDELIVERY_CODES).
                     if (RECOVERABLE_REDELIVERY_CODES.has(code) &&
                         this.uncommittedRecoverableHas(chatId, sender, canonicalSenderJid, id)) {
-                        this.noteValidationFailure(chatId, id, code, verdictHidden);
+                        this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                         await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
                         return;
                     }
@@ -13764,7 +13764,7 @@ class MessagesService {
                     // heals those.
                     if (isMacValidationFailure(err)) {
                         if (orderInverted) {
-                            this.noteValidationFailure(chatId, id, code, verdictHidden);
+                            this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                             return client_js_1.ACK_DECLINED;
                         }
                         await this.noteMacValidationFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden);
@@ -13804,7 +13804,7 @@ class MessagesService {
                     // counted.
                     if (isGroupSignatureFailure(err) && (0, identity_js_1.classifyAddress)(chatId) === 'group') {
                         if (orderInverted) {
-                            this.noteValidationFailure(chatId, id, code, verdictHidden);
+                            this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                             return client_js_1.ACK_DECLINED;
                         }
                         // HB-609 addendum 139 (fix1447): the
@@ -13848,7 +13848,7 @@ class MessagesService {
                     if ((code === 'signal/no-sender-key' || code === 'signal/corrupt-sender-key-state') &&
                         (0, identity_js_1.classifyAddress)(chatId) === 'group') {
                         if (orderInverted) {
-                            this.noteValidationFailure(chatId, id, code, verdictHidden);
+                            this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                             return client_js_1.ACK_DECLINED;
                         }
                         // HB-540 addendum 4: below the
@@ -13897,13 +13897,13 @@ class MessagesService {
                     // recovery receipt, so the message
                     // is never lost silently.
                     if (TRANSIENT_INFRA_VERDICT_CODES.has(code)) {
-                        this.noteValidationFailure(chatId, id, code, verdictHidden);
+                        this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                         if (await this.transientInfraDeclines(chatId, id, canonicalSenderJid, senderPeerId, code)) {
                             return client_js_1.ACK_DECLINED;
                         }
                         return;
                     }
-                    this.noteValidationFailure(chatId, id, code, verdictHidden);
+                    this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                     // HB-540 addendum 1: a watchdog-proceed stanza
                     // whose absent state is order-dependent (the
                     // distribution ahead of it has not landed)
@@ -13927,7 +13927,7 @@ class MessagesService {
                     // decrypt site below — record the id exactly like
                     // a parse failure (addendum 4) before surfacing.
                     this.timedOutSet(this.uncommittedRecordKeyOf(chatId, canonicalSenderJid, id));
-                    this.noteValidationFailure(chatId, id, code, verdictHidden);
+                    this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                     // HB-609 addendum 67: decline the core ack.
                     // Completing normally acked the stanza while
                     // the background operation went on to
@@ -13962,7 +13962,7 @@ class MessagesService {
                 // the ack-away point.
                 if (code === 'signal/corrupt-skipped-key' && (0, identity_js_1.classifyAddress)(chatId) === 'group') {
                     if (orderInverted) {
-                        this.noteValidationFailure(chatId, id, code, verdictHidden);
+                        this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                         return client_js_1.ACK_DECLINED;
                     }
                     this.noteGroupLoadPhaseFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden);
@@ -14020,11 +14020,11 @@ class MessagesService {
                             await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden, failureDiagnostics);
                             return;
                         }
-                        this.noteValidationFailure(chatId, id, code, verdictHidden);
+                        this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                         await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
                         return;
                     }
-                    this.noteValidationFailure(chatId, id, code, verdictHidden);
+                    this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                     return;
                 }
                 await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden, failureDiagnostics);
@@ -18114,13 +18114,15 @@ class MessagesService {
      */
     /**
      * The stanza diagnostics for a state-absent 1:1 decrypt
-     * failure (production instrumentation, 2026-12-26), or
-     * undefined when the stanza carried no addressing attr
-     * beyond from/type — the plain payload then stands, and
-     * its plainness is itself the evidence. Values ride only
-     * for the whitelisted addressing attrs, clean-capped
-     * like every attr read; every other attr contributes its
-     * name only.
+     * failure (production instrumentation, 2026-12-26).
+     * Always present for that verdict class: a stanza with
+     * no addressing attr beyond from/type reports the
+     * absence itself (altOutcome 'absent', attrKeys naming
+     * what did arrive) — withholding diagnostics there made
+     * the production payload indistinguishable from an
+     * instrumentation gap. Values ride only for the
+     * whitelisted addressing attrs, clean-capped like every
+     * attr read; every other attr contributes its name only.
      */
     decryptFailureDiagnostics(node, altOutcome, encType, senderPeerId) {
         const addressingAttrs = ['participant', 'participant_alt', 'participant_pn', 'participant_lid', 'addressing_mode'];
@@ -18130,9 +18132,6 @@ class MessagesService {
             if (value !== undefined) {
                 attrs[name] = value;
             }
-        }
-        if (!addressingAttrs.some((name) => attrs[name] !== undefined)) {
-            return undefined;
         }
         const pinned = this.pinnedNodeAttrs.get(node);
         const attrKeys = pinned === undefined ? [] : [...pinned.keys()].filter((key) => key.length <= 64).slice(0, 32);

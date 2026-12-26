@@ -186,9 +186,11 @@ export interface DeadLetterEntry {
  * `altOutcome` what the fallback walk did with the claim:
  * 'absent', 'rejected-form:<attr>', 'not-complementary:<attr>',
  * 'already-tried:<slot>', 'pin-gate-refused:<slot>' or
- * 'decrypt-failed:<code>:<slot>'. Present only when the
- * stanza carried at least one addressing attr beyond
- * from/type; a bare stanza keeps the plain payload.
+ * 'decrypt-failed:<code>:<slot>'. Always present on a
+ * state-absent 1:1 verdict, bare stanza included: the
+ * absence of any addressing attr is itself the evidence,
+ * and withholding it made the production payload
+ * indistinguishable from an instrumentation gap.
  */
 export interface DecryptFailureDiagnostics {
     attrs: Record<string, string>;
@@ -2572,13 +2574,15 @@ export declare class MessagesService implements DomainService {
      */
     /**
      * The stanza diagnostics for a state-absent 1:1 decrypt
-     * failure (production instrumentation, 2026-12-26), or
-     * undefined when the stanza carried no addressing attr
-     * beyond from/type — the plain payload then stands, and
-     * its plainness is itself the evidence. Values ride only
-     * for the whitelisted addressing attrs, clean-capped
-     * like every attr read; every other attr contributes its
-     * name only.
+     * failure (production instrumentation, 2026-12-26).
+     * Always present for that verdict class: a stanza with
+     * no addressing attr beyond from/type reports the
+     * absence itself (altOutcome 'absent', attrKeys naming
+     * what did arrive) — withholding diagnostics there made
+     * the production payload indistinguishable from an
+     * instrumentation gap. Values ride only for the
+     * whitelisted addressing attrs, clean-capped like every
+     * attr read; every other attr contributes its name only.
      */
     private decryptFailureDiagnostics;
     private noteDecryptFailure;

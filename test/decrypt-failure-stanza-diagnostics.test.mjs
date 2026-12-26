@@ -128,7 +128,13 @@ test('diagnostics: full addressing attrs ride the no-session failure exactly', a
 	}
 })
 
-test('diagnostics: a bare stanza keeps the plain payload', async () => {
+test('diagnostics: a bare stanza still carries diagnostics naming the absence', async () => {
+	// Production 2026-12-26 (3.1.11): the owner DM failed
+	// signal/no-session with the plain payload — the stanza
+	// carried no addressing attr, so diagnostics was withheld
+	// by design and the payload could not distinguish a bare
+	// stanza from an instrumentation gap. The absence itself
+	// is the evidence and must ride the payload.
 	const h = makeSvc()
 	try {
 		await h.inject(dmStanza('DIAG2', { t: '1700000000' }))
@@ -137,8 +143,15 @@ test('diagnostics: a bare stanza keeps the plain payload', async () => {
 			chatId: PEER_LID_DEVICE,
 			id: 'DIAG2',
 			code: 'signal/no-session',
-			hidden: false
-		}, 'no addressing attr, no diagnostics key')
+			hidden: false,
+			diagnostics: {
+				attrs: { from: PEER_LID_DEVICE, type: 'text' },
+				attrKeys: ['from', 'id', 'type', 't'],
+				altOutcome: 'absent',
+				encType: 'msg',
+				senderPeerId: LID_SLOT
+			}
+		}, 'no addressing attr, diagnostics present with altOutcome absent')
 	} finally {
 		h.svc.dispose()
 	}
