@@ -8903,14 +8903,19 @@ class ClientFacade implements Client, SessionPort {
 
 			this.isOpen = true
 			this.sessionOpenedAt = performance.now() // fix1301
-			// HB-1053 addendum 2: a reconnect inside a 515
-			// burst keeps its backoff — resetting at every
-			// open held the restart loop at the base delay
-			// forever. A first restart (or any ordinary
-			// reconnect) resets as before.
-			if (this.restart515Burst < 2) {
-				this.reconnectTimer.reset()
-			}
+			// Production storm (2026-12-26): resetting the
+			// backoff attempt at every open held a
+			// short-lived session (open, then close 428 at
+			// once) at the base delay forever — thousands
+			// of reconnect banners, escalation never
+			// happening. The reset is earned at close time
+			// by a session that outlived the stability
+			// floor (settleReconnectBackoffReset), the
+			// client-layer twin of the WsTransport verdict
+			// fix1456 and the manager's HB-992 addendum 7.
+			// A 515 restart inside its burst cap still
+			// resets there, exactly as HB-1053 addendum 2
+			// prescribed for the open-time reset.
 			// HB-1026 addendum 3: a pair-device iq that arrived
 			// in the early-frame window is answered now that
 			// sends are legal — before the QR chain starts, so
@@ -9076,6 +9081,7 @@ class ClientFacade implements Client, SessionPort {
 				this.reconnectTimer.stop()
 			} else if (!this.ended && this.reconnectEnabled) {
 				this.events.emit('connection', { state: 'reconnecting' })
+				this.settleReconnectBackoffReset(this.serverRestartRequired ? 515 : undefined)
 				this.reconnectTimer.schedule()
 			}
 
@@ -11326,6 +11332,7 @@ class ClientFacade implements Client, SessionPort {
 
 			if (this.reconnectEnabled && this.machine.state !== 'failed') {
 				this.events.emit('connection', { state: 'reconnecting' })
+				this.settleReconnectBackoffReset(serverClose?.code)
 				this.reconnectTimer.schedule()
 			} else {
 				this.events.emit('connection', {
@@ -11333,6 +11340,26 @@ class ClientFacade implements Client, SessionPort {
 					reason: serverRevoked && serverClose !== undefined ? `server-revoked-${serverClose.code}` : (info.reason ?? 'transport closed')
 				})
 			}
+		}
+	}
+
+	/**
+	 * Earn the reconnect backoff reset (production storm,
+	 * 2026-12-26): only a session that outlived the
+	 * stability floor — or a 515 restart inside its burst
+	 * cap, whose reconnect is server-requested — resets
+	 * the attempt count before the next schedule. A
+	 * short-lived session keeps its charge, so repeated
+	 * open-then-drop cycles escalate 1s, 2s, 4s … to the
+	 * cap instead of hammering at the base delay.
+	 */
+	private settleReconnectBackoffReset(closeCode: number | undefined): void {
+		const livedMs = this.sessionOpenedAt > 0 ? performance.now() - this.sessionOpenedAt : 0
+		// The stamp is consumed: a later attempt that never
+		// opens must not re-earn this session's reset.
+		this.sessionOpenedAt = 0
+		if (livedMs >= RESTART_515_STABLE_MS || (closeCode === 515 && this.restart515Burst < 2)) {
+			this.reconnectTimer.reset()
 		}
 	}
 

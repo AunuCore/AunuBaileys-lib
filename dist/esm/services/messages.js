@@ -12628,6 +12628,13 @@ export class MessagesService {
         // second time (a repeated claim answers true and would
         // re-emit).
         let participantAltLinkAnnounced = false;
+        // Production instrumentation (2026-12-26): what the
+        // fix3535 fallback walk did with the stanza's
+        // alternate-form claim, and the last enc candidate
+        // type attempted — both ride the decrypt-failure
+        // diagnostics on a state-absent verdict.
+        let participantAltOutcome = 'absent';
+        let lastEncType;
         // Dedup BEFORE decrypt (HB-621 + HB-627): a redelivery of an
         // already-committed message can never survive a second
         // decrypt — the first decrypt consumed the one-time pre-key
@@ -12913,6 +12920,7 @@ export class MessagesService {
             // leaves senderPeerId untouched, so the next
             // candidate starts from the same state.
             const attemptEncDecrypt = async (candidateNode, candidateType) => {
+                lastEncType = candidateType;
                 const candidateBody = candidateNode.content;
                 try {
                     return await this.decryptBounded(isGroup
@@ -13025,55 +13033,96 @@ export class MessagesService {
                         if (isGroup || (firstCode !== 'signal/no-session' && firstCode !== 'signal/corrupt-session')) {
                             return undefined;
                         }
-                        const alternate = this.pinnedCleanAttr(node, 'participant_alt');
-                        if (alternate === undefined || !isDigitUserAddress(alternate)) {
-                            return undefined;
-                        }
+                        // Production instrumentation (2026-12-26): the
+                        // participant_alt fallback did not heal the
+                        // production LID DM, so the claim may ride a
+                        // sibling attr spelling — participant_pn /
+                        // participant_lid (the actor alternate forms
+                        // the notification parsers already read) or
+                        // participant itself naming the complementary
+                        // form in a 1:1 stanza. Every source is judged
+                        // identically: complementary digit user form,
+                        // the same pin gate, and trust only from a
+                        // successful decrypt. Each refusal records its
+                        // outcome for the failure diagnostics.
                         const senderKind = classifyAddress(sender);
-                        const alternateKind = classifyAddress(alternate);
-                        const complementary = (senderKind === 'user-lid' && alternateKind === 'user-pn') ||
-                            (senderKind === 'user-pn' && alternateKind === 'user-lid');
-                        if (!complementary) {
-                            return undefined;
-                        }
-                        // A bare participant_alt names the account,
-                        // not a device: the session that encrypted
-                        // this stanza belongs to the sender stanza's
-                        // device, so the bare form takes that device
-                        // (the alternate-form candidates' derivation).
-                        // An explicit device suffix names its own.
-                        const alternateUser = alternate.slice(0, alternate.lastIndexOf('@'));
-                        const alternateDevice = alternateUser.includes(':') ? deviceIndexOf(alternate) : deviceIndexOf(sender);
-                        const alternateSlot = sessionPeerIdOfName(qualifiedSessionName(alternate), alternateDevice);
-                        if (triedSlots.has(alternateSlot) || !(await this.fallbackSlotMayDecrypt(alternateSlot, candidateType))) {
-                            return undefined;
-                        }
-                        let recovered;
-                        try {
-                            recovered = await this.decryptBounded(this.signal.decryptFromPeer(alternateSlot, candidateType, candidateBody));
-                        }
-                        catch (alternateErr) {
-                            if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(alternateErr))) {
-                                throw alternateErr;
+                        const attemptedHere = new Set();
+                        // The strongest outcome stands: a slot that
+                        // was attempted and failed says more than a
+                        // sibling claim spelling that was refused
+                        // on form, whichever order they arrive in.
+                        let outcomeRank = 0;
+                        const recordOutcome = (rank, outcome) => {
+                            if (rank >= outcomeRank) {
+                                outcomeRank = rank;
+                                participantAltOutcome = outcome;
                             }
-                            return undefined;
-                        }
-                        senderPeerId = alternateSlot;
-                        try {
-                            const pn = senderKind === 'user-pn' ? sender : alternate;
-                            const lid = senderKind === 'user-pn' ? alternate : sender;
-                            // Only a bytes plaintext is proof of the
-                            // pair; a malformed provider answer earns
-                            // no link (the candidate walk judges it).
-                            if (isBytesValue(recovered) && this.portIdentity.linkAltClaim(pn, lid) === true) {
-                                participantAltLinkAnnounced = true;
-                                this.emitService('lid-mapping.update', { mappings: [{ lid, pn }] });
+                        };
+                        for (const claimAttr of ['participant_alt', 'participant_pn', 'participant_lid', 'participant']) {
+                            const alternate = this.pinnedCleanAttr(node, claimAttr);
+                            if (alternate === undefined) {
+                                continue;
                             }
+                            if (!isDigitUserAddress(alternate)) {
+                                recordOutcome(1, `rejected-form:${claimAttr}`);
+                                continue;
+                            }
+                            const alternateKind = classifyAddress(alternate);
+                            const complementary = (senderKind === 'user-lid' && alternateKind === 'user-pn') ||
+                                (senderKind === 'user-pn' && alternateKind === 'user-lid');
+                            if (!complementary) {
+                                recordOutcome(1, `not-complementary:${claimAttr}`);
+                                continue;
+                            }
+                            // A bare claim names the account, not a
+                            // device: the session that encrypted this
+                            // stanza belongs to the sender stanza's
+                            // device, so the bare form takes that
+                            // device (the alternate-form candidates'
+                            // derivation). An explicit device suffix
+                            // names its own.
+                            const alternateUser = alternate.slice(0, alternate.lastIndexOf('@'));
+                            const alternateDevice = alternateUser.includes(':') ? deviceIndexOf(alternate) : deviceIndexOf(sender);
+                            const alternateSlot = sessionPeerIdOfName(qualifiedSessionName(alternate), alternateDevice);
+                            if (triedSlots.has(alternateSlot) || attemptedHere.has(alternateSlot)) {
+                                recordOutcome(2, `already-tried:${alternateSlot}`);
+                                continue;
+                            }
+                            if (!(await this.fallbackSlotMayDecrypt(alternateSlot, candidateType))) {
+                                recordOutcome(3, `pin-gate-refused:${alternateSlot}`);
+                                continue;
+                            }
+                            attemptedHere.add(alternateSlot);
+                            let recovered;
+                            try {
+                                recovered = await this.decryptBounded(this.signal.decryptFromPeer(alternateSlot, candidateType, candidateBody));
+                            }
+                            catch (alternateErr) {
+                                recordOutcome(4, `decrypt-failed:${errorCodeOf(alternateErr)}:${alternateSlot}`);
+                                if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(alternateErr))) {
+                                    throw alternateErr;
+                                }
+                                continue;
+                            }
+                            recordOutcome(5, `recovered:${claimAttr}:${alternateSlot}`);
+                            senderPeerId = alternateSlot;
+                            try {
+                                const pn = senderKind === 'user-pn' ? sender : alternate;
+                                const lid = senderKind === 'user-pn' ? alternate : sender;
+                                // Only a bytes plaintext is proof of the
+                                // pair; a malformed provider answer earns
+                                // no link (the candidate walk judges it).
+                                if (isBytesValue(recovered) && this.portIdentity.linkAltClaim(pn, lid) === true) {
+                                    participantAltLinkAnnounced = true;
+                                    this.emitService('lid-mapping.update', { mappings: [{ lid, pn }] });
+                                }
+                            }
+                            catch {
+                                // A malformed pairing hint never blocks the message itself.
+                            }
+                            return recovered;
                         }
-                        catch {
-                            // A malformed pairing hint never blocks the message itself.
-                        }
-                        return recovered;
+                        return undefined;
                     };
                     if (fallbackApplies) {
                         let rawErr;
@@ -13611,6 +13660,14 @@ export class MessagesService {
                 // it would reset a healthy session over malformed
                 // input and draw a retry receipt for it.
                 const code = errorCodeOf(err);
+                // Production instrumentation (2026-12-26): a
+                // state-absent 1:1 verdict carries the stanza
+                // diagnostics, so the next production failure
+                // names the addressing attrs it arrived with
+                // and what the alternate-form walk did.
+                const failureDiagnostics = !isGroup && (code === 'signal/no-session' || code === 'signal/corrupt-session')
+                    ? this.decryptFailureDiagnostics(node, participantAltOutcome, lastEncType, senderPeerId)
+                    : undefined;
                 // HB-698 addendum 42: the bounded decrypt race
                 // settled with the disposed verdict while
                 // disposal is still in force — the stanza is
@@ -13906,7 +13963,7 @@ export class MessagesService {
                     return;
                 }
                 if (DECRYPT_LOAD_PHASE_RECEIPT_CODES.has(code) && classifyAddress(chatId) !== 'group') {
-                    this.noteValidationFailure(chatId, id, code, verdictHidden);
+                    this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
                     await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
                     // HB-540 addendum 1: the 1:1 kin of the group
                     // case — a watchdog-proceed stanza whose
@@ -13951,7 +14008,7 @@ export class MessagesService {
                     // unparseable content recovers nothing.
                     if (this.uncommittedRecoverableHas(chatId, sender, canonicalSenderJid, id)) {
                         if (DECRYPT_CORRUPT_KEY_CODES.has(code)) {
-                            await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden);
+                            await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden, failureDiagnostics);
                             return;
                         }
                         this.noteValidationFailure(chatId, id, code, verdictHidden);
@@ -13961,7 +14018,7 @@ export class MessagesService {
                     this.noteValidationFailure(chatId, id, code, verdictHidden);
                     return;
                 }
-                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden);
+                await this.noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, verdictHidden, failureDiagnostics);
                 return;
             }
             // Disposal may have landed while the decrypt was in
@@ -18046,14 +18103,46 @@ export class MessagesService {
      * this peer's stanzas, so no later stanza from the peer is
      * decrypted against a half-reset session.
      */
-    async noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hidden = false) {
+    /**
+     * The stanza diagnostics for a state-absent 1:1 decrypt
+     * failure (production instrumentation, 2026-12-26), or
+     * undefined when the stanza carried no addressing attr
+     * beyond from/type — the plain payload then stands, and
+     * its plainness is itself the evidence. Values ride only
+     * for the whitelisted addressing attrs, clean-capped
+     * like every attr read; every other attr contributes its
+     * name only.
+     */
+    decryptFailureDiagnostics(node, altOutcome, encType, senderPeerId) {
+        const addressingAttrs = ['participant', 'participant_alt', 'participant_pn', 'participant_lid', 'addressing_mode'];
+        const attrs = {};
+        for (const name of ['from', ...addressingAttrs, 'type']) {
+            const value = this.pinnedCleanAttr(node, name);
+            if (value !== undefined) {
+                attrs[name] = value;
+            }
+        }
+        if (!addressingAttrs.some((name) => attrs[name] !== undefined)) {
+            return undefined;
+        }
+        const pinned = this.pinnedNodeAttrs.get(node);
+        const attrKeys = pinned === undefined ? [] : [...pinned.keys()].filter((key) => key.length <= 64).slice(0, 32);
+        return {
+            attrs,
+            attrKeys,
+            altOutcome,
+            ...(encType === undefined ? {} : { encType }),
+            senderPeerId
+        };
+    }
+    async noteDecryptFailure(chatId, id, canonicalSenderJid, senderPeerId, code, hidden = false, diagnostics) {
         // A failure landing after disposal (HB-698 addendum 7) is
         // dropped whole: no event on the shared bus, no counter, no
         // escalation, no session reset from a dead service.
         if (this.disposed) {
             return;
         }
-        this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden });
+        this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden, ...(diagnostics === undefined ? {} : { diagnostics }) });
         // The counter is keyed per (chat, sender) channel (HB-630):
         // the 1:1 ratchet session and a group sender-key chain are
         // independent sessions, so a group failure run must neither
@@ -18317,7 +18406,7 @@ export class MessagesService {
      * session every three malformed stanzas, and the following valid
      * message then failed against the deleted session.
      */
-    noteValidationFailure(chatId, id, code, hidden = false) {
+    noteValidationFailure(chatId, id, code, hidden = false, diagnostics) {
         // A validation failure surfacing after disposal (HB-698
         // addendum 9) is dropped whole, exactly like
         // noteDecryptFailure: a dead service does not speak on the
@@ -18326,7 +18415,7 @@ export class MessagesService {
         if (this.disposed) {
             return;
         }
-        this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden });
+        this.busEmit('messages.decrypt-failure', { chatId, id, code, hidden, ...(diagnostics === undefined ? {} : { diagnostics }) });
     }
     /**
      * A validation-class MAC failure (HB-609 addendum 79):

@@ -172,6 +172,31 @@ export interface DeadLetterEntry {
     /** HB-676 addendum 149: the failure verdict warned the frame may still have been delivered (a handoff bound expiry) — a host resending from this entry must expect a possible duplicate at the peer. */
     mayStillDeliver?: true;
 }
+/**
+ * Stanza diagnostics riding a state-absent 1:1 decrypt
+ * failure (production instrumentation, 2026-12-26): the
+ * fix3535 participant_alt fallback did not heal the
+ * production LID DM and the failure payload alone cannot
+ * say whether the stanza carried no alternate-form claim,
+ * carried one in a form the walk rejects, or named a slot
+ * that proved absent too. `attrs` carries the whitelisted
+ * addressing attrs verbatim (clean values only), `attrKeys`
+ * every attr name the stanza carried (names only, so an
+ * unrecorded claim spelling is still visible), and
+ * `altOutcome` what the fallback walk did with the claim:
+ * 'absent', 'rejected-form:<attr>', 'not-complementary:<attr>',
+ * 'already-tried:<slot>', 'pin-gate-refused:<slot>' or
+ * 'decrypt-failed:<code>:<slot>'. Present only when the
+ * stanza carried at least one addressing attr beyond
+ * from/type; a bare stanza keeps the plain payload.
+ */
+export interface DecryptFailureDiagnostics {
+    attrs: Record<string, string>;
+    attrKeys: string[];
+    altOutcome: string;
+    encType?: string;
+    senderPeerId: string;
+}
 export type MessagesEventMap = {
     'messages.upsert': {
         message: StoredMessage;
@@ -193,6 +218,7 @@ export type MessagesEventMap = {
         id: string;
         code: string;
         hidden?: boolean;
+        diagnostics?: DecryptFailureDiagnostics;
     };
     /**
      * Consecutive decrypt failures from one peer reached the escalation
@@ -2544,6 +2570,17 @@ export declare class MessagesService implements DomainService {
      * this peer's stanzas, so no later stanza from the peer is
      * decrypted against a half-reset session.
      */
+    /**
+     * The stanza diagnostics for a state-absent 1:1 decrypt
+     * failure (production instrumentation, 2026-12-26), or
+     * undefined when the stanza carried no addressing attr
+     * beyond from/type — the plain payload then stands, and
+     * its plainness is itself the evidence. Values ride only
+     * for the whitelisted addressing attrs, clean-capped
+     * like every attr read; every other attr contributes its
+     * name only.
+     */
+    private decryptFailureDiagnostics;
     private noteDecryptFailure;
     /**
      * A post-decryption PARSE failure (HB-609 addendum 2): the
