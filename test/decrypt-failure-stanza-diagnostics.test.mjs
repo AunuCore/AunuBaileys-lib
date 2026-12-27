@@ -223,3 +223,96 @@ test('diagnostics: corrupt-session carries diagnostics through the strike path',
 		h.svc.dispose()
 	}
 })
+
+test('claim sources: sender_pn heals the production-shaped LID DM', async () => {
+	// Production 2026-12-26 (3.1.12): the owner DM stanza
+	// carried no participant claim at all; attrKeys named
+	// sender_pn as the only alternate-form claim. The walk
+	// must consult it under the identical gate.
+	const h = makeSvc({ sessions: new Set([PN_SLOT]), decryptable: new Set([PN_SLOT]) })
+	try {
+		await h.inject(dmStanza('DIAG8', {
+			sts: '1700000000',
+			verified_level: 'high',
+			notify: 'Owner',
+			verified_name: 'Owner',
+			sender_pn: PEER_PN,
+			t: '1700000000'
+		}))
+		assert.equal(h.events.upserts.length, 1, 'message committed via the sender_pn slot')
+		assert.equal(h.events.decryptFailure.length, 0)
+		assert.equal(h.identity.pnFor(PEER_LID), PEER_PN, 'link learned from the successful decrypt')
+		assert.deepEqual(h.pins, [])
+	} finally {
+		h.svc.dispose()
+	}
+})
+
+test('claim sources: a bare-digit sender_pn names the PN account', async () => {
+	const h = makeSvc({ sessions: new Set([PN_SLOT]), decryptable: new Set([PN_SLOT]) })
+	try {
+		await h.inject(dmStanza('DIAG9', { sender_pn: '628222', t: '1700000000' }))
+		assert.equal(h.events.upserts.length, 1, 'message committed via the bare-digit sender_pn slot')
+		assert.equal(h.identity.pnFor(PEER_LID), PEER_PN, 'link learned in canonical PN form')
+	} finally {
+		h.svc.dispose()
+	}
+})
+
+test('claim sources: a hostile sender_pn form is refused and named', async () => {
+	const h = makeSvc({ sessions: new Set([PN_SLOT]), decryptable: new Set([PN_SLOT]) })
+	try {
+		await h.inject(dmStanza('DIAG10', { sender_pn: '628222@c.us', t: '1700000000' }))
+		assert.equal(h.events.upserts.length, 0, 'the c.us form is not consulted as a slot')
+		assert.ok(!h.attempts.includes(PN_SLOT))
+		assert.equal(h.events.decryptFailure.length, 1)
+		assert.equal(h.events.decryptFailure[0].diagnostics.altOutcome, 'rejected-form:sender_pn')
+		assert.equal(h.events.decryptFailure[0].diagnostics.attrs.sender_pn, '628222@c.us')
+	} finally {
+		h.svc.dispose()
+	}
+})
+
+test('claim sources: the pin gate refuses a sessionless sender_pn pkmsg slot', async () => {
+	const h = makeSvc({ decryptable: new Set([PN_SLOT]) })
+	try {
+		await h.inject(dmStanza('DIAG11', { sender_pn: PEER_PN, t: '1700000000' }, 'pkmsg'))
+		assert.equal(h.events.upserts.length, 0)
+		assert.ok(!h.attempts.includes(PN_SLOT), 'sessionless sender_pn slot never attempted')
+		assert.deepEqual(h.pins, [])
+		assert.equal(h.events.decryptFailure.length, 1)
+		assert.equal(h.events.decryptFailure[0].diagnostics.altOutcome, `pin-gate-refused:${PN_SLOT}`)
+	} finally {
+		h.svc.dispose()
+	}
+})
+
+test('diagnostics: sender_pn rides attrs when its slot also proves absent', async () => {
+	const h = makeSvc()
+	try {
+		await h.inject(dmStanza('DIAG12', { sender_pn: PEER_PN, notify: 'Owner', t: '1700000000' }))
+		assert.equal(h.events.decryptFailure.length, 1)
+		const failure = h.events.decryptFailure[0]
+		assert.equal(failure.diagnostics.attrs.sender_pn, PEER_PN)
+		assert.equal(failure.diagnostics.altOutcome, `decrypt-failed:signal/no-session:${PN_SLOT}`)
+		assert.ok(!('notify' in failure.diagnostics.attrs), 'notify value never rides')
+	} finally {
+		h.svc.dispose()
+	}
+})
+
+test('claim sources: sender_lid heals the mirror PN DM', async () => {
+	const h = makeSvc({ sessions: new Set([LID_SLOT]), decryptable: new Set([LID_SLOT]) })
+	try {
+		await h.inject({
+			tag: 'message',
+			attrs: { from: PEER_PN, id: 'DIAG13', type: 'text', sender_lid: PEER_LID, t: '1700000000' },
+			content: [{ tag: 'enc', attrs: { type: 'msg' }, content: new Uint8Array([3]) }]
+		})
+		assert.equal(h.events.upserts.length, 1, 'message committed via the sender_lid slot')
+		assert.equal(h.events.decryptFailure.length, 0)
+		assert.equal(h.identity.pnFor(PEER_LID), PEER_PN, 'link learned from the successful decrypt')
+	} finally {
+		h.svc.dispose()
+	}
+})

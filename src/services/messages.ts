@@ -15015,6 +15015,17 @@ export class MessagesService implements DomainService {
 						// the same pin gate, and trust only from a
 						// successful decrypt. Each refusal records its
 						// outcome for the failure diagnostics.
+						// Production proof (2026-12-26, 3.1.12
+						// diagnostics): the owner DM stanza carried
+						// no participant claim at all — its attrKeys
+						// named sender_pn as the only alternate-form
+						// claim, beside notify/verified_name. The
+						// sender_pn / sender_lid spellings therefore
+						// join the walk under the identical judgement;
+						// a bare-digit value names the account in
+						// that form and is qualified before judging,
+						// every other shape must already be a digit
+						// user address.
 						const senderKind = classifyAddress(sender)
 						const attemptedHere = new Set<string>()
 						// The strongest outcome stands: a slot that
@@ -15028,8 +15039,14 @@ export class MessagesService implements DomainService {
 								participantAltOutcome = outcome
 							}
 						}
-						for (const claimAttr of ['participant_alt', 'participant_pn', 'participant_lid', 'participant']) {
-							const alternate = this.pinnedCleanAttr(node, claimAttr)
+						for (const claimAttr of ['participant_alt', 'participant_pn', 'participant_lid', 'sender_pn', 'sender_lid', 'participant']) {
+							const claimed = this.pinnedCleanAttr(node, claimAttr)
+							const alternate =
+								claimed !== undefined && /^\d{5,15}$/.test(claimed) && claimAttr === 'sender_pn'
+									? `${claimed}@s.whatsapp.net`
+									: claimed !== undefined && /^\d{5,15}$/.test(claimed) && claimAttr === 'sender_lid'
+										? `${claimed}@lid`
+										: claimed
 							if (alternate === undefined) {
 								continue
 							}
@@ -20596,7 +20613,7 @@ export class MessagesService implements DomainService {
 	 * attr read; every other attr contributes its name only.
 	 */
 	private decryptFailureDiagnostics(node: BinaryNode, altOutcome: string, encType: string | undefined, senderPeerId: string): DecryptFailureDiagnostics {
-		const addressingAttrs = ['participant', 'participant_alt', 'participant_pn', 'participant_lid', 'addressing_mode']
+		const addressingAttrs = ['participant', 'participant_alt', 'participant_pn', 'participant_lid', 'sender_pn', 'sender_lid', 'addressing_mode']
 		const attrs: Record<string, string> = {}
 		for (const name of ['from', ...addressingAttrs, 'type']) {
 			const value = this.pinnedCleanAttr(node, name)
