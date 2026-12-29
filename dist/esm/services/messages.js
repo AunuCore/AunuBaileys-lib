@@ -1351,6 +1351,25 @@ const MAX_BUNDLE_FETCH_FAILURES = 1_000;
 const BUNDLE_FETCH_FAILURE_TTL_MS = 30_000;
 /** Timeout for one peer bundle fetch iq (HB-1056); the query port's own default applies when it is shorter. */
 const BUNDLE_FETCH_TIMEOUT_MS = 15_000;
+/**
+ * Absent-session alternate-form recovery (production
+ * 2026-12-27): a 1:1 ratchet stanza whose canonical slot AND
+ * claimed alternate slot both prove sessionless can never heal
+ * from the stanza alone — no slot holds a chain, and the
+ * bundled retry receipt addressed to the raw (device-spelled
+ * LID) chat form provoked no pre-key re-send across days of
+ * production retries. The recovery fetches the claimed form's
+ * bundle, establishes that slot, learns the link, and
+ * addresses the retry receipt to the claimed account form.
+ * Because a stanza triggers it, the attempt is bounded three
+ * ways: one attempt per sender/claimed pair per cooldown, a
+ * global attempts-per-minute ceiling, and a bounded pair map
+ * (invariant A) — a crafted stanza stream cannot turn it into
+ * an unbounded bundle-fetch or receipt flood.
+ */
+const ABSENT_SESSION_RECOVERY_COOLDOWN_MS = 5 * 60_000;
+const MAX_ABSENT_SESSION_RECOVERY_PAIRS = 256;
+const MAX_ABSENT_SESSION_RECOVERY_ATTEMPTS_PER_MINUTE = 16;
 const pruneDistributionMembers = (members) => {
     while (members.size > MAX_DISTRIBUTION_MEMBERS) {
         const oldest = members.values().next().value;
@@ -3773,6 +3792,12 @@ export class MessagesService {
     bundleFetchFailureCodes = new BoundedMap({ maxEntries: MAX_BUNDLE_FETCH_FAILURES });
     /** The server stanza code behind each bundleFetchFailures TTL entry (HB-1056 addendum 7, fix1294), so a suppressed iq/error fetch keeps the class its stanza code earned. */
     bundleFetchFailureStanzaCodes = new BoundedMap({ maxEntries: MAX_BUNDLE_FETCH_FAILURES });
+    /** Last absent-session alternate-form recovery attempt per sender/claimed pair, monotonic (production 2026-12-27); bounded oldest-first. */
+    absentSessionRecoveryAt = new BoundedMap({ maxEntries: MAX_ABSENT_SESSION_RECOVERY_PAIRS });
+    /** Pairs with an absent-session recovery in flight, so concurrent stanzas naming one pair run it once. */
+    absentSessionRecoveryInFlight = new Set();
+    /** Monotonic stamps of recent absent-session recovery attempts, pruned to the last minute on each attempt. */
+    absentSessionRecoveryAttempts = [];
     /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
     portNoteAppStateSyncKeyShare;
     portNoteHistorySyncCommitted;
@@ -12635,6 +12660,11 @@ export class MessagesService {
         // diagnostics on a state-absent verdict.
         let participantAltOutcome = 'absent';
         let lastEncType;
+        // Production 2026-12-27: the claimed alternate form
+        // whose slot the walk attempted and proved sessionless
+        // beside the canonical slot — the absent-session
+        // recovery below keys on exactly this pair.
+        let participantAltAbsentClaim;
         // Dedup BEFORE decrypt (HB-621 + HB-627): a redelivery of an
         // already-committed message can never survive a second
         // decrypt — the first decrypt consumed the one-time pre-key
@@ -13115,6 +13145,9 @@ export class MessagesService {
                             }
                             catch (alternateErr) {
                                 recordOutcome(4, `decrypt-failed:${errorCodeOf(alternateErr)}:${alternateSlot}`);
+                                if (errorCodeOf(alternateErr) === 'signal/no-session' && participantAltAbsentClaim === undefined) {
+                                    participantAltAbsentClaim = { alternate, slot: alternateSlot };
+                                }
                                 if (DECRYPT_LIVENESS_CODES.has(errorCodeOf(alternateErr))) {
                                     throw alternateErr;
                                 }
@@ -13980,7 +14013,24 @@ export class MessagesService {
                 }
                 if (DECRYPT_LOAD_PHASE_RECEIPT_CODES.has(code) && classifyAddress(chatId) !== 'group') {
                     this.noteValidationFailure(chatId, id, code, verdictHidden, failureDiagnostics);
-                    await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
+                    // Production 2026-12-27: both the canonical
+                    // slot and the stanza's claimed alternate
+                    // slot proved sessionless for a ratchet
+                    // stanza — the plain load-phase receipt to
+                    // the raw chat form never provoked a
+                    // pre-key re-send, so this verdict takes
+                    // the bounded absent-session recovery
+                    // (bundle fetch + establishment + link +
+                    // receipt to the claimed form) instead.
+                    if (code === 'signal/no-session' &&
+                        lastEncType === 'msg' &&
+                        participantAltAbsentClaim !== undefined &&
+                        isDirectChatAddress(chatId)) {
+                        await this.recoverAbsentAlternateSession(chatId, id, canonicalSenderJid, senderPeerId, sender, participantAltAbsentClaim);
+                    }
+                    else {
+                        await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
+                    }
                     // HB-540 addendum 1: the 1:1 kin of the group
                     // case — a watchdog-proceed stanza whose
                     // session-establishing predecessor is still
@@ -14144,7 +14194,33 @@ export class MessagesService {
         // also not announced: the 'lid-mapping.update' event tells
         // the host a mapping is in effect, and for a refused claim
         // none is.
-        const alternate = this.pinnedAttr(node, 'participant_alt');
+        // Production 2026-12-26/27: the claim may ride any of
+        // the spellings the decrypt walk consults — the owner
+        // DM carried sender_pn alone, so learning only
+        // participant_alt left the link unlearned even after a
+        // successful decrypt (a pre-key re-send included). The
+        // first complementary digit-user claim wins, judged
+        // exactly as in the walk; a bare-digit sender_pn /
+        // sender_lid names the account in that form.
+        let alternate;
+        for (const claimAttr of ['participant_alt', 'participant_pn', 'participant_lid', 'sender_pn', 'sender_lid', 'participant']) {
+            const claimed = this.pinnedCleanAttr(node, claimAttr);
+            const candidate = claimed !== undefined && /^\d{5,15}$/.test(claimed) && claimAttr === 'sender_pn'
+                ? `${claimed}@s.whatsapp.net`
+                : claimed !== undefined && /^\d{5,15}$/.test(claimed) && claimAttr === 'sender_lid'
+                    ? `${claimed}@lid`
+                    : claimed;
+            if (candidate === undefined || !isDigitUserAddress(candidate)) {
+                continue;
+            }
+            const senderKind = classifyAddress(sender);
+            const candidateKind = classifyAddress(candidate);
+            if ((senderKind === 'user-pn' && candidateKind === 'user-lid') ||
+                (senderKind === 'user-lid' && candidateKind === 'user-pn')) {
+                alternate = candidate;
+                break;
+            }
+        }
         // fix3535: a participant_alt slot recovery already learned
         // and announced this pair inside the decrypt walk; running
         // the claim again would announce the same mapping twice.
@@ -14156,12 +14232,16 @@ export class MessagesService {
                 // the identity map never accepted.
                 if (classifyAddress(sender) === 'user-pn' && classifyAddress(alternate) === 'user-lid') {
                     if (this.portIdentity.linkAltClaim(sender, alternate) === true) {
-                        this.emitService('lid-mapping.update', { mappings: [{ lid: alternate, pn: sender }] });
+                        this.emitService('lid-mapping.update', {
+                            mappings: [{ lid: deviceStrippedJid(alternate) ?? alternate, pn: deviceStrippedJid(sender) ?? sender }]
+                        });
                     }
                 }
                 else if (classifyAddress(sender) === 'user-lid' && classifyAddress(alternate) === 'user-pn') {
                     if (this.portIdentity.linkAltClaim(alternate, sender) === true) {
-                        this.emitService('lid-mapping.update', { mappings: [{ lid: sender, pn: alternate }] });
+                        this.emitService('lid-mapping.update', {
+                            mappings: [{ lid: deviceStrippedJid(sender) ?? sender, pn: deviceStrippedJid(alternate) ?? alternate }]
+                        });
                     }
                 }
             }
@@ -18852,7 +18932,94 @@ export class MessagesService {
      * on the same observable event the threshold recovery uses;
      * the peer's next message retries the whole answer.
      */
-    async sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId) {
+    /**
+     * Absent-session alternate-form recovery (production
+     * 2026-12-27): the canonical slot and the stanza's claimed
+     * alternate slot both proved sessionless for a 1:1 ratchet
+     * stanza (the owner DM shape: LID-addressed, sender_pn
+     * naming the phone form, encType msg, altOutcome
+     * decrypt-failed:signal/no-session:<pn slot>). The plain
+     * load-phase retry receipt — addressed to the raw
+     * device-spelled LID chat form — provoked no pre-key
+     * re-send across repeated production attempts, and nothing
+     * else ever built a session or learned the link, so every
+     * later message repeated the verdict. This recovery, in
+     * order: fetch the claimed form's bundle from the server
+     * (the send path's own encrypt iq, failure-TTL included),
+     * establish the claimed slot from it WITHOUT any pin reset
+     * (an identity-changed refusal aborts establishment — the
+     * standing pin is never surrendered to a stanza claim,
+     * unlike the send path's server-bundle reinstall recovery),
+     * learn the link through linkAltClaim (never displacing an
+     * established mapping, announced only when accepted), and
+     * address the bundled retry receipt to the claimed account
+     * form so the peer rebuilds and re-sends as a pre-key
+     * message. A fetch or establishment failure still sends
+     * that receipt; the link is learned only after a bundle
+     * actually established. Bounds: one attempt per pair per
+     * cooldown, a global per-minute ceiling, in-flight dedup —
+     * a suppressed attempt falls back to the plain load-phase
+     * receipt to the raw chat form, exactly as before.
+     */
+    async recoverAbsentAlternateSession(chatId, id, canonicalSenderJid, senderPeerId, sender, claim) {
+        const pairKey = JSON.stringify([senderPeerId, claim.slot]);
+        const now = performance.now();
+        this.absentSessionRecoveryAttempts = this.absentSessionRecoveryAttempts.filter((at) => now - at < 60_000);
+        const lastAt = this.absentSessionRecoveryAt.get(pairKey);
+        if (this.disposed ||
+            this.absentSessionRecoveryInFlight.has(pairKey) ||
+            (lastAt !== undefined && now - lastAt < ABSENT_SESSION_RECOVERY_COOLDOWN_MS) ||
+            this.absentSessionRecoveryAttempts.length >= MAX_ABSENT_SESSION_RECOVERY_ATTEMPTS_PER_MINUTE) {
+            await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId);
+            return;
+        }
+        this.absentSessionRecoveryAt.set(pairKey, now);
+        this.absentSessionRecoveryAttempts.push(now);
+        this.absentSessionRecoveryInFlight.add(pairKey);
+        const generation = this.generation;
+        try {
+            let established = false;
+            if (this.portQuery !== undefined) {
+                const deviceJid = withDeviceOfJid(claim.alternate, sender);
+                const fetched = await this.fetchBundleForDeviceDetailed(deviceJid, chatId);
+                if (!this.disposed && generation === this.generation && fetched.bundle !== undefined) {
+                    try {
+                        await this.processPeerBundleAcked('failed to process the fetched peer bundle', claim.slot, fetched.bundle);
+                        established = true;
+                    }
+                    catch {
+                        // Identity-changed or any other refusal:
+                        // the standing pin/session state wins,
+                        // no reset runs, the receipt below is
+                        // still the peer's rebuild signal.
+                    }
+                }
+            }
+            if (established && !this.disposed && generation === this.generation) {
+                try {
+                    const senderKind = classifyAddress(sender);
+                    const pn = senderKind === 'user-pn' ? sender : claim.alternate;
+                    const lid = senderKind === 'user-pn' ? claim.alternate : sender;
+                    if (this.portIdentity.linkAltClaim(pn, lid) === true) {
+                        this.emitService('lid-mapping.update', {
+                            mappings: [{ lid: deviceStrippedJid(lid) ?? lid, pn: deviceStrippedJid(pn) ?? pn }]
+                        });
+                    }
+                }
+                catch {
+                    // A malformed pairing hint never blocks recovery.
+                }
+            }
+            if (this.disposed || generation !== this.generation) {
+                return;
+            }
+            await this.sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId, claim.alternate);
+        }
+        finally {
+            this.absentSessionRecoveryInFlight.delete(pairKey);
+        }
+    }
+    async sendLoadPhaseRecoveryReceipt(chatId, id, canonicalSenderJid, senderPeerId, receiptTo) {
         if (this.disposed) {
             return;
         }
@@ -18888,7 +19055,11 @@ export class MessagesService {
             return;
         }
         const chatKind = classifyAddress(chatId);
-        this.sendRetryReceipt(chatId, id, built.content, 
+        this.sendRetryReceipt(
+        // Absent-session recovery (production 2026-12-27)
+        // addresses the receipt to the claimed account
+        // form; every other caller keeps the raw chat form.
+        receiptTo ?? chatId, id, built.content, 
         // HB-609 addendum 89: group joins broadcast —
         // the recovery receipt names the sender as
         // participant so the server attributes the

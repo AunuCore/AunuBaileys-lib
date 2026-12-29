@@ -717,6 +717,12 @@ export declare class MessagesService implements DomainService {
     private readonly bundleFetchFailureCodes;
     /** The server stanza code behind each bundleFetchFailures TTL entry (HB-1056 addendum 7, fix1294), so a suppressed iq/error fetch keeps the class its stanza code earned. */
     private readonly bundleFetchFailureStanzaCodes;
+    /** Last absent-session alternate-form recovery attempt per sender/claimed pair, monotonic (production 2026-12-27); bounded oldest-first. */
+    private readonly absentSessionRecoveryAt;
+    /** Pairs with an absent-session recovery in flight, so concurrent stanzas naming one pair run it once. */
+    private readonly absentSessionRecoveryInFlight;
+    /** Monotonic stamps of recent absent-session recovery attempts, pruned to the last minute on each attempt. */
+    private absentSessionRecoveryAttempts;
     /** HB-1035 addendum 14: optional core app-state ports (key-share intake + history-commit resync trigger), snapshotted like every other port slot. */
     private readonly portNoteAppStateSyncKeyShare;
     private readonly portNoteHistorySyncCommitted;
@@ -2805,6 +2811,36 @@ export declare class MessagesService implements DomainService {
      * on the same observable event the threshold recovery uses;
      * the peer's next message retries the whole answer.
      */
+    /**
+     * Absent-session alternate-form recovery (production
+     * 2026-12-27): the canonical slot and the stanza's claimed
+     * alternate slot both proved sessionless for a 1:1 ratchet
+     * stanza (the owner DM shape: LID-addressed, sender_pn
+     * naming the phone form, encType msg, altOutcome
+     * decrypt-failed:signal/no-session:<pn slot>). The plain
+     * load-phase retry receipt — addressed to the raw
+     * device-spelled LID chat form — provoked no pre-key
+     * re-send across repeated production attempts, and nothing
+     * else ever built a session or learned the link, so every
+     * later message repeated the verdict. This recovery, in
+     * order: fetch the claimed form's bundle from the server
+     * (the send path's own encrypt iq, failure-TTL included),
+     * establish the claimed slot from it WITHOUT any pin reset
+     * (an identity-changed refusal aborts establishment — the
+     * standing pin is never surrendered to a stanza claim,
+     * unlike the send path's server-bundle reinstall recovery),
+     * learn the link through linkAltClaim (never displacing an
+     * established mapping, announced only when accepted), and
+     * address the bundled retry receipt to the claimed account
+     * form so the peer rebuilds and re-sends as a pre-key
+     * message. A fetch or establishment failure still sends
+     * that receipt; the link is learned only after a bundle
+     * actually established. Bounds: one attempt per pair per
+     * cooldown, a global per-minute ceiling, in-flight dedup —
+     * a suppressed attempt falls back to the plain load-phase
+     * receipt to the raw chat form, exactly as before.
+     */
+    private recoverAbsentAlternateSession;
     private sendLoadPhaseRecoveryReceipt;
     /**
      * Publish one retry receipt, surfacing a failed send on its
